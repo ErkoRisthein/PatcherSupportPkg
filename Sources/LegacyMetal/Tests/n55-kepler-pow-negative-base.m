@@ -1,11 +1,15 @@
 // n55-kepler-pow-negative-base: pow(x, y) and powr(x, y) under fast math (Metal's default; SPIRV-Cross writes GLSL's pow
-// as powr) with x < 0 must not be NaN: other Macs' GPUs give |x|^y (Intel: for every exponent, odd ones included), and
-// Kepler's fast pow and powr are exp2(y * log2(x)), NaN for every negative x, so RetroArch's bicubic shaders (MoltenVK:
-// weights from powr(x, 2.0) of negative distances) and yee64 drew black. Fix: GeForceAIRCompat's fast pow / powr calls
-// take |x| (NVAIR_POW_SIGN_FIX). Checks pow(x, 2.0), pow(x, 3.0), pow(x, -2.0), pow(x, 2.2), powr(x, 2.0), a float3 pow
-// with exponents (2, 3, 4) and pow(x, y) with y = 2 read at run time, of negative and positive x read from a buffer, each
-// against |x|^y, in a compute kernel and in a fragment function. Argument: GPU name (default: NVIDIA).
+// as powr) with x < 0 must not be NaN: other Macs' GPUs give a number (Intel's |x|^y for every exponent, odd ones
+// included; AMD's keep the sign for an odd integer exponent, the true value: the R9 M370X reads -3.375 for pow(-1.5, 3.0)),
+// and Kepler's fast pow and powr are exp2(y * log2(x)), NaN for every negative x, so RetroArch's bicubic shaders
+// (MoltenVK: weights from powr(x, 2.0) of negative distances) and yee64 drew black. Fix: GeForceAIRCompat's fast pow /
+// powr calls take |x| (NVAIR_POW_SIGN_FIX). Checks pow(x, 2.0), pow(x, 3.0), pow(x, -2.0), pow(x, 2.2), powr(x, 2.0), a
+// float3 pow with exponents (2, 3, 4) and pow(x, y) with y = 2 read at run time, of negative and positive x read from a
+// buffer, each against |x|^y (the terms with exponent 3 against the signed x^3 too), in a compute kernel and in a
+// fragment function. Argument: GPU name (default: NVIDIA).
 #import "repro.h"
+
+static bool near(float got, float want) { return fabsf(got - want) <= 1e-3f * fmaxf(1, fabsf(want)); }  // false for NaN
 
 static NSString *const src = @"#include <metal_stdlib>\nusing namespace metal;\n"
     "static float4 powers(float x, float y) { float3 v = pow(float3(x), float3(2.0, 3.0, 4.0));\n"
@@ -61,14 +65,16 @@ int main(int argc, char **argv) { @autoreleasepool {
     for (int stage = 0; stage < 2; stage++) {
         const float *got = stage ? drawn : (const float *)out.contents;
         for (int i = 0; i < kCount; i++) {
-            float a = fabsf(xs[i]);  // |x|^y, as Intel's fast pow / powr give it
+            float a = fabsf(xs[i]), cube = xs[i] * xs[i] * xs[i];  // |x|^y, as Intel's fast pow / powr give it; x^3 with its sign, as AMD's
             float want[4] = {11 * a * a, a * a * a, 1 / (a * a) + a * a, a * a + a * a * a + a * a * a * a + powf(a, 2.2f)};
+            float orSigned[4] = {want[0], cube, want[2], a * a + cube + a * a * a * a + powf(a, 2.2f)};
             for (int c = 0; c < 4; c++)
-                if (!(fabsf(got[i * 4 + c] - want[c]) <= 1e-3f * fmaxf(1, fabsf(want[c]))))
-                    return FAIL(bug, "%s: %s: x = %g: %s read %g, want %g (|x|^y)", name, stage ? "fragment function" : "compute kernel", xs[i],
+                if (!near(got[i * 4 + c], want[c]) && !near(got[i * 4 + c], orSigned[c]))
+                    return FAIL(bug, "%s: %s: x = %g: %s read %g, want %g (|x|^y)%s", name, stage ? "fragment function" : "compute kernel", xs[i],
                                 (const char *[]){"pow(x, 2.0) + 10 powr(x, 2.0)", "pow(x, 3.0)", "pow(x, -2.0) + pow(x, y = 2 at run time)",
-                                                 "the sum of pow(float3(x), (2, 3, 4)) and pow(x, 2.2)"}[c], got[i * 4 + c], want[c]);
+                                                 "the sum of pow(float3(x), (2, 3, 4)) and pow(x, 2.2)"}[c], got[i * 4 + c], want[c],
+                                orSigned[c] != want[c] ? [NSString stringWithFormat:@" or %g (x^3 signed)", orSigned[c]].UTF8String : "");
         }
     }
-    return PASS(bug, "%s: fast pow / powr of negative x is |x|^y (exponents 2, 3, -2, 2.2, a float3 of 2, 3, 4, one read at run time), compute and fragment", name);
+    return PASS(bug, "%s: fast pow / powr of negative x is |x|^y, or x^y for exponent 3 (exponents 2, 3, -2, 2.2, a float3 of 2, 3, 4, one read at run time), compute and fragment", name);
 }}
