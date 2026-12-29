@@ -42,21 +42,14 @@ static CFTypeRef registryProperty(io_registry_entry_t entry, CFStringRef key, CF
 }
 
 static BOOL (*originalSupportsFamily)(id, SEL, MTLGPUFamily);
-static BOOL hasFamilyTwoGPU(void) {
-    static dispatch_once_t once;
-    static BOOL has;
-    dispatch_once(&once, ^{
-        for (id<MTLDevice> device in MTLCopyAllDevices()) has |= originalSupportsFamily(device, @selector(supportsFamily:), MTLGPUFamilyMac2);
-    });
-    return has;
-}
+// Whatever other GPUs the Mac has: WebKit has chosen this one already. On a MacBook Pro with two it is the integrated one.
 static BOOL supportsFamily(id self, SEL _cmd, MTLGPUFamily family) {
     if (originalSupportsFamily(self, _cmd, family)) return YES;
     if (family != MTLGPUFamilyMac2) return NO;
     const char *caller = callerImage(__builtin_return_address(0));
     // WebCore asks for the GPU's family before it starts ANGLE
     BOOL forANGLE = !strcmp(caller, kANGLE) || !strcmp(caller, "WebCore"), forWebGPU = !strcmp(caller, "WebGPU");
-    if (!(forANGLE || forWebGPU) || hasFamilyTwoGPU()) return NO;
+    if (!forANGLE && !forWebGPU) return NO;
     if (forANGLE) chooseANGLEFeatures();
     report("%s's GPU family check passed", caller);
     return YES;
