@@ -28,8 +28,28 @@ void copyOutOfTemporary(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> tempo
 // `make`'s object for the key, made once: these drivers have one device.
 id madeOnce(NSString *key, id (^make)(void));
 
+// A place in a texture and one in a buffer, as the copy methods name them.
+typedef struct { id<MTLTexture> texture; NSUInteger slice, level; MTLOrigin origin; } Place;
+typedef struct { id<MTLBuffer> buffer; NSUInteger offset, bytesPerRow, bytesPerImage; } Rows;
+void copyToTexture(id<MTLBlitCommandEncoder> blit, Rows from, MTLSize size, Place to, MTLBlitOption options);
+void copyToBuffer(id<MTLBlitCommandEncoder> blit, Place from, MTLSize size, Rows to, MTLBlitOption options);
+void copyBetween(id<MTLBlitCommandEncoder> blit, Place from, MTLSize size, Place to);
+static inline BOOL holdsStencil(MTLPixelFormat format, MTLBlitOption options) {  // the bytes a copy with these options moves
+    return format == MTLPixelFormatStencil8 || (format == MTLPixelFormatDepth32Float_Stencil8 && (options & MTLBlitOptionStencilFromDepthStencil));
+}
+static inline NSUInteger depthBytes(MTLPixelFormat format) { return format == MTLPixelFormatDepth16Unorm ? 2 : 4; }
+
 // IntelTextures.m: whether the texture's depth has the driver's HiZ, which copies don't keep up to date.
 BOOL hasHiZ(id<MTLTexture> texture);
+// IntelBlitEnds.m: work after a blit encoder's end, in order. With `wait` the encoder's later commands run after it too.
+void afterBlit(id<MTLBlitCommandEncoder> blit, BOOL wait, void (^work)(id<MTLCommandBuffer> commandBuffer));
+void installIntelBlitEnds(void);
+// IntelDepthCopies.m
+void rewriteCopied(id<MTLBlitCommandEncoder> blit, Place to, MTLSize size, MTLBlitOption options);
+BOOL copiesDepthLevelWrong(Place place, MTLSize size, MTLBlitOption options);
+void readDepth(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize size, Rows to);
+void writeDepth(id<MTLCommandBuffer> commandBuffer, Rows from, MTLSize size, Place to);
+void keepingDeeperDepth(id<MTLBlitCommandEncoder> blit, Place to, BOOL writesStencil, dispatch_block_t copy);
 // IntelColorTargets.m
 void clearThroughTemporaries(IntelPass *pass);
 void resolveThroughTemporaries(IntelPass *pass);
