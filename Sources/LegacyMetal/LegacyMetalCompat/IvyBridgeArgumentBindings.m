@@ -285,6 +285,7 @@ static void abComputeDescOptAsync(id self, SEL _cmd, MTLComputePipelineDescripto
 }
 
 // What an encoder has bound, per stage (0 vertex, 1 fragment, 2 compute), and its pipeline's hidden bindings.
+NAMED_FOR_DRIVER("IvyBridgeBoundResources")
 @interface IvyBridgeBoundResources : NSObject {
   @public
     __strong id buffers[3][31];

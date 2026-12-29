@@ -121,6 +121,7 @@ id abResourceForToken(uint64_t token) {
     return resource;
 }
 
+NAMED_FOR_DRIVER("IvyBridgeArgumentLayout")
 @interface IvyBridgeArgumentLayout : _MTLIndirectArgumentBufferLayout {
   @public
     NSData *slots;
@@ -152,6 +153,7 @@ id abResourceForToken(uint64_t token) {
 }
 @end
 
+NAMED_FOR_DRIVER("IvyBridgeArgumentEncoder")
 @interface IvyBridgeArgumentEncoder : _MTLIndirectArgumentEncoder {
     IvyBridgeArgumentLayout *argumentLayout;
     id<MTLBuffer> argumentBuffer;

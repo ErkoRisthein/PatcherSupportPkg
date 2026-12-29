@@ -5,6 +5,13 @@
 #import <objc/runtime.h>
 #include <mach-o/loader.h>
 
+// Every driver's copy of the library is built with its driver's name, which goes into the names of its Objective-C classes: a Mac with two
+// of these GPUs loads two copies, and the runtime complains in every Metal app about a class that is there twice.
+#ifndef LEGACY_METAL_DRIVER
+#error "build.sh defines LEGACY_METAL_DRIVER, the name of the driver this copy is for"
+#endif
+#define NAMED_FOR_DRIVER(name) __attribute__((objc_runtime_name(name "_" LEGACY_METAL_DRIVER)))
+
 void installWebKitANGLE(void);                // WebKitANGLE.m
 void installIntelRenderPasses(void);         // IntelRenderPasses.m
 void installIntelTextures(void);             // IntelTextures.m

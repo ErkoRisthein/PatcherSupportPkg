@@ -30,6 +30,7 @@ AMD_COMPILER_SETS=("12.7.6-GCN-Extended-22" "12.7.6-GCN-Extended-23") AMD_COMPIL
 DRIVERS=("AppleIntelHD5000GraphicsMTLDriver/12.7.6-3802" "AppleIntelHD5000GraphicsMTLDriver/12.7.6-3802-24"
     "AppleIntelHD4000GraphicsMTLDriver/11.7.10-3802" "AppleIntelHD4000GraphicsMTLDriver/11.7.10-3802-24"
     "GeForceMTLDriver/12.0 Beta 6-3802" "GeForceMTLDriver/12.0 Beta 6-3802-24" "GeForceMTLDriver/12.0 Beta 6-3802-25")  # <driver>/<set>
+COMPAT_DRIVERS="AppleIntelHD5000GraphicsMTLDriver AppleIntelHD4000GraphicsMTLDriver GeForceMTLDriver AMDMTLBronzeDriver"
 INTEL_PLUGIN=libMTLIntelCompilerPlugin_real.dylib KEPLER_PLUGIN=GeForceAIRPlugin_real.dylib
 rm -rf "$B"; mkdir -p "$B/stock"
 STOCK=${STOCK_REF:-$(git -C "$ROOT" merge-base HEAD origin/HEAD)}
@@ -64,9 +65,12 @@ adapter GeForceAIRCompat-test.dylib GeForceAIRPlugin.bundle -DNVAIR_INTERPOSE -W
     "$HERE/NVIDIAAdapter/nvair.cpp" "$HERE/NVIDIAAdapter/libLLVM3802.tbd" &
 # what the shader compilers' adapters and patches are made from: apps' shader caches are keyed on it (LegacyMetalCompat/ShaderCacheKey.m)
 ADAPTERS=$(cd "$HERE" && find IntelAdapter NVIDIAAdapter AMDAdapter libAMDIL902 Common tools -type f ! -name '.*' ! -name '*.tbd' | LC_ALL=C sort | tr '\n' '\0' | xargs -0 cat | shasum -a 256 | cut -c1-32)
-clang -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -dynamiclib -O2 -Wall -Wextra -Wno-unused-parameter -I"$HERE/Common" -DLEGACY_METAL_ADAPTERS="\"$ADAPTERS\"" \
-    -framework Foundation -framework IOKit -framework Metal -install_name @loader_path/LegacyMetalCompat.dylib \
-    "$HERE"/LegacyMetalCompat/*.m -o "$B/LegacyMetalCompat.dylib" &
+for driver in $COMPAT_DRIVERS; do  # a copy for each driver, build/<driver>/LegacyMetalCompat.dylib: they differ in their class names
+    mkdir -p "$B/$driver"
+    clang -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -dynamiclib -O2 -Wall -Wextra -Wno-unused-parameter -I"$HERE/Common" -DLEGACY_METAL_ADAPTERS="\"$ADAPTERS\"" -DLEGACY_METAL_DRIVER="\"$driver\"" \
+        -framework Foundation -framework IOKit -framework Metal -install_name @loader_path/LegacyMetalCompat.dylib \
+        "$HERE"/LegacyMetalCompat/*.m -o "$B/$driver/LegacyMetalCompat.dylib" &
+done
 clang -arch x86_64 -mmacosx-version-min=13.0 -dynamiclib -O2 -Wall -Wl,-no_warn_inits \
     -install_name /System/Library/Extensions/AMDShared.bundle/Contents/MacOS/AMDTextureAtomics.dylib "$HERE/AMDAdapter/texatomic.c" \
     "$HERE/AMDAdapter/sihazard.c" "$HERE/AMDAdapter/SCLib.tbd" "$HERE/AMDAdapter/libAMDIL902.tbd" -lc++ -o "$B/AMDTextureAtomics.dylib" &
@@ -104,7 +108,7 @@ for wrapper in amd-wrapper-22 amd-wrapper-23; do
     codesign --remove-signature "$wrapper"
     python3 -I "$HERE/tools/pass_bitcode_through.py" "$wrapper" "$wrapper"
 done
-codesign -f -s - LegacyMetalCompat.dylib "${DRIVERS[@]/\//-}" IntelTextureAtomics.dylib GeForceAIRCompat.dylib GeForceAIRCompat-test.dylib \
+codesign -f -s - */LegacyMetalCompat.dylib "${DRIVERS[@]/\//-}" IntelTextureAtomics.dylib GeForceAIRCompat.dylib GeForceAIRCompat-test.dylib \
     AMDTextureAtomics.dylib AMDBronzeCompat.dylib libAMDIL902.dylib \
     haswell-plugin ivy-bridge-plugin kepler-plugin amd-compiler amd-wrapper-22 amd-wrapper-23 $(printf 'bronze-%s ' $BRONZE_DARWINS) 2>/dev/null
 if [ "${PAYLOAD:-1}" = 1 ]; then
@@ -118,11 +122,11 @@ if [ "${PAYLOAD:-1}" = 1 ]; then
     for entry in "${DRIVERS[@]}"; do
         driver=${entry%%/*} set=${entry#*/}
         cp "$driver-$set" "$UB/$set/$(folder "$driver")/$driver"
-        cp LegacyMetalCompat.dylib "$UB/$set/$(folder "$driver")/"
+        cp "$driver/LegacyMetalCompat.dylib" "$UB/$set/$(folder "$driver")/"
     done
     for darwin in $BRONZE_DARWINS; do
         cp "bronze-$darwin" "$UB/12.7.6-GCN-Extended-$darwin/$BRONZE"
-        cp AMDBronzeCompat.dylib LegacyMetalCompat.dylib "$UB/12.7.6-GCN-Extended-$darwin/$(dirname "$BRONZE")/"
+        cp AMDBronzeCompat.dylib AMDMTLBronzeDriver/LegacyMetalCompat.dylib "$UB/12.7.6-GCN-Extended-$darwin/$(dirname "$BRONZE")/"
     done
     for set in "${AMD_COMPILER_SETS[@]}"; do
         cp amd-compiler "$UB/$set/$AMD_COMPILER/MacOS/AMDSharedOriginal.dylib"
@@ -131,4 +135,4 @@ if [ "${PAYLOAD:-1}" = 1 ]; then
         cp libAMDIL902.dylib "$UB/$set/$AMD_COMPILER/PlugIns/"
     done
 fi
-shasum -a 256 LegacyMetalCompat.dylib "${DRIVERS[@]/\//-}" IntelTextureAtomics.dylib GeForceAIRCompat.dylib haswell-plugin ivy-bridge-plugin kepler-plugin $(printf 'bronze-%s ' $BRONZE_DARWINS)
+shasum -a 256 */LegacyMetalCompat.dylib "${DRIVERS[@]/\//-}" IntelTextureAtomics.dylib GeForceAIRCompat.dylib haswell-plugin ivy-bridge-plugin kepler-plugin $(printf 'bronze-%s ' $BRONZE_DARWINS)

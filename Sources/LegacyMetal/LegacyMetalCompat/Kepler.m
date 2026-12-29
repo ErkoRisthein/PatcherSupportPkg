@@ -782,7 +782,8 @@ static void ktaComputeDescOptAsync(id self, SEL _cmd, MTLComputePipelineDescript
 
 // What a Kepler encoder has bound, per stage, and its pipeline's hidden bindings.
 enum { kKTATextures = 128 };
-@interface MTLShimKTAState : NSObject {
+NAMED_FOR_DRIVER("KeplerBindingState")
+@interface KeplerBindingState : NSObject {
   @public
     __strong id buffers[3][31];
     NSUInteger offsets[3][31];
@@ -791,12 +792,12 @@ enum { kKTATextures = 128 };
     __strong NSData *bindings;
 }
 @end
-@implementation MTLShimKTAState
+@implementation KeplerBindingState
 @end
-static MTLShimKTAState *ktaState(__unsafe_unretained id encoder) {
-    MTLShimKTAState *s = objc_getAssociatedObject(encoder, kKTAStateKey);
+static KeplerBindingState *ktaState(__unsafe_unretained id encoder) {
+    KeplerBindingState *s = objc_getAssociatedObject(encoder, kKTAStateKey);
     if (!s) {
-        s = [MTLShimKTAState new];
+        s = [KeplerBindingState new];
         objc_setAssociatedObject(encoder, kKTAStateKey, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     return s;
@@ -813,7 +814,7 @@ static ABSetPipelineIMP ktaOrigSetRenderPipeline, ktaOrigSetComputePipeline;
 static SEL ktaSetBufferSel[3], ktaSetBytesSel[3];
 static void ktaRecordBuffer(__unsafe_unretained id encoder, int stage, __unsafe_unretained id buffer, NSUInteger offset, NSUInteger index) {
     if (index >= 31) return;
-    MTLShimKTAState *s = ktaState(encoder);
+    KeplerBindingState *s = ktaState(encoder);
     s->buffers[stage][index] = buffer;
     s->offsets[stage][index] = offset;
     s->bytes[stage][index] = nil;
@@ -835,7 +836,7 @@ static void ktaRecordBuffer(__unsafe_unretained id encoder, int stage, __unsafe_
     }                                                                                                                    \
     static void ktaSetBytes##name(__unsafe_unretained id self, SEL _cmd, const void *bytes, NSUInteger length, NSUInteger index) {           \
         if (ktaTracking && index < 31) {                                                                                 \
-            MTLShimKTAState *s = ktaState(self);                                                                         \
+            KeplerBindingState *s = ktaState(self);                                                                         \
             s->buffers[stage][index] = nil;                                                                              \
             s->bytes[stage][index] = length <= 4096 ? [NSData dataWithBytes:bytes length:length] : nil;                   \
         }                                                                                                                \
@@ -846,7 +847,7 @@ static void ktaRecordBuffer(__unsafe_unretained id encoder, int stage, __unsafe_
         NVO(ktaOrigSetTexture[stage])(self, _cmd, texture, index);                                                            \
     }                                                                                                                    \
     static void ktaSetTextures##name(__unsafe_unretained id self, SEL _cmd, const id __unsafe_unretained *textures, NSRange range) {         \
-        MTLShimKTAState *s = ktaTracking ? ktaState(self) : nil;                                                         \
+        KeplerBindingState *s = ktaTracking ? ktaState(self) : nil;                                                         \
         for (NSUInteger i = 0; s && i < range.length; i++)                                                               \
             if (range.location + i < kKTATextures) s->textures[stage][range.location + i] = textures[i];                 \
         NVO(ktaOrigSetTextures[stage])(self, _cmd, textures, range);                                                          \
@@ -857,14 +858,14 @@ KTA_STAGE_HOOKS(Compute, 2)
 static void ktaSetRenderPipeline(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id pipeline) {
     if (!ktaTracking) return NVO(ktaOrigSetRenderPipeline)(self, _cmd, pipeline);
     NSData *bindings = objc_getAssociatedObject(pipeline, kKTABindingsKey);
-    MTLShimKTAState *s = bindings ? ktaState(self) : objc_getAssociatedObject(self, kKTAStateKey);
+    KeplerBindingState *s = bindings ? ktaState(self) : objc_getAssociatedObject(self, kKTAStateKey);
     if (s) s->bindings = bindings;
     NVO(ktaOrigSetRenderPipeline)(self, _cmd, pipeline);
 }
 static void ktaSetComputePipeline(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id pipeline) {
     if (!ktaTracking) return NVO(ktaOrigSetComputePipeline)(self, _cmd, pipeline);
     NSData *bindings = objc_getAssociatedObject(pipeline, kKTABindingsKey);
-    MTLShimKTAState *s = bindings ? ktaState(self) : objc_getAssociatedObject(self, kKTAStateKey);
+    KeplerBindingState *s = bindings ? ktaState(self) : objc_getAssociatedObject(self, kKTAStateKey);
     if (s) s->bindings = bindings;
     NVO(ktaOrigSetComputePipeline)(self, _cmd, pipeline);
 }
@@ -879,7 +880,7 @@ static BOOL ktaDepthOrStencil(MTLPixelFormat f) {
 // Binds each atomic-capable texture's buffer at its hidden index (restore NO), or puts back what the app had bound there.
 static void ktaBind(__unsafe_unretained id encoder, BOOL restore) {
     if (!ktaTracking) return;
-    MTLShimKTAState *s = objc_getAssociatedObject(encoder, kKTAStateKey);
+    KeplerBindingState *s = objc_getAssociatedObject(encoder, kKTAStateKey);
     if (!s || !s->bindings) return;
     const KTABinding *b = s->bindings.bytes;
     id<MTLBuffer> dummy = nil;
@@ -1024,7 +1025,8 @@ static void keplerTextureAtomics(void) {
 // slot the sum of its draws (0 for none, as Apple's GPUs). Test: n08 on the GTX 770.
 enum { kVisSlots = 16384 };
 static id (*visDriverNewBuffer)(id, SEL, NSUInteger, MTLResourceOptions) RETURNS_RETAINED;  // set by item 60
-@interface MTLShimVisState : NSObject {
+NAMED_FOR_DRIVER("KeplerVisibilityState")
+@interface KeplerVisibilityState : NSObject {
 @public
     id<MTLBuffer> app, slots;
     id commandBuffer;
@@ -1034,7 +1036,7 @@ static id (*visDriverNewBuffer)(id, SEL, NSUInteger, MTLResourceOptions) RETURNS
     NSMutableIndexSet *touched, *drawn;  // app slots a mode was set on / that got a draw
 }
 @end
-@implementation MTLShimVisState
+@implementation KeplerVisibilityState
 @end
 static const void *const kVisStateKey = &kVisStateKey;
 static RenderEncoderIMP visOrigEncoder;
@@ -1052,7 +1054,7 @@ static id visRenderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descripto
     redirected.visibilityResultBuffer = slots;
     id encoder = visOrigEncoder(self, _cmd, redirected);
     if (encoder) {
-        MTLShimVisState *state = [MTLShimVisState new];
+        KeplerVisibilityState *state = [KeplerVisibilityState new];
         state->app = app;
         state->slots = slots;
         state->commandBuffer = self;
@@ -1065,7 +1067,7 @@ static id visRenderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descripto
     return encoder;
 }
 static void visSetMode(__unsafe_unretained id self, SEL _cmd, MTLVisibilityResultMode mode, NSUInteger offset) {
-    MTLShimVisState *state = objc_getAssociatedObject(self, kVisStateKey);
+    KeplerVisibilityState *state = objc_getAssociatedObject(self, kVisStateKey);
     if (!state) { NVO(visOrigMode)(self, _cmd, mode, offset); return; }
     state->mode = mode;
     state->appOffset = offset;
@@ -1073,7 +1075,7 @@ static void visSetMode(__unsafe_unretained id self, SEL _cmd, MTLVisibilityResul
     else [state->touched addIndex:offset / 8];
 }
 static inline void visBeforeDraw(__unsafe_unretained id self) {
-    MTLShimVisState *state = objc_getAssociatedObject(self, kVisStateKey);
+    KeplerVisibilityState *state = objc_getAssociatedObject(self, kVisStateKey);
     if (!state || state->mode == MTLVisibilityResultModeDisabled) return;
     NSUInteger slot = state->used < kVisSlots ? state->used++ : kVisSlots - 1;
     NVO(visOrigMode)(self, @selector(setVisibilityResultMode:offset:), state->mode, slot * 8);
@@ -1125,7 +1127,7 @@ static id<MTLComputePipelineState> visSumPipeline(id<MTLDevice> device) {
     return pipeline;
 }
 static void visEndEncoding(id self, SEL _cmd) {
-    MTLShimVisState *state = objc_getAssociatedObject(self, kVisStateKey);
+    KeplerVisibilityState *state = objc_getAssociatedObject(self, kVisStateKey);
     NVO(visOrigEndEncoding)(self, _cmd);
     if (!state) return;
     objc_setAssociatedObject(self, kVisStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);

@@ -5,6 +5,7 @@
 // LEGACY_METAL_PLACEMENT_HEAPS=0 turns it off.
 #import "LegacyMetalCompat.h"
 
+NAMED_FOR_DRIVER("LegacyPlacementHeap")
 @interface LegacyPlacementHeap : NSObject
 @property(readonly) id<MTLDevice> device;
 @property(copy) NSString *label;
