@@ -31,6 +31,8 @@ static const unsigned LLVMAttributeFunctionIndex = ~0u;
 enum { LLVMUDiv = 14, LLVMSDiv = 15, LLVMURem = 17, LLVMSRem = 18, LLVMShl = 20, LLVMLShr = 21, LLVMAShr = 22, LLVMTrunc = 30, LLVMZExt = 31, LLVMSExt = 32 };
 enum { LLVMArrayTypeKind = 11, LLVMVectorTypeKind = 13 };
 extern "C" int passManagerRun(void *self, LLVMModuleRef module) asm("__ZN4llvm6legacy11PassManager3runERNS_6ModuleE");
+// std::unique_ptr<llvm::Module> llvm::CloneModule(const Module *): the result goes to the address in the first argument
+extern "C" void *cloneModule(void *result, LLVMModuleRef module) asm("__ZN4llvm11CloneModuleEPKNS_6ModuleE");
 
 // OCLP 3.0.0's "slimmed 3802" set renames the plugin to _real and puts a wrapper under the old name.
 static bool isPlugin(const char *path) { return hasFileName(path, {"GeForceAIRPlugin_real.dylib", "GeForceAIRPlugin"}); }
@@ -252,6 +254,70 @@ static unsigned defineMissingIntrinsics(Gen &g) {
     }
     if (g.b) LLVMDisposeBuilder(g.b), g.b = nullptr;
     return defined;
+}
+
+// ---- MSL 3.2's coherent accesses and fences --------------------------------------------------------------------------
+// MSL 3.2 (MoltenVK and Firefox ask for it) has AIR the plugin's library doesn't: coherent(device) buffers and
+// memory_coherence_device textures go through air.<operation>.device_coherent.<type>, and atomic_thread_fence is
+// air.atomic.fence(flags, order, scope). Left bare, a kernel with one ran and wrote nothing. The loads and stores become
+// volatile ones, the texture operations the library's plain ones, and the fences Kepler's memory barriers; a relaxed
+// fence orders nothing. OCLP 3.0.0's translation makes the texture reads plain itself but loses integer reads' sign
+// (air.read_texture_2d.v4i32, which the library doesn't have, crashed the plugin): they get the unsigned one's name, the
+// same for the 32-bit formats Kepler can read and write in one shader. The plugin starts by cloning the module, then
+// links the library functions it finds a use of, or none at all: so this runs just before the clone. NVAIR_COHERENT_FIX.
+// (s09, s80, n56)
+static unsigned scalarBytes(LLVMTypeRef type) {
+    while (LLVMGetTypeKind(type) == LLVMVectorTypeKind || LLVMGetTypeKind(type) == LLVMArrayTypeKind) type = LLVMGetElementType(type);
+    if (LLVMGetTypeKind(type) == LLVMIntegerTypeKind) return (LLVMGetIntTypeWidth(type) + 7) / 8;
+    LLVMContextRef context = LLVMGetTypeContext(type);
+    return type == LLVMHalfTypeInContext(context) ? 2 : type == LLVMFloatTypeInContext(context) ? 4 : 1;
+}
+static unsigned lowerCoherentAccesses(LLVMModuleRef module) {
+    static const char kCoherent[] = ".device_coherent.";
+    Gen g = makeGen(module);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    unsigned lowered = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module), next; f; f = next) {
+        next = LLVMGetNextFunction(f);
+        std::string name = LLVMGetValueName(f);
+        size_t at = name.find(kCoherent);
+        bool fence = name == "air.atomic.fence", load = startsWith(name.c_str(), "air.load.device_coherent."),
+             store = startsWith(name.c_str(), "air.store.device_coherent.");
+        size_t lanes = startsWith(name.c_str(), "air.read_texture_") ? name.find('.', 4) : std::string::npos;
+        bool signLost = lanes != std::string::npos && (!name.compare(lanes, 5, ".v4i3") || !name.compare(lanes, 5, ".v4i1"));
+        if (!LLVMIsDeclaration(f) || !LLVMGetFirstUse(f) || (!fence && !signLost && (at == std::string::npos || !startsWith(name.c_str(), "air.")))) continue;
+        if (!fence && !load && !store) {
+            std::string plain = signLost ? name.substr(0, lanes) + ".u" + name.substr(lanes) : name.substr(0, at) + "." + name.substr(at + strlen(kCoherent));
+            LLVMValueRef existing = LLVMGetNamedFunction(module, plain.c_str());
+            if (existing && LLVMTypeOf(existing) != LLVMTypeOf(f)) continue;
+            lowered += (unsigned)callsTo(f).size();
+            if (existing) LLVMReplaceAllUsesWith(f, existing);
+            else LLVMSetValueName(f, plain.c_str());
+            continue;
+        }
+        for (LLVMValueRef call : callsTo(f, fence ? 3 : store ? 2 : 1)) {
+            LLVMPositionBuilderBefore(b, call);
+            if (fence) {
+                LLVMValueRef order = LLVMGetOperand(call, 1), scope = LLVMGetOperand(call, 2);
+                bool relaxed = LLVMIsAConstantInt(order) && !LLVMConstIntGetZExtValue(order);
+                bool local = LLVMIsAConstantInt(scope) && LLVMConstIntGetZExtValue(scope) != 2;  // thread_scope_device = 2
+                const char *barrier = local ? "llvm.nvvm.membar.cta" : "llvm.nvvm.membar.gl";
+                LLVMTypeRef type = LLVMFunctionType(LLVMVoidTypeInContext(g.context), nullptr, 0, 0);
+                LLVMValueRef membar = LLVMGetNamedFunction(module, barrier);
+                if (!relaxed) LLVMBuildCall(b, membar ? membar : LLVMAddFunction(module, barrier, type), nullptr, 0, "");
+            } else {  // aligned as its scalars: the call doesn't say, and a packed vector's address is no better
+                LLVMValueRef access = load ? LLVMBuildLoad(b, LLVMGetOperand(call, 0), "")
+                                           : LLVMBuildStore(b, LLVMGetOperand(call, 0), LLVMGetOperand(call, 1));
+                LLVMSetVolatile(access, 1);
+                LLVMSetAlignment(access, scalarBytes(load ? LLVMTypeOf(call) : LLVMTypeOf(LLVMGetOperand(call, 0))));
+                if (load) LLVMReplaceAllUsesWith(call, access);
+            }
+            LLVMInstructionEraseFromParent(call);
+            lowered++;
+        }
+    }
+    LLVMDisposeBuilder(b);
+    return lowered;
 }
 
 // Inlines the always_inline helpers made here (nvair.*), which the inliner then deletes. Nothing the plugin made is
@@ -2770,7 +2836,18 @@ static int hookedRun(void *self, LLVMModuleRef module) {
     return passManagerRun(self, module);
 }
 
-// Redirect the plugin's imported pointer to PassManager::run (found by value in its data segments).
+static void *hookedClone(void *result, LLVMModuleRef module) {
+#ifdef NVAIR_INTERPOSE
+    Dl_info caller;
+    if (!dladdr(__builtin_return_address(0), &caller) || !isPlugin(caller.dli_fname)) return cloneModule(result, module);
+#endif
+    if (module && !disabled("NVAIR_COHERENT_FIX"))
+        if (unsigned count = lowerCoherentAccesses(module); count && logging())
+            fprintf(stderr, "[nvair] %u coherent access(es) and fence(s) lowered\n", count);
+    return cloneModule(result, module);
+}
+
+// Redirect the plugin's imported pointers to PassManager::run and CloneModule (found by value in its data segments).
 
 static void installIntoPlugin() {
     static bool done;
@@ -2780,6 +2857,8 @@ static void installIntoPlugin() {
         if (!isPlugin(name)) continue;
         unsigned n = redirectImportedPointer((const mach_header_64 *)_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i),
                                              (void *)passManagerRun, (void *)hookedRun);
+        if (n) n += redirectImportedPointer((const mach_header_64 *)_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i),
+                                            (void *)cloneModule, (void *)hookedClone);
         done |= n > 0;  // the wrapper doesn't import it
         if (logging()) fprintf(stderr, "[nvair] %s: %u import(s) redirected\n", name, n);
     }
@@ -2792,6 +2871,6 @@ __attribute__((constructor)) static void installFromConstructor() {
 
 #ifdef NVAIR_INTERPOSE  // test build for DYLD_INSERT_LIBRARIES
 __attribute__((used, section("__DATA,__interpose"))) static struct { void *replacement, *original; } interposers[] = {
-    {(void *)hookedRun, (void *)passManagerRun},
+    {(void *)hookedRun, (void *)passManagerRun}, {(void *)hookedClone, (void *)cloneModule},
 };
 #endif
