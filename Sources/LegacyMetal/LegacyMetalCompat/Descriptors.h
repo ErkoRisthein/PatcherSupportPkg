@@ -17,4 +17,5 @@ MTLTextureDescriptor *textureWithMemory(id<MTLDevice> device, MTLTextureDescript
 MTLRenderPassDescriptor *passWithStencilClearIn8Bits(MTLRenderPassDescriptor *descriptor);
 // IntelPipelines.m
 MTLRenderPipelineDescriptor *pipelineWithFragmentFunction(id<MTLDevice> device, MTLRenderPipelineDescriptor *descriptor);
+MTLRenderPipelineDescriptor *pipelineWithSampleMask(id<MTLDevice> device, MTLRenderPipelineDescriptor *descriptor);
 MTLRenderPipelineDescriptor *pipelineWritingCoverage(id<MTLDevice> device, MTLRenderPipelineDescriptor *descriptor);

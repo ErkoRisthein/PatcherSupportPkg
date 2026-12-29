@@ -32,6 +32,21 @@ MTLRenderPipelineDescriptor *pipelineWithFragmentFunction(id<MTLDevice> device, 
     return changed;
 }
 
+// WebKit's WebGPU sets the pipeline's sample mask, and the drivers take 0 for no mask: every sample is drawn. A bit past the last sample
+// covers none. (s30) LEGACY_METAL_SAMPLE_MASK=0 turns it off.
+@interface MTLRenderPipelineDescriptor (LegacyMetalSampleMask)
+@property NSUInteger sampleMask;
+@end
+MTLRenderPipelineDescriptor *pipelineWithSampleMask(id<MTLDevice> device, MTLRenderPipelineDescriptor *descriptor) {
+    enum { kPastLastSample = 0x100 };
+    if (![descriptor respondsToSelector:@selector(sampleMask)] || descriptor.sampleMask || !isIntel(device) || switchedOff("LEGACY_METAL_SAMPLE_MASK"))
+        return descriptor;
+    MTLRenderPipelineDescriptor *changed = [descriptor copy];
+    changed.sampleMask = kPastLastSample;
+    report("render pipeline with sample mask 0: a mask that covers no sample");
+    return changed;
+}
+
 // A fragment function's coverage ([[sample_mask]], alpha-to-coverage) travels with the color write: without depth, stencil or a color
 // attachment that is written it is dropped, and occlusion queries count every sample. Such pipelines write their first blendable
 // attachment through a blend that keeps it. (s38) LEGACY_METAL_COVERAGE=0 turns it off.
