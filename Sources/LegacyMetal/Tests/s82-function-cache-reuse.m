@@ -84,6 +84,7 @@ int main(int argc, char **argv) {
         id<MTLDevice> dev = argc > 1 && strcmp(argv[1], "--child") ? reproDevice(argc, argv, "")
                                                                   : (reproDevice(argc, argv, "AMD") ?: MTLCreateSystemDefaultDevice());
         if (!dev) return SKIP(bug, "no such GPU");
+        if (!reproOnMetalOld()) return SKIP(bug, "MetalOldCompat needs OCLP's MetalOld wrapper");
         if (child) return drawAndCheck(dev, 1) ? 1 : 0;
         [NSFileManager.defaultManager removeItemAtPath:root error:nil];
         const char *name = dev.name.UTF8String;
