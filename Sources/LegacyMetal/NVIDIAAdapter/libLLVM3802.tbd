@@ -4,7 +4,7 @@ targets:         [ x86_64-macos ]
 install-name:    '/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/3802/Libraries/libLLVM.dylib'
 exports:
   - targets:     [ x86_64-macos ]
-    symbols:     [ '__ZN4llvm10BasicBlock10insertIntoEPNS_8FunctionEPS0_','__ZN4llvm15ValueAsMetadata3getEPNS_5ValueE','__ZN4llvm6MDNode18replaceOperandWithEjPNS_8MetadataE','__ZN4llvm6legacy11PassManager3runERNS_6ModuleE','__ZN4llvm8Function18copyAttributesFromEPKNS_11GlobalValueE',
+    symbols:     [ '__ZN4llvm10BasicBlock10insertIntoEPNS_8FunctionEPS0_','__ZN4llvm11CloneModuleEPKNS_6ModuleE','__ZN4llvm15ValueAsMetadata3getEPNS_5ValueE','__ZN4llvm6MDNode18replaceOperandWithEjPNS_8MetadataE','__ZN4llvm6legacy11PassManager3runERNS_6ModuleE','__ZN4llvm8Function18copyAttributesFromEPKNS_11GlobalValueE',
                    _LLVMAddAlwaysInlinerPass,
                    _LLVMAddAttributeAtIndex,
                    _LLVMAddFunction,
@@ -121,6 +121,7 @@ exports:
                    _LLVMGetStructElementTypes,
                    _LLVMGetStructName,
                    _LLVMGetSuccessor,
+                   _LLVMGetTypeContext,
                    _LLVMGetTypeKind,
                    _LLVMGetUndef,
                    _LLVMGetUser,
