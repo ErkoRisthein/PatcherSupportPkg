@@ -23,6 +23,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 UB=$ROOT/Universal-Binaries B=$HERE/build EXTENSIONS=System/Library/Extensions
+FORCE_FEEDBACK=System/Library/Frameworks/ForceFeedback.framework/Versions/A
 HASWELL_SETS=("12.7.6-3802" "12.7.6-3802-24") HASWELL=$EXTENSIONS/AppleIntelHD5000GraphicsMTLDriver.bundle/Contents/MacOS
 FRAMEBUFFER_SETS=("12.7.6" "12.7.6-23" "12.7.6-23.4") FRAMEBUFFER=$EXTENSIONS/AppleIntelFramebufferAzul.kext/Contents/Info.plist
 IVY_BRIDGE_SETS=("11.7.10-3802" "11.7.10-3802-24") IVY_BRIDGE=$EXTENSIONS/AppleIntelHD4000GraphicsMTLDriver.bundle/Contents/MacOS
@@ -75,7 +76,7 @@ for driver in $COMPAT_DRIVERS; do  # a copy for each driver, build/<driver>/Lega
         "$HERE"/LegacyMetalCompat/*.m -o "$B/$driver/LegacyMetalCompat.dylib" &
 done
 clang -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -dynamiclib -O2 -Wall -Wextra -fvisibility=hidden -Wl,-no_warn_inits -DLEGACY_METAL_DRIVER='"ForceFeedback"' -framework Foundation -framework IOKit \
-    -install_name /System/Library/Frameworks/ForceFeedback.framework/Versions/A/ForceFeedback -compatibility_version 1.0.0 -current_version 1.0.2 \
+    -install_name "/$FORCE_FEEDBACK/ForceFeedback" -compatibility_version 1.0.0 -current_version 1.0.2 \
     "$HERE/ForceFeedback/ForceFeedback.m" "$HERE"/LegacyMetalCompat/{ModelCheck,ImportStubs,Environment}.m -o "$B/ForceFeedback" &
 clang -arch x86_64 -mmacosx-version-min=13.0 -dynamiclib -O2 -Wall -Wl,-no_warn_inits \
     -install_name /System/Library/Extensions/AMDShared.bundle/Contents/MacOS/AMDTextureAtomics.dylib "$HERE/AMDAdapter/texatomic.c" \
@@ -132,6 +133,7 @@ if [ "${PAYLOAD:-1}" = 1 ]; then
         cp "$driver-$set" "$UB/$set/$(folder "$driver")/$driver"
         cp "$driver/LegacyMetalCompat.dylib" "$UB/$set/$(folder "$driver")/"
     done
+    mkdir -p "$UB/LegacyMetal/$FORCE_FEEDBACK" && cp ForceFeedback "$UB/LegacyMetal/$FORCE_FEEDBACK/"
     for darwin in $BRONZE_DARWINS; do
         cp "bronze-$darwin" "$UB/12.7.6-GCN-Extended-$darwin/$BRONZE"
         cp AMDBronzeCompat.dylib AMDMTLBronzeDriver/LegacyMetalCompat.dylib "$UB/12.7.6-GCN-Extended-$darwin/$(dirname "$BRONZE")/"

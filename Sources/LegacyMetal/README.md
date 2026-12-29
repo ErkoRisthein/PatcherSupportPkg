@@ -9,12 +9,14 @@ Sources for the graphics fixes in `Universal-Binaries` that OpenCore Legacy Patc
 | Ivy Bridge (Intel HD 4000) | `11.7.10-3802`, `11.7.10-3802-24` | shader compiler fixes, driver fixes |
 | NVIDIA Kepler (GTX 600 and 700) | `12.0 Beta 6-3802`, `-24`, `-25` | shader compiler fixes, driver fixes |
 | AMD GCN 1-3 on Macs without AVX2 (Mac Pro 2013 and others) | `12.7.6-GCN-Extended-22` to `-25` | shader compiler fixes, driver fixes, full speed |
+| Any of these, on Macs from before 2016 | `LegacyMetal` | Chrome, Brave and Electron apps draw on the GPU again |
 
 Each fix, the bug behind it, its test and its off switch: [FIXES.md](FIXES.md).
 
 | Folder | Becomes | Runs in |
 |---|---|---|
 | `LegacyMetalCompat/` | `LegacyMetalCompat.dylib`, one copy per driver | every app that uses the GPU |
+| `ForceFeedback/` | a stand-in for `ForceFeedback.framework` that passes every call on to Apple's | Chromium apps |
 | `BronzeCompat/` | `AMDBronzeCompat.dylib` | every app that uses the AMD GPU |
 | `IntelAdapter/` | `IntelTextureAtomics.dylib` | Metal's compiler service |
 | `NVIDIAAdapter/` | `GeForceAIRCompat.dylib` | Metal's compiler service |
@@ -22,6 +24,7 @@ Each fix, the bug behind it, its test and its off switch: [FIXES.md](FIXES.md).
 | `tools/` | small changes to the driver files themselves | |
 
 The drivers and compiler plugins load these libraries through a weak load command, so a missing library changes nothing.
+macOS keeps Apple's `ForceFeedback` in the shared cache only, so the stand-in replaces no file: deleting it brings Apple's back.
 
 ## Build
 
