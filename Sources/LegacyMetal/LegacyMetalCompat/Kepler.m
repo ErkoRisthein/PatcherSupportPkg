@@ -1039,6 +1039,7 @@ NAMED_FOR_DRIVER("KeplerVisibilityState")
 @implementation KeplerVisibilityState
 @end
 static const void *const kVisStateKey = &kVisStateKey;
+static volatile BOOL visTracking;  // a pass with visibility results exists: every draw asks, and looking up an encoder's state costs more than a draw
 static RenderEncoderIMP visOrigEncoder;
 static EndEncodingIMP visOrigEndEncoding;
 typedef void (*VisModeIMP)(id, SEL, MTLVisibilityResultMode, NSUInteger);
@@ -1062,12 +1063,13 @@ static id visRenderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descripto
         state->records = [NSMutableData data];
         state->touched = [NSMutableIndexSet indexSet];
         state->drawn = [NSMutableIndexSet indexSet];
+        visTracking = YES;
         objc_setAssociatedObject(encoder, kVisStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     return encoder;
 }
 static void visSetMode(__unsafe_unretained id self, SEL _cmd, MTLVisibilityResultMode mode, NSUInteger offset) {
-    KeplerVisibilityState *state = objc_getAssociatedObject(self, kVisStateKey);
+    KeplerVisibilityState *state = visTracking ? objc_getAssociatedObject(self, kVisStateKey) : nil;
     if (!state) { NVO(visOrigMode)(self, _cmd, mode, offset); return; }
     state->mode = mode;
     state->appOffset = offset;
@@ -1075,7 +1077,7 @@ static void visSetMode(__unsafe_unretained id self, SEL _cmd, MTLVisibilityResul
     else [state->touched addIndex:offset / 8];
 }
 static inline void visBeforeDraw(__unsafe_unretained id self) {
-    KeplerVisibilityState *state = objc_getAssociatedObject(self, kVisStateKey);
+    KeplerVisibilityState *state = visTracking ? objc_getAssociatedObject(self, kVisStateKey) : nil;
     if (!state || state->mode == MTLVisibilityResultModeDisabled) return;
     NSUInteger slot = state->used < kVisSlots ? state->used++ : kVisSlots - 1;
     NVO(visOrigMode)(self, @selector(setVisibilityResultMode:offset:), state->mode, slot * 8);
@@ -1127,7 +1129,7 @@ static id<MTLComputePipelineState> visSumPipeline(id<MTLDevice> device) {
     return pipeline;
 }
 static void visEndEncoding(id self, SEL _cmd) {
-    KeplerVisibilityState *state = objc_getAssociatedObject(self, kVisStateKey);
+    KeplerVisibilityState *state = visTracking ? objc_getAssociatedObject(self, kVisStateKey) : nil;
     NVO(visOrigEndEncoding)(self, _cmd);
     if (!state) return;
     objc_setAssociatedObject(self, kVisStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
