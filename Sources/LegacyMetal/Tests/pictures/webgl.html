@@ -3,7 +3,7 @@
 <script>
 const canvas = document.getElementById('c'); let reason = '';
 canvas.addEventListener('webglcontextcreationerror', e => reason = e.statusMessage);
-const gl = canvas.getContext('webgl2', { antialias: true, powerPreference: new URLSearchParams(location.search).get('gpu') || 'default' });
+const gl = canvas.getContext('webgl2', { antialias: !location.search.includes('time='), preserveDrawingBuffer: location.search.includes('time='), powerPreference: new URLSearchParams(location.search).get('gpu') || 'default' });
 canvas.addEventListener('webglcontextlost', () => showFailure('WebGL lost the GPU', 'webglcontextlost'));
 if (!gl) showFailure('No WebGL', reason || 'getContext("webgl2") returned null'); else start();
 function program(vertex, fragment) {
@@ -44,7 +44,7 @@ function start() {
   const count = framesPerSecond(fps => info.innerHTML = `<b>WebGL 2 <span class="ok">works</span></b> · ${fps} fps<br>${renderer}`);
   (function frame(ms) {
     if (gl.isContextLost()) return; sizeToWindow(canvas); gl.viewport(0, 0, canvas.width, canvas.height); gl.clearColor(.055, .063, .086, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    const s = ms / 1000 || 0, a = s * .5, b = .45, ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b);
+    const s = Number(new URLSearchParams(location.search).get('time')) || ms / 1000 || 0, a = s * .5, b = .45, ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b);
     gl.uniformMatrix3fv(at('turn'), false, [ca, sa * sb, -sa * cb, 0, cb, sb, sa, -ca * sb, ca * cb]); gl.uniform1f(at('aspect'), canvas.width / canvas.height); gl.uniform1f(at('time'), s);
     gl.drawElements(gl.TRIANGLES, indices.length, gl.UNSIGNED_INT, 0); count(); requestAnimationFrame(frame);
   })(0);
