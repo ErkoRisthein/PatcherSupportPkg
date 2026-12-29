@@ -113,6 +113,8 @@ void LLVMDeleteFunction(LLVMValueRef);
 void LLVMDeleteGlobal(LLVMValueRef);
 void LLVMDisposeBuilder(LLVMBuilderRef);
 void LLVMDisposeMessage(char *);
+LLVMModuleRef LLVMCloneModule(LLVMModuleRef);
+void LLVMDisposeModule(LLVMModuleRef);
 void LLVMDisposePassManager(LLVMPassManagerRef);
 void LLVMDisposeTargetData(LLVMTargetDataRef);
 int LLVMFinalizeFunctionPassManager(LLVMPassManagerRef);

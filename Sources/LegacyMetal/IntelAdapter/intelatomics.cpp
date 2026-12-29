@@ -1243,6 +1243,7 @@ static const char *const kIGILEntryPointsIVB[] = {
 };
 
 static int hookedRun(void *self, LLVMModuleRef module);
+static void hookBuildRequest(void *plugin);
 static unsigned char *emit(unsigned char *p, const void *bytes, size_t n) { memcpy(p, bytes, n); return p + n; }
 static unsigned char *emitMovRax(unsigned char *p, const void *value) {
     *p++ = 0x48; *p++ = 0xb8;
@@ -1387,6 +1388,7 @@ static void installIntoPlugin(bool redirectImport) {
             if (entry && hookIGILEntry(entry)) hooks++;
         }
         textFixInstalled = count && hooks == count;
+        hookBuildRequest(h);
         if (logging()) fprintf(stderr, "[inteltex] %s: %u import(s) redirected, %u IGIL entry point(s) hooked\n", name, imports, hooks);
     }
 }
@@ -5248,17 +5250,27 @@ static LLVMPassManagerRef newStructurizingPasses(LLVMModuleRef module) {
     LLVMInitializeFunctionPassManager(passes);
     return passes;
 }
-static unsigned structurizeNestedEscapes(LLVMModuleRef module) {
-    if (disabled("INTEL_STRUCTURIZE_FIX")) return 0;
+static unsigned structurizerMinimum() {
     const char *setting = getenv("INTEL_STRUCTURIZE_MIN");
-    const unsigned minimum = setting ? (unsigned)atoi(setting) : ivyBridgePlugin ? 16 : 12;
-    escapes::Functions functions;
+    return setting ? (unsigned)atoi(setting) : ivyBridgePlugin ? 16 : 12;
+}
+// The functions whose escapes nest deeply, with their callees.
+static std::set<LLVMValueRef> functionsToStructurize(LLVMModuleRef module, escapes::Functions &functions) {
     std::set<LLVMValueRef> marked;
+    if (disabled("INTEL_STRUCTURIZE_FIX")) return marked;
+    const unsigned minimum = structurizerMinimum();
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
         if (LLVMGetFirstBasicBlock(f) && escapes::measure(f, functions).most >= minimum) escapes::markWithCallees(f, functions, marked);
+    return marked;
+}
+static thread_local bool compilingWithoutStructurizer;
+static thread_local unsigned structurizedInThisRequest;
+static unsigned structurizeNestedEscapes(LLVMModuleRef module) {
+    if (compilingWithoutStructurizer) return 0;
+    escapes::Functions functions;
     unsigned structurized = 0;
     LLVMPassManagerRef passes = nullptr;
-    for (LLVMValueRef f : marked) {
+    for (LLVMValueRef f : functionsToStructurize(module, functions)) {
         const escapes::Function &measured = functions.at(f);
         if (!measured.hasEscapes || measured.hasLoop) continue;
         if (!passes) passes = newStructurizingPasses(module);
@@ -5268,7 +5280,36 @@ static unsigned structurizeNestedEscapes(LLVMModuleRef module) {
         LLVMFinalizeFunctionPassManager(passes);
         LLVMDisposePassManager(passes);
     }
+    structurizedInThisRequest += structurized;
     return structurized;
+}
+
+// iCBE refuses some structurized functions that it compiles as they were (RetroArch's xbrz-freescale), and their escape counts
+// don't tell them from cleanEdge's, which needs the structurizer. So a request that fails after its functions were structurized
+// is compiled again without that, from a copy of the module as it came. The plugin compiles on the thread that calls it, and
+// the module stays the caller's. The arguments are the same in both plugins; the ones without a name are passed on as they are.
+using BuildRequest = int (*)(void *compiler, void *request, uintptr_t, unsigned flags, LLVMModuleRef module, uintptr_t,
+                             uintptr_t, uintptr_t, uintptr_t, void **reply, size_t *replySize, uintptr_t);
+static BuildRequest originalBuildRequest;
+static int hookedBuildRequest(void *compiler, void *request, uintptr_t a2, unsigned flags, LLVMModuleRef module, uintptr_t a5,
+                              uintptr_t a6, uintptr_t a7, uintptr_t a8, void **reply, size_t *replySize, uintptr_t a11) {
+    escapes::Functions functions;
+    LLVMModuleRef asItCame = module && !functionsToStructurize(module, functions).empty() ? LLVMCloneModule(module) : nullptr;
+    structurizedInThisRequest = 0;
+    int result = originalBuildRequest(compiler, request, a2, flags, module, a5, a6, a7, a8, reply, replySize, a11);
+    if (result && asItCame && structurizedInThisRequest) {
+        if (logging()) fprintf(stderr, "[inteltex] the structurized shader didn't compile (%d): compiling it without the structurizer\n", result);
+        compilingWithoutStructurizer = true;
+        result = originalBuildRequest(compiler, request, a2, flags, asItCame, a5, a6, a7, a8, reply, replySize, a11);
+        compilingWithoutStructurizer = false;
+    }
+    if (asItCame) LLVMDisposeModule(asItCame);
+    return result;
+}
+static void hookBuildRequest(void *plugin) {
+    if (void *entry = dlsym(plugin, "MTLCompilerBuildRequestWithOptions"))
+        originalBuildRequest = (BuildRequest)hookFunction((unsigned char *)entry, (void *)hookedBuildRequest);
+    if (logging()) fprintf(stderr, "[inteltex] MTLCompilerBuildRequestWithOptions %s\n", originalBuildRequest ? "hooked" : "NOT hooked");
 }
 
 // ---- halfword vectors viewed as bytes in vertex and fragment functions --------------------------------------------
