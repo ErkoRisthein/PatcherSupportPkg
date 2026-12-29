@@ -3,16 +3,17 @@
 
 static MTLRenderPipelineDescriptor *changedPipeline(id<MTLDevice> device, MTLRenderPipelineDescriptor *descriptor) {
     if (!descriptor) return nil;
+    descriptor = pipelineWithFourSamples(device, descriptor);
     descriptor = pipelineWithAttachment(device, descriptor);
     return descriptor;
 }
 static MTLRenderPassDescriptor *changedPass(id<MTLDevice> device, MTLRenderPassDescriptor *descriptor) {
     if (!descriptor) return nil;
-    return passWithAttachment(device, descriptor);
+    return passWithAttachment(device, passWithFourSamples(device, descriptor));
 }
 static MTLTextureDescriptor *changedTexture(id<MTLDevice> device, MTLTextureDescriptor *descriptor) {
     if (!descriptor) return nil;
-    return descriptor;
+    return textureWithFourSamples(device, descriptor);
 }
 
 static id (*originalPipeline)(id, SEL, id, NSError **) NS_RETURNS_RETAINED;
