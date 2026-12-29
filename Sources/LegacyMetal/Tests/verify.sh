@@ -53,6 +53,7 @@
 # driver, which the driver's load command does when installed. a03 needs Blender: run a03-si-stale-l1-blender.sh separately.
 set -u
 cd "$(dirname "$0")"
+. ../Common/cxx-headers.sh
 # warnings about this Mac (a kext the next boot loses, a staged macOS update), without stopping the run
 [ -x tools/preflight.sh ] && { tools/preflight.sh || echo "(preflight warnings above; continuing)"; }
 GPU=${1:-}  # GPU name substring for every test (optional)

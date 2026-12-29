@@ -50,8 +50,7 @@ stock libAMDIL902.dylib "$AMD_COMPILER/PlugIns/libAMDIL902.dylib" "${AMD_COMPILE
 folder() { echo "$EXTENSIONS/$1.bundle/Contents/MacOS"; }  # <driver>
 for entry in "${DRIVERS[@]}"; do driver=${entry%%/*} set=${entry#*/}; stock "$driver-$set" "$(folder "$driver")/$driver" "$set"; done
 
-# only the Command Line Tools need their libc++ headers named
-[[ "$(xcode-select -p)" == *CommandLineTools* ]] && export CPLUS_INCLUDE_PATH=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/c++/v1
+source "$HERE/Common/cxx-headers.sh"
 adapter() {  # <output> <bundle> <sources and flags>...
     clang++ -arch x86_64 -mmacosx-version-min=13.0 -std=c++17 -dynamiclib -O2 -Wall -Wl,-no_warn_inits -I"$HERE/Common" \
         -install_name "/System/Library/Extensions/$2/Contents/MacOS/${1/-test/}" "${@:3}" -o "$B/$1"
