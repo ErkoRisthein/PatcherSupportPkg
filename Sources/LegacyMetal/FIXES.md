@@ -1,7 +1,7 @@
 # Legacy Metal fixes
 
 Every workaround in this folder, grouped by the file it ships in, with the bug it works around, its test and its off switch.
-Test ids (`Tests/`): `sNN` MetalOldCompat and AMDBronzeCompat, `aNN` AMD adapter, `cNN` libAMDIL902 patches, `iNN` Intel
+Test ids (`Tests/`): `sNN` MetalOldCompat, LegacyMetalCompat and AMDBronzeCompat, `aNN` AMD adapter, `cNN` libAMDIL902 patches, `iNN` Intel
 adapter, `nNN` Kepler (NVIDIA adapter and the shim's Kepler fixes), `rNN` regression guards. Columns: the fix's item number
 in its source file, its tests, the bug, the fix, and the environment variable that turns it off (`=0` unless shown).
 `Tests/verify.sh` runs each test without and with its fix.
@@ -458,6 +458,76 @@ Weak-loaded by GeForceAIRPlugin (`11.0 Beta 3`), the Kepler (GTX 600/700) shader
 | 89 | s92 | Kepler binds a buffer in the constant address space at offsets in 256-byte steps (it rounds an offset down), but its argument encoder reports 8-byte alignment. MoltenVK 1.4 packs its descriptor sets (Metal argument buffers, its default) at that alignment in one buffer, so every set but the first read another set's bytes. In Godot's Mobile renderer with glow or auto exposure on, as in its editor's 3D view, that was a texture handle of 0: a GPU fault, "Invalid Resource" on the next command buffer, and Godot lost the device. | The Kepler argument encoder's `alignment` is at least 256, so MoltenVK's argument buffers stay on. | `LEGACY_METAL_KEPLER_ARGUMENT_ALIGNMENT=0` |
 
 Chrome from 152 on (148 still works) has no GPU acceleration or WebGL on these Macs, and 152 itself crashes at launch: its ANGLE turns Macs from before 2016 down by their model before it makes a Metal device, so before any driver and this library load, and it no longer has the OpenGL backend older versions fall back to.
+
+## 10. `LegacyMetalCompat.dylib`: Ivy Bridge, Haswell and all three drivers
+
+The rest of `LegacyMetalCompat/`, on OCLP 3.0.0's slimmed 3802 sets: one file per subject, weak-loaded by the GPU's MTLDriver as in section 9. The compiler's bugs are section 4's. "Both" means Ivy Bridge and Haswell. `LEGACY_METAL_LOG=1` logs what it does.
+
+**All three drivers**
+
+| Tests | Problem | Fix (file) | Off switch |
+|---|---|---|---|
+| s31, s63, s69 | Safari's ANGLE turns down Macs from before 2016, GPUs of family 1 and NVIDIA's, so there is no WebGL. | WebKit gets the answers it needs, and ANGLE leaves out what the drivers lack (`WebKitANGLE.m`). Other apps bring their own ANGLE and aren't covered. | `LEGACY_METAL_WEBKIT_ANGLE=0` |
+| s79, s85 | Metal ends an app that renders without attachments on a GPU below family 2 (MoltenVK's subpasses, Safari's WebGPU). | The pipeline and the pass get a color attachment that is never written (`WithoutAttachments.m`). | `LEGACY_METAL_NO_ATTACHMENTS=0` |
+| s27 | Safari's WebGPU uses memoryless textures, which only Apple's GPUs have. | They become private (`MemorylessTextures.m`). | — |
+| n49 | Stencil clear values above 255 (Safari's WebGPU) leave Kepler's stencil unwritten or fail the command buffer. | Only the low 8 bits are kept (`StencilClearValue.m`). | — |
+| s98 | MoltenVK 1.4 makes placement heaps, and Metal ends the app on a GPU of family 1 (Godot, RetroArch, PPSSPP). | A stand-in heap makes each resource separately (`PlacementHeaps.m`). | `LEGACY_METAL_PLACEMENT_HEAPS=0` |
+| s99, s100 | The encoders lack the vertex buffer calls with a stride (MoltenVK 1.4) and the object and mesh bindings (wgpu); Intel's compute encoder also lacks `useHeap:`. An app that calls one ends. | The first bind without the stride, the others do nothing (`NewerEncoderCalls.m`). | `LEGACY_METAL_ENCODER_CALLS=0` |
+
+**Render passes and pipelines** (`IntelRenderPasses.m` and the files it runs; `LEGACY_METAL_INTEL_PASSES=0` turns the passes' part off)
+
+| Tests | GPUs | Problem | Fix |
+|---|---|---|---|
+| s24 | both | Some clears miss texels: targets at most 2 wide below row 16, R8 and RG8 at level 1+, BGRA8 at some levels 2+. | Cleared in a temporary texture and copied. |
+| s23 | both | Drawing into a plane of a 3D texture's level 1+ writes other planes. | Drawn into a temporary 2D texture. |
+| s47 | both | Passes and copies disagree on stencil textures with several levels or slices. | Such passes go through a temporary texture. |
+| s56 | both | Only viewport 0 has a default, so primitives sent to another one are dropped. | All 16 get it. |
+| s71 | both | Depth32Float clears keep only about 16 bits; on Ivy Bridge some clears above level or slice 0 are lost. | The pass starts with a full-screen draw of the clear depth. |
+| s66, s72 | Ivy Bridge | Later reads see a clear of multisampled depth only in part, and wrong texels in other slices of a mipmapped depth array. | A compute read, or an empty pass on level 0, repairs it. |
+| s67 | Ivy Bridge | A fragment function that writes the sample mask writes no stencil in a pass without depth. | A combined texture is attached as depth too. |
+| s21, i85 | both | A pipeline without a fragment function leaves depth that later Equal passes can't match. | It gets an empty fragment function. Off: `LEGACY_METAL_DEPTH_ONLY=0`. |
+| s30 | both | A pipeline sample mask of 0 (WebGPU) counts as no mask. | A bit past the last sample covers none. Off: `LEGACY_METAL_SAMPLE_MASK=0`. |
+| s38 | both | Coverage from the fragment function is dropped when nothing is written. | The pipeline writes its first attachment through a blend that keeps it. Off: `LEGACY_METAL_COVERAGE=0`. |
+
+**Copies and fills** (`IntelCopies.m`, `IntelDepthCopies.m`; off: `LEGACY_METAL_INTEL_COPIES=0`)
+
+| Tests | GPUs | Problem | Fix |
+|---|---|---|---|
+| s87 | Ivy Bridge | Two threads that blit at once crash. | The driver gets one blit at a time. |
+| s65 | Ivy Bridge | A copy from or into a view ignores where the view starts. | It goes to the texture itself, offsets added. |
+| s41, s46, s55 | both | Stencil copied between a buffer and a level or slice above 0 is shifted or lost. | Through a temporary texture, unless offset and row length are multiples of 256. |
+| s62 | Ivy Bridge | Only the first row of stencil arrives in a buffer with padded rows. | Row by row. |
+| s73 | both | Copies between a format and its sRGB variant convert the texels, or garble BC blocks. | The bytes go through a buffer. |
+| s20 | both | An 8-byte fill at 4 beyond a multiple of 8 also fills the 8 bytes before it. | Two fills of 4 bytes. |
+| s22, s32, s42 | both | Render passes don't see the depth or stencil a copy wrote, because of HiZ. | Haswell: such textures are made without HiZ. Ivy Bridge: a pass writes the region again. |
+| s70, s90 | Ivy Bridge | Copies of single levels of mipmapped depth textures read or damage other levels and slices. | A kernel and a pass do them; deeper levels are kept aside. |
+| s94 | both | MoltenVK's command buffers don't keep what is encoded, and would lose the temporary resources above. | They keep it (`IntelCommandBuffers.m`). |
+
+**Textures and samplers** (`IntelTextures.m`, `IntelSamplers.m`, `IntelSwizzledViews.m`; off: `LEGACY_METAL_INTEL_TEXTURES=0`, `LEGACY_METAL_INTEL_SAMPLERS=0`, `LEGACY_METAL_SWIZZLED_VIEWS=0`)
+
+| Tests | GPUs | Problem | Fix |
+|---|---|---|---|
+| s40, s67 | both | Shaders read multisampled Stencil8 wrong. | Made as Depth32Float_Stencil8, viewed as X32_Stencil8. |
+| s16 | both | A 2D-array view that starts above slice 0 reaches too few slices. | Its surface state gets the right length. |
+| s45, s49 | both | Size queries on writable array views return level 0's size and the texture's layer count. | The surface state's level and depth are set. |
+| s43 | both | Stencil views use the wrong mip alignment. | It is set to 8. |
+| s36, s91, s93, s96 | both | There are no swizzled views (Dawn, MoltenVK). | Haswell: the sampler's channel selects. Ivy Bridge: a copy with the texels swizzled, kept up to date (2D, 8-bit channels). |
+| s34, s52 | both | Integer cube textures with 1x1 or 2x2 faces sample as 0. | Nearest samplers get clamped addressing. |
+| s35 | both | The encoders' LOD clamps wrap at 16. | They are limited. |
+| s50, s51 | both | Compute kernels ignore a sampler argument's compare function and minimum LOD. | Copied after the driver's own function, whose one call goes through a pointer (`tools/redirect_calls.py`, in the driver file). |
+
+**Argument buffers, draws and frameworks**
+
+| Tests | GPUs | Problem | Fix | Off switch |
+|---|---|---|---|---|
+| s14, s60, s61, s86, s95 | Ivy Bridge | The driver has no argument buffers (MoltenVK, Safari's WebGPU). | The adapter makes hidden parameters of what they refer to, and each draw or dispatch binds it (`IvyBridgeArgument*.m`). Not nested ones, nor arrays of textures or samplers. | `LEGACY_METAL_ARGUMENT_BUFFERS=0` |
+| s33 | Haswell | A nil buffer in an argument buffer crashes the driver (Blender's Cycles). | The slot is cleared (`HaswellNilArguments.m`). | `LEGACY_METAL_NIL_ARGUMENTS=0` |
+| i13 | Ivy Bridge | After an indirect draw, direct draws keep its base instance. | They are made indirect too (`IvyBridgeDraws.m`). | `LEGACY_METAL_IVY_BRIDGE_DRAWS=0` |
+| s88 | Ivy Bridge | A pipeline with 32 vertex inputs hangs the app. | The driver's loop ends (`IvyBridgeDraws.m`). | `LEGACY_METAL_IVY_BRIDGE_DRAWS=0` |
+| s83 | both | Metal ends an app that makes a 2x MSAA texture, which these GPUs don't have (Tahoe's Sequoia wallpaper). | 2 samples become 4 (`TwoSamples.m`). | `LEGACY_METAL_TWO_SAMPLES=0` |
+| s39 | both | MPS's image statistics come out wrong: their last kernel needs 32 threads and gets 16. | It gets 32 (`IntelFrameworks.m`). | `LEGACY_METAL_INTEL_FRAMEWORKS=0` |
+| s57 | both | MPS and MPSGraph matrix products encode nothing. | They use the kernel MPS has for AMD GPUs (`IntelFrameworks.m`). | `LEGACY_METAL_INTEL_FRAMEWORKS=0` |
+| s58 | both | MetalFX's temporal scaler claims support and crashes. | It says no; the spatial scaler works (`IntelFrameworks.m`). | `LEGACY_METAL_INTEL_FRAMEWORKS=0` |
 
 ## Known limitations
 
