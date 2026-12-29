@@ -1,0 +1,68 @@
+// What the fixes for the Haswell and Ivy Bridge drivers share. Both drivers have the same class names.
+#import "Descriptors.h"
+
+BOOL isIvyBridgeDriver(void);
+BOOL isHaswellDriver(void);
+
+// The texture a view looks into, with the view's level and slice added (same pixel format only).
+id<MTLTexture> rootTexture(id<MTLTexture> texture, NSUInteger *level, NSUInteger *slice);
+static inline NSUInteger widthAt(id<MTLTexture> texture, NSUInteger level) { return MAX(texture.width >> level, 1ul); }
+static inline NSUInteger heightAt(id<MTLTexture> texture, NSUInteger level) { return MAX(texture.height >> level, 1ul); }
+
+// A render pass on its way to the driver. The changes run in the order IntelRenderPasses.m lists them.
+typedef struct {
+    id<MTLCommandBuffer> commandBuffer;
+    MTLRenderPassDescriptor *asked, *changed;  // the app's; a copy, once something has to change
+    NSMutableArray<dispatch_block_t> *afterwards;
+} IntelPass;
+static inline MTLRenderPassDescriptor *currentPass(IntelPass *pass) { return pass->changed ?: pass->asked; }
+MTLRenderPassDescriptor *changePass(IntelPass *pass);
+void afterPass(IntelPass *pass, dispatch_block_t work);  // once its encoder has ended
+
+// A private 2D render target, and copies of its whole area out of and into one plane of another texture.
+id<MTLTexture> temporaryTarget(id<MTLDevice> device, MTLPixelFormat format, NSUInteger width, NSUInteger height, NSUInteger samples);
+typedef struct { NSUInteger level, slice, plane; } Subresource;
+void copyIntoTemporary(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> source, Subresource from, id<MTLTexture> temporary);
+void copyOutOfTemporary(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> temporary, id<MTLTexture> target, Subresource to);
+
+// `make`'s object for the key, made once: these drivers have one device.
+id madeOnce(NSString *key, id (^make)(void));
+
+// A place in a texture and one in a buffer, as the copy methods name them.
+typedef struct { id<MTLTexture> texture; NSUInteger slice, level; MTLOrigin origin; } Place;
+typedef struct { id<MTLBuffer> buffer; NSUInteger offset, bytesPerRow, bytesPerImage; } Rows;
+void copyToTexture(id<MTLBlitCommandEncoder> blit, Rows from, MTLSize size, Place to, MTLBlitOption options);
+void copyToBuffer(id<MTLBlitCommandEncoder> blit, Place from, MTLSize size, Rows to, MTLBlitOption options);
+void copyBetween(id<MTLBlitCommandEncoder> blit, Place from, MTLSize size, Place to);
+static inline BOOL holdsStencil(MTLPixelFormat format, MTLBlitOption options) {  // the bytes a copy with these options moves
+    return format == MTLPixelFormatStencil8 || (format == MTLPixelFormatDepth32Float_Stencil8 && (options & MTLBlitOptionStencilFromDepthStencil));
+}
+static inline NSUInteger depthBytes(MTLPixelFormat format) { return format == MTLPixelFormatDepth16Unorm ? 2 : 4; }
+
+// IntelTextures.m: whether the texture's depth has the driver's HiZ, which copies don't keep up to date.
+BOOL hasHiZ(id<MTLTexture> texture);
+// IntelBlitEnds.m: work after a blit encoder's end, in order. With `wait` the encoder's later commands run after it too.
+void afterBlit(id<MTLBlitCommandEncoder> blit, BOOL wait, void (^work)(id<MTLCommandBuffer> commandBuffer));
+void installIntelBlitEnds(void);
+// IntelDepthCopies.m
+void rewriteCopied(id<MTLBlitCommandEncoder> blit, Place to, MTLSize size, MTLBlitOption options);
+BOOL copiesDepthLevelWrong(Place place, MTLSize size, MTLBlitOption options);
+void readDepth(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize size, Rows to);
+void writeDepth(id<MTLCommandBuffer> commandBuffer, Rows from, MTLSize size, Place to);
+void keepingDeeperDepth(id<MTLBlitCommandEncoder> blit, Place to, BOOL writesStencil, dispatch_block_t copy);
+// IntelSwizzledViews.m: called for each texture written, so that swizzled copies of it follow
+void textureWrittenByBlit(id<MTLBlitCommandEncoder> blit, id<MTLTexture> texture);
+void texturesWrittenByPass(IntelPass *pass);
+// IntelColorTargets.m
+void clearThroughTemporaries(IntelPass *pass);
+void resolveThroughTemporaries(IntelPass *pass);
+void render3DLevelsThroughTemporaries(IntelPass *pass);
+// IntelStencilTargets.m
+void renderStencilThroughTemporary(IntelPass *pass);
+BOOL attachDepthWithStencil(IntelPass *pass);  // YES if it did
+void keepDepthOutOfStencilPass(id<MTLRenderCommandEncoder> encoder);
+void installIntelStencilTargets(void);
+// IntelDepthTargets.m
+void clearDepthWithDraw(IntelPass *pass, id<MTLRenderCommandEncoder> encoder);
+void repairDepthLevels(IntelPass *pass);
+void resolveClearedDepth(IntelPass *pass);
