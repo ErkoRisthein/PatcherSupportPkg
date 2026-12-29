@@ -62,6 +62,10 @@ CAVE = 0x4FFA0D372000  # zero padding between the load commands (end 0x8c8) and 
 STOCK_UUID = "d5cf000789353193b3f1d0b3dd0dcc91"
 STOCK_TEXT_SHA = "e43893cb0b79ed8199ad298013b2e1ccc37ca55103469006406cbbb1a2769c49"
 GCN25_TEXT_SHA = "56df179a640a6355d76fd89065b57e5e3519a71e11d34693f5db32735ffc362a"  # 12.5-GCN-25: same UUID
+# 12.7.6-GCN-Extended-22 / -23 (OCLP 3.0.0): the same code at the same file offsets, linked at another address. The addresses here
+# are only used relative to BASE, so the patches are the same too.
+EXTENDED_UUID = "d1dd66b41de43639ad04a0fe2ac68aae"
+EXTENDED_TEXT_SHA = "50568d673416a4eb6513f50de09c432e753a0a00d03c237511f42844ab8f8474"
 
 
 def text_pin(data):
@@ -155,7 +159,7 @@ for pos, target, size in fixups:
 
 data = bytearray(open(sys.argv[1], "rb").read())
 pin = text_pin(data)
-assert pin in ((STOCK_UUID, STOCK_TEXT_SHA), (STOCK_UUID, GCN25_TEXT_SHA)), "not a stock 12.5 / 12.5-GCN-25 libAMDIL902"
+assert pin in ((STOCK_UUID, STOCK_TEXT_SHA), (STOCK_UUID, GCN25_TEXT_SHA), (EXTENDED_UUID, EXTENDED_TEXT_SHA)), "not a known stock libAMDIL902"
 gcn25 = pin[1] == GCN25_TEXT_SHA
 site, cave = SITE - BASE, CAVE - BASE
 assert data[site : site + 7] == SITE_BYTES
