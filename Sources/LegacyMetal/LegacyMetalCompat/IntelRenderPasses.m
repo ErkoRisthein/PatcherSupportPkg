@@ -71,8 +71,11 @@ static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) 
     clearThroughTemporaries(&pass);
     resolveThroughTemporaries(&pass);
     render3DLevelsThroughTemporaries(&pass);
+    renderStencilThroughTemporary(&pass);
+    BOOL depthAdded = attachDepthWithStencil(&pass);
     id<MTLRenderCommandEncoder> encoder = originalEncoder(self, _cmd, currentPass(&pass));
     if (!encoder) return nil;
+    if (depthAdded) keepDepthOutOfStencilPass(encoder);
     setDefaultViewport(encoder, descriptor);
     if (pass.afterwards) objc_setAssociatedObject(encoder, kAfterwardsKey, pass.afterwards, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return encoder;
@@ -89,6 +92,7 @@ static void endEncoding(id self, SEL _cmd) {
 
 void installIntelRenderPasses(void) {
     if (originalEncoder || !objc_getClass(kCommandBuffer) || switchedOff("LEGACY_METAL_INTEL_PASSES")) return;
+    installIntelStencilTargets();
     originalEncoder = (void *)replaceMethod(kCommandBuffer, "renderCommandEncoderWithDescriptor:", (IMP)renderEncoder);
     originalEndEncoding = (void *)replaceMethod(kEncoder, "endEncoding", (IMP)endEncoding);
 }

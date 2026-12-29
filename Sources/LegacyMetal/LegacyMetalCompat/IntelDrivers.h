@@ -29,3 +29,8 @@ void copyOutOfTemporary(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> tempo
 void clearThroughTemporaries(IntelPass *pass);
 void resolveThroughTemporaries(IntelPass *pass);
 void render3DLevelsThroughTemporaries(IntelPass *pass);
+// IntelStencilTargets.m
+void renderStencilThroughTemporary(IntelPass *pass);
+BOOL attachDepthWithStencil(IntelPass *pass);  // YES if it did
+void keepDepthOutOfStencilPass(id<MTLRenderCommandEncoder> encoder);
+void installIntelStencilTargets(void);
