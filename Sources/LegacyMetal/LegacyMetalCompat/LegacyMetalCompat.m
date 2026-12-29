@@ -62,6 +62,7 @@ __attribute__((visibility("default"))) void installLegacyMetalFixes(void) {
     installIntelTextures();
     installIntelSamplers();
     installIntelCopies();
+    installIntelSwizzledViews();
     installIntelCommandBuffers();
     installDescriptorChanges();  // over the Intel passes, which get the changed descriptors
     installIvyBridgeArgumentBuffers();  // over the changed pipelines

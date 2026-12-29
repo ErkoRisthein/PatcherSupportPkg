@@ -81,6 +81,7 @@ static void toTexture(id self, SEL _cmd, id buffer, NSUInteger offset, NSUIntege
     BOOL writesStencil = options & MTLBlitOptionStencilFromDepthStencil;
     keepingDeeperDepth(self, to, writesStencil, ^{ driverToTexture(self, from, size, to, options); });
     rewriteCopied(self, to, size, options);
+    textureWrittenByBlit(self, to.texture);
 }
 
 // On Ivy Bridge only the first row of stencil arrives in a buffer whose rows are longer than the region's: rows go one by one. (n49, s62)
@@ -152,7 +153,7 @@ static BOOL copyBetweenVariants(id self, Place from, MTLSize size, Place to) {
 static void between(id self, SEL _cmd, id source, NSUInteger sourceSlice, NSUInteger sourceLevel, MTLOrigin sourceOrigin, MTLSize size, id target,
                     NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLBlitOption options) {
     Place from = placeInTexture(source, sourceSlice, sourceLevel, sourceOrigin), to = placeInTexture(target, slice, level, origin);
-    if (copyBetweenVariants(self, from, size, to)) return;
+    if (copyBetweenVariants(self, from, size, to)) return;  // through toTexture
     if (copiesDepthLevelWrong(from, size, options) || copiesDepthLevelWrong(to, size, options))
         return afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) {
             NSUInteger bytesPerRow = size.width * depthBytes(from.texture.pixelFormat), bytes = bytesPerRow * size.height;
@@ -163,6 +164,7 @@ static void between(id self, SEL _cmd, id source, NSUInteger sourceSlice, NSUInt
     BOOL writesStencil = !(options & MTLBlitOptionDepthFromDepthStencil);
     keepingDeeperDepth(self, to, writesStencil, ^{ driverBetween(self, from, size, to, options); });
     rewriteCopied(self, to, size, options);
+    textureWrittenByBlit(self, to.texture);
 }
 
 // The methods without options do in the driver what those with options do for MTLBlitOptionNone, so they go there.
@@ -195,6 +197,7 @@ static void bufferCopy(id self, SEL _cmd, id from, NSUInteger fromOffset, id to,
 static void (*originalMipmaps)(id, SEL, id);
 static void mipmaps(id self, SEL _cmd, id texture) {
     @synchronized(oneAtATime) { originalMipmaps(self, _cmd, texture); }
+    textureWrittenByBlit(self, texture);
 }
 
 void installIntelCopies(void) {

@@ -50,6 +50,9 @@ BOOL copiesDepthLevelWrong(Place place, MTLSize size, MTLBlitOption options);
 void readDepth(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize size, Rows to);
 void writeDepth(id<MTLCommandBuffer> commandBuffer, Rows from, MTLSize size, Place to);
 void keepingDeeperDepth(id<MTLBlitCommandEncoder> blit, Place to, BOOL writesStencil, dispatch_block_t copy);
+// IntelSwizzledViews.m: called for each texture written, so that swizzled copies of it follow
+void textureWrittenByBlit(id<MTLBlitCommandEncoder> blit, id<MTLTexture> texture);
+void texturesWrittenByPass(IntelPass *pass);
 // IntelColorTargets.m
 void clearThroughTemporaries(IntelPass *pass);
 void resolveThroughTemporaries(IntelPass *pass);

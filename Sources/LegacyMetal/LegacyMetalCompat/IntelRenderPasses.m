@@ -96,6 +96,7 @@ static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) 
     clearDepthWithDraw(&pass, encoder);
     setDefaultViewport(encoder, descriptor);
     resolveClearedDepth(&pass);
+    texturesWrittenByPass(&pass);  // last: after the copies out of temporaries
     if (pass.afterwards) objc_setAssociatedObject(encoder, kAfterwardsKey, pass.afterwards, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return encoder;
 }

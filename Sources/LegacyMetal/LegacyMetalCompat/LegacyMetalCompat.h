@@ -10,6 +10,7 @@ void installIntelRenderPasses(void);         // IntelRenderPasses.m
 void installIntelTextures(void);             // IntelTextures.m
 void installIntelSamplers(void);             // IntelSamplers.m
 void installIntelCopies(void);               // IntelCopies.m
+void installIntelSwizzledViews(void);        // IntelSwizzledViews.m
 void installIntelCommandBuffers(void);       // IntelCommandBuffers.m
 void installDescriptorChanges(void);         // Descriptors.m
 void installIvyBridgeArgumentBuffers(void);  // IvyBridgeArgumentBindings.m
