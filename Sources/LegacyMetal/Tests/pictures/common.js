@@ -1,7 +1,7 @@
 const info = document.getElementById('info');
 function showFailure(title, reason) {
-  document.querySelector('canvas').style.display = 'none'; info.style.display = 'none';
-  const fail = document.getElementById('fail'); fail.style.display = 'flex';
+  const fail = document.getElementById('fail'); if (fail.style.display === 'flex') return;  // the first failure tells the most
+  document.querySelector('canvas').style.display = 'none'; info.style.display = 'none'; fail.style.display = 'flex';
   fail.innerHTML = `<div class="big">${title}</div><div class="why"></div>`; fail.querySelector('.why').textContent = reason;
   document.title = 'failed: ' + title;
 }

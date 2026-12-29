@@ -1,0 +1,22 @@
+<!doctype html><meta charset="utf-8"><title>WebGL 2 mip levels</title><link rel="stylesheet" href="common.css">
+<canvas id="c"></canvas><div id="info"></div><div id="fail"></div><script src="common.js"></script>
+<script>
+// A 2048x2048 texture with its own color in each of its 12 mip levels, on a plane that reaches the horizon: the far part has to show levels 9 to 11.
+const colors = ['#ffffff', '#c8c8c8', '#969696', '#6e6e6e', '#ff5a5f', '#ffa94d', '#f9e54e', '#6fcf5f', '#40c4d6', '#4a7dfc', '#a259ff', '#ff4fc3'], size = 2048;
+const canvas = document.getElementById('c'), gl = canvas.getContext('webgl2', { powerPreference: new URLSearchParams(location.search).get('gpu') || 'default' });
+if (!gl) showFailure('No WebGL', 'getContext("webgl2") returned null'); else start();
+function start() {
+  const program = gl.createProgram();
+  for (const [type, source] of [[gl.VERTEX_SHADER, `out vec2 at; void main() { at = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4. - 1.; gl_Position = vec4(at, 0, 1); }`],
+    [gl.FRAGMENT_SHADER, `in vec2 at; uniform sampler2D levels; out vec4 color; void main() { float below = .62 - at.y; vec2 ground = vec2(at.x * 1.4, 1.) / max(below, 1e-4) * .9;
+      vec4 plane = texture(levels, ground); color = below > 0. ? plane : vec4(.055, .063, .086, 1); }`]]) {
+    const shader = gl.createShader(type); gl.shaderSource(shader, '#version 300 es\nprecision highp float;\n' + source); gl.compileShader(shader); gl.attachShader(program, shader); }
+  gl.linkProgram(program); gl.useProgram(program); gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  colors.forEach((color, level) => { const side = size >> level, tile = document.createElement('canvas'); tile.width = tile.height = side; const draw = tile.getContext('2d');
+    draw.fillStyle = color; draw.fillRect(0, 0, side, side); draw.strokeStyle = 'rgba(0,0,0,.35)'; draw.lineWidth = side / 24; draw.strokeRect(0, 0, side, side);
+    gl.texImage2D(gl.TEXTURE_2D, level, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, tile); });
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  info.innerHTML = '<b>WebGL 2 mip levels</b><br>' + colors.map((color, level) => `<span style="background:${color};color:#000;padding:2px 11px;border-radius:4px;margin-right:6px;text-shadow:none;font-size:14px">${level}</span>`).join('');
+  (function frame() { sizeToWindow(canvas); gl.viewport(0, 0, canvas.width, canvas.height); gl.drawArrays(gl.TRIANGLES, 0, 3); requestAnimationFrame(frame); })();
+}
+</script>

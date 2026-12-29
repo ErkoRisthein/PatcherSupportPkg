@@ -7,7 +7,7 @@ struct Scene { aspect: f32, time: f32, pixel: vec2f }
 @group(0) @binding(0) var<storage, read_write> moving: array<Star>;
 @group(0) @binding(1) var<uniform> scene: Scene;
 @group(0) @binding(2) var<storage, read> stars: array<Star>;
-@compute @workgroup_size(64) fn move(@builtin(global_invocation_id) id: vec3u) {
+@compute @workgroup_size(64) fn advance(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= arrayLength(&moving)) { return; }
   var s = moving[id.x]; let r = max(length(s.place), .03);
   let arms = .10 * sin(2. * atan2(s.place.y, s.place.x) + 9. * log(r + .05) - scene.time * .6);
@@ -17,21 +17,22 @@ struct Scene { aspect: f32, time: f32, pixel: vec2f }
 struct Dot { @builtin(position) at: vec4f, @location(0) corner: vec2f, @location(1) color: vec3f }
 @vertex fn corner(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Dot {
   let c = vec2f(f32(v & 1), f32(v >> 1)) * 2. - 1.; let s = stars[i]; let r = length(s.place);
-  let tilted = vec2f(s.place.x, s.place.y * .72 + s.place.x * .12); let big = select(1.3, 3.2, i % 97 == 0);
+  let tilted = vec2f(s.place.x, s.place.y * .72 + s.place.x * .12); let big = select(1.6, 4., i % 97 == 0);
   var d: Dot; d.at = vec4f(tilted / vec2f(scene.aspect, 1.) * 1.05 + c * scene.pixel * big, 0, 1); d.corner = c;
-  d.color = mix(vec3f(1., .72, .38), mix(vec3f(.75, .45, 1.), vec3f(.25, .55, 1.), smoothstep(.35, .95, r)), smoothstep(.06, .45, r)) * select(.17, .6, i % 97 == 0); return d; }
+  d.color = mix(vec3f(1., .72, .38), mix(vec3f(.75, .45, 1.), vec3f(.25, .55, 1.), smoothstep(.35, .95, r)), smoothstep(.06, .45, r)) * select(.42, 1., i % 97 == 0); return d; }
 @fragment fn glow(d: Dot) -> @location(0) vec4f { let g = max(1. - dot(d.corner, d.corner), 0.); return vec4f(d.color * g, 1); }`;
 try { await start(); } catch (e) { showFailure('No WebGPU', e.message); }
 async function start() {
   if (!navigator.gpu) throw Error('navigator.gpu is missing');
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: new URLSearchParams(location.search).get('gpu') || undefined });
   if (!adapter) throw Error('navigator.gpu.requestAdapter() found no GPU');
-  const device = await adapter.requestDevice(), context = canvas.getContext('webgpu'), format = navigator.gpu.getPreferredCanvasFormat(); context.configure({ device, format });
+  const device = await adapter.requestDevice(); device.addEventListener('uncapturederror', e => showFailure('WebGPU error', e.error.message)); device.lost.then(l => showFailure('WebGPU lost the GPU', l.message));
+  const context = canvas.getContext('webgpu'), format = navigator.gpu.getPreferredCanvasFormat(); context.configure({ device, format });
   const module = device.createShaderModule({ code }), first = new Float32Array(stars * 4);
   for (let i = 0; i < stars; i++) { const r = Math.pow(Math.random(), .7) * .95 + .04, a = Math.random() * 2 * Math.PI; first.set([r * Math.cos(a), r * Math.sin(a), -Math.sin(a) * .27, Math.cos(a) * .27], i * 4); }
   const buffer = device.createBuffer({ size: first.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }); device.queue.writeBuffer(buffer, 0, first);
   const scene = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }), add = { srcFactor: 'one', dstFactor: 'one', operation: 'add' };
-  const mover = device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint: 'move' } });
+  const mover = device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint: 'advance' } });
   const drawer = device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'corner' }, fragment: { module, entryPoint: 'glow', targets: [{ format, blend: { color: add, alpha: add } }] }, primitive: { topology: 'triangle-strip' } });
   const group = (pipeline, binding) => device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding, resource: { buffer } }, { binding: 1, resource: { buffer: scene } }] }), moves = group(mover, 0), draws = group(drawer, 2);
   const { vendor, architecture } = adapter.info, count = framesPerSecond(fps => info.innerHTML = `<b>WebGPU <span class="ok">works</span></b> · ${stars.toLocaleString('en')} stars, ${fps} fps<br>${vendor} ${architecture}`);

@@ -1,0 +1,24 @@
+<!doctype html><meta charset="utf-8"><title>WebGL 2 integer cube map</title><link rel="stylesheet" href="common.css">
+<style>#faces span { position: absolute; font-weight: 600; text-shadow: 0 1px 3px #000; }</style>
+<canvas id="c"></canvas><div id="faces"></div><div id="info"></div><div id="fail"></div><script src="common.js"></script>
+<script>
+// An RGBA8UI cube map with 2x2 faces of one color each, one tile per face: every tile has to be filled.
+const names = ['+X', '−X', '+Y', '−Y', '+Z', '−Z'], colors = [[229, 62, 62], [72, 199, 94], [74, 125, 252], [250, 209, 71], [198, 86, 238], [70, 212, 219]];
+const canvas = document.getElementById('c'), gl = canvas.getContext('webgl2', { powerPreference: new URLSearchParams(location.search).get('gpu') || 'default' });
+if (!gl) showFailure('No WebGL', 'getContext("webgl2") returned null'); else start();
+function start() {
+  const program = gl.createProgram();
+  for (const [type, source] of [[gl.VERTEX_SHADER, `out vec2 at; void main() { at = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.; gl_Position = vec4(at * 2. - 1., 0, 1); }`],
+    [gl.FRAGMENT_SHADER, `precision highp usamplerCube; in vec2 at; uniform usamplerCube cube; out vec4 color; void main() { vec2 grid = vec2(at.x, (1. - at.y - .14) / .86) * vec2(3, 2); if (grid.y < 0.) { color = vec4(.055, .063, .086, 1); return; }
+      int face = int(grid.x) + 3 * int(grid.y); vec2 uv = fract(grid) * 2.08 - 1.04; if (max(abs(uv.x), abs(uv.y)) > .98) { color = vec4(.055, .063, .086, 1); return; }
+      vec3 way = face == 0 ? vec3(1, -uv.y, -uv.x) : face == 1 ? vec3(-1, -uv.y, uv.x) : face == 2 ? vec3(uv.x, 1, uv.y) : face == 3 ? vec3(uv.x, -1, -uv.y) : face == 4 ? vec3(uv.x, -uv.y, 1) : vec3(-uv.x, -uv.y, -1);
+      color = vec4(vec3(texture(cube, way).rgb) / 255., 1); }`]]) {
+    const shader = gl.createShader(type); gl.shaderSource(shader, '#version 300 es\nprecision highp float;\n' + source); gl.compileShader(shader); gl.attachShader(program, shader); if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader)); }
+  gl.linkProgram(program); gl.useProgram(program); gl.bindTexture(gl.TEXTURE_CUBE_MAP, gl.createTexture());
+  colors.forEach((color, face) => gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, gl.RGBA8UI, 2, 2, 0, gl.RGBA_INTEGER, gl.UNSIGNED_BYTE, new Uint8Array([0, 1, 2, 3].flatMap(() => [...color, 255]))));
+  for (const name of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_CUBE_MAP, name, gl.NEAREST);
+  info.innerHTML = '<b>WebGL 2 integer cube map</b> · one tile per face, each of one color';
+  document.getElementById('faces').innerHTML = names.map((name, face) => `<span style="left:${(face % 3) * 100 / 3 + 1.6}%;top:${14 + (face > 2 ? 43 : 0) + 2.5}%">${name}</span>`).join('');
+  (function frame() { sizeToWindow(canvas); gl.viewport(0, 0, canvas.width, canvas.height); gl.drawArrays(gl.TRIANGLES, 0, 3); requestAnimationFrame(frame); })();
+}
+</script>
