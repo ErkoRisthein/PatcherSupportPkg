@@ -154,7 +154,7 @@ static id<MTLTexture> rootTexture(id<MTLTexture> texture, NSUInteger *level, NSU
     return texture;
 }
 
-// Copies each {temporary, destination, level, slice, depth plane} of an encoder's pending list to its destination (items 15, 55).
+// Copies each {temporary, destination, level, slice, depth plane} of an encoder's pending list to its destination (item 55).
 static void copyOutOfTemporaries(NSArray *pending) {
     id<MTLBlitCommandEncoder> blit = [(id<MTLCommandBuffer>)pending[0] blitCommandEncoder];
     for (NSArray *copy in pending[1]) {
@@ -215,7 +215,7 @@ static void keplerResolveLevels(void) {
     static const char *const kBuffer = "NVMTLCommandBuffer", *const kEncoder = "NVMTLRenderCommandEncoder_KEPLER_A";
     if (origNVRenderEncoder || !definesMethod(kBuffer, "renderCommandEncoderWithDescriptor:") || !definesMethod(kEncoder, "endEncoding"))
         return;
-    nvResolveLevels = !switchedOff("LEGACY_METAL_KEPLER_RESOLVE_LEVEL");  // the hook stays for item 73
+    nvResolveLevels = !switchedOff("LEGACY_METAL_KEPLER_RESOLVE_LEVEL");  // when off, the hooks below only pass through
     origNVRenderEndEncoding = (EndEncodingIMP)keplerSwizzle(kEncoder, "endEncoding", (IMP)nvRenderEndEncoding);
     origNVRenderEncoder = (RenderEncoderIMP)replaceMethod(kBuffer, "renderCommandEncoderWithDescriptor:", (IMP)nvRenderEncoder);
 }
@@ -388,7 +388,7 @@ static BOOL depthOrStencil(MTLPixelFormat f) {
 static BOOL swizzleIs(MTLTextureSwizzleChannels s, MTLTextureSwizzle r, MTLTextureSwizzle g, MTLTextureSwizzle b, MTLTextureSwizzle a) {
     return s.red == r && s.green == g && s.blue == b && s.alpha == a;
 }
-static BOOL swizzleChangesNothing(MTLPixelFormat format, MTLTextureSwizzleChannels swizzle) {  // items 32 and 54
+static BOOL swizzleChangesNothing(MTLPixelFormat format, MTLTextureSwizzleChannels swizzle) {  // item 54
     int channels = channelCount(format);
     BOOL r001 = swizzleIs(swizzle, MTLTextureSwizzleRed, MTLTextureSwizzleZero, MTLTextureSwizzleZero, MTLTextureSwizzleOne);
     return swizzleIs(swizzle, MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha) ||
@@ -398,7 +398,7 @@ static BOOL swizzleChangesNothing(MTLPixelFormat format, MTLTextureSwizzleChanne
 
 // 54. Methods the Kepler driver lacks, which threw "unrecognized selector":
 //   - -[NVMTLTexture newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:] (Dawn's depth/stencil views on a
-//     Kepler-only Mac, family 2 by item 11): as item 32, a view without a swizzle that changes nothing, else nil;
+//     Kepler-only Mac): a view without a swizzle if the swizzle changes nothing, else nil (see item 88);
 //   - -[NVMTLDevice newIndirectCommandBufferWithDescriptor:maxCount:options:]:
 //     nil (Kepler has no indirect command buffers).
 // Tests: s36, s42 and s54 on the GTX 770.
