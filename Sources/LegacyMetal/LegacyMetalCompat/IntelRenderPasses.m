@@ -4,8 +4,19 @@
 
 static const char kCommandBuffer[] = "MTLIGAccelCommandBuffer", kEncoder[] = "MTLIGAccelRenderCommandEncoder";
 
-BOOL isIvyBridgeDriver(void) { return comesFromDriver(kCommandBuffer, "AppleIntelHD4000GraphicsMTLDriver"); }
-BOOL isHaswellDriver(void) { return comesFromDriver(kCommandBuffer, "AppleIntelHD5000GraphicsMTLDriver"); }
+// Remembered: every pass and copy asks several times, and dyld takes about a microsecond to name a class's image
+static BOOL isDriver(const char *bundle, int *known) {  // known: 0 not loaded yet, 1 yes, -1 no
+    if (!*known && objc_getClass(kCommandBuffer)) *known = comesFromDriver(kCommandBuffer, bundle) ? 1 : -1;
+    return *known > 0;
+}
+BOOL isIvyBridgeDriver(void) {
+    static int known;
+    return isDriver("AppleIntelHD4000GraphicsMTLDriver", &known);
+}
+BOOL isHaswellDriver(void) {
+    static int known;
+    return isDriver("AppleIntelHD5000GraphicsMTLDriver", &known);
+}
 
 id<MTLTexture> rootTexture(id<MTLTexture> texture, NSUInteger *level, NSUInteger *slice) {
     while (texture.parentTexture && texture.parentTexture.pixelFormat == texture.pixelFormat) {
@@ -62,48 +73,58 @@ void copyOutOfTemporary(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> tempo
 
 // The drivers set the default viewport up for slot 0 only: primitives sent to slots 1-15 with [[viewport_array_index]] were dropped
 // until the app set a viewport. (s56)
-static void setDefaultViewport(id<MTLRenderCommandEncoder> encoder, MTLRenderPassDescriptor *pass) {
-    NSUInteger width = pass.renderTargetWidth, height = pass.renderTargetHeight;
+static void fitInto(MTLRenderPassAttachmentDescriptor *attachment, NSUInteger *width, NSUInteger *height) {
+    id<MTLTexture> texture = attachment.texture;
+    const NSUInteger level = attachment.level;
+    *width = MIN(*width, widthAt(texture, level));
+    *height = MIN(*height, heightAt(texture, level));
+}
+static void setDefaultViewport(id<MTLRenderCommandEncoder> encoder, IntelPass *pass) {
+    MTLRenderPassDescriptor *asked = pass->asked;
+    NSUInteger width = asked.renderTargetWidth, height = asked.renderTargetHeight;
     if (!width || !height) {  // the smallest attachment, as on Apple's GPUs
         width = height = NSUIntegerMax;
-        MTLRenderPassAttachmentDescriptor *attachments[2 + kColorAttachments] = {pass.depthAttachment, pass.stencilAttachment};
-        for (NSUInteger i = 0; i < kColorAttachments; i++) attachments[2 + i] = pass.colorAttachments[i];
-        for (NSUInteger i = 0; i < 2 + kColorAttachments; i++) {
-            id<MTLTexture> texture = attachments[i].texture;
-            if (!texture) continue;
-            width = MIN(width, widthAt(texture, attachments[i].level));
-            height = MIN(height, heightAt(texture, attachments[i].level));
-        }
+        if (pass->hasDepth) fitInto(asked.depthAttachment, &width, &height);
+        if (pass->hasStencil) fitInto(asked.stencilAttachment, &width, &height);
+        for EACH_COLOR(i, pass) fitInto(asked.colorAttachments[i], &width, &height);
         if (width == NSUIntegerMax) return;
     }
     [encoder setViewport:(MTLViewport){0, 0, (double)width, (double)height, 0, 1}];
 }
 
 static const void *kAfterwardsKey = &kAfterwardsKey;
+static _Atomic BOOL anyAfterwards;  // most apps never have any: their encoders aren't asked
 static id (*originalEncoder)(id, SEL, MTLRenderPassDescriptor *);
 static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
     if (!descriptor) return originalEncoder(self, _cmd, descriptor);
-    IntelPass pass = {self, descriptor, nil, nil};
+    IntelPass pass = {.commandBuffer = self, .asked = descriptor, .hasDepth = descriptor.depthAttachment.texture != nil,
+                      .hasStencil = descriptor.stencilAttachment.texture != nil};
+    MTLRenderPassColorAttachmentDescriptorArray *colors = descriptor.colorAttachments;
+    for (NSUInteger i = 0; i < kColorAttachments; i++)
+        if (colors[i].texture) pass.colors |= 1 << i;
     clearThroughTemporaries(&pass);
     resolveThroughTemporaries(&pass);
     render3DLevelsThroughTemporaries(&pass);
-    renderStencilThroughTemporary(&pass);
-    BOOL depthAdded = attachDepthWithStencil(&pass);
-    repairDepthLevels(&pass);
+    if (pass.hasDepth || pass.hasStencil) renderStencilThroughTemporary(&pass);
+    BOOL depthAdded = pass.hasStencil && !pass.hasDepth && attachDepthWithStencil(&pass);
+    if (pass.hasDepth) repairDepthLevels(&pass);
     id<MTLRenderCommandEncoder> encoder = originalEncoder(self, _cmd, currentPass(&pass));
     if (!encoder) return nil;
     if (depthAdded) keepDepthOutOfStencilPass(encoder);
-    clearDepthWithDraw(&pass, encoder);
-    setDefaultViewport(encoder, descriptor);
-    resolveClearedDepth(&pass);
+    if (pass.hasDepth) clearDepthWithDraw(&pass, encoder);
+    setDefaultViewport(encoder, &pass);
+    if (pass.hasDepth) resolveClearedDepth(&pass);
     texturesWrittenByPass(&pass);  // last: after the copies out of temporaries
-    if (pass.afterwards) objc_setAssociatedObject(encoder, kAfterwardsKey, pass.afterwards, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (pass.afterwards) {
+        anyAfterwards = YES;
+        objc_setAssociatedObject(encoder, kAfterwardsKey, pass.afterwards, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     return encoder;
 }
 
 static void (*originalEndEncoding)(id, SEL);
 static void endEncoding(id self, SEL _cmd) {
-    NSArray<dispatch_block_t> *afterwards = objc_getAssociatedObject(self, kAfterwardsKey);
+    NSArray<dispatch_block_t> *afterwards = anyAfterwards ? objc_getAssociatedObject(self, kAfterwardsKey) : nil;
     originalEndEncoding(self, _cmd);
     if (!afterwards) return;
     objc_setAssociatedObject(self, kAfterwardsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);

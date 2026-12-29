@@ -61,7 +61,9 @@ BOOL attachDepthWithStencil(IntelPass *pass) {
 static const void *kIgnoresDepthKey = &kIgnoresDepthKey;    // on such a pass's encoder
 static const void *kDescriptorKey = &kDescriptorKey;        // on a depth/stencil state: what it was made from
 static const void *kWithoutDepthKey = &kWithoutDepthKey;    // on a depth/stencil state: the same without depth
+static _Atomic BOOL anyIgnoresDepth;
 void keepDepthOutOfStencilPass(id<MTLRenderCommandEncoder> encoder) {
+    anyIgnoresDepth = YES;
     objc_setAssociatedObject(encoder, kIgnoresDepthKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
@@ -87,7 +89,7 @@ static id withoutDepth(id<MTLDepthStencilState> state, id<MTLDevice> device) {  
 }
 static void (*originalSetState)(id, SEL, id);
 static void setState(id self, SEL _cmd, id state) {
-    BOOL ignoresDepth = state && objc_getAssociatedObject(self, kIgnoresDepthKey);
+    BOOL ignoresDepth = anyIgnoresDepth && state && objc_getAssociatedObject(self, kIgnoresDepthKey);
     originalSetState(self, _cmd, ignoresDepth ? withoutDepth(state, [(id<MTLRenderCommandEncoder>)self device]) : state);
 }
 

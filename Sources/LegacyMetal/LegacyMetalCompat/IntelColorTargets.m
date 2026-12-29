@@ -20,11 +20,12 @@ static BOOL missesFormatAtLevel(id<MTLTexture> texture, NSUInteger level) {
 }
 
 void clearThroughTemporaries(IntelPass *pass) {
-    for (NSUInteger i = 0; i < kColorAttachments; i++) {
+    for EACH_COLOR(i, pass) {
         MTLRenderPassColorAttachmentDescriptor *a = pass->asked.colorAttachments[i];
-        if (!a.texture || a.loadAction != MTLLoadActionClear || a.texture.sampleCount > 1) continue;
+        if (a.loadAction != MTLLoadActionClear || a.texture.sampleCount > 1) continue;
         NSUInteger level = a.level, slice = a.slice;
         id<MTLTexture> target = rootTexture(a.texture, &level, &slice);
+        if (!level && target.width > 2) continue;  // most targets
         BOOL narrow = isNarrow(target, level) && isFastClear(a.clearColor);
         if (!narrow && !missesFormatAtLevel(target, level)) continue;
         id<MTLTexture> temporary =
@@ -45,7 +46,7 @@ void clearThroughTemporaries(IntelPass *pass) {
 // The driver always resolves into level 0, slice 0, and crashes when the level isn't 0: such resolves go into a temporary texture that
 // is copied to its place after the pass. Not for store actions unknown when the pass starts. (s15a)
 void resolveThroughTemporaries(IntelPass *pass) {
-    for (NSUInteger i = 0; i < kColorAttachments; i++) {
+    for EACH_COLOR(i, pass) {
         MTLRenderPassColorAttachmentDescriptor *a = pass->asked.colorAttachments[i];
         BOOL resolves = a.storeAction == MTLStoreActionMultisampleResolve || a.storeAction == MTLStoreActionStoreAndMultisampleResolve;
         if (!a.resolveTexture || !resolves) continue;
@@ -66,10 +67,10 @@ void resolveThroughTemporaries(IntelPass *pass) {
 
 // Drawing into a plane of a 3D texture's level 1+ writes other planes: it goes through a temporary 2D texture. (s23)
 void render3DLevelsThroughTemporaries(IntelPass *pass) {
-    for (NSUInteger i = 0; i < kColorAttachments; i++) {
+    for EACH_COLOR(i, pass) {
         MTLRenderPassColorAttachmentDescriptor *a = currentPass(pass).colorAttachments[i];
         NSUInteger level = a.level, slice = a.slice, plane = a.depthPlane;
-        id<MTLTexture> target = a.texture ? rootTexture(a.texture, &level, &slice) : nil;
+        id<MTLTexture> target = rootTexture(a.texture, &level, &slice);
         if (target.textureType != MTLTextureType3D || !level) continue;
         id<MTLCommandBuffer> commandBuffer = pass->commandBuffer;
         id<MTLTexture> temporary = temporaryTarget(commandBuffer.device, target.pixelFormat, widthAt(target, level), heightAt(target, level), 1);

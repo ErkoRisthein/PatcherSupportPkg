@@ -14,7 +14,11 @@ typedef struct {
     id<MTLCommandBuffer> commandBuffer;
     MTLRenderPassDescriptor *asked, *changed;  // the app's; a copy, once something has to change
     NSMutableArray<dispatch_block_t> *afterwards;
+    // Which attachments have a texture, asked once: each question to a pass descriptor takes 0.1 us, the driver's whole pass 5
+    uint8_t colors;  // a bit for each
+    BOOL hasDepth, hasStencil;
 } IntelPass;
+#define EACH_COLOR(i, pass) (uint32_t left = (pass)->colors, i; left && (i = (uint32_t)__builtin_ctz(left), YES); left &= left - 1)
 static inline MTLRenderPassDescriptor *currentPass(IntelPass *pass) { return pass->changed ?: pass->asked; }
 MTLRenderPassDescriptor *changePass(IntelPass *pass);
 void afterPass(IntelPass *pass, dispatch_block_t work);  // once its encoder has ended
@@ -36,6 +40,9 @@ void copyToBuffer(id<MTLBlitCommandEncoder> blit, Place from, MTLSize size, Rows
 void copyBetween(id<MTLBlitCommandEncoder> blit, Place from, MTLSize size, Place to);
 static inline BOOL holdsStencil(MTLPixelFormat format, MTLBlitOption options) {  // the bytes a copy with these options moves
     return format == MTLPixelFormatStencil8 || (format == MTLPixelFormatDepth32Float_Stencil8 && (options & MTLBlitOptionStencilFromDepthStencil));
+}
+static inline BOOL holdsDepthOrStencil(MTLPixelFormat format) {
+    return format >= MTLPixelFormatDepth16Unorm && format <= MTLPixelFormatX24_Stencil8;
 }
 static inline NSUInteger depthBytes(MTLPixelFormat format) { return format == MTLPixelFormatDepth16Unorm ? 2 : 4; }
 
