@@ -56,13 +56,18 @@ static id newCompilerScaler(id self, SEL _cmd, id device, id compiler) NS_RETURN
 static id newCompilerScaler(id self, SEL _cmd, id device, id compiler) {
     return isIntelDevice(device) ? nil : originalNewCompilerScaler(self, _cmd, device, compiler);
 }
+// Stores the original before the replacement is in place: these run while the app's threads may already call the methods.
+static void replaceLate(Method method, IMP replacement, IMP *original) {
+    if (!method) return;
+    *original = method_getImplementation(method);
+    method_setImplementation(method, replacement);
+}
 static void fixTemporalScaler(void) {
-    static const char kScaler[] = "MTLFXTemporalScalerDescriptor";
-    Class scaler = objc_getClass(kScaler);
+    Class scaler = objc_getClass("MTLFXTemporalScalerDescriptor");
     if (originalSupports || !scaler) return;
-    originalSupports = (void *)method_setImplementation(class_getClassMethod(scaler, @selector(supportsDevice:)), (IMP)supportsDevice);
-    originalNewScaler = (void *)replaceMethod(kScaler, "newTemporalScalerWithDevice:", (IMP)newScaler);
-    originalNewCompilerScaler = (void *)replaceMethod(kScaler, "newTemporalScalerWithDevice:compiler:", (IMP)newCompilerScaler);
+    replaceLate(class_getInstanceMethod(scaler, sel_getUid("newTemporalScalerWithDevice:")), (IMP)newScaler, (IMP *)&originalNewScaler);
+    replaceLate(class_getInstanceMethod(scaler, sel_getUid("newTemporalScalerWithDevice:compiler:")), (IMP)newCompilerScaler, (IMP *)&originalNewCompilerScaler);
+    replaceLate(class_getClassMethod(scaler, @selector(supportsDevice:)), (IMP)supportsDevice, (IMP *)&originalSupports);
     report("MetalFX's temporal scaler reported as not supported");
 }
 
@@ -75,7 +80,7 @@ static void fixFrameworks(void) {
 // Frameworks loaded later: their classes are there only after this call, so an app that asks MetalFX at once is still told yes.
 static void imageAdded(const struct mach_header *image, intptr_t slide) {
     Dl_info info;
-    if ((originalSupports && inheritedEncode) || !dladdr(image, &info)) return;
+    if ((originalSupports && inheritedEncode) || !dladdr(image, &info) || !info.dli_fname) return;
     const char *name = fileName(info.dli_fname);
     if (!strcmp(name, "MetalFX") || !strcmp(name, "MPSNDArray")) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ fixFrameworks(); });
 }

@@ -12,7 +12,7 @@
 #endif
 #define NAMED_FOR_DRIVER(name) __attribute__((objc_runtime_name(name "_" LEGACY_METAL_DRIVER)))
 
-void installWebKitANGLE(void);                // WebKitANGLE.m
+void installANGLE(void);                      // ANGLE.m
 void installWebGPUDivideByZero(void);        // WebGPUDivideByZero.m
 void installIntelRenderPasses(void);         // IntelRenderPasses.m
 void installIntelTextures(void);             // IntelTextures.m

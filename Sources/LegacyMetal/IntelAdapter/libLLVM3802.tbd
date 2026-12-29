@@ -9,7 +9,7 @@ exports:
                    _LLVMGetFirstInstruction, _LLVMGetNextInstruction, _LLVMIsALoadInst, _LLVMIsAStoreInst, _LLVMGetAlignment,
                    _LLVMSetAlignment, _LLVMGetPointerAddressSpace, _LLVMGetIntTypeWidth, _LLVMGetFirstUse, _LLVMGetNextUse, _LLVMGetUser,
                    _LLVMGetNumOperands, _LLVMGetOperand, _LLVMCountBasicBlocks, _LLVMPrintModuleToString,
-                   _LLVMDisposeMessage, _LLVMDisposeModule, _LLVMCloneModule, _LLVMBuildCall, _LLVMCreateBuilderInContext, _LLVMPositionBuilderBefore,
+                   _LLVMDisposeMessage, _LLVMDisposeModule, _LLVMWriteBitcodeToMemoryBuffer, _LLVMParseBitcodeInContext2, _LLVMDisposeMemoryBuffer, _LLVMBuildCall, _LLVMCreateBuilderInContext, _LLVMPositionBuilderBefore,
                    _LLVMDisposeBuilder, _LLVMReplaceAllUsesWith, _LLVMInstructionEraseFromParent, _LLVMAddFunction,
                    _LLVMFunctionType, _LLVMGetModuleContext, _LLVMTypeOf, _LLVMInt32TypeInContext, _LLVMConstInt, _LLVMConstArray, _LLVMConstNamedStruct, _LLVMConstStructInContext, _LLVMIsPackedStruct,
                    _LLVMIsAConstantDataVector, _LLVMGetNumArgOperands,

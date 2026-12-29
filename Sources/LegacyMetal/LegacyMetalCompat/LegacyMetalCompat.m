@@ -3,7 +3,7 @@
 //
 // Every GPU driver bundle holds a copy, weak-loaded by its MTLDriver binary (../build.sh). So it arrives with the driver, when
 // a process makes its first Metal device, after the process has started: dyld applies no __interpose section then, and what
-// an app does before that device is out of reach (Chrome's ANGLE gives up before it makes one).
+// an app does before that device is out of reach.
 //   LEGACY_METAL_LOG=1  log what it changes to stderr and the unified log
 #import "LegacyMetalCompat.h"
 #include <dlfcn.h>
@@ -57,7 +57,7 @@ BOOL comesFromDriver(const char *className, const char *bundle) {
 }
 
 __attribute__((visibility("default"))) void installLegacyMetalFixes(void) {
-    installWebKitANGLE();
+    installANGLE();
     installWebGPUDivideByZero();
     installIntelRenderPasses();
     installIntelTextures();

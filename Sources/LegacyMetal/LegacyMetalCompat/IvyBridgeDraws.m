@@ -94,11 +94,14 @@ static id attributeAtIndex(id self, SEL _cmd, NSUInteger index) {
 static BOOL (*originalVertexFetch)(id, SEL, void *);
 static BOOL generateVertexFetch(id self, SEL _cmd, void *state) {
     uint8_t *stage = *(uint8_t **)((char *)(__bridge void *)self + vertexStageOffset), *function = stage ? *(uint8_t **)(stage + 8) : NULL;
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;  // pipelines share compiled functions, also while another thread has bit 0 cleared
     uint32_t mask = 0;
-    if (function) memcpy(&mask, function + kInputMask, sizeof mask);
-    if (mask != UINT32_MAX) return originalVertexFetch(self, _cmd, state);
-    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;  // pipelines share compiled functions
     os_unfair_lock_lock(&lock);
+    if (function) memcpy(&mask, function + kInputMask, sizeof mask);
+    if (mask != UINT32_MAX) {
+        os_unfair_lock_unlock(&lock);
+        return originalVertexFetch(self, _cmd, state);
+    }
     fullMask = function + kInputMask;
     BOOL generated = originalVertexFetch(self, _cmd, state);
     fullMask = NULL;

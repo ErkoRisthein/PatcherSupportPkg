@@ -5286,24 +5286,30 @@ static unsigned structurizeNestedEscapes(LLVMModuleRef module) {
 
 // iCBE refuses some structurized functions that it compiles as they were (RetroArch's xbrz-freescale), and their escape counts
 // don't tell them from cleanEdge's, which needs the structurizer. So a request that fails after its functions were structurized
-// is compiled again without that, from a copy of the module as it came. The plugin compiles on the thread that calls it, and
-// the module stays the caller's. The arguments are the same in both plugins; the ones without a name are passed on as they are.
+// is compiled again without that, from the module's bitcode as it came: a clone would share the argument metadata, which
+// Haswell's plugin rewrites while it compiles. The plugin compiles on the thread that calls it, and the module stays the
+// caller's. The arguments are the same in both plugins; the ones without a name are passed on as they are.
+struct WithoutStructurizer {
+    WithoutStructurizer() { compilingWithoutStructurizer = true; }
+    ~WithoutStructurizer() { compilingWithoutStructurizer = false; }
+};
 using BuildRequest = int (*)(void *compiler, void *request, uintptr_t, unsigned flags, LLVMModuleRef module, uintptr_t,
                              uintptr_t, uintptr_t, uintptr_t, void **reply, size_t *replySize, uintptr_t);
 static BuildRequest originalBuildRequest;
 static int hookedBuildRequest(void *compiler, void *request, uintptr_t a2, unsigned flags, LLVMModuleRef module, uintptr_t a5,
                               uintptr_t a6, uintptr_t a7, uintptr_t a8, void **reply, size_t *replySize, uintptr_t a11) {
     escapes::Functions functions;
-    LLVMModuleRef asItCame = module && !functionsToStructurize(module, functions).empty() ? LLVMCloneModule(module) : nullptr;
+    LLVMMemoryBufferRef asItCame = module && !functionsToStructurize(module, functions).empty() ? LLVMWriteBitcodeToMemoryBuffer(module) : nullptr;
     structurizedInThisRequest = 0;
     int result = originalBuildRequest(compiler, request, a2, flags, module, a5, a6, a7, a8, reply, replySize, a11);
-    if (result && asItCame && structurizedInThisRequest) {
+    LLVMModuleRef fresh = nullptr;
+    if (result && asItCame && structurizedInThisRequest && !LLVMParseBitcodeInContext2(LLVMGetModuleContext(module), asItCame, &fresh)) {
         if (logging()) fprintf(stderr, "[inteltex] the structurized shader didn't compile (%d): compiling it without the structurizer\n", result);
-        compilingWithoutStructurizer = true;
-        result = originalBuildRequest(compiler, request, a2, flags, asItCame, a5, a6, a7, a8, reply, replySize, a11);
-        compilingWithoutStructurizer = false;
+        WithoutStructurizer duringThisCall;
+        result = originalBuildRequest(compiler, request, a2, flags, fresh, a5, a6, a7, a8, reply, replySize, a11);
     }
-    if (asItCame) LLVMDisposeModule(asItCame);
+    if (fresh) LLVMDisposeModule(fresh);
+    if (asItCame) LLVMDisposeMemoryBuffer(asItCame);
     return result;
 }
 static void hookBuildRequest(void *plugin) {
@@ -5947,7 +5953,7 @@ static unsigned foldHalfVectorBitcasts(LLVMModuleRef module) {
 }
 
 // Instruction selection gives up on depth comparisons with gradients (sample_compare with gradient2d and its 2D-array,
-// cube and cube-array forms) in kernels and fragment functions (n05, i78; ANGLE avoids them, LegacyMetalCompat/WebKitANGLE.m).
+// cube and cube-array forms) in kernels and fragment functions (n05, i78; ANGLE avoids them, LegacyMetalCompat/ANGLE.m).
 // Each becomes the level form of the same comparison, which the plugin compiles (i24), at the level the gradients
 // select with a nearest mip filter: 2D levels as for integer textures (selectedLevel), cube levels from the derivatives
 // of the major axis's face coordinates, as GeForceAIRCompat's gradient samples. The 3802 runtime compiler's forms only.
