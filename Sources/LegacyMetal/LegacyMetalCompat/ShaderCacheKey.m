@@ -14,7 +14,8 @@ _Static_assert(sizeof kFingerprint == sizeof(CacheUUID) + 1, "one digit for each
 static id (*originalInit)(id __attribute__((ns_consumed)), SEL, id, const CacheUUID *, NSString *, id, NSUInteger) NS_RETURNS_RETAINED;
 
 static BOOL hasAdapter(NSString *plugin) {
-    for (NSString *bundle in @[@"/GeForceAIRPlugin.bundle", @"/AppleIntelHD4000GraphicsMTLDriver.bundle", @"/AppleIntelHD5000GraphicsMTLDriver.bundle"])
+    for (NSString *bundle in @[@"/GeForceAIRPlugin.bundle", @"/AppleIntelHD4000GraphicsMTLDriver.bundle", @"/AppleIntelHD5000GraphicsMTLDriver.bundle",
+                              @"/AMDShared.bundle"])
         if ([plugin containsString:bundle]) return YES;
     return NO;
 }

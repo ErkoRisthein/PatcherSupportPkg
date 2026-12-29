@@ -14,7 +14,7 @@
 #                         right viewport state (tools/fix_bronze_driver.py) (+ weak loads of the libraries), AMDBronzeCompat.dylib, LegacyMetalCompat.dylib
 #   12.7.6-GCN-Extended-22 and -23 AMDShared.bundle/Contents/ (their shader compiler; -23 is also installed on macOS 15 and 26)
 #                         MacOS/AMDSharedOriginal.dylib (+ weak load of AMDTextureAtomics.dylib), MacOS/AMDTextureAtomics.dylib,
-#                         PlugIns/libAMDIL902.dylib (libAMDIL902/make_parser_fix.py)
+#                         MacOS/AMDShared (tools/pass_bitcode_through.py), PlugIns/libAMDIL902.dylib (libAMDIL902/make_parser_fix.py)
 # The stock inputs come from git (STOCK_REF, default: the merge base with origin/HEAD, the upstream default branch), never from
 # the patched files in the working tree, so re-running it gives the same output. PAYLOAD=0 builds into build/ only.
 # Everything is ad-hoc signed; release signing happens as for the rest of the payload. Needs Xcode command-line tools.
@@ -46,6 +46,7 @@ stock ivy-bridge-plugin "$IVY_BRIDGE/$INTEL_PLUGIN" "${IVY_BRIDGE_SETS[@]}"
 stock kepler-plugin "$KEPLER/$KEPLER_PLUGIN" "${KEPLER_SETS[@]}"
 for darwin in $BRONZE_DARWINS; do stock "bronze-$darwin" "$BRONZE" "12.7.6-GCN-Extended-$darwin"; done
 stock amd-compiler "$AMD_COMPILER/MacOS/AMDSharedOriginal.dylib" "${AMD_COMPILER_SETS[@]}"
+for set in "${AMD_COMPILER_SETS[@]}"; do stock "amd-wrapper-${set##*-}" "$AMD_COMPILER/MacOS/AMDShared" "$set"; done
 stock libAMDIL902.dylib "$AMD_COMPILER/PlugIns/libAMDIL902.dylib" "${AMD_COMPILER_SETS[@]}"
 folder() { echo "$EXTENSIONS/$1.bundle/Contents/MacOS"; }  # <driver>
 for entry in "${DRIVERS[@]}"; do driver=${entry%%/*} set=${entry#*/}; stock "$driver-$set" "$(folder "$driver")/$driver" "$set"; done
@@ -62,7 +63,7 @@ adapter GeForceAIRCompat.dylib GeForceAIRPlugin.bundle "$HERE/NVIDIAAdapter/nvai
 adapter GeForceAIRCompat-test.dylib GeForceAIRPlugin.bundle -DNVAIR_INTERPOSE -Wl,-not_for_dyld_shared_cache \
     "$HERE/NVIDIAAdapter/nvair.cpp" "$HERE/NVIDIAAdapter/libLLVM3802.tbd" &
 # what the shader compilers' adapters and patches are made from: apps' shader caches are keyed on it (LegacyMetalCompat/ShaderCacheKey.m)
-ADAPTERS=$(cd "$HERE" && find IntelAdapter NVIDIAAdapter Common tools -type f ! -name '.*' ! -name '*.tbd' | LC_ALL=C sort | tr '\n' '\0' | xargs -0 cat | shasum -a 256 | cut -c1-32)
+ADAPTERS=$(cd "$HERE" && find IntelAdapter NVIDIAAdapter AMDAdapter libAMDIL902 Common tools -type f ! -name '.*' ! -name '*.tbd' | LC_ALL=C sort | tr '\n' '\0' | xargs -0 cat | shasum -a 256 | cut -c1-32)
 clang -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -dynamiclib -O2 -Wall -Wextra -Wno-unused-parameter -I"$HERE/Common" -DLEGACY_METAL_ADAPTERS="\"$ADAPTERS\"" \
     -framework Foundation -framework IOKit -framework Metal -install_name @loader_path/LegacyMetalCompat.dylib \
     "$HERE"/LegacyMetalCompat/*.m -o "$B/LegacyMetalCompat.dylib" &
@@ -98,9 +99,14 @@ for darwin in $BRONZE_DARWINS; do
     python3 -I "$HERE/tools/redirect_calls.py" "bronze-$darwin" "bronze-$darwin" _AddrComputeSurfaceInfo "$BRONZE_LAYOUT_CALLS"
 done
 python3 -I "$HERE/libAMDIL902/make_parser_fix.py" stock/libAMDIL902.dylib libAMDIL902.dylib
+for wrapper in amd-wrapper-22 amd-wrapper-23; do
+    cp "stock/$wrapper" "$wrapper"
+    codesign --remove-signature "$wrapper"
+    python3 -I "$HERE/tools/pass_bitcode_through.py" "$wrapper" "$wrapper"
+done
 codesign -f -s - LegacyMetalCompat.dylib "${DRIVERS[@]/\//-}" IntelTextureAtomics.dylib GeForceAIRCompat.dylib GeForceAIRCompat-test.dylib \
     AMDTextureAtomics.dylib AMDBronzeCompat.dylib libAMDIL902.dylib \
-    haswell-plugin ivy-bridge-plugin kepler-plugin amd-compiler $(printf 'bronze-%s ' $BRONZE_DARWINS) 2>/dev/null
+    haswell-plugin ivy-bridge-plugin kepler-plugin amd-compiler amd-wrapper-22 amd-wrapper-23 $(printf 'bronze-%s ' $BRONZE_DARWINS) 2>/dev/null
 if [ "${PAYLOAD:-1}" = 1 ]; then
     install_plugin() {  # <patched plugin> <its path in a set> <adapter> <set>...
         local set
@@ -120,6 +126,7 @@ if [ "${PAYLOAD:-1}" = 1 ]; then
     done
     for set in "${AMD_COMPILER_SETS[@]}"; do
         cp amd-compiler "$UB/$set/$AMD_COMPILER/MacOS/AMDSharedOriginal.dylib"
+        cp "amd-wrapper-${set##*-}" "$UB/$set/$AMD_COMPILER/MacOS/AMDShared"
         cp AMDTextureAtomics.dylib "$UB/$set/$AMD_COMPILER/MacOS/"
         cp libAMDIL902.dylib "$UB/$set/$AMD_COMPILER/PlugIns/"
     done

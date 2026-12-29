@@ -44,7 +44,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLDevice> dev = argc > 1 ? reproDevice(argc, argv, "") : MTLCreateSystemDefaultDevice();
     if (!dev) return SKIP(bug, "no such GPU");
     const char *driver = object_getClassName(dev), *name = dev.name.UTF8String;
-    if (strncmp(driver, "NVMTL", 5) && strncmp(driver, "MTLIGAccel", 10)) return SKIP(bug, "not a driver LegacyMetalCompat is for");
+    BOOL alwaysLoadsIt = !strncmp(driver, "NVMTL", 5) || !strncmp(driver, "MTLIGAccel", 10);  // on GCN only OCLP's set without AVX2 does
+    if (!alwaysLoadsIt && strcmp(driver, "BronzeMtlDevice")) return SKIP(bug, "not a driver LegacyMetalCompat is for");
     if (!init || strcmp(method_getTypeEncoding(init), "@56@0:8@16^{?=[32C]}24@32@40Q48"))
         return FAIL(bug, "%s: this macOS sets Metal's compiler up another way (%s)", name, init ? method_getTypeEncoding(init) : "no such method");
     NSString *plain = uuids(argv[0], @"0"), *keyed = uuids(argv[0], @"1"), *again = uuids(argv[0], @"1");
