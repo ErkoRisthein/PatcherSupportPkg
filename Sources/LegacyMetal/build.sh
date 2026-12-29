@@ -8,9 +8,13 @@
 #                         GeForceAIRPlugin_real.dylib (+ weak load of GeForceAIRCompat.dylib), GeForceAIRCompat.dylib
 #   all of these and 12.0 Beta 6-3802-25: the GPU's MTLDriver.bundle/Contents/MacOS/
 #                         the MTLDriver (+ weak load of LegacyMetalCompat.dylib; Intel's calls PatchSamplerObject through a pointer,
-#                         tools/redirect_sampler_call.py), LegacyMetalCompat.dylib
+#                         tools/redirect_calls.py), LegacyMetalCompat.dylib
 #   12.7.6-GCN-Extended-24 and -25 AMDMTLBronzeDriver.bundle/Contents/MacOS/ (GCN 1-3 without AVX2)
-#                         AMDMTLBronzeDriver with the texture descriptor's offsets of that macOS (tools/fix_bronze_texture_descriptor.py)
+#                         AMDMTLBronzeDriver with the texture descriptor's offsets of that macOS (tools/fix_bronze_texture_descriptor.py) and
+#                         right viewport state (tools/fix_bronze_driver.py) (+ weak load of AMDBronzeCompat.dylib), AMDBronzeCompat.dylib
+#   12.7.6-GCN-Extended-22 and -23 AMDShared.bundle/Contents/ (their shader compiler; -23 is also installed on macOS 15 and 26)
+#                         MacOS/AMDSharedOriginal.dylib (+ weak load of AMDTextureAtomics.dylib), MacOS/AMDTextureAtomics.dylib,
+#                         PlugIns/libAMDIL902.dylib (libAMDIL902/make_parser_fix.py)
 # The stock inputs come from git (STOCK_REF, default: the merge base with origin/HEAD, the upstream default branch), never from
 # the patched files in the working tree, so re-running it gives the same output. PAYLOAD=0 builds into build/ only.
 # Everything is ad-hoc signed; release signing happens as for the rest of the payload. Needs Xcode command-line tools.
@@ -21,7 +25,8 @@ UB=$ROOT/Universal-Binaries B=$HERE/build EXTENSIONS=System/Library/Extensions
 HASWELL_SETS=("12.7.6-3802" "12.7.6-3802-24") HASWELL=$EXTENSIONS/AppleIntelHD5000GraphicsMTLDriver.bundle/Contents/MacOS
 IVY_BRIDGE_SETS=("11.7.10-3802" "11.7.10-3802-24") IVY_BRIDGE=$EXTENSIONS/AppleIntelHD4000GraphicsMTLDriver.bundle/Contents/MacOS
 KEPLER_SETS=("12.0 Beta 6-3802" "12.0 Beta 6-3802-24") KEPLER=$EXTENSIONS/GeForceAIRPlugin.bundle/Contents/MacOS
-BRONZE_DARWINS="24 25" BRONZE=$EXTENSIONS/AMDMTLBronzeDriver.bundle/Contents/MacOS/AMDMTLBronzeDriver
+BRONZE_DARWINS="24 25" BRONZE_LAYOUT_CALLS=10 BRONZE=$EXTENSIONS/AMDMTLBronzeDriver.bundle/Contents/MacOS/AMDMTLBronzeDriver
+AMD_COMPILER_SETS=("12.7.6-GCN-Extended-22" "12.7.6-GCN-Extended-23") AMD_COMPILER=$EXTENSIONS/AMDShared.bundle/Contents
 DRIVERS=("AppleIntelHD5000GraphicsMTLDriver/12.7.6-3802" "AppleIntelHD5000GraphicsMTLDriver/12.7.6-3802-24"
     "AppleIntelHD4000GraphicsMTLDriver/11.7.10-3802" "AppleIntelHD4000GraphicsMTLDriver/11.7.10-3802-24"
     "GeForceMTLDriver/12.0 Beta 6-3802" "GeForceMTLDriver/12.0 Beta 6-3802-24" "GeForceMTLDriver/12.0 Beta 6-3802-25")  # <driver>/<set>
@@ -40,6 +45,8 @@ stock haswell-plugin "$HASWELL/$INTEL_PLUGIN" "${HASWELL_SETS[@]}"
 stock ivy-bridge-plugin "$IVY_BRIDGE/$INTEL_PLUGIN" "${IVY_BRIDGE_SETS[@]}"
 stock kepler-plugin "$KEPLER/$KEPLER_PLUGIN" "${KEPLER_SETS[@]}"
 for darwin in $BRONZE_DARWINS; do stock "bronze-$darwin" "$BRONZE" "12.7.6-GCN-Extended-$darwin"; done
+stock amd-compiler "$AMD_COMPILER/MacOS/AMDSharedOriginal.dylib" "${AMD_COMPILER_SETS[@]}"
+stock libAMDIL902.dylib "$AMD_COMPILER/PlugIns/libAMDIL902.dylib" "${AMD_COMPILER_SETS[@]}"
 folder() { echo "$EXTENSIONS/$1.bundle/Contents/MacOS"; }  # <driver>
 for entry in "${DRIVERS[@]}"; do driver=${entry%%/*} set=${entry#*/}; stock "$driver-$set" "$(folder "$driver")/$driver" "$set"; done
 
@@ -55,9 +62,15 @@ adapter GeForceAIRCompat.dylib GeForceAIRPlugin.bundle "$HERE/NVIDIAAdapter/nvai
 # for DYLD_INSERT_LIBRARIES with Tests/tools/localcc.dylib (interposes PassManager::run)
 adapter GeForceAIRCompat-test.dylib GeForceAIRPlugin.bundle -DNVAIR_INTERPOSE -Wl,-not_for_dyld_shared_cache \
     "$HERE/NVIDIAAdapter/nvair.cpp" "$HERE/NVIDIAAdapter/libLLVM3802.tbd" &
-clang -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -dynamiclib -O2 -Wall -Wextra -Wno-unused-parameter \
+clang -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -dynamiclib -O2 -Wall -Wextra -Wno-unused-parameter -I"$HERE/Common" \
     -framework Foundation -framework IOKit -framework Metal -install_name @loader_path/LegacyMetalCompat.dylib \
     "$HERE"/LegacyMetalCompat/*.m -o "$B/LegacyMetalCompat.dylib" &
+clang -arch x86_64 -mmacosx-version-min=13.0 -dynamiclib -O2 -Wall -Wl,-no_warn_inits \
+    -install_name /System/Library/Extensions/AMDShared.bundle/Contents/MacOS/AMDTextureAtomics.dylib "$HERE/AMDAdapter/texatomic.c" \
+    "$HERE/AMDAdapter/sihazard.c" "$HERE/AMDAdapter/SCLib.tbd" "$HERE/AMDAdapter/libAMDIL902.tbd" -lc++ -o "$B/AMDTextureAtomics.dylib" &
+clang -arch x86_64 -mmacosx-version-min=13.0 -dynamiclib -fobjc-arc -O2 -Wall -Wl,-no_warn_inits -I"$HERE/Common" \
+    -install_name /System/Library/Extensions/AMDMTLBronzeDriver.bundle/Contents/MacOS/AMDBronzeCompat.dylib \
+    -framework Foundation -framework Metal "$HERE/BronzeCompat/BronzeCompat.m" -o "$B/AMDBronzeCompat.dylib" &
 for job in $(jobs -p); do wait "$job"; done
 
 weak() {  # <stock file> <dylib beside it>
@@ -69,16 +82,21 @@ weak() {  # <stock file> <dylib beside it>
 weak haswell-plugin IntelTextureAtomics.dylib
 weak ivy-bridge-plugin IntelTextureAtomics.dylib
 weak kepler-plugin GeForceAIRCompat.dylib
+weak amd-compiler AMDTextureAtomics.dylib
+for darwin in $BRONZE_DARWINS; do weak "bronze-$darwin" AMDBronzeCompat.dylib; done
 for entry in "${DRIVERS[@]}"; do weak "${entry/\//-}" LegacyMetalCompat.dylib; done
 cd "$B"
-for driver in AppleIntelHD*-3802 AppleIntelHD*-3802-24; do python3 -I "$HERE/tools/redirect_sampler_call.py" "$driver" "$driver"; done
+SAMPLER_PATCH=__ZN10CHAL_INTEL11ChalContext18PatchSamplerObjectEPKNS_20tagArgumentPatchInfoERK16sSamplerArgumentPNS_20tagCHALCommandPacketEPK16sTextureArgument
+for driver in AppleIntelHD*-3802 AppleIntelHD*-3802-24; do python3 -I "$HERE/tools/redirect_calls.py" "$driver" "$driver" $SAMPLER_PATCH 1; done
 for darwin in $BRONZE_DARWINS; do
-    cp "stock/bronze-$darwin" "bronze-$darwin"
-    codesign --remove-signature "bronze-$darwin"
     python3 -I "$HERE/tools/fix_bronze_texture_descriptor.py" "bronze-$darwin" "$darwin"
+    python3 -I "$HERE/tools/fix_bronze_driver.py" "bronze-$darwin"
+    python3 -I "$HERE/tools/redirect_calls.py" "bronze-$darwin" "bronze-$darwin" _AddrComputeSurfaceInfo "$BRONZE_LAYOUT_CALLS"
 done
+python3 -I "$HERE/libAMDIL902/make_parser_fix.py" stock/libAMDIL902.dylib libAMDIL902.dylib
 codesign -f -s - LegacyMetalCompat.dylib "${DRIVERS[@]/\//-}" IntelTextureAtomics.dylib GeForceAIRCompat.dylib GeForceAIRCompat-test.dylib \
-    haswell-plugin ivy-bridge-plugin kepler-plugin $(printf 'bronze-%s ' $BRONZE_DARWINS) 2>/dev/null
+    AMDTextureAtomics.dylib AMDBronzeCompat.dylib libAMDIL902.dylib \
+    haswell-plugin ivy-bridge-plugin kepler-plugin amd-compiler $(printf 'bronze-%s ' $BRONZE_DARWINS) 2>/dev/null
 if [ "${PAYLOAD:-1}" = 1 ]; then
     install_plugin() {  # <patched plugin> <its path in a set> <adapter> <set>...
         local set
@@ -92,6 +110,14 @@ if [ "${PAYLOAD:-1}" = 1 ]; then
         cp "$driver-$set" "$UB/$set/$(folder "$driver")/$driver"
         cp LegacyMetalCompat.dylib "$UB/$set/$(folder "$driver")/"
     done
-    for darwin in $BRONZE_DARWINS; do cp "bronze-$darwin" "$UB/12.7.6-GCN-Extended-$darwin/$BRONZE"; done
+    for darwin in $BRONZE_DARWINS; do
+        cp "bronze-$darwin" "$UB/12.7.6-GCN-Extended-$darwin/$BRONZE"
+        cp AMDBronzeCompat.dylib "$UB/12.7.6-GCN-Extended-$darwin/$(dirname "$BRONZE")/"
+    done
+    for set in "${AMD_COMPILER_SETS[@]}"; do
+        cp amd-compiler "$UB/$set/$AMD_COMPILER/MacOS/AMDSharedOriginal.dylib"
+        cp AMDTextureAtomics.dylib "$UB/$set/$AMD_COMPILER/MacOS/"
+        cp libAMDIL902.dylib "$UB/$set/$AMD_COMPILER/PlugIns/"
+    done
 fi
 shasum -a 256 LegacyMetalCompat.dylib "${DRIVERS[@]/\//-}" IntelTextureAtomics.dylib GeForceAIRCompat.dylib haswell-plugin ivy-bridge-plugin kepler-plugin $(printf 'bronze-%s ' $BRONZE_DARWINS)

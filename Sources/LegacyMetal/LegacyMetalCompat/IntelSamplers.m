@@ -1,7 +1,7 @@
 // Samplers the Haswell and Ivy Bridge drivers set up wrong.
 #import "IntelDrivers.h"
 #include <dlfcn.h>
-#include <mach-o/getsect.h>
+#include "RedirectedCall.h"
 
 static ptrdiff_t stateOffset;  // of MTLIGSampler's samplerState, a Gen7 SAMPLER_STATE
 static uint32_t *samplerState(void *sampler) { return (uint32_t *)((char *)sampler + stateOffset); }
@@ -53,7 +53,7 @@ static void limitEncoderLods(void) {
 
 // CHAL_INTEL::ChalContext::PatchSamplerObject copies a sampler argument into a compute kernel's sampler state, but not its compare
 // function (depth compares always gave 0) nor its LOD PreClamp Enable (the filter choice ignored lodMinClamp). Both are copied after
-// it. ../tools/redirect_sampler_call.py makes the driver call it through a pointer. (s50, s51)
+// it. ../tools/redirect_calls.py makes the driver call it through a pointer. (s50, s51)
 typedef struct {
     ptrdiff_t heapOffset;  // of the state heap in tagCHALCommandPacket
     size_t length;
@@ -81,26 +81,11 @@ static void patchSampler(void *context, const void *patchInfo, const void *argum
     to[0] = (to[0] & ~kLodPreClamp) | (from[0] & kLodPreClamp);
 }
 
-// The pointer that the driver's call goes through: a stub in front of the driver's first section loads it.
-static void **callPointer(const void *function) {
-    enum { kStubSize = 32 };
-    static const unsigned char kLoad[] = {0x48, 0x8b, 0x05}, kJump[] = {0x48, 0x85, 0xc0, 0x74, 0x02, 0xff, 0xe0, 0xe9};  // mov rax, [rip + offset]
-    Dl_info driver;
-    unsigned long size;
-    if (!dladdr(function, &driver)) return NULL;
-    const unsigned char *text = getsectiondata(driver.dli_fbase, "__TEXT", "__text", &size);
-    if (!text) return NULL;
-    const unsigned char *stub = text - kStubSize;
-    int32_t offset;
-    if (memcmp(stub, kLoad, sizeof kLoad) || memcmp(stub + sizeof kLoad + sizeof offset, kJump, sizeof kJump)) return NULL;
-    memcpy(&offset, stub + sizeof kLoad, sizeof offset);
-    return (void **)(stub + sizeof kLoad + sizeof offset + offset);
-}
 static void fixComputeSamplers(void) {
     void *function = dlsym(RTLD_DEFAULT, "_ZN10CHAL_INTEL11ChalContext18PatchSamplerObjectEPKNS_20tagArgumentPatchInfoERK16"
                                          "sSamplerArgumentPNS_20tagCHALCommandPacketEPK16sTextureArgument");
     known = isIvyBridgeDriver() ? &kIvyBridge : &kHaswell;
-    void **pointer = function && !memcmp(function, known->code, known->length) ? callPointer(function) : NULL;
+    void **pointer = function && !memcmp(function, known->code, known->length) ? redirectedCallPointer(function) : NULL;
     if (!pointer) return report("PatchSamplerObject isn't the known one, or its call isn't redirected");
     originalPatchSampler = (PatchSampler)function;
     __atomic_store_n(pointer, (void *)patchSampler, __ATOMIC_RELEASE);

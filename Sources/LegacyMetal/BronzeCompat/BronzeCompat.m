@@ -35,6 +35,7 @@
 #include <mach-o/loader.h>
 #include <mach/mach.h>
 #include <os/lock.h>
+#include "RedirectedCall.h"
 #include <sys/mman.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1045,39 +1046,21 @@ static void finishDepthMipRoute(id<MTLCommandBuffer> commandBuffer, NSArray *rou
     copyDepthStencil(commandBuffer, route[0], 0, 0, route[1], [route[2] unsignedIntegerValue], [route[3] unsignedIntegerValue], size);
 }
 
-// push rbp; mov rbp, rsp; push r14; push rbx; mov r14, rdx; mov rbx, rsi: nothing in them depends on where they run.
-static const uint8_t kAddrPrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x49, 0x89, 0xd6, 0x48, 0x89, 0xf3};
-
-static uint8_t *emitJump(uint8_t *p, const void *target) {  // mov rax, target; jmp rax
-    p[0] = 0x48, p[1] = 0xb8;
-    memcpy(p + 2, &target, 8);
-    p[10] = 0xff, p[11] = 0xe0;
-    return p + 12;
-}
-
+// ../tools/redirect_calls.py makes the driver call the function through a pointer.
 static void installDepthMipFix(const char *driverPath) {
     void *driver = dlopen(driverPath, RTLD_NOLOAD | RTLD_LAZY);
-    uint8_t *entry = driver ? dlsym(driver, "AddrComputeSurfaceInfo") : NULL;
-    if (!entry || memcmp(entry, kAddrPrologue, sizeof kAddrPrologue)) return;
-    uint8_t *trampoline = mmap(NULL, vm_page_size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-    if (trampoline == MAP_FAILED) return;
-    memcpy(trampoline, kAddrPrologue, sizeof kAddrPrologue);
-    emitJump(trampoline + sizeof kAddrPrologue, entry + sizeof kAddrPrologue);
-    if (mprotect(trampoline, vm_page_size, PROT_READ | PROT_EXEC)) return;
-    vm_address_t page = (vm_address_t)entry & ~(vm_address_t)(vm_page_size - 1);
-    if (vm_protect(mach_task_self(), page, vm_page_size * 2, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) return;
-    origAddrComputeSurfaceInfo = (AddrComputeSurfaceInfoFn)trampoline;
-    uint8_t patch[12];
-    emitJump(patch, (const void *)addrComputeSurfaceInfo);
-    memcpy(entry, patch, sizeof patch);
-    vm_protect(mach_task_self(), page, vm_page_size * 2, false, VM_PROT_READ | VM_PROT_EXECUTE);
+    void *function = driver ? dlsym(driver, "AddrComputeSurfaceInfo") : NULL;
+    void **pointer = function ? redirectedCallPointer(function) : NULL;
+    if (!pointer) return;
+    origAddrComputeSurfaceInfo = (AddrComputeSurfaceInfoFn)function;
+    *pointer = (void *)addrComputeSurfaceInfo;
 }
 
 // This library is a dependency of the driver, so its initializer runs after the driver is mapped and its classes are
 // registered with the ObjC runtime, but before any driver code runs. No driver loaded: nothing to do.
 __attribute__((constructor)) static void init(void) {
     if (disabled("AMD_BRONZE_COMPAT")) return;
-    static const char kSuffix[] = "/AMDMTLBronzeDriver.bundle/Contents/MacOS/AMDMTLBronzeDriver";
+    static const char kSuffix[] = "/AMDMTLBronzeDriver";
     for (uint32_t i = 0, n = _dyld_image_count(); i < n; i++) {
         const char *name = _dyld_get_image_name(i);
         size_t length = name ? strlen(name) : 0;
