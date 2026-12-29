@@ -2,6 +2,7 @@
 # build.sh: builds every repro program into build/ (and s13's, i05's and s59's metallibs if Xcode's metal compiler is available).
 set -euo pipefail
 cd "$(dirname "$0")"
+. ../Common/cxx-headers.sh
 mkdir -p build
 for src in [a-z][0-9]*.m; do
     name=${src%.m}

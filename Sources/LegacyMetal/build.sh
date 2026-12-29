@@ -69,9 +69,8 @@ clang -arch x86_64 -mmacosx-version-min=13.0 -dynamiclib -O2 -Wall -Wl,-no_warn_
     -install_name /System/Library/Extensions/AMDShared.bundle/Contents/MacOS/AMDTextureAtomics.dylib \
     "$HERE/AMDAdapter/texatomic.c" "$HERE/AMDAdapter/sihazard.c" "$HERE/AMDAdapter/SCLib.tbd" \
     "$HERE/AMDAdapter/libAMDIL902.tbd" -lc++ -o "$B/AMDTextureAtomics.dylib"
-# 3. Intel adapter (only the Command Line Tools need their libc++ headers named)
-CXXINC=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/c++/v1
-[[ "$(xcode-select -p)" == *CommandLineTools* ]] && export CPLUS_INCLUDE_PATH=$CXXINC
+# 3. Intel adapter
+. "$HERE/Common/cxx-headers.sh"
 clang++ -arch x86_64 -mmacosx-version-min=13.0 -std=c++17 -dynamiclib -O2 -Wall -Wl,-no_warn_inits -I"$HERE/Common" \
     -install_name /System/Library/Extensions/AppleIntelHD5000GraphicsMTLDriver.bundle/Contents/MacOS/IntelTextureAtomics.dylib \
     "$HERE/IntelAdapter/intelatomics.cpp" "$HERE/IntelAdapter/libLLVM3802.tbd" -o "$B/IntelTextureAtomics.dylib"

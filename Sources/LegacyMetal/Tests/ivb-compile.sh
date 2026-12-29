@@ -9,6 +9,7 @@
 # the Haswell-only iCBE hook (i14) off for it.
 set -u
 cd "$(dirname "$0")"
+. ../Common/cxx-headers.sh
 B=$(cd .. && pwd)/build UB=$(cd ../../.. && pwd)/Universal-Binaries/11.7.10/System/Library/Extensions
 [ -f "$B/MetalOldCompat.dylib" ] || { echo "run ../build.sh first" >&2; exit 2; }
 [ tools/localcc.dylib -nt tools/localcc.cpp ] || clang++ -std=c++17 -fblocks -dynamiclib tools/localcc.cpp -o tools/localcc.dylib
