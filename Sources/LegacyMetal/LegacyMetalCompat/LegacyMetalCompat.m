@@ -70,6 +70,8 @@ __attribute__((visibility("default"))) void installLegacyMetalFixes(void) {
     installIvyBridgeArgumentBuffers();  // over the changed pipelines
     installHaswellNilArguments();
     installKeplerFixes();               // over the changed pipelines too
+    installPlacementHeaps();
+    installNewerEncoderCalls();
 }
 
 // A Mac with two of these GPUs loads a copy with each driver. The first copy makes all the changes, again as each driver arrives, so

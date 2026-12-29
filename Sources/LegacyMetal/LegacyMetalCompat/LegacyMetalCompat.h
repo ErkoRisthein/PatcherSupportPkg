@@ -17,6 +17,8 @@ void installIvyBridgeDraws(void);            // IvyBridgeDraws.m
 void installDescriptorChanges(void);         // Descriptors.m
 void installIvyBridgeArgumentBuffers(void);  // IvyBridgeArgumentBindings.m
 void installHaswellNilArguments(void);       // HaswellNilArguments.m
+void installPlacementHeaps(void);            // PlacementHeaps.m
+void installNewerEncoderCalls(void);         // NewerEncoderCalls.m
 void installKeplerFixes(void);                // Kepler.m
 
 // Logs a change with LEGACY_METAL_LOG=1.
