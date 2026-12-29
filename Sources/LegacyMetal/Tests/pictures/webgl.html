@@ -1,0 +1,52 @@
+<!doctype html><meta charset="utf-8"><title>WebGL 2</title><link rel="stylesheet" href="common.css">
+<canvas id="c"></canvas><div id="info"></div><div id="fail"></div><script src="common.js"></script>
+<script>
+const canvas = document.getElementById('c'); let reason = '';
+canvas.addEventListener('webglcontextcreationerror', e => reason = e.statusMessage);
+const gl = canvas.getContext('webgl2', { antialias: true, powerPreference: new URLSearchParams(location.search).get('gpu') || 'default' });
+canvas.addEventListener('webglcontextlost', () => showFailure('WebGL lost the GPU', 'webglcontextlost'));
+if (!gl) showFailure('No WebGL', reason || 'getContext("webgl2") returned null'); else start();
+function program(vertex, fragment) {
+  const p = gl.createProgram();
+  for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
+    const s = gl.createShader(type); gl.shaderSource(s, '#version 300 es\nprecision highp float;\n' + source); gl.compileShader(s); gl.attachShader(p, s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS) && !gl.isContextLost()) throw Error(gl.getShaderInfoLog(s));
+  }
+  gl.linkProgram(p); return p;
+}
+function start() {
+  const around = 720, across = 48, vertices = [], indices = [];
+  const curve = t => { const r = 1 + 0.42 * Math.cos(3 * t); return [r * Math.cos(2 * t), r * Math.sin(2 * t), 0.55 * Math.sin(3 * t)]; };
+  const sub = (a, b) => a.map((x, i) => x - b[i]), unit = a => { const l = Math.hypot(...a); return a.map(x => x / l); };
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  for (let i = 0; i <= around; i++) {
+    const t = i / around * 2 * Math.PI, p = curve(t), forward = unit(sub(curve(t + .001), p)), side = unit(cross(forward, unit(p))), up = cross(side, forward);
+    for (let j = 0; j <= across; j++) {
+      const a = j / across * 2 * Math.PI, n = side.map((s, k) => s * Math.cos(a) + up[k] * Math.sin(a));
+      vertices.push(...p.map((x, k) => x + .21 * n[k]), ...n, i / around * 36, j / across * 4);
+      if (i < around && j < across) { const v = i * (across + 1) + j, w = v + across + 1; indices.push(v, w, v + 1, w, w + 1, v + 1); }
+    }
+  }
+  const knot = program(`layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec2 uv; uniform mat3 turn; uniform float aspect; out vec3 N, P; out vec2 U;
+    void main() { P = turn * p; N = turn * n; U = uv; float z = P.z - 4.3; gl_Position = vec4(P.x * 2.1 / aspect, P.y * 2.1, -z * 1.02 - .2, -z); }`,
+  `in vec3 N, P; in vec2 U; uniform float time; uniform sampler2D tiles; out vec4 color;
+    void main() { vec3 n = normalize(N), v = normalize(vec3(0, 0, 4.3) - P); float t = texture(tiles, U).r;
+      vec3 base = .5 + .5 * cos(6.283 * (U.x / 36. + vec3(0, .33, .67)) + time * .3); base = mix(base * .35, base, t); vec3 c = base * .12;
+      for (int i = 0; i < 3; i++) { float a = float(i) * 2.1 + .6; vec3 l = normalize(vec3(cos(a) * 2.5, sin(a) * 2.5, 3.) - P), h = normalize(l + v);
+        c += base * max(dot(n, l), 0.) * .5 + vec3(.55) * pow(max(dot(n, h), 0.), 70.) * t; }
+      c += pow(1. - max(dot(n, v), 0.), 3.) * vec3(.25, .4, .8); color = vec4(pow(c, vec3(.4545)), 1); }`);
+  for (const [target, data] of [[gl.ARRAY_BUFFER, new Float32Array(vertices)], [gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(indices)]]) { gl.bindBuffer(target, gl.createBuffer()); gl.bufferData(target, data, gl.STATIC_DRAW); }
+  [[0, 3, 0], [1, 3, 12], [2, 2, 24]].forEach(([at, n, offset]) => { gl.enableVertexAttribArray(at); gl.vertexAttribPointer(at, n, gl.FLOAT, false, 32, offset); });
+  const size = 128, pixels = new Uint8Array(size * size * 4).fill(255); for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) if (x < 9 || y < 9) pixels[(y * size + x) * 4] = 40;
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture()); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels); gl.generateMipmap(gl.TEXTURE_2D);
+  const at = name => gl.getUniformLocation(knot, name), about = gl.getExtension('WEBGL_debug_renderer_info'), renderer = gl.getParameter(about ? about.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+  gl.enable(gl.DEPTH_TEST); gl.useProgram(knot);
+  const count = framesPerSecond(fps => info.innerHTML = `<b>WebGL 2 <span class="ok">works</span></b> · ${fps} fps<br>${renderer}`);
+  (function frame(ms) {
+    if (gl.isContextLost()) return; sizeToWindow(canvas); gl.viewport(0, 0, canvas.width, canvas.height); gl.clearColor(.055, .063, .086, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    const s = ms / 1000 || 0, a = s * .5, b = .45, ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b);
+    gl.uniformMatrix3fv(at('turn'), false, [ca, sa * sb, -sa * cb, 0, cb, sb, sa, -ca * sb, ca * cb]); gl.uniform1f(at('aspect'), canvas.width / canvas.height); gl.uniform1f(at('time'), s);
+    gl.drawElements(gl.TRIANGLES, indices.length, gl.UNSIGNED_INT, 0); count(); requestAnimationFrame(frame);
+  })(0);
+}
+</script>

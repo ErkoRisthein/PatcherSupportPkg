@@ -1,0 +1,6 @@
+html, body { margin: 0; height: 100%; overflow: hidden; background: #0e1016; color: #e8eaf0; font: 17px -apple-system, "Helvetica Neue", sans-serif; }
+canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+#info { position: absolute; left: 22px; top: 18px; line-height: 1.5; text-shadow: 0 1px 3px #000; }
+#info b { font-size: 21px; } .ok { color: #6ee787; } .no { color: #ff7b72; }
+#fail { position: absolute; inset: 0; display: none; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 12px; }
+#fail .big { font-size: 34px; font-weight: 600; color: #ff7b72; } #fail .why { max-width: 70%; color: #a9b1c2; line-height: 1.5; }
