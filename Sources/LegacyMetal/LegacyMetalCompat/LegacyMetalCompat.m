@@ -60,6 +60,7 @@ __attribute__((visibility("default"))) void installLegacyMetalFixes(void) {
     installWebKitANGLE();
     installIntelRenderPasses();
     installIntelTextures();
+    installIntelSamplers();
     installDescriptorChanges();  // over the Intel passes, which get the changed descriptors
     installIvyBridgeArgumentBuffers();  // over the changed pipelines
 }
