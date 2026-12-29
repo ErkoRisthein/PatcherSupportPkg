@@ -1357,6 +1357,13 @@ static bool hookIGILEntry(unsigned char *entry) {
 static pthread_mutex_t installLock = PTHREAD_MUTEX_INITIALIZER;
 static bool textFixInstalled;
 static bool ivyBridgePlugin;  // OCLP's 11.7.10 AppleIntelHD4000GraphicsMTLDriver plugin
+// OCLP 3.0.0's libMTLIntelCompilerPlugin.dylib re-exports libMTLIntelCompilerPlugin_real.dylib, so dlsym finds the entry points
+// through either: only the image they are in is the plugin.
+static bool defines(uint32_t image, void *handle, const char *symbol) {
+    Dl_info info;
+    void *address = dlsym(handle, symbol);
+    return address && dladdr(address, &info) && info.dli_fbase == (const void *)_dyld_get_image_header(image);
+}
 static void installIntoPlugin(bool redirectImport) {
     static bool done;
     if (done) return;
@@ -1364,11 +1371,11 @@ static void installIntoPlugin(bool redirectImport) {
         const char *name = _dyld_get_image_name(i);
         if (!hasPluginName(name)) continue;
         void *h = dlopen(name, RTLD_NOLOAD | RTLD_LAZY);
-        if (!h || (!dlsym(h, kIGILEntryPoints[0]) && !dlsym(h, kIGILEntryPointsIVB[1]))) continue;
+        if (!h || (!defines(i, h, kIGILEntryPoints[0]) && !defines(i, h, kIGILEntryPointsIVB[1]))) continue;
         done = true;
         // Told apart by its own entry point, not only by the bundle in its path: test runs load the plugin by leaf name
         // from a temporary folder.
-        ivyBridgePlugin = strstr(name, "AppleIntelHD4000GraphicsMTLDriver") || (h && dlsym(h, kIGILEntryPointsIVB[1]));
+        ivyBridgePlugin = strstr(name, "AppleIntelHD4000GraphicsMTLDriver") || defines(i, h, kIGILEntryPointsIVB[1]);
         unsigned imports = redirectImport ? redirectImportedPointer((const mach_header_64 *)_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i), (void *)passManagerRun, (void *)hookedRun) : 0;
         const char *const *symbols = ivyBridgePlugin ? kIGILEntryPointsIVB : kIGILEntryPoints;
         size_t count = ivyBridgePlugin ? sizeof kIGILEntryPointsIVB / sizeof *kIGILEntryPointsIVB : sizeof kIGILEntryPoints / sizeof *kIGILEntryPoints;
