@@ -1,4 +1,4 @@
-// New depth, stencil and 3D textures hold what was in the memory before on the Kepler, Haswell and Ivy Bridge drivers; Apple's GPUs hand
+// New depth, stencil and 3D textures hold what was in the memory before on the Kepler, Haswell, Ivy Bridge and GCN drivers; Apple's GPUs hand
 // out zeroed memory. Safari's WebGPU counts on that: it doesn't clear a new depth or stencil texture that a pass loads, nor every plane of
 // a 3D texture, so a web page could read another app's freed memory. In WebKit's GPU process each such texture that can be a render
 // target is cleared, every level and slice or plane, before the driver's newTextureWithDescriptor: returns: 1.5-3 ms each, which Chrome,
@@ -81,7 +81,7 @@ static void clearNewTextures(const char *device) {
 }
 
 void installZeroedTextures(void) {
-    static const char *const kDevices[] = {"NVMTLDevice", "MTLIGAccelDevice"};
+    static const char *const kDevices[] = {"NVMTLDevice", "MTLIGAccelDevice", "BronzeMtlDevice"};
     static BOOL done[sizeof kDevices / sizeof *kDevices];
     if (switchedOff("LEGACY_METAL_ZERO_TEXTURES")) return;
     for (size_t i = 0; i < sizeof kDevices / sizeof *kDevices; i++) {
