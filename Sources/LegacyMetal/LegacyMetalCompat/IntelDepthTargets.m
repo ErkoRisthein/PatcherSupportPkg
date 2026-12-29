@@ -1,6 +1,5 @@
 // Depth attachments the Ivy Bridge driver, and in one case the Haswell driver, get wrong.
 #import "IntelDrivers.h"
-#include <os/lock.h>
 
 static NSString *const kSource =
     @"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -9,23 +8,8 @@ static NSString *const kSource =
     "fragment Depth clearDepth(constant float &value [[buffer(0)]]) { return { value }; }\n"
     "kernel void touch(texture2d_ms<float> t [[texture(0)]], device float *o [[buffer(0)]]) { o[0] = t.read(uint2(0, 0), 0).r; }\n";
 
-// Both kinds of pipeline and the states, made once: these drivers have one device.
-static id once(NSString *key, id (^make)(void)) {
-    static NSMutableDictionary *made;
-    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
-    os_unfair_lock_lock(&lock);
-    if (!made) made = [NSMutableDictionary dictionary];
-    id object = made[key];
-    os_unfair_lock_unlock(&lock);
-    if (object) return object;
-    object = make();
-    os_unfair_lock_lock(&lock);
-    if (object) made[key] = object;
-    os_unfair_lock_unlock(&lock);
-    return object;
-}
 static id<MTLLibrary> library(id<MTLDevice> device) {
-    return once(@"library", ^id { return [device newLibraryWithSource:kSource options:nil error:nil]; });
+    return madeOnce(@"depth targets", ^id { return [device newLibraryWithSource:kSource options:nil error:nil]; });
 }
 
 // On Ivy Bridge a clear of a level or slice above 0 of a mipmapped or cube depth texture is lost once that subresource was written, and
@@ -64,14 +48,14 @@ static id<MTLRenderPipelineState> clearPipeline(id<MTLDevice> device, MTLRenderP
         descriptor.colorAttachments[i].writeMask = MTLColorWriteMaskNone;
         [key appendFormat:@" %lu", (unsigned long)descriptor.colorAttachments[i].pixelFormat];
     }
-    return once(key, ^id {
+    return madeOnce(key, ^id {
         descriptor.vertexFunction = [library(device) newFunctionWithName:@"fullScreen"];
         descriptor.fragmentFunction = [library(device) newFunctionWithName:@"clearDepth"];
         return [device newRenderPipelineStateWithDescriptor:descriptor error:nil];
     });
 }
 static id<MTLDepthStencilState> depthState(id<MTLDevice> device, BOOL writes) {
-    return once(writes ? @"writes depth" : @"default", ^id {
+    return madeOnce(writes ? @"writes depth" : @"default", ^id {
         MTLDepthStencilDescriptor *descriptor = [MTLDepthStencilDescriptor new];
         descriptor.depthCompareFunction = MTLCompareFunctionAlways;
         descriptor.depthWriteEnabled = writes;
@@ -128,10 +112,10 @@ void resolveClearedDepth(IntelPass *pass) {
         return;
     id<MTLCommandBuffer> commandBuffer = pass->commandBuffer;
     id<MTLDevice> device = commandBuffer.device;
-    id<MTLComputePipelineState> pipeline = once(@"touch", ^id {
+    id<MTLComputePipelineState> pipeline = madeOnce(@"touch", ^id {
         return [device newComputePipelineStateWithFunction:[library(device) newFunctionWithName:@"touch"] error:nil];
     });
-    id<MTLBuffer> scratch = once(@"scratch", ^id { return [device newBufferWithLength:16 options:MTLResourceStorageModePrivate]; });
+    id<MTLBuffer> scratch = madeOnce(@"scratch", ^id { return [device newBufferWithLength:16 options:MTLResourceStorageModePrivate]; });
     if (!pipeline || !scratch) return;
     afterPass(pass, ^{
         id<MTLComputeCommandEncoder> compute = [commandBuffer computeCommandEncoder];

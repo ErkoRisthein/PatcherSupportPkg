@@ -1,5 +1,6 @@
 // Render passes on the Haswell and Ivy Bridge drivers: runs the changes to the pass, to its new encoder and after its end.
 #import "IntelDrivers.h"
+#include <os/lock.h>
 
 static const char kCommandBuffer[] = "MTLIGAccelCommandBuffer", kEncoder[] = "MTLIGAccelRenderCommandEncoder";
 
@@ -22,6 +23,21 @@ MTLRenderPassDescriptor *changePass(IntelPass *pass) {
 void afterPass(IntelPass *pass, dispatch_block_t work) {
     if (!pass->afterwards) pass->afterwards = [NSMutableArray array];
     [pass->afterwards addObject:work];
+}
+
+id madeOnce(NSString *key, id (^make)(void)) {
+    static NSMutableDictionary *made;
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&lock);
+    if (!made) made = [NSMutableDictionary dictionary];
+    id object = made[key];
+    os_unfair_lock_unlock(&lock);
+    if (object) return object;
+    object = make();
+    os_unfair_lock_lock(&lock);
+    if (object) made[key] = object;
+    os_unfair_lock_unlock(&lock);
+    return object;
 }
 
 id<MTLTexture> temporaryTarget(id<MTLDevice> device, MTLPixelFormat format, NSUInteger width, NSUInteger height, NSUInteger samples) {
@@ -80,6 +96,7 @@ static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) 
     clearDepthWithDraw(&pass, encoder);
     setDefaultViewport(encoder, descriptor);
     resolveClearedDepth(&pass);
+    texturesWrittenByPass(&pass);  // last: after the copies out of temporaries
     if (pass.afterwards) objc_setAssociatedObject(encoder, kAfterwardsKey, pass.afterwards, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return encoder;
 }
