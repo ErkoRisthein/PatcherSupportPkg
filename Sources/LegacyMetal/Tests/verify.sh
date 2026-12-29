@@ -63,8 +63,9 @@ for src in [a-z][0-9]*.m; do [ -x "build/${src%.m}" ] || { ./build.sh > /dev/nul
 [ tools/localcc.dylib -nt tools/localcc.cpp ] || clang++ -std=c++17 -fblocks -dynamiclib tools/localcc.cpp -o tools/localcc.dylib
 [ tools/bronzeload.dylib -nt tools/bronzeload.m ] || clang -fobjc-arc -dynamiclib tools/bronzeload.m -framework Foundation -framework Metal \
     -o tools/bronzeload.dylib
-# The shim sets MTL_USE_AIRNT_BA=0 (s18's fix) in the processes it loads into, and children inherit it.
-unset MTL_USE_AIRNT_BA
+# The shim sets these (the fixes of s18, s81 and s97) in the processes it loads into, and children inherit them: from a Terminal
+# on a Mac with the shim installed, "without the fix" would still have the fix.
+unset MTL_USE_AIRNT_BA MVK_CONFIG_USE_MTLHEAP MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS
 V=  # the AMDShared copy: "" (12.5) or -GCN-25
 case ${PAYLOAD:-12.5} in 12.5) ;; 12.5-GCN-25) V=-GCN-25 ;; *) echo "PAYLOAD: 12.5 or 12.5-GCN-25" >&2; exit 2 ;; esac
 FIXED=$(mktemp -d) NOADAPTER=$(mktemp -d) STOCK=$(mktemp -d) PATCH3=$(mktemp -d) PATCH4=$(mktemp -d) PATCH5=$(mktemp -d)
