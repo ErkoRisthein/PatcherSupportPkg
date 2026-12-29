@@ -19,8 +19,9 @@ BOOL holdsANGLE(const char *image) { return !strcmp(image, kWebKitANGLE) || !str
 
 static CFTypeRef registryProperty(io_registry_entry_t entry, CFStringRef key, CFAllocatorRef allocator, IOOptionBits options) {
     CFTypeRef value = IORegistryEntryCreateCFProperty(entry, key, allocator, options);
+    if (!value || !CFEqual(key, CFSTR("model")) || !IOObjectConformsTo(entry, "IOPlatformExpertDevice")) return value;
     const char *caller = callerImage(__builtin_return_address(0));
-    if (!value || !CFEqual(key, CFSTR("model")) || !holdsANGLE(caller) || !IOObjectConformsTo(entry, "IOPlatformExpertDevice")) return value;
+    if (!holdsANGLE(caller)) return value;
     CFRelease(value);
     report("ANGLE's model check passed in %s", caller);
     return CFDataCreate(allocator, (const UInt8 *)kModelANGLEAccepts, sizeof kModelANGLEAccepts);

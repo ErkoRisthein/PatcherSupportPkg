@@ -71,7 +71,7 @@ static BOOL supportsFamily(id self, SEL _cmd, MTLGPUFamily family) {
     if (asker & AskedByANGLE) chooseFeatures(asker);
     if (originalSupportsFamily(self, _cmd, family)) return YES;
     if (family != MTLGPUFamilyMac2 || forDawnsExtras || !(asker & (AskedByANGLE | AskedByWebGPU))) return NO;
-    report("%s's GPU family check passed", callerImage(address));
+    report("%s's GPU family check passed", asker & AskedByWebGPU ? "WebGPU" : "ANGLE");
     return YES;
 }
 
