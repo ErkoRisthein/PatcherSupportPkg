@@ -4,6 +4,7 @@
 #   12.7.6-3802 and 12.7.6-3802-24 AppleIntelHD5000GraphicsMTLDriver.bundle/Contents/MacOS/ (Haswell)
 #   11.7.10-3802 and 11.7.10-3802-24 AppleIntelHD4000GraphicsMTLDriver.bundle/Contents/MacOS/ (Ivy Bridge)
 #                         libMTLIntelCompilerPlugin_real.dylib (+ weak load of IntelTextureAtomics.dylib), IntelTextureAtomics.dylib
+#   12.7.6, 12.7.6-23 and 12.7.6-23.4 AppleIntelFramebufferAzul.kext/Contents/Info.plist (Haswell; tools/relax_haswell_rc6.py)
 #   12.0 Beta 6-3802 and 12.0 Beta 6-3802-24 GeForceAIRPlugin.bundle/Contents/MacOS/ (Kepler)
 #                         GeForceAIRPlugin_real.dylib (+ weak load of GeForceAIRCompat.dylib), GeForceAIRCompat.dylib
 #   all of these and 12.0 Beta 6-3802-25: the GPU's MTLDriver.bundle/Contents/MacOS/
@@ -23,6 +24,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 UB=$ROOT/Universal-Binaries B=$HERE/build EXTENSIONS=System/Library/Extensions
 HASWELL_SETS=("12.7.6-3802" "12.7.6-3802-24") HASWELL=$EXTENSIONS/AppleIntelHD5000GraphicsMTLDriver.bundle/Contents/MacOS
+FRAMEBUFFER_SETS=("12.7.6" "12.7.6-23" "12.7.6-23.4") FRAMEBUFFER=$EXTENSIONS/AppleIntelFramebufferAzul.kext/Contents/Info.plist
 IVY_BRIDGE_SETS=("11.7.10-3802" "11.7.10-3802-24") IVY_BRIDGE=$EXTENSIONS/AppleIntelHD4000GraphicsMTLDriver.bundle/Contents/MacOS
 KEPLER_SETS=("12.0 Beta 6-3802" "12.0 Beta 6-3802-24") KEPLER=$EXTENSIONS/GeForceAIRPlugin.bundle/Contents/MacOS
 BRONZE_DARWINS="24 25" BRONZE_LAYOUT_CALLS=10 BRONZE=$EXTENSIONS/AMDMTLBronzeDriver.bundle/Contents/MacOS/AMDMTLBronzeDriver
@@ -44,6 +46,7 @@ stock() {  # <file name in build/stock> <path in each set> <set>...: takes the f
 }
 stock haswell-plugin "$HASWELL/$INTEL_PLUGIN" "${HASWELL_SETS[@]}"
 stock ivy-bridge-plugin "$IVY_BRIDGE/$INTEL_PLUGIN" "${IVY_BRIDGE_SETS[@]}"
+for set in "${FRAMEBUFFER_SETS[@]}"; do stock "framebuffer-$set.plist" "$FRAMEBUFFER" "$set"; done
 stock kepler-plugin "$KEPLER/$KEPLER_PLUGIN" "${KEPLER_SETS[@]}"
 for darwin in $BRONZE_DARWINS; do stock "bronze-$darwin" "$BRONZE" "12.7.6-GCN-Extended-$darwin"; done
 stock amd-compiler "$AMD_COMPILER/MacOS/AMDSharedOriginal.dylib" "${AMD_COMPILER_SETS[@]}"
@@ -95,6 +98,7 @@ for darwin in $BRONZE_DARWINS; do
 done
 for entry in "${DRIVERS[@]}"; do weak "${entry/\//-}" LegacyMetalCompat.dylib; done
 cd "$B"
+for set in "${FRAMEBUFFER_SETS[@]}"; do python3 -I "$HERE/tools/relax_haswell_rc6.py" "stock/framebuffer-$set.plist" "framebuffer-$set.plist"; done
 SAMPLER_PATCH=__ZN10CHAL_INTEL11ChalContext18PatchSamplerObjectEPKNS_20tagArgumentPatchInfoERK16sSamplerArgumentPNS_20tagCHALCommandPacketEPK16sTextureArgument
 for driver in AppleIntelHD*-3802 AppleIntelHD*-3802-24; do python3 -I "$HERE/tools/redirect_calls.py" "$driver" "$driver" $SAMPLER_PATCH 1; done
 for darwin in $BRONZE_DARWINS; do
@@ -117,6 +121,7 @@ if [ "${PAYLOAD:-1}" = 1 ]; then
         for set in "${@:4}"; do cp "$1" "$UB/$set/$2"; cp "$3" "$UB/$set/$(dirname "$2")/"; done
     }
     install_plugin haswell-plugin "$HASWELL/$INTEL_PLUGIN" IntelTextureAtomics.dylib "${HASWELL_SETS[@]}"
+    for set in "${FRAMEBUFFER_SETS[@]}"; do cp "framebuffer-$set.plist" "$UB/$set/$FRAMEBUFFER"; done
     install_plugin ivy-bridge-plugin "$IVY_BRIDGE/$INTEL_PLUGIN" IntelTextureAtomics.dylib "${IVY_BRIDGE_SETS[@]}"
     install_plugin kepler-plugin "$KEPLER/$KEPLER_PLUGIN" GeForceAIRCompat.dylib "${KEPLER_SETS[@]}"
     for entry in "${DRIVERS[@]}"; do

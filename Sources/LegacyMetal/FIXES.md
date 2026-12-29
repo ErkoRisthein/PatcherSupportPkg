@@ -352,7 +352,7 @@ The 13.x front end stops at MSL 3.0, so MSL 3.1 texture atomics (a01) don't comp
 
 ## 7. Haswell's framebuffer: Linux's RC6 thresholds
 
-`RCxControl` in `AppleIntelFramebufferAzul.kext/Contents/Info.plist` (`Universal-Binaries/12.5`, `12.5-23` and `12.5-23.4`) gets Linux's Haswell RC6 values, `GEN6_RC6_THRESHOLD` 50000 in a `GEN6_RC_EVALUATION_INTERVAL` of 125000, instead of the Monterey framebuffer's 520 in 26000. With the eager values the Iris Pro 5200 hung on its way out of RC6 under Safari's WebGL video uploads (the gen7 hang Linux works around in 2c550183); with these the video pages run without a GPU reset, and an idle GPU still enters RC6. OCLP copies this `Info.plist` as it is apart from `OSBundleRequired`.
+`RCxControl` in `AppleIntelFramebufferAzul.kext/Contents/Info.plist` (`Universal-Binaries/12.7.6`, `12.7.6-23` and `12.7.6-23.4`; `tools/relax_haswell_rc6.py`) gets Linux's Haswell RC6 values, `GEN6_RC6_THRESHOLD` 50000 in a `GEN6_RC_EVALUATION_INTERVAL` of 125000, instead of the Monterey framebuffer's 520 in 26000. With the eager values the Iris Pro 5200 hung on its way out of RC6 under Safari's WebGL video uploads (the gen7 hang Linux works around in 2c550183); with these the video pages run without a GPU reset, and an idle GPU still enters RC6. OCLP copies this `Info.plist` as it is apart from `OSBundleRequired`.
 
 ## 8. `GeForceAIRCompat.dylib` (Kepler)
 
