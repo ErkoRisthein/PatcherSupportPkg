@@ -25,6 +25,11 @@ typedef struct { NSUInteger level, slice, plane; } Subresource;
 void copyIntoTemporary(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> source, Subresource from, id<MTLTexture> temporary);
 void copyOutOfTemporary(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> temporary, id<MTLTexture> target, Subresource to);
 
+// `make`'s object for the key, made once: these drivers have one device.
+id madeOnce(NSString *key, id (^make)(void));
+
+// IntelTextures.m: whether the texture's depth has the driver's HiZ, which copies don't keep up to date.
+BOOL hasHiZ(id<MTLTexture> texture);
 // IntelColorTargets.m
 void clearThroughTemporaries(IntelPass *pass);
 void resolveThroughTemporaries(IntelPass *pass);

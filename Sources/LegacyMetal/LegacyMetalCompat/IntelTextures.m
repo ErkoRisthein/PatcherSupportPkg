@@ -17,12 +17,47 @@ static BOOL knowsLayout(Ivar info, Ivar arrayLength) {
            !strcmp(ivar_getTypeEncoding(arrayLength), "Q");
 }
 
+// Copies don't keep the driver's HiZ up to date with the depth of levels and slices above 0. Haswell's driver makes a texture without
+// HiZ while its device's bHizDisable is set, so depth textures that have such levels or slices are made that way. Ivy Bridge's driver
+// has no such switch: see IntelDepthCopies.m. (s22, s42)
+static ptrdiff_t hizDisableOffset;  // 0: no such switch
+static BOOL isDepth(MTLPixelFormat format) {
+    return format == MTLPixelFormatDepth16Unorm || format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth24Unorm_Stencil8 ||
+           format == MTLPixelFormatDepth32Float_Stencil8;
+}
+static BOOL hasMoreThanOnePlane(MTLTextureType type, NSUInteger levels, NSUInteger slices) {
+    return levels > 1 || slices > 1 || (type != MTLTextureType2D && type != MTLTextureType2DMultisample);
+}
+BOOL hasHiZ(id<MTLTexture> texture) {
+    return !hizDisableOffset || !hasMoreThanOnePlane(texture.textureType, texture.mipmapLevelCount, texture.arrayLength);
+}
+static id makingWithoutHiZ(id<MTLDevice> device, MTLTextureDescriptor *descriptor, id (^make)(void)) NS_RETURNS_RETAINED;
+static id makingWithoutHiZ(id<MTLDevice> device, MTLTextureDescriptor *descriptor, id (^make)(void)) {
+    if (!hizDisableOffset || !isDepth(descriptor.pixelFormat) || descriptor.sampleCount > 1 ||
+        !hasMoreThanOnePlane(descriptor.textureType, descriptor.mipmapLevelCount, descriptor.arrayLength))
+        return make();
+    @synchronized(device) {
+        bool *hizDisable = (bool *)((char *)(__bridge void *)device + hizDisableOffset), before = *hizDisable;
+        *hizDisable = true;
+        id texture = make();
+        *hizDisable = before;
+        report("depth texture with several levels or slices made without HiZ");
+        return texture;
+    }
+}
+static id (*originalHeapNewTexture)(id, SEL, MTLTextureDescriptor *) NS_RETURNS_RETAINED;
+static id heapNewTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) NS_RETURNS_RETAINED;
+static id heapNewTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
+    return makingWithoutHiZ([(id<MTLHeap>)self device], descriptor, ^{ return originalHeapNewTexture(self, _cmd, descriptor); });
+}
+
 // Shaders read multisampled Stencil8 wrong past the largest power of two below the width, but Depth32Float_Stencil8's stencil right:
 // such textures are made as that, and their Stencil8 views as X32_Stencil8. Not in heaps, which were sized for Stencil8. (s40, s67)
 static id (*originalNewTexture)(id, SEL, MTLTextureDescriptor *) NS_RETURNS_RETAINED;
 static id newTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) NS_RETURNS_RETAINED;
 static id newTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
-    if (descriptor.pixelFormat != MTLPixelFormatStencil8 || descriptor.sampleCount <= 1) return originalNewTexture(self, _cmd, descriptor);
+    if (descriptor.pixelFormat != MTLPixelFormatStencil8 || descriptor.sampleCount <= 1)
+        return makingWithoutHiZ(self, descriptor, ^{ return originalNewTexture(self, _cmd, descriptor); });
     MTLTextureDescriptor *changed = [descriptor copy];
     changed.pixelFormat = MTLPixelFormatDepth32Float_Stencil8;
     changed.usage |= MTLTextureUsagePixelFormatView;
@@ -87,6 +122,11 @@ void installIntelTextures(void) {
     Class texture = objc_getClass(kTexture);
     if (originalNewTexture || !texture || switchedOff("LEGACY_METAL_INTEL_TEXTURES")) return;
     originalNewTexture = (void *)replaceMethod("MTLIGAccelDevice", "newTextureWithDescriptor:", (IMP)newTexture);
+    Ivar hizDisable = class_getInstanceVariable(objc_getClass("MTLIGAccelDevice"), "bHizDisable");
+    if (hizDisable && !strcmp(ivar_getTypeEncoding(hizDisable), "B")) {
+        hizDisableOffset = ivar_getOffset(hizDisable);
+        originalHeapNewTexture = (void *)replaceMethod("MTLIGAccelHeap", "newTextureWithDescriptor:", (IMP)heapNewTexture);
+    }
     originalNewView = (void *)replaceMethod(kTexture, "newTextureViewWithPixelFormat:", (IMP)newView);
     originalNewRangeView = (void *)replaceMethod(kTexture, "newTextureViewWithPixelFormat:textureType:levels:slices:", (IMP)newRangeView);
     Ivar info = class_getInstanceVariable(texture, "m_Info"), arrayLength = class_getInstanceVariable(texture, "_arrayLength");
