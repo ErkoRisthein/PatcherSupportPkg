@@ -51,12 +51,12 @@ static Place placeInTexture(id<MTLTexture> texture, NSUInteger slice, NSUInteger
     return (Place){texture, slice, level, origin};
 }
 
-// Stencil copied between a buffer and a level or slice above 0 gets a neighbour's texels, or none, unless the offset or the bytes per row
-// are a multiple of 256: it goes through a temporary texture, filled first to keep a depth-stencil texture's depth. (s41, s55)
+// Stencil copied between a buffer and a level or slice above 0 gets a neighbour's texels, or none, unless both the offset and the bytes per
+// row are a multiple of 256: it goes through a temporary texture, filled first to keep a depth-stencil texture's depth. (s41, s55)
 static id<MTLTexture> stencilTemporary(Place place, MTLSize size, Rows rows, MTLBlitOption options) {
     id<MTLTexture> texture = place.texture;
     if (!holdsStencil(texture.pixelFormat, options) || (!place.level && !place.slice) || texture.parentTexture || texture.sampleCount > 1 ||
-        size.depth != 1 || !(rows.offset % 256) || !(rows.bytesPerRow % 256))
+        size.depth != 1 || (!(rows.offset % 256) && !(rows.bytesPerRow % 256)))
         return nil;
     MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:texture.pixelFormat width:size.width height:size.height mipmapped:NO];
     descriptor.storageMode = MTLStorageModePrivate;
