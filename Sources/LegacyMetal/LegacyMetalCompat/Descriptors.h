@@ -11,3 +11,5 @@ MTLRenderPassDescriptor *passWithAttachment(id<MTLDevice> device, MTLRenderPassD
 MTLRenderPipelineDescriptor *pipelineWithFourSamples(id<MTLDevice> device, MTLRenderPipelineDescriptor *descriptor);
 MTLRenderPassDescriptor *passWithFourSamples(id<MTLDevice> device, MTLRenderPassDescriptor *descriptor);
 MTLTextureDescriptor *textureWithFourSamples(id<MTLDevice> device, MTLTextureDescriptor *descriptor);
+// MemorylessTextures.m
+MTLTextureDescriptor *textureWithMemory(id<MTLDevice> device, MTLTextureDescriptor *descriptor);

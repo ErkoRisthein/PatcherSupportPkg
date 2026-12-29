@@ -13,7 +13,7 @@ static MTLRenderPassDescriptor *changedPass(id<MTLDevice> device, MTLRenderPassD
 }
 static MTLTextureDescriptor *changedTexture(id<MTLDevice> device, MTLTextureDescriptor *descriptor) {
     if (!descriptor) return nil;
-    return textureWithFourSamples(device, descriptor);
+    return textureWithMemory(device, textureWithFourSamples(device, descriptor));
 }
 
 static id (*originalPipeline)(id, SEL, id, NSError **) NS_RETURNS_RETAINED;
