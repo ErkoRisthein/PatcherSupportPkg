@@ -59,6 +59,7 @@ BOOL comesFromDriver(const char *className, const char *bundle) {
 __attribute__((visibility("default"))) void installLegacyMetalFixes(void) {
     installWebKitANGLE();
     installIntelRenderPasses();
+    installIntelTextures();
     installDescriptorChanges();  // over the Intel passes, which get the changed descriptors
     installIvyBridgeArgumentBuffers();  // over the changed pipelines
 }

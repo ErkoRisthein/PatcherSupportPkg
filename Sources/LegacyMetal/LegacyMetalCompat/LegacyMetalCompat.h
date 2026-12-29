@@ -7,6 +7,7 @@
 
 void installWebKitANGLE(void);                // WebKitANGLE.m
 void installIntelRenderPasses(void);         // IntelRenderPasses.m
+void installIntelTextures(void);             // IntelTextures.m
 void installDescriptorChanges(void);         // Descriptors.m
 void installIvyBridgeArgumentBuffers(void);  // IvyBridgeArgumentBindings.m
 
