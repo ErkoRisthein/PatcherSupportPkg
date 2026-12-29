@@ -17,8 +17,6 @@
 #include <string.h>
 #include <algorithm>
 #include <cmath>
-#include <map>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -1574,35 +1572,30 @@ static int freeBufferIndex(const bool used[kBufferIndexCount], int start, int lo
     return start >= lowest ? start : -1;
 }
 
-// The entry point again with parameters of the given types (its own first, perhaps in another address space, then new
-// ones); the body and the uses of the parameters whose type stays move over. The old function stays, empty, renamed
-// with `suffix`: the plugin keeps pointers to it.
-static LLVMValueRef rebuildWithTypes(LLVMModuleRef module, LLVMValueRef function, std::vector<LLVMTypeRef> &types, const char *suffix) {
+// The entry point again with `extraCount` parameters of type `extra` after its own; the body and the uses of its
+// parameters move over. The old function stays, empty, renamed with `suffix`: the plugin keeps pointers to it.
+static LLVMValueRef rebuildWithParameters(LLVMModuleRef module, LLVMValueRef function, LLVMTypeRef extra, size_t extraCount,
+                                          const char *suffix) {
     LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(function));
+    unsigned params = LLVMCountParams(function);
+    std::vector<LLVMTypeRef> types(LLVMCountParamTypes(type));
+    LLVMGetParamTypes(type, types.data());
+    types.insert(types.end(), extraCount, extra);
     std::string name = LLVMGetValueName(function);
     LLVMSetValueName(function, (name + suffix).c_str());
     LLVMValueRef rebuilt = LLVMAddFunction(module, name.c_str(),
         LLVMFunctionType(LLVMGetReturnType(type), types.data(), (unsigned)types.size(), LLVMIsFunctionVarArg(type)));
     LLVMSetLinkage(rebuilt, LLVMGetLinkage(function));
     functionCopyAttributesFrom(rebuilt, function);
-    for (unsigned p = 0; p < LLVMCountParams(function); p++) {
-        LLVMValueRef from = LLVMGetParam(function, p), to = LLVMGetParam(rebuilt, p);
-        LLVMSetValueName(to, LLVMGetValueName(from));
-        if (LLVMTypeOf(from) == LLVMTypeOf(to)) LLVMReplaceAllUsesWith(from, to);
+    for (unsigned p = 0; p < params; p++) {
+        LLVMSetValueName(LLVMGetParam(rebuilt, p), LLVMGetValueName(LLVMGetParam(function, p)));
+        LLVMReplaceAllUsesWith(LLVMGetParam(function, p), LLVMGetParam(rebuilt, p));
     }
     while (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(function)) {
         LLVMRemoveBasicBlockFromParent(block);
         basicBlockInsertInto(block, rebuilt, nullptr);
     }
     return rebuilt;
-}
-static LLVMValueRef rebuildWithParameters(LLVMModuleRef module, LLVMValueRef function, LLVMTypeRef extra, size_t extraCount,
-                                          const char *suffix) {
-    LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(function));
-    std::vector<LLVMTypeRef> types(LLVMCountParamTypes(type));
-    LLVMGetParamTypes(type, types.data());
-    types.insert(types.end(), extraCount, extra);
-    return rebuildWithTypes(module, function, types, suffix);
 }
 // The argument metadata of a hidden uint buffer parameter; access is "air.read" or "air.read_write".
 static LLVMValueRef hiddenBufferArgument(Gen &g, unsigned param, int bufferIndex, const char *access, const char *argName) {
@@ -1619,124 +1612,6 @@ static bool updateEntryPoint(Gen &g, void *node, LLVMValueRef rebuilt, std::vect
     mdNodeReplaceOperand(node, 0, valueAsMetadata(rebuilt));
     mdNodeReplaceOperand(node, 2, argList);
     return true;
-}
-
-// ---- constant buffers of unknown size --------------------------------------------------------------------------------
-// Kepler reads zeros past the first 64 KB of a buffer in the constant address space. A `constant T *` argument has no
-// size in its metadata (a `constant T &` has air.buffer_size), so it may be larger: it becomes a device pointer, which
-// has no such limit. An argument whose addresses go anywhere but into address arithmetic, joins of its own addresses,
-// comparisons and loads is left alone, and so are the driver's own shaders (Internal<n>, from its internal.metallib) and
-// the adapter's hidden arguments (__nv...): the driver and LegacyMetalCompat bind those as constants. NVAIR_LARGE_CONSTANT_FIX. (n57)
-static bool isDriversOwn(LLVMValueRef function) {
-    std::string name = LLVMGetValueName(function);
-    return startsWith(name.c_str(), "Internal") && name.size() > 8 && name.find_first_not_of("0123456789", 8) == std::string::npos;
-}
-static bool isHiddenArgument(const std::vector<LLVMValueRef> &f) {
-    for (size_t k = 0; k + 1 < f.size(); k++)
-        if (isString(f[k], "air.arg_name")) {
-            unsigned length = 0;
-            const char *name = LLVMIsAMDString(f[k + 1]) ? LLVMGetMDString(f[k + 1], &length) : nullptr;
-            return name && length >= 4 && !strncmp(name, "__nv", 4);
-        }
-    return false;
-}
-static bool isJoin(LLVMValueRef v) { return LLVMIsAPHINode(v) || LLVMIsASelectInst(v); }
-// The addresses computed from `pointer` (itself first, each after one it is made from) and the loads and comparisons
-// that use them; false if anything else uses one.
-static bool addressesFrom(LLVMValueRef pointer, std::vector<LLVMValueRef> &addresses, std::vector<LLVMValueRef> &users) {
-    std::set<LLVMValueRef> known = {pointer}, seen;
-    addresses = {pointer};
-    for (size_t k = 0; k < addresses.size(); k++)
-        for (LLVMUseRef u = LLVMGetFirstUse(addresses[k]); u; u = LLVMGetNextUse(u)) {
-            LLVMValueRef user = LLVMGetUser(u);
-            if (LLVMIsALoadInst(user) || LLVMIsAICmpInst(user)) {
-                if (seen.insert(user).second) users.push_back(user);
-            } else if (LLVMIsAGetElementPtrInst(user) || LLVMIsABitCastInst(user) || isJoin(user)) {
-                if (LLVMGetTypeKind(LLVMTypeOf(user)) != kPointerKind) return false;
-                if (known.insert(user).second) addresses.push_back(user);
-            } else {
-                return false;
-            }
-        }
-    auto own = [&](LLVMValueRef v) { return known.count(v) || LLVMIsUndef(v) || LLVMIsNull(v); };
-    for (LLVMValueRef v : addresses) {
-        if (LLVMIsAPHINode(v))
-            for (unsigned k = 0; k < LLVMCountIncoming(v); k++) if (!own(LLVMGetIncomingValue(v, k))) return false;
-        if (LLVMIsASelectInst(v) && (!own(LLVMGetOperand(v, 1)) || !own(LLVMGetOperand(v, 2)))) return false;
-    }
-    for (LLVMValueRef v : users)
-        if (LLVMIsAICmpInst(v) && (!own(LLVMGetOperand(v, 0)) || !own(LLVMGetOperand(v, 1)))) return false;
-    return true;
-}
-// Computes the same addresses from `to`, a pointer to device memory, and gives them to the loads and comparisons.
-static void useAddressesFrom(LLVMBuilderRef b, LLVMValueRef to, const std::vector<LLVMValueRef> &addresses, const std::vector<LLVMValueRef> &users) {
-    std::map<LLVMValueRef, LLVMValueRef> moved = {{addresses[0], to}};
-    auto device = [](LLVMValueRef v) { return LLVMPointerType(LLVMGetElementType(LLVMTypeOf(v)), 1); };
-    auto now = [&](LLVMValueRef v) { auto m = moved.find(v); return m != moved.end() ? m->second : LLVMIsUndef(v) ? LLVMGetUndef(device(v)) : LLVMConstNull(device(v)); };
-    for (size_t k = 1; k < addresses.size(); k++) {
-        LLVMValueRef v = addresses[k];
-        LLVMPositionBuilderBefore(b, v);
-        if (LLVMIsAGetElementPtrInst(v)) {
-            std::vector<LLVMValueRef> index;
-            for (int i = 1; i < LLVMGetNumOperands(v); i++) index.push_back(LLVMGetOperand(v, (unsigned)i));
-            moved[v] = LLVMBuildGEP(b, now(LLVMGetOperand(v, 0)), index.data(), (unsigned)index.size(), "nvlc");
-        } else if (LLVMIsABitCastInst(v)) {
-            moved[v] = LLVMBuildBitCast(b, now(LLVMGetOperand(v, 0)), device(v), "nvlc");
-        } else if (LLVMIsAPHINode(v)) {
-            moved[v] = LLVMBuildPhi(b, device(v), "nvlc");
-        } else {  // its operands may come later: filled in below
-            LLVMValueRef undef = LLVMGetUndef(device(v));
-            moved[v] = LLVMBuildSelect(b, LLVMGetOperand(v, 0), undef, LLVMConstNull(device(v)), "nvlc");
-        }
-    }
-    for (LLVMValueRef v : addresses) {
-        if (LLVMIsAPHINode(v))
-            for (unsigned k = 0; k < LLVMCountIncoming(v); k++) {
-                LLVMValueRef value = now(LLVMGetIncomingValue(v, k));
-                LLVMBasicBlockRef block = LLVMGetIncomingBlock(v, k);
-                LLVMAddIncoming(moved[v], &value, &block, 1);
-            }
-        if (LLVMIsASelectInst(v))
-            for (unsigned k = 1; k <= 2; k++) LLVMSetOperand(moved[v], k, now(LLVMGetOperand(v, k)));
-    }
-    for (LLVMValueRef v : users)
-        for (unsigned k = 0; k < (LLVMIsAICmpInst(v) ? 2u : 1u); k++) LLVMSetOperand(v, k, now(LLVMGetOperand(v, k)));
-    for (size_t k = addresses.size(); k-- > 1;) {
-        LLVMReplaceAllUsesWith(addresses[k], LLVMGetUndef(LLVMTypeOf(addresses[k])));
-        LLVMInstructionEraseFromParent(addresses[k]);
-    }
-}
-static unsigned moveLargeConstants(LLVMModuleRef module, Gen &g) {
-    unsigned moved = 0;
-    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
-    for (const char *list : {"air.kernel", "air.fragment", "air.vertex"})
-        for (EntryPoint &entry : entryPoints(module, list)) {
-            LLVMValueRef function = entry.function;
-            if (isDriversOwn(function)) continue;
-            struct Large { unsigned param; std::vector<LLVMValueRef> addresses, users; };
-            std::vector<Large> large;
-            for (LLVMValueRef arg : entry.args) {
-                std::vector<LLVMValueRef> f = metadataOperands(arg);
-                if (f.size() < 2 || !isString(f[1], "air.buffer") || !LLVMIsAConstantInt(f[0]) || metadataFieldAfter(f, "air.buffer_size") >= 0 || isHiddenArgument(f)) continue;
-                unsigned p = (unsigned)LLVMConstIntGetZExtValue(f[0]);
-                if (p >= LLVMCountParams(function)) continue;
-                LLVMTypeRef type = LLVMTypeOf(LLVMGetParam(function, p));
-                if (LLVMGetTypeKind(type) != kPointerKind || LLVMGetPointerAddressSpace(type) != 2) continue;
-                Large found = {p, {}, {}};
-                if (addressesFrom(LLVMGetParam(function, p), found.addresses, found.users)) large.push_back(found);
-            }
-            if (large.empty()) continue;
-            LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(function));
-            std::vector<LLVMTypeRef> types(LLVMCountParamTypes(type));
-            LLVMGetParamTypes(type, types.data());
-            for (const Large &l : large) types[l.param] = LLVMPointerType(LLVMGetElementType(types[l.param]), 1);
-            LLVMValueRef rebuilt = rebuildWithTypes(module, function, types, ".nvlc");
-            for (const Large &l : large) useAddressesFrom(b, LLVMGetParam(rebuilt, l.param), l.addresses, l.users);
-            updateEntryPoint(g, entry.node, rebuilt, entry.args);
-            moved += (unsigned)large.size();
-        }
-    LLVMDisposeBuilder(b);
-    return moved;
 }
 
 // ---- texture atomics on linear 2D textures (LegacyMetalCompat/Kepler.m) -------------------------------------------------
@@ -2843,7 +2718,6 @@ struct ModuleFix {
 static const ModuleFix kModuleFixes[] = {
     {"NVAIR_INLINE_ASM_FIX", [](LLVMModuleRef m, Gen &) { return dropUnusedInlineAsmCalls(m); }, "[nvair] %u inline asm call(s) dropped\n", false},
     {"NVAIR_ARRAY_STRUCT_FIX", unwrapArrayStructs, "[nvair] %u private array(s) in a struct (metal::array) made plain arrays\n", false},  // before the private-array fixes
-    {"NVAIR_LARGE_CONSTANT_FIX", moveLargeConstants, "[nvair] %u constant pointer(s) made device pointers\n", false},  // before the hidden arguments
     {"NVAIR_TEXTURE_ATOMICS", lowerTextureAtomics, "[nvair] %u texture atomic(s) made global atomics on linear texture buffers\n", false},
     {"NVAIR_DEPTH_CHANNELS", fixDepthChannels, nullptr, false},
     {"NVAIR_CUBE_READ_LEVEL", fixCubeReadLevels, "[nvair] %u cube read body(ies) given the level's size and a mip-filtered sampler\n", false},

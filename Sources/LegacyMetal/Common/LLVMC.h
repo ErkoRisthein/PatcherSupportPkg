@@ -235,7 +235,6 @@ int LLVMIsConditional(LLVMValueRef);
 int LLVMIsDeclaration(LLVMValueRef);
 int LLVMIsFunctionVarArg(LLVMTypeRef);
 int LLVMIsNull(LLVMValueRef);
-int LLVMIsUndef(LLVMValueRef);
 int LLVMIsPackedStruct(LLVMTypeRef);
 LLVMValueRef LLVMMDNodeInContext(LLVMContextRef, LLVMValueRef *, unsigned);
 LLVMValueRef LLVMMDStringInContext(LLVMContextRef, const char *, unsigned);
