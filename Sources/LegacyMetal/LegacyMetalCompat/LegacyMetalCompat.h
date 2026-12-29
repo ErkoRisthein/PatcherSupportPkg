@@ -1,19 +1,26 @@
 // What the parts of LegacyMetalCompat.dylib share. Each part is a source file of its own with one install function, which
-// LegacyMetalCompat.m calls when the GPU driver loads.
+// LegacyMetalCompat.m calls each time a GPU driver loads: it returns at once if its driver isn't there or its work is done.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
 #include <mach-o/loader.h>
 
-void installWebKitANGLE(void);  // WebKitANGLE.m
+void installWebKitANGLE(void);                // WebKitANGLE.m
+void installIvyBridgeArgumentBuffers(void);  // IvyBridgeArgumentBindings.m
 
 // Logs a change with LEGACY_METAL_LOG=1.
-void report(const char *change);
+void report(const char *format, ...) __attribute__((format(printf, 1, 2)));
 // A fix is on unless its environment variable is set to 0.
 BOOL switchedOff(const char *fix);
 const char *fileName(const char *path);
 // The file name of the image a return address is in, "" if in none.
 const char *callerImage(const void *returnAddress);
+
+BOOL definesMethod(const char *className, const char *selector);  // itself, not a class it inherits from
+// Returns the implementation it replaces, NULL if there is no such method.
+IMP replaceMethod(const char *className, const char *selector, IMP replacement);
+// Whether the class comes from the GPU driver bundle of that name: Haswell's and Ivy Bridge's drivers share class names.
+BOOL comesFromDriver(const char *className, const char *bundle);
 
 // ImportStubs.m: makes the image's calls of the imported function `original` go to `replacement`. In the shared cache other images'
 // calls go there too: `replacement` has to check who calls it.

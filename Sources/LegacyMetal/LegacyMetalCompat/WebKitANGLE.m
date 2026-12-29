@@ -67,7 +67,7 @@ static void passModelCheck(const struct mach_header *image, intptr_t slide) {
 }
 
 void installWebKitANGLE(void) {
-    if (switchedOff("LEGACY_METAL_WEBKIT_ANGLE")) return;
+    if (originalSupportsFamily || switchedOff("LEGACY_METAL_WEBKIT_ANGLE")) return;
     Method method = class_getInstanceMethod(objc_getClass("_MTLDevice"), @selector(supportsFamily:));
     if (!method) return;
     originalSupportsFamily = (BOOL (*)(id, SEL, MTLGPUFamily))method_setImplementation(method, (IMP)supportsFamily);
