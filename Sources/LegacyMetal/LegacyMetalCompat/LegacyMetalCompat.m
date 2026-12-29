@@ -58,7 +58,8 @@ BOOL comesFromDriver(const char *className, const char *bundle) {
 
 __attribute__((visibility("default"))) void installLegacyMetalFixes(void) {
     installWebKitANGLE();
-    installIvyBridgeArgumentBuffers();
+    installDescriptorChanges();
+    installIvyBridgeArgumentBuffers();  // over the changed pipelines
 }
 
 // A Mac with two of these GPUs loads a copy with each driver. The first copy makes all the changes, again as each driver arrives, so

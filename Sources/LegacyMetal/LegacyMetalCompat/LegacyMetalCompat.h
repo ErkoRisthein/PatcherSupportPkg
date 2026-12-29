@@ -6,6 +6,7 @@
 #include <mach-o/loader.h>
 
 void installWebKitANGLE(void);                // WebKitANGLE.m
+void installDescriptorChanges(void);         // Descriptors.m
 void installIvyBridgeArgumentBuffers(void);  // IvyBridgeArgumentBindings.m
 
 // Logs a change with LEGACY_METAL_LOG=1.

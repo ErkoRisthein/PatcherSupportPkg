@@ -1,0 +1,9 @@
+// Changes to the descriptors that pipelines, passes and textures are made from. Each function returns the descriptor as it is, or a
+// changed copy; Descriptors.m lists them in the order they run.
+#import "LegacyMetalCompat.h"
+
+enum { kColorAttachments = 8 };
+
+// WithoutAttachments.m
+MTLRenderPipelineDescriptor *pipelineWithAttachment(id<MTLDevice> device, MTLRenderPipelineDescriptor *descriptor);
+MTLRenderPassDescriptor *passWithAttachment(id<MTLDevice> device, MTLRenderPassDescriptor *descriptor);
