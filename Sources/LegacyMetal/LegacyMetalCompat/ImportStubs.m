@@ -13,18 +13,23 @@ static void **stubPointer(const uint8_t *stub) {
     return (void **)(stub + StubSize + offset);
 }
 
-// The page gets back the protection it had: while an image loads, dyld and objc still write to it.
-static BOOL writePointer(void **pointer, void *value) {
-    mach_vm_address_t region = (mach_vm_address_t)pointer;
-    mach_vm_size_t size;
-    vm_region_basic_info_data_64_t info;
-    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-    mach_port_t object;
-    if (mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object)) return NO;
-    vm_address_t page = (vm_address_t)pointer & ~(vm_address_t)(vm_page_size - 1);
-    if (vm_protect(mach_task_self(), page, vm_page_size, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) return NO;
-    *pointer = value;
-    vm_protect(mach_task_self(), page, vm_page_size, false, info.protection);
+// The page gets back the protection it had: while an image loads, dyld and objc still write to it. A second mapping of the page tells
+// which one that is: WebKit's GPU process may do that, but its sandbox denies mach_vm_region.
+static BOOL readProtection(mach_vm_address_t page, vm_prot_t *protection) {
+    mach_vm_address_t mapping = 0;
+    vm_prot_t most;
+    if (mach_vm_remap(mach_task_self(), &mapping, vm_page_size, 0, VM_FLAGS_ANYWHERE, mach_task_self(), page, false, protection, &most, VM_INHERIT_NONE))
+        return NO;
+    mach_vm_deallocate(mach_task_self(), mapping, vm_page_size);
+    return YES;
+}
+BOOL writePointer(void **pointer, void *value) {
+    mach_vm_address_t page = trunc_page((mach_vm_address_t)pointer);
+    vm_prot_t protection;
+    if (!readProtection(page, &protection)) return NO;
+    if (mach_vm_protect(mach_task_self(), page, vm_page_size, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) return NO;
+    __atomic_store_n(pointer, value, __ATOMIC_RELEASE);  // a thread jumping through it right now gets the old one or the new one
+    mach_vm_protect(mach_task_self(), page, vm_page_size, false, protection);
     return YES;
 }
 

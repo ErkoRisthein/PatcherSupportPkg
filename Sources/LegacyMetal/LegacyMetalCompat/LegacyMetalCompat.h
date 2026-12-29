@@ -29,3 +29,5 @@ BOOL comesFromDriver(const char *className, const char *bundle);
 // ImportStubs.m: makes the image's calls of the imported function `original` go to `replacement`. In the shared cache other images'
 // calls go there too: `replacement` has to check who calls it.
 BOOL redirectImport(const struct mach_header *image, intptr_t slide, void *original, void *replacement);
+// Writes a pointer in a page that is read-only (import tables, vtables), in sandboxed processes too.
+BOOL writePointer(void **pointer, void *value);
