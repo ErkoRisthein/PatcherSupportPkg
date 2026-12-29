@@ -36,7 +36,9 @@ async function browser() {
   const profile = mkdtempSync(join(tmpdir(), 'khronos-')), port = 9300 + Math.floor(Math.random() * 500);
   const program = readdirSync(join(app, 'Contents/MacOS'))[0];
   const running = spawn(join(app, 'Contents/MacOS', program), [`--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, '--no-first-run', '--no-default-browser-check',
-    '--use-mock-keychain', '--window-size=1000,800', '--autoplay-policy=no-user-gesture-required', ...flags, 'about:blank'], { stdio: 'ignore' });
+    '--use-mock-keychain', '--window-size=1000,800', '--autoplay-policy=no-user-gesture-required',
+    '--disable-domain-blocking-for-3d-apis',  // as Chromium's own test runner: a page that loses its context, by asking for 1 GB, would block all after it
+    ...flags, 'about:blank'], { stdio: 'ignore' });
   let target;
   for (let i = 0; i < 100 && !target; i++) { await sleep(300); try { target = (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find(t => t.type === 'page'); } catch {} }
   const socket = new WebSocket(target.webSocketDebuggerUrl), waiting = new Map();
