@@ -8,6 +8,7 @@ int main(int argc, char **argv) {
         const char *bug = "s81-moltenvk-heap-default";
         id<MTLDevice> dev = argc > 1 ? reproDevice(argc, argv, "") : MTLCreateSystemDefaultDevice();  // loads Metal and the shim
         if (!dev) return SKIP(bug, "no such GPU");
+        if (!reproOnMetalOld()) return SKIP(bug, "MetalOldCompat needs OCLP's MetalOld wrapper");
         const char *name = dev.name.UTF8String;
         BOOL familyTwo = [dev supportsFamily:MTLGPUFamilyMac2];
         const char *value = getenv("MVK_CONFIG_USE_MTLHEAP");
