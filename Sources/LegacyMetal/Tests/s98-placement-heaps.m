@@ -1,8 +1,9 @@
 // s98-placement-heaps: MoltenVK 1.4 puts private Vulkan memory in placement heaps on every GPU but AMD's; family-1 GPUs have none, and
 // Metal ended the app (Godot, RetroArch, PPSSPP) at the first allocation. Fix: LegacyMetalCompat's PlacementHeaps.m makes the heap's
 // resources separately (LEGACY_METAL_PLACEMENT_HEAPS=0). Checks what MoltenVK does with one: a buffer and a texture placed at
-// offsets, written and copied back, makeAliasable, the heap's properties, and that an automatic heap still works. Run in a child,
-// since Metal aborts. Argument: GPU name.
+// offsets, written and copied back, makeAliasable, the heap's properties, and that an automatic heap still works. Also what other apps
+// do: useHeap: and useHeaps:count: on both encoders, with a kernel that writes the placed buffer. Run in a child, since Metal aborts.
+// Argument: GPU name.
 #import "repro.h"
 #include <sys/wait.h>
 #include <unistd.h>
@@ -32,6 +33,28 @@ static const char *check(id<MTLDevice> dev) {
     [blit endEncoding];
     if (!reproRun(cb)) return "the command buffer failed";
     if (memcmp(in.contents, out.contents, W * H * 4)) return "the texels came back wrong";
+    id<MTLLibrary> lib = [dev newLibraryWithSource:@"kernel void k(device uint *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] += i; }" options:nil error:nil];
+    id<MTLComputePipelineState> ps = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k"] error:nil];
+    if (!ps) return "no pipeline";
+    const id<MTLHeap> heaps[] = {heap};
+    cb = [[dev newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce setComputePipelineState:ps];
+    [ce useHeap:heap], [ce useHeaps:heaps count:1];
+    [ce setBuffer:placed offset:0 atIndex:0];
+    [ce dispatchThreadgroups:MTLSizeMake(W * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [ce endEncoding];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = [dev newTextureWithDescriptor:td], rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+    [re useHeap:heap stages:MTLRenderStageFragment], [re useHeaps:heaps count:1 stages:MTLRenderStageVertex];
+    [re endEncoding];
+    blit = [cb blitCommandEncoder];
+    [blit copyFromBuffer:placed sourceOffset:0 toBuffer:out destinationOffset:0 size:W * H * 4];
+    [blit endEncoding];
+    if (!reproRun(cb)) return "the command buffer that uses the heap failed";
+    for (uint32_t i = 0; i < W * H; i++)
+        if (((uint32_t *)out.contents)[i] != i * 2654435761u + i) return "a kernel wrote the placed buffer wrong";
     [placed makeAliasable];
     hd.type = MTLHeapTypeAutomatic;
     id<MTLHeap> automatic = [dev newHeapWithDescriptor:hd];
@@ -64,5 +87,5 @@ int main(int argc, char **argv) { @autoreleasepool {
     NSString *text = [[[NSString alloc] initWithData:said encoding:NSUTF8StringEncoding] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
     if (WIFSIGNALED(status)) return FAIL(bug, "%s: a placement heap ended the app (signal %d): %s", name, WTERMSIG(status), text.UTF8String);
     if (status) return FAIL(bug, "%s: %s", name, text.UTF8String);
-    return PASS(bug, "%s: a buffer and a texture placed in a placement heap hold what was copied to them, and an automatic heap works", name);
+    return PASS(bug, "%s: a buffer and a texture placed in a placement heap hold what was copied to them, encoders can use the heap, and an automatic heap works", name);
 }}

@@ -9,6 +9,7 @@
 # root patch). APPS=<dir>[:<dir>...]: where to look (default Tests/apps, which tools/fetch-apps.sh fills, /Applications
 # and ~/Applications). Exit status: FAIL count.
 # The apps run in-process (--in-process-gpu) so that the shim, inserted into the app, is in the process that uses Metal.
+# With INSTALLED=1 they start as users start them: where Chromium gets no GPU it draws in software, but with that flag it crashes.
 # Apps that reach Metal without Chromium run too, each with its settings in the throwaway folder: Godot's editor (Vulkan
 # through MoltenVK, whose SPIRV-Cross writes the MSL), Blender (its own Metal back end), Firefox (apps-page.html), and
 # PPSSPP's and RetroArch's menus on their Vulkan back ends (each bundles its own MoltenVK; RetroArch's XMB draws a shader
@@ -76,7 +77,7 @@ for dir in "${dirs[@]}"; do
         # --use-mock-keychain: the app's "Safe Storage" key stays in memory. Otherwise each app reads it from the login keychain,
         # and every differently signed copy (each Electron or Chrome version) brings up a keychain password prompt.
         # LogJsConsoleMessages: Chromium 128-150 stopped printing the page's console messages to stderr without it.
-        args=(--user-data-dir="$prof" --no-first-run --no-default-browser-check --use-mock-keychain --in-process-gpu
+        args=(--user-data-dir="$prof" --no-first-run --no-default-browser-check --use-mock-keychain ${inject[@]+--in-process-gpu}
               --enable-logging=stderr --v=0 --enable-features=LogJsConsoleMessages)
         [ -n "$browser" ] && args+=("file://$T/$PAGE")
         extra=()
