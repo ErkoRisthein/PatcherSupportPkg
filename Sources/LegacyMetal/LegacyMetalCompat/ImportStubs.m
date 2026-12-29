@@ -13,18 +13,19 @@ static void **stubPointer(const uint8_t *stub) {
     return (void **)(stub + StubSize + offset);
 }
 
-// The page gets back the protection it had: while an image loads, dyld and objc still write to it.
-static BOOL writePointer(void **pointer, void *value) {
+// The page gets back the protection it had: while an image loads, dyld and objc still write to it. WebKit's GPU process may not
+// ask for it (its sandbox denies mach_vm_region) but may change it: there the page stays writable.
+BOOL writePointer(void **pointer, void *value) {
     mach_vm_address_t region = (mach_vm_address_t)pointer;
     mach_vm_size_t size;
     vm_region_basic_info_data_64_t info;
     mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
     mach_port_t object;
-    if (mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object)) return NO;
+    BOOL known = !mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object);
     vm_address_t page = (vm_address_t)pointer & ~(vm_address_t)(vm_page_size - 1);
     if (vm_protect(mach_task_self(), page, vm_page_size, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) return NO;
-    *pointer = value;
-    vm_protect(mach_task_self(), page, vm_page_size, false, info.protection);
+    __atomic_store_n(pointer, value, __ATOMIC_RELEASE);  // another thread jumping through it gets the old one or the new one
+    if (known) vm_protect(mach_task_self(), page, vm_page_size, false, info.protection);
     return YES;
 }
 
