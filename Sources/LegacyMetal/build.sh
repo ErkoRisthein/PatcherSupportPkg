@@ -11,7 +11,7 @@
 #                         tools/redirect_calls.py), LegacyMetalCompat.dylib
 #   12.7.6-GCN-Extended-24 and -25 AMDMTLBronzeDriver.bundle/Contents/MacOS/ (GCN 1-3 without AVX2)
 #                         AMDMTLBronzeDriver with the texture descriptor's offsets of that macOS (tools/fix_bronze_texture_descriptor.py) and
-#                         right viewport state (tools/fix_bronze_driver.py) (+ weak load of AMDBronzeCompat.dylib), AMDBronzeCompat.dylib
+#                         right viewport state (tools/fix_bronze_driver.py) (+ weak loads of the libraries), AMDBronzeCompat.dylib, LegacyMetalCompat.dylib
 #   12.7.6-GCN-Extended-22 and -23 AMDShared.bundle/Contents/ (their shader compiler; -23 is also installed on macOS 15 and 26)
 #                         MacOS/AMDSharedOriginal.dylib (+ weak load of AMDTextureAtomics.dylib), MacOS/AMDTextureAtomics.dylib,
 #                         PlugIns/libAMDIL902.dylib (libAMDIL902/make_parser_fix.py)
@@ -85,7 +85,10 @@ weak haswell-plugin IntelTextureAtomics.dylib
 weak ivy-bridge-plugin IntelTextureAtomics.dylib
 weak kepler-plugin GeForceAIRCompat.dylib
 weak amd-compiler AMDTextureAtomics.dylib
-for darwin in $BRONZE_DARWINS; do weak "bronze-$darwin" AMDBronzeCompat.dylib; done
+for darwin in $BRONZE_DARWINS; do
+    weak "bronze-$darwin" AMDBronzeCompat.dylib
+    python3 -I "$HERE/tools/add_weak_dylib.py" "$B/bronze-$darwin" "$B/bronze-$darwin" @loader_path/LegacyMetalCompat.dylib
+done
 for entry in "${DRIVERS[@]}"; do weak "${entry/\//-}" LegacyMetalCompat.dylib; done
 cd "$B"
 SAMPLER_PATCH=__ZN10CHAL_INTEL11ChalContext18PatchSamplerObjectEPKNS_20tagArgumentPatchInfoERK16sSamplerArgumentPNS_20tagCHALCommandPacketEPK16sTextureArgument
@@ -114,7 +117,7 @@ if [ "${PAYLOAD:-1}" = 1 ]; then
     done
     for darwin in $BRONZE_DARWINS; do
         cp "bronze-$darwin" "$UB/12.7.6-GCN-Extended-$darwin/$BRONZE"
-        cp AMDBronzeCompat.dylib "$UB/12.7.6-GCN-Extended-$darwin/$(dirname "$BRONZE")/"
+        cp AMDBronzeCompat.dylib LegacyMetalCompat.dylib "$UB/12.7.6-GCN-Extended-$darwin/$(dirname "$BRONZE")/"
     done
     for set in "${AMD_COMPILER_SETS[@]}"; do
         cp amd-compiler "$UB/$set/$AMD_COMPILER/MacOS/AMDSharedOriginal.dylib"
