@@ -24,7 +24,7 @@ try {
   const ask = (method, params) => new Promise(answered => { waiting.set(++id, answered); socket.send(JSON.stringify({ id, method, params })); });
   await ask('Page.navigate', { url: address }); await sleep(WAIT * 1000);
   const said = await ask('Runtime.evaluate', { expression: `document.title + ' | ' + (document.getElementById('info')?.innerText || '') + ' | ' + (document.getElementById('fail')?.innerText || '')` });
-  execFileSync('osascript', ['-e', `tell application "System Events" to set frontmost of (first process whose unix id is ${browser.pid}) to true`]); await sleep(700);
+  await ask('Page.bringToFront', {}); await sleep(700);
   const window = execFileSync(here + 'windowid', [String(browser.pid)]).toString().trim(); execFileSync('screencapture', ['-x', '-o', '-l', window, out]);
   console.log(out, '|', said.result?.result?.value?.replace(/\n/g, ' / '));
 } catch (error) { console.log('error:', error.message ?? error); }
