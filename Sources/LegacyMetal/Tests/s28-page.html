@@ -1,0 +1,42 @@
+<!doctype html><meta charset="utf-8"><title>s28</title>
+<!-- A render pass on a view of a destroyed texture has to be a validation error, and WebGPU has to stay up. The texture is a canvas's,
+     which a resize of the canvas destroys, or one that the page destroys itself. -->
+<script>
+const say = text => {
+  document.title = text;
+  return location.search.includes("report") ? fetch("/result", {method: "POST", body: text}) : 0;
+};
+const canvasTexture = device => {
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 2;
+  const context = canvas.getContext("webgpu");
+  context.configure({device, format: navigator.gpu.getPreferredCanvasFormat()});
+  const texture = context.getCurrentTexture();
+  canvas.width = 4;
+  return texture;
+};
+const ownTexture = device => {
+  const texture = device.createTexture({size: [4, 4], format: "rgba8unorm", usage: GPUTextureUsage.RENDER_ATTACHMENT});
+  texture.destroy();
+  return texture;
+};
+async function refused(device, texture) {
+  device.pushErrorScope("validation");
+  const encoder = device.createCommandEncoder();
+  encoder.beginRenderPass({colorAttachments: [{view: texture.createView(), loadOp: "clear", storeOp: "store"}]}).end();
+  device.queue.submit([encoder.finish()]);
+  return Boolean(await device.popErrorScope());
+}
+async function run() {
+  if (!navigator.gpu) return "no WebGPU";
+  for (const destroyedTexture of [canvasTexture, ownTexture]) {
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) return destroyedTexture.name + ": no adapter";
+    const device = await adapter.requestDevice();
+    if (!await refused(device, destroyedTexture(device))) return destroyedTexture.name + ": no validation error";
+    if (!await navigator.gpu.requestAdapter()) return destroyedTexture.name + ": no adapter afterwards";
+  }
+  return "done";
+}
+run().catch(error => "exception: " + error.message).then(result => say("apps.sh: " + result));
+</script>
