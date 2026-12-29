@@ -72,6 +72,7 @@ __attribute__((visibility("default"))) void installLegacyMetalFixes(void) {
     installKeplerFixes();               // over the changed pipelines too
     installPlacementHeaps();
     installNewerEncoderCalls();
+    installZeroedTextures();  // over every other change of new textures
 }
 
 // A Mac with two of these GPUs loads a copy with each driver. The first copy makes all the changes, again as each driver arrives, so

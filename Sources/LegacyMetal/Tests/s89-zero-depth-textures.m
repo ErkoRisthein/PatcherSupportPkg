@@ -1,5 +1,6 @@
 // s89-zero-depth-textures: new depth, stencil and 3D textures must read zero (Safari's WebGPU relies on it); the
-// drivers handed out freed memory. Fix: MetalOldCompat item 84 MTLSHIM_ZERO_DEPTH (the test turns it on).
+// drivers handed out freed memory. Fix: LegacyMetalCompat's ZeroedTextures.m, LEGACY_METAL_ZERO_TEXTURES (the test turns it on);
+// on the old stack MetalOldCompat item 84, MTLSHIM_ZERO_DEPTH.
 // Checks: depth, stencil and 3D textures filled, freed and made again: all zero. Argument: GPU name.
 #import "repro.h"
 
@@ -129,10 +130,13 @@ static int checkVolume(const char *bug, const char *name, id<MTLDevice> dev, id<
 int main(int argc, char **argv) {
     @autoreleasepool {
         const char *bug = "s89-zero-depth-textures";
-        setenv("MTLSHIM_ZERO_DEPTH", "1", 0);  // item 84 is on by itself only in WebKit's GPU process (=0, the fix's switch, stays)
+        // on by itself only in WebKit's GPU process (=0, the fix's switch, stays)
+        setenv("LEGACY_METAL_ZERO_TEXTURES", "1", 0), setenv("MTLSHIM_ZERO_DEPTH", "1", 0);
         id<MTLDevice> dev = argc > 1 ? reproDevice(argc, argv, "") : MTLCreateSystemDefaultDevice();
         if (!dev) return SKIP(bug, "no such GPU");
-        if (!reproOnMetalOld()) return SKIP(bug, "not OCLP's legacy Metal (the GPU's own driver, no MetalOldCompat)");
+        const char *driver = object_getClassName(dev);
+        if (!reproOnMetalOld() && strncmp(driver, "NVMTL", 5) && strncmp(driver, "MTLIGAccel", 10))
+            return SKIP(bug, "not a driver LegacyMetalCompat is for");
         const char *name = dev.name.UTF8String;
         id<MTLCommandQueue> queue = [dev newCommandQueue];
         int r;

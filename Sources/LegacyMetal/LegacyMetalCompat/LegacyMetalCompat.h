@@ -19,6 +19,7 @@ void installIvyBridgeArgumentBuffers(void);  // IvyBridgeArgumentBindings.m
 void installHaswellNilArguments(void);       // HaswellNilArguments.m
 void installPlacementHeaps(void);            // PlacementHeaps.m
 void installNewerEncoderCalls(void);         // NewerEncoderCalls.m
+void installZeroedTextures(void);            // ZeroedTextures.m
 void installKeplerFixes(void);                // Kepler.m
 
 // Logs a change with LEGACY_METAL_LOG=1.
