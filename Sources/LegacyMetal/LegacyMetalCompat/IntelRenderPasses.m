@@ -73,10 +73,13 @@ static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) 
     render3DLevelsThroughTemporaries(&pass);
     renderStencilThroughTemporary(&pass);
     BOOL depthAdded = attachDepthWithStencil(&pass);
+    repairDepthLevels(&pass);
     id<MTLRenderCommandEncoder> encoder = originalEncoder(self, _cmd, currentPass(&pass));
     if (!encoder) return nil;
     if (depthAdded) keepDepthOutOfStencilPass(encoder);
+    clearDepthWithDraw(&pass, encoder);
     setDefaultViewport(encoder, descriptor);
+    resolveClearedDepth(&pass);
     if (pass.afterwards) objc_setAssociatedObject(encoder, kAfterwardsKey, pass.afterwards, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return encoder;
 }

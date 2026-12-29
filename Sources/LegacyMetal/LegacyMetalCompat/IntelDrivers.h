@@ -34,3 +34,7 @@ void renderStencilThroughTemporary(IntelPass *pass);
 BOOL attachDepthWithStencil(IntelPass *pass);  // YES if it did
 void keepDepthOutOfStencilPass(id<MTLRenderCommandEncoder> encoder);
 void installIntelStencilTargets(void);
+// IntelDepthTargets.m
+void clearDepthWithDraw(IntelPass *pass, id<MTLRenderCommandEncoder> encoder);
+void repairDepthLevels(IntelPass *pass);
+void resolveClearedDepth(IntelPass *pass);
