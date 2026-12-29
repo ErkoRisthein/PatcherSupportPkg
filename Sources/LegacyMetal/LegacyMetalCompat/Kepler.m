@@ -20,7 +20,6 @@
 //  70. reversed viewport depth ranges mapped as if in order: z scale and translate set to zfar - znear, znear
 //  71. 2x and 8x sample positions reported in another order than the hardware's: reported in its order
 //  80. depth-only buffer/texture copies with DepthFromDepthStencil moved 32-bit floats: the option dropped
-//  81. stencil clear values above 255 broke the pass: masked to 8 bits
 //  82. managed buffers / textures freed before the commit that uploads them crashed it: kept until then
 //  88. swizzled texture views were nil (MoltenVK: Godot's L8 / LA8 and font textures): swizzled in the header
 //  89. argument encoders said 8-byte alignment, constant buffers bind in 256-byte steps (Godot's glow): 256
@@ -155,20 +154,6 @@ static id<MTLTexture> rootTexture(id<MTLTexture> texture, NSUInteger *level, NSU
     return texture;
 }
 
-// 81. Stencil clear values above 255: on Kepler 258 left the pass's stencil unwritten and 65539 failed the command
-// buffer (Safari's WebGPU passes the value through). The pass's clearStencil is masked to its 8 bits. Test: n49.
-static MTLRenderPassDescriptor *withMaskedStencilClear(MTLRenderPassDescriptor *descriptor) {
-    static int setting;  // 1 on, -1 off
-    if (!setting) {
-        const char *value = getenv("LEGACY_METAL_KEPLER_STENCIL_CLEAR");
-        setting = value && !strcmp(value, "0") ? -1 : 1;
-    }
-    if (setting < 0 || !descriptor || descriptor.stencilAttachment.clearStencil <= 0xff) return descriptor;
-    MTLRenderPassDescriptor *copy = [descriptor copy];
-    copy.stencilAttachment.clearStencil = descriptor.stencilAttachment.clearStencil & 0xff;
-    return copy;
-}
-
 // Copies each {temporary, destination, level, slice, depth plane} of an encoder's pending list to its destination (items 15, 55).
 static void copyOutOfTemporaries(NSArray *pending) {
     id<MTLBlitCommandEncoder> blit = [(id<MTLCommandBuffer>)pending[0] blitCommandEncoder];
@@ -189,7 +174,6 @@ static RenderEncoderIMP origNVRenderEncoder;
 static EndEncodingIMP origNVRenderEndEncoding;
 static BOOL nvResolveLevels;  // item 55 on
 static id nvRenderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
-    descriptor = withMaskedStencilClear(descriptor);  // item 81
     MTLRenderPassDescriptor *redirected = nil;
     NSMutableArray *copies = nil;  // {temporary, destination, level, slice, depth plane}
     for (NSUInteger i = 0; descriptor && nvResolveLevels && i < 8; i++) {
