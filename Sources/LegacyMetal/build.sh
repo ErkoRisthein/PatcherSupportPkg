@@ -74,6 +74,9 @@ for driver in $COMPAT_DRIVERS; do  # a copy for each driver, build/<driver>/Lega
         -framework Foundation -framework IOKit -framework Metal -install_name @loader_path/LegacyMetalCompat.dylib \
         "$HERE"/LegacyMetalCompat/*.m -o "$B/$driver/LegacyMetalCompat.dylib" &
 done
+clang -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -dynamiclib -O2 -Wall -Wextra -fvisibility=hidden -Wl,-no_warn_inits -DLEGACY_METAL_DRIVER='"ForceFeedback"' -framework Foundation -framework IOKit \
+    -install_name /System/Library/Frameworks/ForceFeedback.framework/Versions/A/ForceFeedback -compatibility_version 1.0.0 -current_version 1.0.2 \
+    "$HERE/ForceFeedback/ForceFeedback.m" "$HERE"/LegacyMetalCompat/{ModelCheck,ImportStubs,Environment}.m -o "$B/ForceFeedback" &
 clang -arch x86_64 -mmacosx-version-min=13.0 -dynamiclib -O2 -Wall -Wl,-no_warn_inits \
     -install_name /System/Library/Extensions/AMDShared.bundle/Contents/MacOS/AMDTextureAtomics.dylib "$HERE/AMDAdapter/texatomic.c" \
     "$HERE/AMDAdapter/sihazard.c" "$HERE/AMDAdapter/SCLib.tbd" "$HERE/AMDAdapter/libAMDIL902.tbd" -lc++ -o "$B/AMDTextureAtomics.dylib" &
@@ -112,7 +115,7 @@ for wrapper in amd-wrapper-22 amd-wrapper-23; do
     codesign --remove-signature "$wrapper"
     python3 -I "$HERE/tools/pass_bitcode_through.py" "$wrapper" "$wrapper"
 done
-codesign -f -s - */LegacyMetalCompat.dylib "${DRIVERS[@]/\//-}" IntelTextureAtomics.dylib GeForceAIRCompat.dylib GeForceAIRCompat-test.dylib \
+codesign -f -s - ForceFeedback */LegacyMetalCompat.dylib "${DRIVERS[@]/\//-}" IntelTextureAtomics.dylib GeForceAIRCompat.dylib GeForceAIRCompat-test.dylib \
     AMDTextureAtomics.dylib AMDBronzeCompat.dylib libAMDIL902.dylib \
     haswell-plugin ivy-bridge-plugin kepler-plugin amd-compiler amd-wrapper-22 amd-wrapper-23 $(printf 'bronze-%s ' $BRONZE_DARWINS) 2>/dev/null
 if [ "${PAYLOAD:-1}" = 1 ]; then

@@ -4,37 +4,10 @@
 // Every GPU driver bundle holds a copy, weak-loaded by its MTLDriver binary (../build.sh). So it arrives with the driver, when
 // a process makes its first Metal device, after the process has started: dyld applies no __interpose section then, and what
 // an app does before that device is out of reach.
-//   LEGACY_METAL_LOG=1  log what it changes to stderr and the unified log
+//   LEGACY_METAL_LOG=1  log what it changes to stderr and the unified log (Environment.m)
 #import "LegacyMetalCompat.h"
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
-#include <os/log.h>
-
-void report(const char *format, ...) {
-    if (!getenv("LEGACY_METAL_LOG")) return;
-    char change[1024];
-    va_list arguments;
-    va_start(arguments, format);
-    vsnprintf(change, sizeof change, format, arguments);
-    va_end(arguments);
-    fprintf(stderr, "[LegacyMetalCompat] %s\n", change);
-    os_log(OS_LOG_DEFAULT, "[LegacyMetalCompat] %{public}s", change);
-}
-
-BOOL switchedOff(const char *fix) {
-    const char *value = getenv(fix);
-    return value && !strcmp(value, "0");
-}
-
-const char *fileName(const char *path) {
-    const char *slash = strrchr(path, '/');
-    return slash ? slash + 1 : path;
-}
-
-const char *callerImage(const void *returnAddress) {
-    Dl_info info;
-    return dladdr(returnAddress, &info) && info.dli_fname ? fileName(info.dli_fname) : "";
-}
 
 BOOL definesMethod(const char *className, const char *selector) {
     unsigned count = 0;
