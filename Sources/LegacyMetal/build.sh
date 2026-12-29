@@ -11,7 +11,7 @@
 #                         libMTLIntelCompilerPlugin.dylib and GeForceAIRPlugin (+ weak load of the adapter), the adapter
 #   all of the 3802 sets above and 12.0 Beta 6-3802-25: the GPU's MTLDriver.bundle/Contents/MacOS/
 #                         the MTLDriver (+ weak load of LegacyMetalCompat.dylib; Intel's calls PatchSamplerObject through a pointer,
-#                         tools/redirect_calls.py), LegacyMetalCompat.dylib
+#                         tools/redirect_calls.py; Haswell's allows more private memory, tools/fix_haswell_scratch.py), LegacyMetalCompat.dylib
 #   12.7.6-GCN-Extended-22 to -25 (GCN 1-3 without AVX2), 12.5, 12.5-24, 12.5-25 and 12.5-GCN-SKL-22 to -25 (Polaris)
 #                         AMDMTLBronzeDriver.bundle/Contents/MacOS/AMDMTLBronzeDriver with right viewport state (tools/fix_bronze_driver.py),
 #                         its layout calls through a pointer (tools/redirect_calls.py) and, in 12.7.6-GCN-Extended-24 and -25, the texture
@@ -23,7 +23,7 @@
 #   12.5 and 12.5-GCN-25 AMDShared.bundle/Contents/ (the shader compiler of Polaris and Vega; 12.5-GCN-25 is Polaris on macOS 26)
 #                         MacOS/AMDShared (+ weak load of AMDTextureAtomics.dylib), MacOS/AMDTextureAtomics.dylib, PlugIns/libAMDIL902.dylib
 #   LegacyMetal ForceFeedback.framework/Versions/A/ForceFeedback, the stand-in that lets Chromium use these GPUs (ForceFeedback/)
-# The stock inputs come from git (STOCK_REF, default: the merge base with origin/HEAD, the upstream default branch), never from
+# The stock inputs come from git (STOCK_REF, default: the commit before the one that added this folder), never from
 # the patched files in the working tree, so re-running it gives the same output. PAYLOAD=0 builds into build/ only.
 # Everything is ad-hoc signed; release signing happens as for the rest of the payload. Needs Xcode command-line tools.
 set -euo pipefail
@@ -53,7 +53,7 @@ INTEL_PLUGIN=libMTLIntelCompilerPlugin_real.dylib KEPLER_PLUGIN=GeForceAIRPlugin
 # macOS 12 has no wrappers: the plugins keep their names
 IVY_BRIDGE_MONTEREY_SET="11.7.10-3802-21" KEPLER_MONTEREY_SET="12.0 Beta 6" INTEL_MONTEREY_PLUGIN=${INTEL_PLUGIN/_real/} KEPLER_MONTEREY_PLUGIN=GeForceAIRPlugin
 rm -rf "$B"; mkdir -p "$B/stock"
-STOCK=${STOCK_REF:-$(git -C "$ROOT" merge-base HEAD origin/HEAD)}
+STOCK=${STOCK_REF:-$(git -C "$ROOT" log --format=%H -- Sources/LegacyMetal | tail -1)^}
 stock() {  # <file name in build/stock> <path in each set> <set>...: takes the file from the first set; the others must have the same
     local name=$1 path=$2 first=$3 set
     git -C "$ROOT" show "$STOCK:Universal-Binaries/$first/$path" > "$B/stock/$name"
@@ -112,7 +112,10 @@ for job in $(jobs -p); do wait "$job"; done
 weak() {  # <stock file> <dylib beside it>
     cp "$B/stock/$1" "$B/$1.unsigned"
     codesign --remove-signature "$B/$1.unsigned"
-    case $1 in GeForceMTLDriver-*) python3 -I "$HERE/tools/fix_kepler_driver.py" "$B/$1.unsigned" ;; esac
+    case $1 in
+        GeForceMTLDriver-*) python3 -I "$HERE/tools/fix_kepler_driver.py" "$B/$1.unsigned" ;;
+        AppleIntelHD5000GraphicsMTLDriver-*) python3 -I "$HERE/tools/fix_haswell_scratch.py" "$B/$1.unsigned" ;;
+    esac
     python3 -I "$HERE/tools/add_weak_dylib.py" "$B/$1.unsigned" "$B/$1" "@loader_path/$2"
 }
 weak haswell-plugin IntelTextureAtomics.dylib
