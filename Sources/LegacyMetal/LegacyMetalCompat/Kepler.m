@@ -477,17 +477,11 @@ static void keplerHeaderWriter(Dl_info *driver) {
             slot = data + k;
         }
     if (!slot) return;  // no slot (or a false function start): leave it
-    vm_address_t region = (vm_address_t)slot, page = region & ~(vm_address_t)(vm_page_size - 1);
-    vm_size_t regionSize = 0;
-    vm_region_basic_info_data_64_t info;
-    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-    mach_port_t object = MACH_PORT_NULL;
-    if (vm_region_64(mach_task_self(), &region, &regionSize, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object) != KERN_SUCCESS) return;
-    BOOL writable = (info.protection & VM_PROT_WRITE) != 0;
-    if (!writable && vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) return;
     origNVHeaderWrite = (NVHeaderWriteIMP)*slot;
-    __atomic_store_n(slot, (uintptr_t)nvHeaderWrite, __ATOMIC_RELEASE);  // one aligned store: a thread calling it now gets either
-    if (!writable) vm_protect(mach_task_self(), page, vm_page_size, FALSE, info.protection);
+    if (!writePointer((void **)slot, (void *)nvHeaderWrite)) {
+        origNVHeaderWrite = NULL;
+        return;
+    }
     nvResourceOffset = ivar_getOffset(res);
 }
 static const uint8_t *nvDriverObject(id texture) {
