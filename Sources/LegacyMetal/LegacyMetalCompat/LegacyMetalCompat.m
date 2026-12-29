@@ -58,6 +58,7 @@ BOOL comesFromDriver(const char *className, const char *bundle) {
 
 __attribute__((visibility("default"))) void installLegacyMetalFixes(void) {
     installWebKitANGLE();
+    installWebGPUDivideByZero();
     installIntelRenderPasses();
     installIntelTextures();
     installIntelSamplers();
