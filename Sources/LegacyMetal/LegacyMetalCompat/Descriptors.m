@@ -5,7 +5,8 @@ static MTLRenderPipelineDescriptor *changedPipeline(id<MTLDevice> device, MTLRen
     if (!descriptor) return nil;
     descriptor = pipelineWithFourSamples(device, descriptor);
     descriptor = pipelineWithAttachment(device, descriptor);
-    return descriptor;
+    descriptor = pipelineWithFragmentFunction(device, descriptor);
+    return pipelineWritingCoverage(device, descriptor);
 }
 static MTLRenderPassDescriptor *changedPass(id<MTLDevice> device, MTLRenderPassDescriptor *descriptor) {
     if (!descriptor) return nil;

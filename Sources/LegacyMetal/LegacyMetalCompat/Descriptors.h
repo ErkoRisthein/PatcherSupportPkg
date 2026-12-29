@@ -13,3 +13,6 @@ MTLRenderPassDescriptor *passWithFourSamples(id<MTLDevice> device, MTLRenderPass
 MTLTextureDescriptor *textureWithFourSamples(id<MTLDevice> device, MTLTextureDescriptor *descriptor);
 // MemorylessTextures.m
 MTLTextureDescriptor *textureWithMemory(id<MTLDevice> device, MTLTextureDescriptor *descriptor);
+// IntelPipelines.m
+MTLRenderPipelineDescriptor *pipelineWithFragmentFunction(id<MTLDevice> device, MTLRenderPipelineDescriptor *descriptor);
+MTLRenderPipelineDescriptor *pipelineWritingCoverage(id<MTLDevice> device, MTLRenderPipelineDescriptor *descriptor);
