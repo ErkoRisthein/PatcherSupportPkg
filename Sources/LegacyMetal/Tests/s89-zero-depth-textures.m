@@ -3,6 +3,7 @@
 // on the old stack MetalOldCompat item 84, MTLSHIM_ZERO_DEPTH.
 // Checks: depth, stencil and 3D textures filled, freed and made again: all zero. Argument: GPU name.
 #import "repro.h"
+#include <mach-o/dyld.h>
 
 static int check(const char *bug, const char *name, id<MTLDevice> dev, id<MTLCommandQueue> queue, MTLPixelFormat format,
                  const char *formatName, NSUInteger levels, NSUInteger slices) {
@@ -127,6 +128,12 @@ static int checkVolume(const char *bug, const char *name, id<MTLDevice> dev, id<
     return -1;
 }
 
+static BOOL imageLoaded(const char *name) {
+    for (uint32_t i = 0; i < _dyld_image_count(); i++)
+        if (strstr(_dyld_get_image_name(i), name)) return YES;
+    return NO;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         const char *bug = "s89-zero-depth-textures";
@@ -135,8 +142,9 @@ int main(int argc, char **argv) {
         id<MTLDevice> dev = argc > 1 ? reproDevice(argc, argv, "") : MTLCreateSystemDefaultDevice();
         if (!dev) return SKIP(bug, "no such GPU");
         const char *driver = object_getClassName(dev);
-        if (!reproOnMetalOld() && strncmp(driver, "NVMTL", 5) && strncmp(driver, "MTLIGAccel", 10))
-            return SKIP(bug, "not a driver LegacyMetalCompat is for");
+        BOOL alwaysLoadsIt = !strncmp(driver, "NVMTL", 5) || !strncmp(driver, "MTLIGAccel", 10);  // on GCN only OCLP's set without AVX2 does
+        if (!reproOnMetalOld() && !alwaysLoadsIt && !imageLoaded("LegacyMetalCompat"))
+            return SKIP(bug, "the driver doesn't load LegacyMetalCompat.dylib");
         const char *name = dev.name.UTF8String;
         id<MTLCommandQueue> queue = [dev newCommandQueue];
         int r;
