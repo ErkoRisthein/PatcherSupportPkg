@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # make_tbd.sh: writes NVIDIAAdapter/libLLVM3802.tbd, the link stub for the shared 3802 libLLVM, from the functions
-# nvair.cpp and Common/LLVM38.h use (LLVM-C calls outside comments and asm("...") C++ symbols), so the stub never lags the
+# nvair.cpp and the Common headers it includes use (LLVM-C calls outside comments and asm("...") C++ symbols), so the stub never lags the
 # source; a name libLLVM doesn't export would keep the adapter, and with it the plugin, from loading. build.sh runs it.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-SRCS=("$HERE/nvair.cpp" "$HERE/../Common/LLVM38.h")
+SRCS=("$HERE/nvair.cpp" "$HERE/../Common/LLVM38.h" "$HERE/../Common/CoherentAccesses.h")
 {
     echo "--- !tapi-tbd"
     echo "tbd-version:     4"

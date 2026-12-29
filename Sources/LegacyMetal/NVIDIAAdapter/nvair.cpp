@@ -23,6 +23,7 @@
 #include "LLVMC.h"
 #include "LLVM38.h"
 #include "PluginFile.h"
+#include "CoherentAccesses.h"
 
 enum { LLVMIntEQ = 32, LLVMIntNE, LLVMIntUGT, LLVMIntUGE, LLVMIntULT, LLVMIntULE, LLVMIntSGT, LLVMIntSGE, LLVMIntSLT, LLVMIntSLE };
 enum { LLVMInternalLinkage = 8 };
@@ -257,67 +258,15 @@ static unsigned defineMissingIntrinsics(Gen &g) {
 }
 
 // ---- MSL 3.2's coherent accesses and fences --------------------------------------------------------------------------
-// MSL 3.2 (MoltenVK and Firefox ask for it) has AIR the plugin's library doesn't: coherent(device) buffers and
-// memory_coherence_device textures go through air.<operation>.device_coherent.<type>, and atomic_thread_fence is
-// air.atomic.fence(flags, order, scope). Left bare, a kernel with one ran and wrote nothing. The loads and stores become
-// volatile ones, the texture operations the library's plain ones, and the fences Kepler's memory barriers; a relaxed
-// fence orders nothing. OCLP 3.0.0's translation makes the texture reads plain itself but loses integer reads' sign
-// (air.read_texture_2d.v4i32, which the library doesn't have, crashed the plugin): they get the unsigned one's name, the
-// same for the 32-bit formats Kepler can read and write in one shader. The plugin starts by cloning the module, then
-// links the library functions it finds a use of, or none at all: so this runs just before the clone. NVAIR_COHERENT_FIX.
-// (s09, s80, n56)
-static unsigned scalarBytes(LLVMTypeRef type) {
-    while (LLVMGetTypeKind(type) == LLVMVectorTypeKind || LLVMGetTypeKind(type) == LLVMArrayTypeKind) type = LLVMGetElementType(type);
-    if (LLVMGetTypeKind(type) == LLVMIntegerTypeKind) return (LLVMGetIntTypeWidth(type) + 7) / 8;
-    LLVMContextRef context = LLVMGetTypeContext(type);
-    return type == LLVMHalfTypeInContext(context) ? 2 : type == LLVMFloatTypeInContext(context) ? 4 : 1;
-}
-static unsigned lowerCoherentAccesses(LLVMModuleRef module) {
-    static const char kCoherent[] = ".device_coherent.";
-    Gen g = makeGen(module);
-    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
-    unsigned lowered = 0;
-    for (LLVMValueRef f = LLVMGetFirstFunction(module), next; f; f = next) {
-        next = LLVMGetNextFunction(f);
-        std::string name = LLVMGetValueName(f);
-        size_t at = name.find(kCoherent);
-        bool fence = name == "air.atomic.fence", load = startsWith(name.c_str(), "air.load.device_coherent."),
-             store = startsWith(name.c_str(), "air.store.device_coherent.");
-        size_t lanes = startsWith(name.c_str(), "air.read_texture_") ? name.find('.', 4) : std::string::npos;
-        bool signLost = lanes != std::string::npos && (!name.compare(lanes, 5, ".v4i3") || !name.compare(lanes, 5, ".v4i1"));
-        if (!LLVMIsDeclaration(f) || !LLVMGetFirstUse(f) || (!fence && !signLost && (at == std::string::npos || !startsWith(name.c_str(), "air.")))) continue;
-        if (!fence && !load && !store) {
-            std::string plain = signLost ? name.substr(0, lanes) + ".u" + name.substr(lanes) : name.substr(0, at) + "." + name.substr(at + strlen(kCoherent));
-            LLVMValueRef existing = LLVMGetNamedFunction(module, plain.c_str());
-            if (existing && LLVMTypeOf(existing) != LLVMTypeOf(f)) continue;
-            lowered += (unsigned)callsTo(f).size();
-            if (existing) LLVMReplaceAllUsesWith(f, existing);
-            else LLVMSetValueName(f, plain.c_str());
-            continue;
-        }
-        for (LLVMValueRef call : callsTo(f, fence ? 3 : store ? 2 : 1)) {
-            LLVMPositionBuilderBefore(b, call);
-            if (fence) {
-                LLVMValueRef order = LLVMGetOperand(call, 1), scope = LLVMGetOperand(call, 2);
-                bool relaxed = LLVMIsAConstantInt(order) && !LLVMConstIntGetZExtValue(order);
-                bool local = LLVMIsAConstantInt(scope) && LLVMConstIntGetZExtValue(scope) != 2;  // thread_scope_device = 2
-                const char *barrier = local ? "llvm.nvvm.membar.cta" : "llvm.nvvm.membar.gl";
-                LLVMTypeRef type = LLVMFunctionType(LLVMVoidTypeInContext(g.context), nullptr, 0, 0);
-                LLVMValueRef membar = LLVMGetNamedFunction(module, barrier);
-                if (!relaxed) LLVMBuildCall(b, membar ? membar : LLVMAddFunction(module, barrier, type), nullptr, 0, "");
-            } else {  // aligned as its scalars: the call doesn't say, and a packed vector's address is no better
-                LLVMValueRef access = load ? LLVMBuildLoad(b, LLVMGetOperand(call, 0), "")
-                                           : LLVMBuildStore(b, LLVMGetOperand(call, 0), LLVMGetOperand(call, 1));
-                LLVMSetVolatile(access, 1);
-                LLVMSetAlignment(access, scalarBytes(load ? LLVMTypeOf(call) : LLVMTypeOf(LLVMGetOperand(call, 0))));
-                if (load) LLVMReplaceAllUsesWith(call, access);
-            }
-            LLVMInstructionEraseFromParent(call);
-            lowered++;
-        }
-    }
-    LLVMDisposeBuilder(b);
-    return lowered;
+// Common/CoherentAccesses.h, with Kepler's memory barriers as the fences. Left bare, a kernel with one ran and wrote nothing,
+// and an integer texture read without its sign crashed the plugin. The plugin starts by cloning the module, then links the
+// library functions it finds a use of, or none at all: so this runs just before the clone. NVAIR_COHERENT_FIX. (n56, s09, s80)
+static void emitMemoryBarrier(LLVMModuleRef module, LLVMBuilderRef builder, LLVMValueRef, LLVMValueRef scope) {
+    bool withinThreadgroup = LLVMIsAConstantInt(scope) && !coherent::isConstant(scope, coherent::ThreadScopeDevice);
+    const char *name = withinThreadgroup ? "llvm.nvvm.membar.cta" : "llvm.nvvm.membar.gl";
+    LLVMValueRef barrier = LLVMGetNamedFunction(module, name);
+    if (!barrier) barrier = LLVMAddFunction(module, name, LLVMFunctionType(LLVMVoidTypeInContext(LLVMGetModuleContext(module)), nullptr, 0, 0));
+    LLVMBuildCall(builder, barrier, nullptr, 0, "");
 }
 
 // Inlines the always_inline helpers made here (nvair.*), which the inliner then deletes. Nothing the plugin made is
@@ -2842,7 +2791,7 @@ static void *hookedClone(void *result, LLVMModuleRef module) {
     if (!dladdr(__builtin_return_address(0), &caller) || !isPlugin(caller.dli_fname)) return cloneModule(result, module);
 #endif
     if (module && !disabled("NVAIR_COHERENT_FIX"))
-        if (unsigned count = lowerCoherentAccesses(module); count && logging())
+        if (unsigned count = coherent::lowerAccesses(module, emitMemoryBarrier); count && logging())
             fprintf(stderr, "[nvair] %u coherent access(es) and fence(s) lowered\n", count);
     return cloneModule(result, module);
 }

@@ -34,6 +34,7 @@
 #include "gen7eu.h"
 #include "LLVM38.h"
 #include "PluginFile.h"
+#include "CoherentAccesses.h"
 
 extern "C" int passManagerRun(void *self, LLVMModuleRef module) asm("__ZN4llvm6legacy11PassManager3runERNS_6ModuleE");
 
@@ -6054,6 +6055,22 @@ static unsigned dropInlineAsm(LLVMModuleRef module) {
     return disabled("INTEL_INLINE_ASM_FIX") ? 0 : dropUnusedInlineAsmCalls(module);
 }
 
+// ---- MSL 3.2's coherent accesses and fences --------------------------------------------------------------------------
+// Common/CoherentAccesses.h. The plugin crashed on them (IGILUniformAnalysis::updateArgsDependency). A SIMD group is one
+// hardware thread here, so its barrier waits for nobody: it is the memory fence alone. (s09, s80)
+static void emitSimdgroupBarrier(LLVMModuleRef module, LLVMBuilderRef builder, LLVMValueRef memoryFlags, LLVMValueRef) {
+    static const char kBarrier[] = "air.simdgroup.barrier";
+    enum { ThreadScopeSimdgroup = 4 };
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(LLVMGetModuleContext(module)), parameters[] = {i32, i32};
+    LLVMValueRef barrier = LLVMGetNamedFunction(module, kBarrier);
+    if (!barrier) barrier = LLVMAddFunction(module, kBarrier, LLVMFunctionType(LLVMVoidTypeInContext(LLVMGetModuleContext(module)), parameters, 2, 0));
+    LLVMValueRef arguments[] = {memoryFlags, LLVMConstInt(i32, ThreadScopeSimdgroup, 0)};
+    LLVMBuildCall(builder, barrier, arguments, 2, "");
+}
+static unsigned lowerCoherentAccesses(LLVMModuleRef module) {
+    return disabled("INTEL_COHERENT_FIX") ? 0 : coherent::lowerAccesses(module, emitSimdgroupBarrier);
+}
+
 enum PluginScope { kEveryPlugin, kIvyBridgeOnly, kHaswellOnly };
 enum Condition { kAlways, kOnlyIfPreviousChanged };
 struct ModuleFix {
@@ -6064,6 +6081,7 @@ struct ModuleFix {
 };
 // In this order: some rewrites prepare the module for later ones.
 static const ModuleFix kModuleFixes[] = {
+    {lowerCoherentAccesses, "%u coherent access(es) and fence(s) lowered"},  // first: the others don't know them
     {ivbInlineConstants, "%u load(s) of program-scope constants read their values", kIvyBridgeOnly},
     {ivbArgumentBuffers, "%u function(s): argument-buffer pointers made hidden buffers", kIvyBridgeOnly},
     {ivbArgumentBufferOffsets, "%u argument-buffer member access(es) in vertex/fragment functions done at byte offsets", kIvyBridgeOnly},
