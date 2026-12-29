@@ -1,4 +1,4 @@
-// AMDBronzeCompat.dylib: fixes for bugs in OCLP's 12.7.6 AMD Metal driver (AMDMTLBronzeDriver: GCN), in every process
+// AMDBronzeCompat.dylib: fixes for bugs in OCLP's 12.5 and 12.7.6 AMD Metal driver (AMDMTLBronzeDriver: GCN and Polaris; one build), in every process
 // that uses the driver. It's loaded by a weak load command added to the driver itself (../build.sh). Each hook checks for what it
 // relies on and stays out otherwise.
 //   1. stencil through texture views of mip 1+ (written to the wrong level and slice; shaders read the wrong place)

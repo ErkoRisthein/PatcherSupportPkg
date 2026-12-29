@@ -1,5 +1,5 @@
-// AMDTextureAtomics.dylib: fixes for the 12.7.6 AMD shader compiler (AMDShared + libAMDIL902 + ATIRadeonX4000SCLib) that
-// OCLP installs for GCN GPUs on macOS 14+. It works in three places:
+// AMDTextureAtomics.dylib: fixes for the 12.5 and 12.7.6 AMD shader compilers (AMDShared + libAMDIL902 + ATIRadeonX4000SCLib) that
+// OCLP installs for GCN GPUs on macOS 13+. It works in three places:
 //   - ILPluginHelper::compileShader, on the LLVM 5 AIR module before libAMDIL902 lowers it: the module fixes
 //     (kModuleFixes), and texture atomics, which libAMDIL902 drops: each becomes a texture write whose lod operand
 //     carries a tag (0x7A7000xx) naming the operation;
@@ -53,11 +53,12 @@ static bool disabled(const char *setting) {
 }
 
 // ---- pinned LLVM 5 API inside libAMDIL902 -----------------------------------------------------------------------
-// OCLP 3.0.0's 12.7.6-GCN-Extended libAMDIL902, and the same file patched by libAMDIL902/make_parser_fix.py, which keeps symbols
-// and data layouts. Identified by the LC_UUID and the SHA-256 of the __TEXT segment's bytes after the load commands,
-// independent of the code signature (tools/textpin.py computes the same values).
-static const unsigned char kProviderUUID[16] = {
-    0xd1, 0xdd, 0x66, 0xb4, 0x1d, 0xe4, 0x36, 0x39, 0xad, 0x04, 0xa0, 0xfe, 0x2a, 0xc6, 0x8a, 0xae};
+// OCLP's 12.7.6-GCN-Extended and 12.5 libAMDIL902 (the same code, linked at two addresses), and the same files patched by
+// libAMDIL902/make_parser_fix.py, which keeps symbols and data layouts. Identified by the LC_UUID and the SHA-256 of the __TEXT
+// segment's bytes after the load commands, independent of the code signature (tools/textpin.py computes the same values).
+static const unsigned char kProviderUUIDs[][16] = {
+    {0xd1, 0xdd, 0x66, 0xb4, 0x1d, 0xe4, 0x36, 0x39, 0xad, 0x04, 0xa0, 0xfe, 0x2a, 0xc6, 0x8a, 0xae},   // 12.7.6-GCN-Extended
+    {0xd5, 0xcf, 0x00, 0x07, 0x89, 0x35, 0x31, 0x93, 0xb3, 0xf1, 0xd0, 0xb3, 0xdd, 0x0d, 0xcc, 0x91}};  // 12.5 and 12.5-GCN-25
 static const unsigned char kProviderTextHashes[][32] = {{
     0x50, 0x56, 0x8d, 0x67, 0x34, 0x16, 0xa4, 0xeb, 0x65, 0x13, 0xf5, 0x0d, 0xe0, 0x9c, 0x43, 0x2e,
     0x75, 0x3a, 0x0a, 0x00, 0xd0, 0x3c, 0x23, 0x75, 0x11, 0xf4, 0x28, 0x44, 0xab, 0x8f, 0x84, 0x74}, {
@@ -68,8 +69,23 @@ static const unsigned char kProviderTextHashes[][32] = {{
     0x73, 0xed, 0x92, 0xba, 0xa3, 0x68, 0xd8, 0x12, 0x7c, 0x2d, 0x6d, 0x25, 0x31, 0x86, 0x76, 0x97,
     0x64, 0x01, 0xa4, 0x6c, 0x92, 0x8c, 0xea, 0x1f, 0xa2, 0x47, 0xd6, 0x59, 0x83, 0x7f, 0x06, 0x3a}, {
     0xaf, 0xd0, 0x59, 0x3b, 0x7b, 0x13, 0x91, 0xaa, 0x70, 0xdd, 0xa8, 0x6e, 0x4a, 0xb1, 0x62, 0x34,
-    0x8d, 0x17, 0xbd, 0xa9, 0x13, 0xe5, 0xa5, 0x1d, 0x00, 0x4e, 0xdb, 0x09, 0x91, 0x21, 0xad, 0x25}};
-// Stock; patches 1-6; and without patch 4, 5 or 6 (the tests' "without the fix").
+    0x8d, 0x17, 0xbd, 0xa9, 0x13, 0xe5, 0xa5, 0x1d, 0x00, 0x4e, 0xdb, 0x09, 0x91, 0x21, 0xad, 0x25}, {
+    0xe4, 0x38, 0x93, 0xcb, 0x0b, 0x79, 0xed, 0x81, 0x99, 0xad, 0x29, 0x80, 0x13, 0xb2, 0xe1, 0xcc,
+    0xc3, 0x7c, 0xa5, 0x51, 0x03, 0x46, 0x90, 0x06, 0x40, 0x6c, 0xbb, 0xb1, 0xa2, 0x76, 0x9c, 0x49}, {
+    0x51, 0x08, 0x94, 0x9f, 0xee, 0xd6, 0x37, 0x9c, 0xfa, 0x19, 0xf8, 0x44, 0x22, 0xb8, 0xd8, 0x77,
+    0x27, 0x3e, 0x75, 0x67, 0xfa, 0xa4, 0x42, 0x31, 0x46, 0xd2, 0xd8, 0x39, 0x84, 0x3c, 0x58, 0x88}, {
+    0x56, 0xdf, 0x17, 0x9a, 0x64, 0x0a, 0x63, 0x55, 0xd7, 0x6f, 0xd8, 0x90, 0x65, 0xb5, 0x7e, 0x5e,
+    0x35, 0x19, 0xa7, 0x1e, 0x11, 0xd3, 0x46, 0x93, 0xf5, 0xdb, 0x32, 0x73, 0x5f, 0xfc, 0x36, 0x2a}, {
+    0x81, 0x5d, 0xcb, 0xa0, 0x45, 0xcd, 0x4b, 0xd1, 0x52, 0x2d, 0x9c, 0xdb, 0xab, 0x71, 0x74, 0x4a,
+    0xa1, 0x67, 0xf9, 0x2f, 0xaf, 0x35, 0x57, 0xe2, 0x9e, 0x9f, 0xea, 0xb1, 0x9d, 0x3e, 0x61, 0x08}};
+// 12.7.6-GCN-Extended: stock; patches 1-6; and without patch 4, 5 or 6 (the tests' "without the fix"). 12.5: stock, patches 1-6.
+// 12.5-GCN-25: stock, patches 2-6 (OCLP's own stub stands in for patch 1).
+
+static bool isProviderUUID(const unsigned char *uuid) {
+    for (size_t k = 0; k < sizeof kProviderUUIDs / sizeof kProviderUUIDs[0]; k++)
+        if (!memcmp(uuid, kProviderUUIDs[k], sizeof kProviderUUIDs[k])) return true;
+    return false;
+}
 
 // True if `bytes` is one of the pinned libAMDIL902 builds.
 static bool isPinnedProvider(const char *bytes, size_t length) {
@@ -86,7 +102,7 @@ static bool isPinnedProvider(const char *bytes, size_t length) {
             textEnd = ((const struct segment_command_64 *)lc)->fileoff + ((const struct segment_command_64 *)lc)->filesize;
     }
     size_t start = sizeof *header + header->sizeofcmds;
-    if (!uuid || memcmp(uuid, kProviderUUID, 16) || textEnd <= start || textEnd > length) return false;
+    if (!uuid || !isProviderUUID(uuid) || textEnd <= start || textEnd > length) return false;
     unsigned char hash[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(bytes + start, (CC_LONG)(textEnd - start), hash);
     for (size_t k = 0; k < sizeof kProviderTextHashes / sizeof kProviderTextHashes[0]; k++)
@@ -3198,13 +3214,23 @@ static int normalizeFetch4(char *il) {
     return n;
 }
 
-// OCLP 2.5's Bronze driver for Sequoia left the FMASK descriptor table (API slot 13) unset for render stages: a fragment shader's
-// texture2d_ms read loaded its FMASK descriptor from address 0 and reset the GPU (a11). Both encoders expand compressed MSAA textures when
-// bound, so the identity sample map would be right there. OCLP 3.0.0's driver sets the table, and with it the identity map reads the
-// wrong samples: only AMD_FMASK_FIX=1 turns this on.
+// The 12.5-24 Bronze driver, which OCLP installs on Sequoia with impostor.dylib beside it, leaves the FMASK descriptor table (API slot
+// 13) unset for render stages: a fragment shader's texture2d_ms read loaded its FMASK descriptor from address 0 and reset the GPU
+// (a11). Both encoders expand compressed MSAA textures when bound, so the identity sample map is right there. Where the table is set
+// (12.7.6-GCN-Extended-25, and the 12.5 sets of Tahoe) the identity map reads the wrong samples. AMD_FMASK_FIX=1 or 0 decides instead.
+static bool sequoiaDriverWithImpostor(void) {
+    static int found = -1;
+    if (found < 0) {
+        char release[32] = "";
+        size_t size = sizeof release;
+        found = sysctlbyname("kern.osrelease", release, &size, NULL, 0) == 0 && atoi(release) == 24 &&
+                !access("/System/Library/Extensions/AMDMTLBronzeDriver.bundle/Contents/MacOS/impostor.dylib", F_OK);
+    }
+    return found;
+}
 static bool fmaskFixEnabled(void) {
     const char *value = getenv("AMD_FMASK_FIX");
-    return value && !strcmp(value, "1");
+    return value ? !strcmp(value, "1") : sequoiaDriverWithImpostor();
 }
 
 // Each FMASK lookup (`load_fptr... rD.mask, coords, imgDescN, samDescN`) becomes the identity map, which SC folds into
