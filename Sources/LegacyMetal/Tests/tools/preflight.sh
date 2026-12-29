@@ -13,7 +13,8 @@ while read -r bundle; do
     found=$(find /Library/Extensions -maxdepth 3 -name Info.plist -path '*.kext/Contents/*' -exec /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' {} \; 2>/dev/null | grep -Fx "$bundle")
     [ -n "$found" ] || say "kext $bundle is loaded from the auxiliary kext collection but its bundle is gone from /Library/Extensions: the next boot won't have it (re-run OCLP's root patch, or restore it, before restarting)"
 done < <(kmutil showloaded --collection aux 2>/dev/null | awk 'NR > 1 {print $6}')
-staged=$(du -sk /System/Volumes/Update 2>/dev/null | awk '{print $1}')
+# (-x: OCLP leaves the system volume mounted in there, at mnt1, until the next restart)
+staged=$(du -skx /System/Volumes/Update 2>/dev/null | awk '{print $1}')
 [ "${staged:-0}" -gt 102400 ] && say "a macOS update is staged in /System/Volumes/Update ($((staged / 1024)) MB): it can replace or remove root-patched files and block OCLP's root patch; restore any missing kext first, then unstage it without a restart with MobileSoftwareUpdate's MSUPurgeSuspendedUpdate (a small ad-hoc signed tool with the softwareupdated helper entitlements, amfi=0x80)"
 [ "$(defaults read /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload 2>/dev/null)" = 1 ] &&
     say "automatic macOS update downloads are on: preparing an update has deleted OCLP's /Library/Extensions kexts on Sequoia"
