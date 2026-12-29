@@ -11,6 +11,7 @@ void installIntelTextures(void);             // IntelTextures.m
 void installIntelSamplers(void);             // IntelSamplers.m
 void installDescriptorChanges(void);         // Descriptors.m
 void installIvyBridgeArgumentBuffers(void);  // IvyBridgeArgumentBindings.m
+void installHaswellNilArguments(void);       // HaswellNilArguments.m
 void installKeplerFixes(void);                // Kepler.m
 
 // Logs a change with LEGACY_METAL_LOG=1.
