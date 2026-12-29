@@ -62,7 +62,9 @@ adapter GeForceAIRCompat.dylib GeForceAIRPlugin.bundle "$HERE/NVIDIAAdapter/nvai
 # for DYLD_INSERT_LIBRARIES with Tests/tools/localcc.dylib (interposes PassManager::run)
 adapter GeForceAIRCompat-test.dylib GeForceAIRPlugin.bundle -DNVAIR_INTERPOSE -Wl,-not_for_dyld_shared_cache \
     "$HERE/NVIDIAAdapter/nvair.cpp" "$HERE/NVIDIAAdapter/libLLVM3802.tbd" &
-clang -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -dynamiclib -O2 -Wall -Wextra -Wno-unused-parameter -I"$HERE/Common" \
+# what the shader compilers' adapters and patches are made from: apps' shader caches are keyed on it (LegacyMetalCompat/ShaderCacheKey.m)
+ADAPTERS=$(cd "$HERE" && find IntelAdapter NVIDIAAdapter Common tools -type f ! -name '.*' ! -name '*.tbd' | LC_ALL=C sort | tr '\n' '\0' | xargs -0 cat | shasum -a 256 | cut -c1-32)
+clang -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -dynamiclib -O2 -Wall -Wextra -Wno-unused-parameter -I"$HERE/Common" -DLEGACY_METAL_ADAPTERS="\"$ADAPTERS\"" \
     -framework Foundation -framework IOKit -framework Metal -install_name @loader_path/LegacyMetalCompat.dylib \
     "$HERE"/LegacyMetalCompat/*.m -o "$B/LegacyMetalCompat.dylib" &
 clang -arch x86_64 -mmacosx-version-min=13.0 -dynamiclib -O2 -Wall -Wl,-no_warn_inits \

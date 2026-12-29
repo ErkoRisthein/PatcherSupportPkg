@@ -474,6 +474,7 @@ The rest of `LegacyMetalCompat/`, on OCLP 3.0.0's slimmed 3802 sets: one file pe
 | s98 | MoltenVK 1.4 makes placement heaps, and Metal ends the app on a GPU of family 1 (Godot, RetroArch, PPSSPP). | A stand-in heap makes each resource separately (`PlacementHeaps.m`). | `LEGACY_METAL_PLACEMENT_HEAPS=0` |
 | s99, s100 | The encoders lack the vertex buffer calls with a stride (MoltenVK 1.4) and the object and mesh bindings (wgpu); Intel's compute encoder also lacks `useHeap:`. An app that calls one ends. | The first bind without the stride, the others do nothing (`NewerEncoderCalls.m`). | `LEGACY_METAL_ENCODER_CALLS=0` |
 | s89 | New depth, stencil and 3D textures hold freed memory, and Safari's WebGPU expects zeros: a web page could read another app's. | In WebKit's GPU process they are cleared when made, 1.5-3 ms each (`ZeroedTextures.m`). | `LEGACY_METAL_ZERO_TEXTURES=0`; `=1` for any process |
+| s101 | Metal's shader caches don't notice the compiler adapters: after an update, apps kept running shaders compiled without them, or with older ones. | The adapters' fingerprint goes into the cache UUID the driver gives Metal, so shaders are compiled again when it changes (`ShaderCacheKey.m`). | `LEGACY_METAL_CACHE_KEY=0` |
 
 **Render passes and pipelines** (`IntelRenderPasses.m` and the files it runs; `LEGACY_METAL_INTEL_PASSES=0` turns the passes' part off)
 

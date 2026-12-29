@@ -20,6 +20,7 @@ void installHaswellNilArguments(void);       // HaswellNilArguments.m
 void installPlacementHeaps(void);            // PlacementHeaps.m
 void installNewerEncoderCalls(void);         // NewerEncoderCalls.m
 void installZeroedTextures(void);            // ZeroedTextures.m
+void installShaderCacheKey(void);            // ShaderCacheKey.m
 void installKeplerFixes(void);                // Kepler.m
 
 // Logs a change with LEGACY_METAL_LOG=1.

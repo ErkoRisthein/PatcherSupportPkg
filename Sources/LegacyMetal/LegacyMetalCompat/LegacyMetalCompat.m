@@ -72,6 +72,7 @@ __attribute__((visibility("default"))) void installLegacyMetalFixes(void) {
     installKeplerFixes();               // over the changed pipelines too
     installPlacementHeaps();
     installNewerEncoderCalls();
+    installShaderCacheKey();
     installZeroedTextures();  // over every other change of new textures
 }
 
