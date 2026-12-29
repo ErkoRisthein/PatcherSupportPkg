@@ -1,5 +1,6 @@
 // WebGL, WebGPU and GPU rendering in browsers: Safari and other WebKit apps, Chrome, Brave, Edge and Electron apps.
 #import "ANGLE.h"
+#include <stdatomic.h>
 
 // Browsers draw with ANGLE, which turns its Metal renderer down three times on these Macs: the Mac's model is older than 2016,
 // the GPU is of family 1 only, the GPU is NVIDIA's. The GPUs manage what ANGLE needs when it leaves out what their drivers
@@ -12,18 +13,37 @@
 static const char kFeaturesOff[] = "hasTextureSwizzle:hasStencilAutoResolve:allowSamplerCompareGradient:disableMetalOnNvidia";
 static const char kFeaturesOnInWebKit[] = "hasEvents";  // off on NVIDIA; Safari 18 loses every context without GL_ARB_sync
 
-// WebCore asks for the GPU's family before it starts ANGLE.
-static BOOL isWebKit(const char *image) { return !strcmp(image, kWebKitANGLE) || !strcmp(image, "WebCore"); }
+// Who asks for the GPU's family. Metal itself does so many times for every texture, in every app, and to find the image of an address
+// dyld searches that image's whole symbol table: a new texture took 1.2 ms instead of 0.03. So the answer is kept for each address.
+typedef enum { AskedByChromium = 1, AskedByWebKit = 2, AskedByANGLE = 4, AskedByWebGPU = 8 } Asker;
+static uint64_t askerInImage(const char *image) {
+    const BOOL webKit = !strcmp(image, kWebKitANGLE) || !strcmp(image, "WebCore");  // WebCore asks before it starts ANGLE
+    return (isChromium(image) ? AskedByChromium : 0) | (webKit ? AskedByWebKit : 0) | (holdsANGLE(image) || webKit ? AskedByANGLE : 0) |
+           (!strcmp(image, "WebGPU") ? AskedByWebGPU : 0);
+}
+static Asker askerAt(const void *address) {
+    enum { kPlaces = 1024, kAddressBits = 56 };
+    static _Atomic(uint64_t) places[kPlaces];  // a calling address, and its asker in the bits above
+    const uint64_t caller = (uintptr_t)address;
+    _Atomic(uint64_t) *place = &places[(caller ^ caller >> 10) % kPlaces];
+    uint64_t known = atomic_load_explicit(place, memory_order_relaxed);
+    if ((known & ((1ull << kAddressBits) - 1)) != caller) {
+        known = askerInImage(callerImage(address)) << kAddressBits | caller;
+        atomic_store_explicit(place, known, memory_order_relaxed);
+    }
+    return (Asker)(known >> kAddressBits);
+}
+
 static void addToEnvironment(const char *variable, const char *features) {
     const char *set = getenv(variable);
     NSString *all = set && *set ? [NSString stringWithFormat:@"%s:%s", set, features] : @(features);
     setenv(variable, all.UTF8String, 1);
 }
-static void chooseFeatures(const char *caller) {  // ANGLE reads them after it has asked for the GPU's family
+static void chooseFeatures(Asker asker) {  // ANGLE reads them after it has asked for the GPU's family
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         addToEnvironment("ANGLE_FEATURE_OVERRIDES_DISABLED", kFeaturesOff);
-        if (isWebKit(caller)) addToEnvironment("ANGLE_FEATURE_OVERRIDES_ENABLED", kFeaturesOnInWebKit);
+        if (asker & AskedByWebKit) addToEnvironment("ANGLE_FEATURE_OVERRIDES_ENABLED", kFeaturesOnInWebKit);
     });
 }
 
@@ -46,13 +66,12 @@ static BOOL (*originalSupportsFamily)(id, SEL, MTLGPUFamily);
 // Whatever other GPUs the Mac has: the browser has chosen this one already. In Safari on a MacBook Pro with two it is the integrated one.
 static BOOL supportsFamily(id self, SEL _cmd, MTLGPUFamily family) {
     const void *address = __builtin_return_address(0);
-    const char *caller = callerImage(address);
-    const BOOL forDawnsExtras = isChromium(caller) && isForSubgroupsOrSwizzles(family, address);
-    const BOOL forANGLE = holdsANGLE(caller) || isWebKit(caller), forWebGPU = !strcmp(caller, "WebGPU");
-    if (forANGLE) chooseFeatures(caller);
+    const Asker asker = askerAt(address);
+    const BOOL forDawnsExtras = asker & AskedByChromium && isForSubgroupsOrSwizzles(family, address);
+    if (asker & AskedByANGLE) chooseFeatures(asker);
     if (originalSupportsFamily(self, _cmd, family)) return YES;
-    if (family != MTLGPUFamilyMac2 || forDawnsExtras || (!forANGLE && !forWebGPU)) return NO;
-    report("%s's GPU family check passed", caller);
+    if (family != MTLGPUFamilyMac2 || forDawnsExtras || !(asker & (AskedByANGLE | AskedByWebGPU))) return NO;
+    report("%s's GPU family check passed", callerImage(address));
     return YES;
 }
 
