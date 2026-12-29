@@ -16,6 +16,7 @@ void installIntelFrameworks(void);           // IntelFrameworks.m
 void installIvyBridgeDraws(void);            // IvyBridgeDraws.m
 void installDescriptorChanges(void);         // Descriptors.m
 void installIvyBridgeArgumentBuffers(void);  // IvyBridgeArgumentBindings.m
+void installKeplerFixes(void);                // Kepler.m
 
 // Logs a change with LEGACY_METAL_LOG=1.
 void report(const char *format, ...) __attribute__((format(printf, 1, 2)));

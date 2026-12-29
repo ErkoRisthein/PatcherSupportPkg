@@ -68,6 +68,7 @@ __attribute__((visibility("default"))) void installLegacyMetalFixes(void) {
     installIvyBridgeDraws();
     installDescriptorChanges();  // over the Intel passes, which get the changed descriptors
     installIvyBridgeArgumentBuffers();  // over the changed pipelines
+    installKeplerFixes();               // likewise
 }
 
 // A Mac with two of these GPUs loads a copy with each driver. The first copy makes all the changes, again as each driver arrives, so
