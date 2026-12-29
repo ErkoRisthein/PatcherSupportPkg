@@ -11,7 +11,8 @@ static MTLRenderPipelineDescriptor *changedPipeline(id<MTLDevice> device, MTLRen
 static MTLRenderPassDescriptor *changedPass(id<MTLDevice> device, MTLRenderPassDescriptor *descriptor) {
     if (!descriptor) return nil;
     descriptor = passWithFourSamples(device, descriptor);
-    return passWithAttachment(device, descriptor);
+    descriptor = passWithAttachment(device, descriptor);
+    return passWithStencilClearIn8Bits(descriptor);
 }
 static MTLTextureDescriptor *changedTexture(id<MTLDevice> device, MTLTextureDescriptor *descriptor) {
     if (!descriptor) return nil;
