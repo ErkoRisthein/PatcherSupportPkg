@@ -64,25 +64,33 @@ static const Call kComputeCalls[] = {
     {"useHeap:", (IMP)doNothing}, {"useHeaps:count:", (IMP)doNothing},
 };
 
-// Only to the driver's class, over Metal's throwing method, whose type encoding it takes: other GPUs' encoders keep theirs.
-static void answerCalls(const char *encoder, const Call *calls, size_t count) {
+// Metal's class throws for some calls and doesn't have the others: then the protocol knows the types.
+static const char *typesOf(Class class, SEL selector, Protocol *protocol) {
+    Method inherited = class_getInstanceMethod(class, selector);
+    return inherited ? method_getTypeEncoding(inherited) : protocol_getMethodDescription(protocol, selector, YES, YES).types;
+}
+
+// Only to the driver's class, over Metal's throwing method: other GPUs' encoders keep theirs.
+static void answerCalls(const char *encoder, Protocol *protocol, const Call *calls, size_t count) {
     Class class = objc_getClass(encoder);
     if (!class) return;
     unsigned added = 0;
     for (size_t i = 0; i < count; i++) {
         SEL selector = sel_registerName(calls[i].selector);
-        Method inherited = class_getInstanceMethod(class, selector);
-        if (inherited) added += class_addMethod(class, selector, calls[i].implementation, method_getTypeEncoding(inherited));
+        const char *types = typesOf(class, selector, protocol);
+        if (types) added += class_addMethod(class, selector, calls[i].implementation, types);
     }
     if (added) report("%s: %u missing calls answered", encoder, added);
 }
 
 void installNewerEncoderCalls(void) {
     if (switchedOff("LEGACY_METAL_ENCODER_CALLS")) return;
-    static const char *const kRenderEncoders[] = {"NVMTLRenderCommandEncoder_KEPLER_A", "NVMTLRenderCommandEncoder_KEPLER_B", "MTLIGAccelRenderCommandEncoder"};
-    static const char *const kComputeEncoders[] = {"NVMTLComputeCommandEncoder_KEPLER_COMPUTE_A", "NVMTLComputeCommandEncoder_KEPLER_COMPUTE_B", "MTLIGAccelComputeCommandEncoder"};
+    static const char *const kRenderEncoders[] = {"NVMTLRenderCommandEncoder_KEPLER_A", "NVMTLRenderCommandEncoder_KEPLER_B", "MTLIGAccelRenderCommandEncoder",
+                                                  "BronzeMtlRenderCmdEncoder"};
+    static const char *const kComputeEncoders[] = {"NVMTLComputeCommandEncoder_KEPLER_COMPUTE_A", "NVMTLComputeCommandEncoder_KEPLER_COMPUTE_B", "MTLIGAccelComputeCommandEncoder",
+                                                   "BronzeMtlComputeCmdEncoder"};
     for (size_t i = 0; i < sizeof kRenderEncoders / sizeof *kRenderEncoders; i++)
-        answerCalls(kRenderEncoders[i], kRenderCalls, sizeof kRenderCalls / sizeof *kRenderCalls);  // adds nothing the second time
+        answerCalls(kRenderEncoders[i], @protocol(MTLRenderCommandEncoder), kRenderCalls, sizeof kRenderCalls / sizeof *kRenderCalls);  // adds nothing the second time
     for (size_t i = 0; i < sizeof kComputeEncoders / sizeof *kComputeEncoders; i++)
-        answerCalls(kComputeEncoders[i], kComputeCalls, sizeof kComputeCalls / sizeof *kComputeCalls);
+        answerCalls(kComputeEncoders[i], @protocol(MTLComputeCommandEncoder), kComputeCalls, sizeof kComputeCalls / sizeof *kComputeCalls);
 }
