@@ -1,0 +1,1732 @@
+// Fixes for Apple's Kepler driver (GeForceMTLDriver "12.0 Beta 6-3802" and its -24 / -25 builds), made at the Metal API: methods it
+// lacks, features it reports but gets wrong, and results that come out wrong. The compiler's own bugs are GeForceAIRCompat.dylib's
+// (NVIDIAAdapter/); items 58 and 62 need both. Methods are found by name and patched code by its bytes; what isn't recognised is left
+// alone. The item numbers are MetalOldCompat's, which these come from. LEGACY_METAL_KEPLER_<name>=0 turns one off.
+//
+//  44. MetalFX's temporal scaler, which needs quad-group functions: reported unsupported
+//  53. small stencil uploads not ordered before the blit encoder's next command: ordered
+//  54. methods the driver lacks (swizzled views, indirect command buffers): a plain view where that's the same, no ICB
+//  55. MSAA resolves into level 1+ never arrived after a pass that draws: through a temporary texture
+//  56. views of texture views lost the first view's offset: made from the root texture
+//  57. MPSGraph's softmax over an axis but the last came out wrong: over the last axis between transposes
+//  58. texture atomics: such textures made linear in a buffer bound at the Kepler adapter's hidden index
+//  59. visibility results kept only the last draw's count: a slot per draw, summed when the encoder ends
+//  60. new private and managed buffers and counter sample buffers held a freed buffer's contents: zero-filled
+//  61. counter resolves read a result buffer nothing made resident (device lost): made resident first
+//  62. depth / stencil read through texture2d gave (d, d, d, d): a binding mask at the adapter's hidden index
+//  65. buffer / 3D texture copies over several slices with a padded bytesPerImage: a slice at a time
+//  67. uploads into a BC texture's last, partial row of blocks wrote nothing: height rounded up to the block
+//  69. triangles across the viewport edge drawn as fans, wide points outside it culled: guard bands 256x
+//  70. reversed viewport depth ranges mapped as if in order: z scale and translate set to zfar - znear, znear
+//  71. 2x and 8x sample positions reported in another order than the hardware's: reported in its order
+//  80. depth-only buffer/texture copies with DepthFromDepthStencil moved 32-bit floats: the option dropped
+//  81. stencil clear values above 255 broke the pass: masked to 8 bits
+//  82. managed buffers / textures freed before the commit that uploads them crashed it: kept until then
+//  88. swizzled texture views were nil (MoltenVK: Godot's L8 / LA8 and font textures): swizzled in the header
+//  89. argument encoders said 8-byte alignment, constant buffers bind in 256-byte steps (Godot's glow): 256
+#import "LegacyMetalCompat.h"
+#import <IOKit/IOKitLib.h>
+#import <objc/message.h>
+#include <ctype.h>
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
+#include <mach-o/nlist.h>
+#include <mach/mach.h>
+#include <os/lock.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/ucontext.h>
+
+enum { kUsageShaderAtomic = 0x20 };  // MTLTextureUsageShaderAtomic, macOS 14's
+
+// Replacements for new / copy / init family methods return an owned (+1) object, and init replacements consume self:
+// without these annotations ARC retains and autoreleases what they return, which then lives until a pool drains (never,
+// in processes that drain none, such as dawn.node).
+#define RETURNS_RETAINED __attribute__((ns_returns_retained))
+
+typedef struct { const char *sel; IMP imp; const char *types; } MethodEntry;
+
+static void addMethods(Class c, const char *what, const MethodEntry *methods, size_t count) {
+    if (!c) return;
+    for (size_t i = 0; i < count; i++) {
+        BOOL added = class_addMethod(c, sel_registerName(methods[i].sel), methods[i].imp, methods[i].types);
+        report("%s %s: %s", what, methods[i].sel, added ? "added" : "already present");
+    }
+}
+
+// The Kepler driver has each encoder class twice, with the same code: _KEPLER_A (GK104 / 106 / 107: most 600 / 700
+// cards) and _KEPLER_B (GK110, GK208), and _KEPLER_COMPUTE_A / _B. keplerSwizzle hooks an _A selector and its _B twin
+// with the same hook and returns the _A original. A hook calls its original through NVO(orig) (NVOR(orig, receiver) for
+// another receiver), which is the _B twin's for a _B encoder.
+typedef struct { IMP a, b; } NVTwin;
+static NVTwin nvTwins[64];
+static int nvTwinCount;
+static Class nvTwinClasses[8];
+static int nvTwinClassCount;
+static IMP keplerSwizzle(const char *cls, const char *sel, IMP imp) {
+    IMP a = replaceMethod(cls, sel, imp);
+    size_t length = strlen(cls);
+    char twin[128];
+    if (!a || length < 2 || length >= sizeof twin || strcmp(cls + length - 2, "_A") || nvTwinCount == 64) return a;
+    memcpy(twin, cls, length + 1);
+    twin[length - 1] = 'B';
+    if (!definesMethod(twin, sel)) return a;
+    IMP b = replaceMethod(twin, sel, imp);
+    if (!b) return a;
+    nvTwins[nvTwinCount++] = (NVTwin){a, b};
+    Class c = objc_getClass(twin);
+    int known = 0;
+    for (int i = 0; i < nvTwinClassCount; i++) known |= nvTwinClasses[i] == c;
+    if (!known && nvTwinClassCount < 8) nvTwinClasses[nvTwinClassCount++] = c;
+    return a;
+}
+static BOOL nvIsKeplerB(__unsafe_unretained id object) {
+    Class c = object ? object_getClass(object) : Nil;
+    for (int depth = 0; c && depth < 3; depth++, c = class_getSuperclass(c))  // the driver's _Statistics etc. subclasses too
+        for (int i = 0; i < nvTwinClassCount; i++)
+            if (c == nvTwinClasses[i]) return YES;
+    return NO;
+}
+static IMP nvOriginal(__unsafe_unretained id receiver, IMP a) {
+    if (!nvTwinCount || !nvIsKeplerB(receiver)) return a;
+    for (int i = 0; i < nvTwinCount; i++)
+        if (nvTwins[i].a == a) return nvTwins[i].b;
+    return a;
+}
+#define NVOR(orig, receiver) ((__typeof__(orig))nvOriginal((receiver), (IMP)(orig)))
+#define NVO(orig) NVOR(orig, self)
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"  // the reflection API macOS 12 has too (MTLArgument)
+
+typedef id (*ABReflMsgIMP)(id, SEL, id, MTLPipelineOption, id *, NSError **) RETURNS_RETAINED;  // the reflection variants, by message
+typedef id (*ABRenderReflIMP)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, MTLAutoreleasedRenderPipelineReflection *, NSError **) RETURNS_RETAINED;
+typedef void (*ABRenderOptAsyncIMP)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, MTLNewRenderPipelineStateWithReflectionCompletionHandler);
+typedef id (*ABComputeFnReflIMP)(id, SEL, id<MTLFunction>, MTLPipelineOption, MTLAutoreleasedComputePipelineReflection *, NSError **) RETURNS_RETAINED;
+typedef id (*ABComputeDescReflIMP)(id, SEL, MTLComputePipelineDescriptor *, MTLPipelineOption, MTLAutoreleasedComputePipelineReflection *, NSError **) RETURNS_RETAINED;
+typedef void (*ABComputeFnOptAsyncIMP)(id, SEL, id<MTLFunction>, MTLPipelineOption, MTLNewComputePipelineStateWithReflectionCompletionHandler);
+typedef void (*ABComputeDescOptAsyncIMP)(id, SEL, MTLComputePipelineDescriptor *, MTLPipelineOption, MTLNewComputePipelineStateWithReflectionCompletionHandler);
+
+static id abRender(id self, SEL _cmd, MTLRenderPipelineDescriptor *d, NSError **error) __attribute__((ns_returns_retained));
+static id abRender(id self, SEL _cmd, MTLRenderPipelineDescriptor *d, NSError **error) {
+    return ((ABReflMsgIMP)objc_msgSend)(
+        self, sel_registerName("newRenderPipelineStateWithDescriptor:options:reflection:error:"), d, MTLPipelineOptionNone, NULL, error);
+}
+static void abRenderAsync(id self, SEL _cmd, MTLRenderPipelineDescriptor *d, MTLNewRenderPipelineStateCompletionHandler handler) {
+    ((void (*)(id, SEL, id, MTLPipelineOption, id))objc_msgSend)(
+        self, sel_registerName("newRenderPipelineStateWithDescriptor:options:completionHandler:"), d, MTLPipelineOptionNone,
+        ^(id<MTLRenderPipelineState> p, MTLRenderPipelineReflection *r, NSError *e) { handler(p, e); });
+}
+static id abComputeFn(id self, SEL _cmd, id<MTLFunction> f, NSError **error) __attribute__((ns_returns_retained));
+static id abComputeFn(id self, SEL _cmd, id<MTLFunction> f, NSError **error) {
+    return ((ABReflMsgIMP)objc_msgSend)(
+        self, sel_registerName("newComputePipelineStateWithFunction:options:reflection:error:"), f, MTLPipelineOptionNone, NULL, error);
+}
+static void abComputeFnAsync(id self, SEL _cmd, id<MTLFunction> f, MTLNewComputePipelineStateCompletionHandler handler) {
+    ((void (*)(id, SEL, id, MTLPipelineOption, id))objc_msgSend)(
+        self, sel_registerName("newComputePipelineStateWithFunction:options:completionHandler:"), f, MTLPipelineOptionNone,
+        ^(id<MTLComputePipelineState> p, MTLComputePipelineReflection *r, NSError *e) { handler(p, e); });
+}
+
+typedef void (*ABSetBufferIMP)(id, SEL, id, NSUInteger, NSUInteger);
+typedef void (*ABSetOffsetIMP)(id, SEL, NSUInteger, NSUInteger);
+typedef void (*ABSetBuffersIMP)(id, SEL, const id __unsafe_unretained *, const NSUInteger *, NSRange);
+typedef void (*ABSetBytesIMP)(id, SEL, const void *, NSUInteger, NSUInteger);
+typedef void (*ABSetPipelineIMP)(id, SEL, id);
+
+#pragma clang diagnostic pop
+
+typedef void (*EndEncodingIMP)(id, SEL);
+
+static const void *kPendingResolveCopies = &kPendingResolveCopies;
+
+typedef id (*RenderEncoderIMP)(id, SEL, MTLRenderPassDescriptor *);
+
+// The texture a view renders into, with the view's level/slice added (same pixel format only).
+static id<MTLTexture> rootTexture(id<MTLTexture> texture, NSUInteger *level, NSUInteger *slice) {
+    while (texture.parentTexture && texture.parentTexture.pixelFormat == texture.pixelFormat) {
+        *level += texture.parentRelativeLevel;
+        *slice += texture.parentRelativeSlice;
+        texture = texture.parentTexture;
+    }
+    return texture;
+}
+
+// 81. Stencil clear values above 255: on Kepler 258 left the pass's stencil unwritten and 65539 failed the command
+// buffer (Safari's WebGPU passes the value through). The pass's clearStencil is masked to its 8 bits. Test: n49.
+static MTLRenderPassDescriptor *withMaskedStencilClear(MTLRenderPassDescriptor *descriptor) {
+    static int setting;  // 1 on, -1 off
+    if (!setting) {
+        const char *value = getenv("LEGACY_METAL_KEPLER_STENCIL_CLEAR");
+        setting = value && !strcmp(value, "0") ? -1 : 1;
+    }
+    if (setting < 0 || !descriptor || descriptor.stencilAttachment.clearStencil <= 0xff) return descriptor;
+    MTLRenderPassDescriptor *copy = [descriptor copy];
+    copy.stencilAttachment.clearStencil = descriptor.stencilAttachment.clearStencil & 0xff;
+    return copy;
+}
+
+// Copies each {temporary, destination, level, slice, depth plane} of an encoder's pending list to its destination (items 15, 55).
+static void copyOutOfTemporaries(NSArray *pending) {
+    id<MTLBlitCommandEncoder> blit = [(id<MTLCommandBuffer>)pending[0] blitCommandEncoder];
+    for (NSArray *copy in pending[1]) {
+        id<MTLTexture> temporary = copy[0], target = copy[1];
+        NSUInteger level = [copy[2] unsignedIntegerValue], slice = [copy[3] unsignedIntegerValue], plane = [copy[4] unsignedIntegerValue];
+        [blit copyFromTexture:temporary sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(temporary.width, temporary.height, 1) toTexture:target destinationSlice:slice
+             destinationLevel:level destinationOrigin:MTLOriginMake(0, 0, plane)];
+    }
+    [blit endEncoding];
+}
+
+// 55. On the Kepler driver an MSAA resolve into mip level 1+ never arrives after a pass that draws (clear-only passes
+// and level 0 are right). It resolves into a temporary 2D texture that a blit copies to the level
+// when the encoder ends. Test: s25 on the GTX 770.
+static RenderEncoderIMP origNVRenderEncoder;
+static EndEncodingIMP origNVRenderEndEncoding;
+static BOOL nvResolveLevels;  // item 55 on
+static id nvRenderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+    descriptor = withMaskedStencilClear(descriptor);  // item 81
+    MTLRenderPassDescriptor *redirected = nil;
+    NSMutableArray *copies = nil;  // {temporary, destination, level, slice, depth plane}
+    for (NSUInteger i = 0; descriptor && nvResolveLevels && i < 8; i++) {
+        MTLRenderPassColorAttachmentDescriptor *a = descriptor.colorAttachments[i];
+        id<MTLTexture> resolve = a.resolveTexture;
+        if (!resolve || (a.storeAction != MTLStoreActionMultisampleResolve && a.storeAction != MTLStoreActionStoreAndMultisampleResolve))
+            continue;
+        NSUInteger level = a.resolveLevel, slice = a.resolveSlice;
+        id<MTLTexture> target = rootTexture(resolve, &level, &slice);
+        if (!level) continue;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:resolve.pixelFormat
+            width:MAX(target.width >> level, 1) height:MAX(target.height >> level, 1) mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget;
+        td.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> temporary = [((id<MTLCommandBuffer>)self).device newTextureWithDescriptor:td];
+        if (!temporary) continue;
+        if (!redirected) {
+            redirected = [descriptor copy];
+            copies = [NSMutableArray array];
+        }
+        MTLRenderPassColorAttachmentDescriptor *r = redirected.colorAttachments[i];
+        r.resolveTexture = temporary;
+        r.resolveLevel = r.resolveSlice = r.resolveDepthPlane = 0;
+        [copies addObject:@[temporary, target, @(level), @(slice), @(a.resolveDepthPlane)]];
+        report("resolve into level %lu slice %lu through a temporary texture", (unsigned long)level, (unsigned long)slice);
+    }
+    id encoder = origNVRenderEncoder(self, _cmd, redirected ?: descriptor);
+    if (encoder && copies.count) objc_setAssociatedObject(encoder, kPendingResolveCopies, @[self, copies], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return encoder;
+}
+static void nvRenderEndEncoding(id self, SEL _cmd) {
+    NSArray *pending = objc_getAssociatedObject(self, kPendingResolveCopies);
+    NVO(origNVRenderEndEncoding)(self, _cmd);
+    if (!pending) return;
+    objc_setAssociatedObject(self, kPendingResolveCopies, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    copyOutOfTemporaries(pending);
+}
+static void keplerResolveLevels(void) {
+    static const char *const kBuffer = "NVMTLCommandBuffer", *const kEncoder = "NVMTLRenderCommandEncoder_KEPLER_A";
+    if (origNVRenderEncoder || !definesMethod(kBuffer, "renderCommandEncoderWithDescriptor:") || !definesMethod(kEncoder, "endEncoding"))
+        return;
+    nvResolveLevels = !switchedOff("LEGACY_METAL_KEPLER_RESOLVE_LEVEL");  // the hook stays for item 73
+    origNVRenderEndEncoding = (EndEncodingIMP)keplerSwizzle(kEncoder, "endEncoding", (IMP)nvRenderEndEncoding);
+    origNVRenderEncoder = (RenderEncoderIMP)replaceMethod(kBuffer, "renderCommandEncoderWithDescriptor:", (IMP)nvRenderEncoder);
+}
+
+typedef void (^BlitCommand)(id<MTLBlitCommandEncoder>);
+
+typedef id (*NewViewRangeIMP)(id, SEL, MTLPixelFormat, MTLTextureType, NSRange, NSRange) RETURNS_RETAINED;
+
+typedef void (*BufferToTextureIMP)(id, SEL, id, NSUInteger, NSUInteger, NSUInteger, MTLSize, id, NSUInteger, NSUInteger, MTLOrigin);
+typedef void (*BufferToTextureOptionsIMP)(id, SEL, id, NSUInteger, NSUInteger, NSUInteger, MTLSize, id, NSUInteger, NSUInteger, MTLOrigin,
+                                          MTLBlitOption);
+
+typedef void (*TextureToBufferIMP)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigin, MTLSize, id, NSUInteger, NSUInteger, NSUInteger);
+typedef void (*TextureToBufferOptionsIMP)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigin, MTLSize, id, NSUInteger, NSUInteger, NSUInteger,
+                                          MTLBlitOption);
+
+// 53. On the Kepler driver a stencil upload of at most 16 KB isn't ordered before the blit encoder's next command, so a
+// copy out right after can read the old contents (sizes 4x3 to 128x128 failed in 10-83% of runs on a GTX 770). Any
+// command in between orders it: a 4-byte fillBuffer into a scratch buffer follows every stencil upload. Test: s62 on
+// the GTX 770.
+static BufferToTextureIMP origNVBufferToTexture;
+static BufferToTextureOptionsIMP origNVBufferToTextureOptions;
+static const void *kNVOrderScratch = &kNVOrderScratch;
+static void nvOrderStencilUpload(id encoder, id<MTLTexture> t, MTLBlitOption options) {
+    MTLPixelFormat f = t.pixelFormat;
+    BOOL stencil = f == MTLPixelFormatStencil8 || ((options & MTLBlitOptionStencilFromDepthStencil) &&
+                                                   (f == MTLPixelFormatDepth32Float_Stencil8 || f == MTLPixelFormatDepth24Unorm_Stencil8 ||
+                                                    f == MTLPixelFormatX32_Stencil8 || f == MTLPixelFormatX24_Stencil8));
+    if (!stencil) return;
+    id<MTLDevice> device = t.device;
+    id<MTLBuffer> scratch = objc_getAssociatedObject(device, kNVOrderScratch);
+    if (!scratch) {
+        scratch = [device newBufferWithLength:4 options:MTLResourceStorageModePrivate];
+        if (!scratch) return;
+        objc_setAssociatedObject(device, kNVOrderScratch, scratch, OBJC_ASSOCIATION_RETAIN);
+    }
+    [(id<MTLBlitCommandEncoder>)encoder fillBuffer:scratch range:NSMakeRange(0, 4) value:0];
+    report("stencil upload ordered (format %lu)", (unsigned long)f);
+}
+static void nvBufferToTexture(id self, SEL _cmd, id buffer, NSUInteger offset, NSUInteger row, NSUInteger image, MTLSize size, id t,
+                              NSUInteger slice, NSUInteger level, MTLOrigin origin) {
+    NVO(origNVBufferToTexture)(self, _cmd, buffer, offset, row, image, size, t, slice, level, origin);
+    nvOrderStencilUpload(self, t, MTLBlitOptionNone);
+}
+static void nvBufferToTextureOptions(id self, SEL _cmd, id buffer, NSUInteger offset, NSUInteger row, NSUInteger image, MTLSize size, id t,
+                                     NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLBlitOption options) {
+    NVO(origNVBufferToTextureOptions)(self, _cmd, buffer, offset, row, image, size, t, slice, level, origin, options);
+    nvOrderStencilUpload(self, t, options);
+}
+static void nvStencilUploadOrder(void) {
+    static const char *const kEncoder = "NVMTLBlitCommandEncoder_KEPLER_A", *const kBufferToTexture =
+        "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:";
+    char withOptions[256];
+    if (origNVBufferToTexture || switchedOff("LEGACY_METAL_KEPLER_STENCIL_ORDER") || !definesMethod(kEncoder, kBufferToTexture)) return;
+    origNVBufferToTexture = (BufferToTextureIMP)keplerSwizzle(kEncoder, kBufferToTexture, (IMP)nvBufferToTexture);
+    snprintf(withOptions, sizeof withOptions, "%soptions:", kBufferToTexture);
+    if (definesMethod(kEncoder, withOptions))
+        origNVBufferToTextureOptions = (BufferToTextureOptionsIMP)keplerSwizzle(kEncoder, withOptions, (IMP)nvBufferToTextureOptions);
+}
+// 65. On the Kepler driver a buffer / 3D texture copy over several slices with bytesPerImage above bytesPerRow x height
+// put slice n in the padding (at n x bytesPerRow x height): done a slice at a time. Test: n15 on the GTX 770.
+// 67. An upload into a BC texture that ends at the level's bottom edge with a height short of a whole block wrote
+// nothing: the height is rounded up to the block (the level's memory holds whole blocks). Test: n17 on the GTX 770.
+static BOOL nvVolumeOn, nvBlockEdgeOn;
+
+// 80. Kepler copies between a buffer and a Depth16Unorm texture wrong with MTLBlitOptionDepthFromDepthStencil (as
+// 32-bit floats), which Safari's WebGPU passes for every depth copy; it only matters for combined formats, so it's
+// dropped for Depth16Unorm and Depth32Float. Test: n48.
+static BOOL nvDepthCopyOn;
+static MTLBlitOption nvDepthOnlyOption(id<MTLTexture> t, MTLBlitOption options) {
+    if (!nvDepthCopyOn || !(options & MTLBlitOptionDepthFromDepthStencil)) return options;
+    MTLPixelFormat f = t.pixelFormat;
+    return f == MTLPixelFormatDepth16Unorm || f == MTLPixelFormatDepth32Float ? options & ~MTLBlitOptionDepthFromDepthStencil : options;
+}
+static BufferToTextureIMP origNVVolumeB2T;
+static BufferToTextureOptionsIMP origNVVolumeB2TOptions;
+static TextureToBufferIMP origNVVolumeT2B;
+static TextureToBufferOptionsIMP origNVVolumeT2BOptions;
+static BOOL nvVolumeSplit(id<MTLTexture> t, MTLSize size, NSUInteger row, NSUInteger image) {
+    return nvVolumeOn && t.textureType == MTLTextureType3D && size.depth > 1 && image != row * size.height;
+}
+static MTLSize nvBlockEdge(id<MTLTexture> t, NSUInteger level, MTLOrigin origin, MTLSize size) {  // item 67
+    if (!nvBlockEdgeOn || !(size.height & 3)) return size;
+    MTLPixelFormat f = t.pixelFormat;
+    BOOL bc = (f >= MTLPixelFormatBC1_RGBA && f <= MTLPixelFormatBC3_RGBA_sRGB) || (f >= MTLPixelFormatBC4_RUnorm && f <= MTLPixelFormatBC5_RGSnorm) ||
+              (f >= MTLPixelFormatBC6H_RGBFloat && f <= MTLPixelFormatBC7_RGBAUnorm_sRGB);
+    NSUInteger height = MAX(t.height >> level, (NSUInteger)1);
+    if (bc && origin.y + size.height == height) size.height = (size.height + 3) & ~(NSUInteger)3;
+    return size;
+}
+static void nvVolumeB2T(id self, SEL _cmd, id buffer, NSUInteger offset, NSUInteger row, NSUInteger image, MTLSize size, id t,
+                        NSUInteger slice, NSUInteger level, MTLOrigin origin) {
+    size = nvBlockEdge(t, level, origin, size);
+    if (!nvVolumeSplit(t, size, row, image)) return NVO(origNVVolumeB2T)(self, _cmd, buffer, offset, row, image, size, t, slice, level, origin);
+    for (NSUInteger z = 0; z < size.depth; z++)
+        NVO(origNVVolumeB2T)(self, _cmd, buffer, offset + z * image, row, image, MTLSizeMake(size.width, size.height, 1), t, slice, level,
+                        MTLOriginMake(origin.x, origin.y, origin.z + z));
+}
+static void nvVolumeB2TOptions(id self, SEL _cmd, id buffer, NSUInteger offset, NSUInteger row, NSUInteger image, MTLSize size, id t,
+                               NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLBlitOption options) {
+    options = nvDepthOnlyOption(t, options);  // item 80
+    size = nvBlockEdge(t, level, origin, size);
+    if (!nvVolumeSplit(t, size, row, image))
+        return NVO(origNVVolumeB2TOptions)(self, _cmd, buffer, offset, row, image, size, t, slice, level, origin, options);
+    for (NSUInteger z = 0; z < size.depth; z++)
+        NVO(origNVVolumeB2TOptions)(self, _cmd, buffer, offset + z * image, row, image, MTLSizeMake(size.width, size.height, 1), t, slice, level,
+                               MTLOriginMake(origin.x, origin.y, origin.z + z), options);
+}
+static void nvVolumeT2B(id self, SEL _cmd, id t, NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLSize size, id buffer,
+                        NSUInteger offset, NSUInteger row, NSUInteger image) {
+    if (!nvVolumeSplit(t, size, row, image)) return NVO(origNVVolumeT2B)(self, _cmd, t, slice, level, origin, size, buffer, offset, row, image);
+    for (NSUInteger z = 0; z < size.depth; z++)
+        NVO(origNVVolumeT2B)(self, _cmd, t, slice, level, MTLOriginMake(origin.x, origin.y, origin.z + z), MTLSizeMake(size.width, size.height, 1),
+                        buffer, offset + z * image, row, image);
+}
+static void nvVolumeT2BOptions(id self, SEL _cmd, id t, NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLSize size, id buffer,
+                               NSUInteger offset, NSUInteger row, NSUInteger image, MTLBlitOption options) {
+    options = nvDepthOnlyOption(t, options);  // item 80
+    if (!nvVolumeSplit(t, size, row, image))
+        return NVO(origNVVolumeT2BOptions)(self, _cmd, t, slice, level, origin, size, buffer, offset, row, image, options);
+    for (NSUInteger z = 0; z < size.depth; z++)
+        NVO(origNVVolumeT2BOptions)(self, _cmd, t, slice, level, MTLOriginMake(origin.x, origin.y, origin.z + z),
+                               MTLSizeMake(size.width, size.height, 1), buffer, offset + z * image, row, image, options);
+}
+static void nvVolumeCopies(void) {  // items 65, 67 and 80; after item 53, whose buffer-to-texture hook it calls
+    static const char *const kEncoder = "NVMTLBlitCommandEncoder_KEPLER_A", *const kBufferToTexture =
+        "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+                             *const kTextureToBuffer =
+        "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:";
+    char withOptions[256];
+    nvVolumeOn = !switchedOff("LEGACY_METAL_KEPLER_VOLUME_COPY");
+    nvBlockEdgeOn = !switchedOff("LEGACY_METAL_KEPLER_BLOCK_EDGE");
+    nvDepthCopyOn = !switchedOff("LEGACY_METAL_KEPLER_DEPTH_COPY");
+    if (origNVVolumeB2T || (!nvVolumeOn && !nvBlockEdgeOn && !nvDepthCopyOn) || !definesMethod(kEncoder, kBufferToTexture)) return;
+    origNVVolumeB2T = (BufferToTextureIMP)keplerSwizzle(kEncoder, kBufferToTexture, (IMP)nvVolumeB2T);
+    snprintf(withOptions, sizeof withOptions, "%soptions:", kBufferToTexture);
+    if (definesMethod(kEncoder, withOptions))
+        origNVVolumeB2TOptions = (BufferToTextureOptionsIMP)keplerSwizzle(kEncoder, withOptions, (IMP)nvVolumeB2TOptions);
+    if (definesMethod(kEncoder, kTextureToBuffer))
+        origNVVolumeT2B = (TextureToBufferIMP)keplerSwizzle(kEncoder, kTextureToBuffer, (IMP)nvVolumeT2B);
+    snprintf(withOptions, sizeof withOptions, "%soptions:", kTextureToBuffer);
+    if (definesMethod(kEncoder, withOptions))
+        origNVVolumeT2BOptions = (TextureToBufferOptionsIMP)keplerSwizzle(kEncoder, withOptions, (IMP)nvVolumeT2BOptions);
+}
+
+static int channelCount(MTLPixelFormat f) {  // 1, 2, or 0 (other / not known)
+    switch (f) {
+        case MTLPixelFormatA8Unorm: return 0;
+        case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Unorm_sRGB: case MTLPixelFormatR8Snorm: case MTLPixelFormatR8Uint: case MTLPixelFormatR8Sint:
+        case MTLPixelFormatR16Unorm: case MTLPixelFormatR16Snorm: case MTLPixelFormatR16Uint: case MTLPixelFormatR16Sint: case MTLPixelFormatR16Float:
+        case MTLPixelFormatR32Uint: case MTLPixelFormatR32Sint: case MTLPixelFormatR32Float:
+            return 1;
+        case MTLPixelFormatRG8Unorm: case MTLPixelFormatRG8Unorm_sRGB: case MTLPixelFormatRG8Snorm: case MTLPixelFormatRG8Uint: case MTLPixelFormatRG8Sint:
+        case MTLPixelFormatRG16Unorm: case MTLPixelFormatRG16Snorm: case MTLPixelFormatRG16Uint: case MTLPixelFormatRG16Sint: case MTLPixelFormatRG16Float:
+        case MTLPixelFormatRG32Uint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRG32Float:
+            return 2;
+        default:
+            return 0;
+    }
+}
+static BOOL depthOrStencil(MTLPixelFormat f) {
+    switch (f) {
+        case MTLPixelFormatDepth16Unorm: case MTLPixelFormatDepth32Float: case MTLPixelFormatStencil8: case MTLPixelFormatDepth24Unorm_Stencil8:
+        case MTLPixelFormatDepth32Float_Stencil8: case MTLPixelFormatX32_Stencil8: case MTLPixelFormatX24_Stencil8:
+            return YES;
+        default:
+            return NO;
+    }
+}
+static BOOL swizzleIs(MTLTextureSwizzleChannels s, MTLTextureSwizzle r, MTLTextureSwizzle g, MTLTextureSwizzle b, MTLTextureSwizzle a) {
+    return s.red == r && s.green == g && s.blue == b && s.alpha == a;
+}
+static BOOL swizzleChangesNothing(MTLPixelFormat format, MTLTextureSwizzleChannels swizzle) {  // items 32 and 54
+    int channels = channelCount(format);
+    BOOL r001 = swizzleIs(swizzle, MTLTextureSwizzleRed, MTLTextureSwizzleZero, MTLTextureSwizzleZero, MTLTextureSwizzleOne);
+    return swizzleIs(swizzle, MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha) ||
+           (r001 && (channels == 1 || depthOrStencil(format))) ||
+           (channels == 2 && swizzleIs(swizzle, MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleZero, MTLTextureSwizzleOne));
+}
+
+// 54. Methods the Kepler driver lacks, which threw "unrecognized selector":
+//   - -[NVMTLTexture newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:] (Dawn's depth/stencil views on a
+//     Kepler-only Mac, family 2 by item 11): as item 32, a view without a swizzle that changes nothing, else nil;
+//   - -[NVMTLDevice newIndirectCommandBufferWithDescriptor:maxCount:options:]:
+//     nil (Kepler has no indirect command buffers).
+// Tests: s36, s42 and s54 on the GTX 770.
+//
+// 88. Kepler: swizzled texture views. MoltenVK 1.4 makes every VkImageView with a component swizzle through that method
+// and never checks for nil: Godot's L8 / LA8 textures (its font glyphs among them) are R8 / RG8 with RRR1 / RRRG, and
+// item 54's nil read as zero, so Godot drew no text. The hardware swizzles in the texture header: word 0's X/Y/Z/W
+// sources at bits 18/21/24/27 (0 zero, 2-5 R/G/B/A, 6 / 7 one as integer / float). GeForceMTLDriver keeps a texture's
+// header in its driver object (MTLIOAccelResource _res.vendor[0], +0x130), written from a per-format table by a C++
+// virtual method when the texture is made and sent to the GPU after that method returns; editing it any later changes
+// nothing. So that method's vtable slot is wrapped: while a thread makes a swizzled view (as a plain view), the new
+// object's header word 0 gets the swizzled sources right after the driver wrote it. Nothing shared changes, so other
+// threads' textures of the same format stay plain (an earlier version swapped the format's table entry for that moment,
+// which they read too: n54). The method is found from its table read (mov 0x194(%rbx), %edi; ...; lea (%rdi,%rdi,2),
+// %rax; lea table(%rip), %rcx; mov 0x10(%rcx,%rax,8), %rdx), which must be the only one, as must the vtable slot that
+// points at it; anything else, depth / stencil, or a view whose header wasn't edited stays nil as before.
+// LEGACY_METAL_KEPLER_SWIZZLE_VIEWS=0: nil, as item 54. Tests: s91, n54.
+typedef void (*NVHeaderWriteIMP)(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+static NVHeaderWriteIMP origNVHeaderWrite;  // item 88
+static ptrdiff_t nvResourceOffset = -1;  // MTLIOAccelResource _res, whose first word is the driver's object
+static __thread struct { uint32_t header, word; BOOL pending; } nvPendingSwizzle;  // this thread's swizzled view being made
+static void nvHeaderWrite(void *object, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e) {
+    origNVHeaderWrite(object, a, b, c, d, e);  // the method takes only the object; the rest passes through untouched
+    uint32_t *word0 = (uint32_t *)((uint8_t *)object + 0x130);
+    if (nvPendingSwizzle.pending && *word0 == nvPendingSwizzle.header) {
+        *word0 = nvPendingSwizzle.word;
+        nvPendingSwizzle.pending = NO;
+    }
+}
+static void keplerHeaderWriter(Dl_info *driver) {
+    static const unsigned char kLoadIndex[6] = {0x8b, 0xbb, 0x94, 0x01, 0x00, 0x00};  // mov 0x194(%rbx), %edi
+    static const unsigned char kHead[7] = {0x48, 0x8d, 0x04, 0x7f, 0x48, 0x8d, 0x0d}, kTail[5] = {0x48, 0x8b, 0x54, 0xc1, 0x10};
+    static const unsigned char kPrologue[4] = {0x55, 0x48, 0x89, 0xe5};  // push %rbp; mov %rsp, %rbp
+    Ivar res = class_getInstanceVariable(objc_getClass("MTLIOAccelResource"), "_res");
+    const char *resType = res ? ivar_getTypeEncoding(res) : NULL;
+    static const char kResType[] = "{_MTLIOAccelResource=\"vendor\"";  // the driver's object is the vendor area's first word
+    if (!resType || strncmp(resType, kResType, sizeof kResType - 1)) return;
+    const struct mach_header_64 *header = (const struct mach_header_64 *)driver->dli_fbase;
+    unsigned long textSize = 0, constSize = 0, dataSize = 0;
+    const unsigned char *text = getsectiondata(header, "__TEXT", "__text", &textSize);
+    const unsigned char *consts = getsectiondata(header, "__TEXT", "__const", &constSize);
+    uintptr_t *data = (uintptr_t *)getsectiondata(header, "__DATA_CONST", "__const", &dataSize);  // the vtables
+    const unsigned char *method = NULL;
+    for (unsigned long i = 0x100; text && consts && data && i + 16 <= textSize; i++) {
+        if (memcmp(text + i, kHead, 7) || memcmp(text + i + 11, kTail, 5)) continue;
+        int32_t displacement;
+        memcpy(&displacement, text + i + 7, 4);
+        const unsigned char *table = text + i + 11 + displacement;
+        BOOL loadsIndex = NO;
+        for (unsigned long k = i - 0x80; !loadsIndex && k < i; k++) loadsIndex = !memcmp(text + k, kLoadIndex, 6);
+        if (method || !loadsIndex || table < consts || table >= consts + constSize) return;  // a second site, or not the one we know
+        for (unsigned long k = i - 4; !method && k > i - 0x100; k--)
+            if (!memcmp(text + k, kPrologue, 4)) method = text + k;  // the nearest function start before it
+        if (!method) return;
+    }
+    uintptr_t *slot = NULL;
+    for (unsigned long k = 0; method && k < dataSize / sizeof *data; k++)
+        if (data[k] == (uintptr_t)method) {
+            if (slot) return;  // two slots: not the layout we know
+            slot = data + k;
+        }
+    if (!slot) return;  // no slot (or a false function start): leave it
+    vm_address_t region = (vm_address_t)slot, page = region & ~(vm_address_t)(vm_page_size - 1);
+    vm_size_t regionSize = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    if (vm_region_64(mach_task_self(), &region, &regionSize, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object) != KERN_SUCCESS) return;
+    BOOL writable = (info.protection & VM_PROT_WRITE) != 0;
+    if (!writable && vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) return;
+    origNVHeaderWrite = (NVHeaderWriteIMP)*slot;
+    __atomic_store_n(slot, (uintptr_t)nvHeaderWrite, __ATOMIC_RELEASE);  // one aligned store: a thread calling it now gets either
+    if (!writable) vm_protect(mach_task_self(), page, vm_page_size, FALSE, info.protection);
+    nvResourceOffset = ivar_getOffset(res);
+}
+static const uint8_t *nvDriverObject(id texture) {
+    return nvResourceOffset < 0 || !texture ? NULL : *(const uint8_t *const *)((const char *)(__bridge const void *)texture + nvResourceOffset);
+}
+static BOOL integerFormat(MTLPixelFormat f) {
+    switch (f) {
+        case MTLPixelFormatR8Uint: case MTLPixelFormatR8Sint: case MTLPixelFormatR16Uint: case MTLPixelFormatR16Sint: case MTLPixelFormatRG8Uint:
+        case MTLPixelFormatRG8Sint: case MTLPixelFormatR32Uint: case MTLPixelFormatR32Sint: case MTLPixelFormatRG16Uint: case MTLPixelFormatRG16Sint:
+        case MTLPixelFormatRGBA8Uint: case MTLPixelFormatRGBA8Sint: case MTLPixelFormatRGB10A2Uint: case MTLPixelFormatRG32Uint:
+        case MTLPixelFormatRG32Sint: case MTLPixelFormatRGBA16Uint: case MTLPixelFormatRGBA16Sint: case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint:
+            return YES;
+        default:
+            return NO;
+    }
+}
+// A header word 0 whose sources are the format's own (in word0) put through a Metal swizzle
+static uint32_t swizzledHeaderWord(uint32_t word0, MTLTextureSwizzleChannels swizzle, BOOL integer) {
+    const uint32_t own[4] = {(word0 >> 18) & 7, (word0 >> 21) & 7, (word0 >> 24) & 7, (word0 >> 27) & 7};
+    const MTLTextureSwizzle channel[4] = {swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha};
+    uint32_t word = word0 & ~(0xfffu << 18);
+    for (int c = 0; c < 4; c++) {
+        uint32_t source = channel[c] == MTLTextureSwizzleZero ? 0 : channel[c] == MTLTextureSwizzleOne ? (integer ? 6 : 7)
+                        : channel[c] <= MTLTextureSwizzleAlpha ? own[channel[c] - MTLTextureSwizzleRed] : 0;
+        word |= source << (18 + 3 * c);
+    }
+    return word;
+}
+static id nvSwizzledView(id self, MTLPixelFormat format, MTLTextureType type, NSRange levels, NSRange slices, MTLTextureSwizzleChannels swizzle) RETURNS_RETAINED;
+static id nvSwizzledView(id self, MTLPixelFormat format, MTLTextureType type, NSRange levels, NSRange slices, MTLTextureSwizzleChannels swizzle) {
+    SEL plain = @selector(newTextureViewWithPixelFormat:textureType:levels:slices:);
+    id probe = ((NewViewRangeIMP)objc_msgSend)(self, plain, format, type, levels, slices);  // the header this format gets
+    const uint8_t *object = nvDriverObject(probe);
+    if (!object) return nil;
+    uint32_t header = *(const uint32_t *)(object + 0x130), word = swizzledHeaderWord(header, swizzle, integerFormat(format));
+    nvPendingSwizzle.header = header;
+    nvPendingSwizzle.word = word;
+    nvPendingSwizzle.pending = YES;
+    id view = ((NewViewRangeIMP)objc_msgSend)(self, plain, format, type, levels, slices);  // nvHeaderWrite edits its header
+    BOOL edited = !nvPendingSwizzle.pending;
+    nvPendingSwizzle.pending = NO;
+    const uint8_t *made = nvDriverObject(view);
+    if (!edited || !made || *(const uint32_t *)(made + 0x130) != word) {
+        report("swizzled texture view on Kepler: the header wasn't edited: nil");
+        return nil;
+    }
+    Ivar stored = class_getInstanceVariable(objc_getClass("MTLIOAccelTexture"), "_swizzle");  // what -swizzle reports
+    if (stored && !strcmp(ivar_getTypeEncoding(stored), "I")) memcpy((char *)(__bridge void *)view + ivar_getOffset(stored), &swizzle, 4);
+    report("swizzled texture view on Kepler (format %lu, swizzle %d%d%d%d): header word 0 %08x -> %08x", (unsigned long)format,
+                swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha, header, word);
+    return view;
+}
+static id nvSwizzleView(id self, SEL _cmd, MTLPixelFormat format, MTLTextureType type, NSRange levels, NSRange slices, MTLTextureSwizzleChannels swizzle) RETURNS_RETAINED;
+static id nvSwizzleView(id self, SEL _cmd, MTLPixelFormat format, MTLTextureType type, NSRange levels, NSRange slices, MTLTextureSwizzleChannels swizzle) {
+    if (!swizzleChangesNothing(format, swizzle)) {
+        if (origNVHeaderWrite && !depthOrStencil(format) && !switchedOff("LEGACY_METAL_KEPLER_SWIZZLE_VIEWS"))
+            return nvSwizzledView(self, format, type, levels, slices, swizzle);  // item 88
+        report("swizzled texture view on Kepler: swizzle not supported, nil");
+        return nil;
+    }
+    return ((NewViewRangeIMP)objc_msgSend)(
+        self, @selector(newTextureViewWithPixelFormat:textureType:levels:slices:), format, type, levels, slices);
+}
+static id nvNoIndirectCommandBuffer(id self, SEL _cmd, id descriptor, NSUInteger count, MTLResourceOptions options) RETURNS_RETAINED;
+static id nvNoIndirectCommandBuffer(id self, SEL _cmd, id descriptor, NSUInteger count, MTLResourceOptions options) {
+    report("indirect command buffer on Kepler: not supported, nil");
+    return nil;
+}
+static void keplerMissingMethods(void) {
+    static BOOL done;
+    Class texture = objc_getClass("NVMTLTexture"), device = objc_getClass("NVMTLDevice");
+    if (done || switchedOff("LEGACY_METAL_KEPLER_METHODS") || !texture || !device ||
+        !class_respondsToSelector(texture, @selector(newTextureViewWithPixelFormat:textureType:levels:slices:)))
+        return;
+    done = YES;
+    struct objc_method_description view = protocol_getMethodDescription(
+        @protocol(MTLTexture), @selector(newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:), YES, YES);
+    MethodEntry viewMethod[] = {{"newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:", (IMP)nvSwizzleView, view.types}};
+    MethodEntry icbMethod[] = {{"newIndirectCommandBufferWithDescriptor:maxCount:options:", (IMP)nvNoIndirectCommandBuffer, "@@:@QQ"}};
+    if (view.types) addMethods(texture, "Kepler texture", viewMethod, 1);
+    addMethods(device, "Kepler device", icbMethod, 1);
+    Dl_info driver;
+    if (dladdr((__bridge const void *)texture, &driver) && strstr(driver.dli_fname, "/GeForceMTLDriver.bundle/")) keplerHeaderWriter(&driver);  // item 88
+    report("Kepler texture header writer (item 88): %s", origNVHeaderWrite ? "wrapped" : "not found");
+}
+
+// 56. On the Kepler driver a view of a texture view of levels or slices 1+ dropped the first view's offset (Dawn reads
+// WebGPU's stencil8 through such views): a view of a view is made from the root texture with the offsets added, as
+// Metal defines it. Test: s46 on the GTX 770.
+static NewViewRangeIMP origNVNewViewRange;
+static id nvNewViewRange(id self, SEL _cmd, MTLPixelFormat format, MTLTextureType type, NSRange levels, NSRange slices) RETURNS_RETAINED;
+static id nvNewViewRange(id self, SEL _cmd, MTLPixelFormat format, MTLTextureType type, NSRange levels, NSRange slices) {
+    if (!((id<MTLTexture>)self).parentTexture) return origNVNewViewRange(self, _cmd, format, type, levels, slices);
+    NSUInteger level = levels.location, slice = slices.location;
+    id<MTLTexture> root = rootTexture(self, &level, &slice);
+    report("view of a view made from the root texture (level %lu, slice %lu)", (unsigned long)level, (unsigned long)slice);
+    return origNVNewViewRange(root, _cmd, format, type, NSMakeRange(level, levels.length), NSMakeRange(slice, slices.length));
+}
+static void keplerViewsOfViews(void) {
+    static const char *const kTexture = "NVMTLTexture", *const kView = "newTextureViewWithPixelFormat:textureType:levels:slices:";
+    if (origNVNewViewRange || switchedOff("LEGACY_METAL_KEPLER_VIEW_OF_VIEW") || !definesMethod(kTexture, kView)) return;
+    origNVNewViewRange = (NewViewRangeIMP)replaceMethod(kTexture, kView, (IMP)nvNewViewRange);
+}
+
+// 58. Texture atomics on Kepler, which GeForceAIRPlugin can't compile (a01; Blender assumes them on macOS 14+), are
+// done as global atomics on texels in a buffer: each one-level, single-sample R32Uint / R32Sint 2D texture created with
+// kUsageShaderAtomic and no render-target use is made linear in a buffer
+// of its own, after a 256-byte header {magic, row pitch in words, width, height}. The Kepler adapter
+// (NVAIR_TEXTURE_ATOMICS) turns each texture atomic into a global atomic on a hidden buffer parameter: each read_write
+// texture2d<uint> / <int> argument, in index order, gets one, counted down from 30 over free buffer indices (vertex
+// functions keep 0-16). Before each draw or dispatch the texture's buffer (or a header-less dummy for other textures)
+// is bound there and the app's binding put back. Not covered: arrays, 3D, 1D and heap textures (their atomics do
+// nothing). Encoders track bindings only once such a pipeline exists. Test: a01 and n04 on the GTX 770.
+static BOOL ktaOn;
+static volatile BOOL ktaTracking;  // a pipeline with hidden bindings exists
+static const uint32_t kKTAMagic = 0x4154564E;  // "NVTA", as GeForceAIRCompat's kTexAtomicMagic
+static const void *kKTABufferKey = &kKTABufferKey, *kKTABindingsKey = &kKTABindingsKey, *kKTAStateKey = &kKTAStateKey,
+                  *kKTADummyKey = &kKTADummyKey, *kKTAQueueKey = &kKTAQueueKey;
+typedef struct { uint8_t stage, hidden; uint16_t texture; } KTABinding;  // stage: 0 vertex, 1 fragment, 2 compute
+enum { kKTADepthMask = 0xFFFF };  // KTABinding.texture of item 62's depth / stencil mask
+static BOOL ktaDepthChannels;      // item 62 on
+
+static BOOL ktaDevice(id device) {
+    static Class nv;
+    if (!nv) nv = objc_getClass("NVMTLDevice");
+    return ktaOn && nv && [device isKindOfClass:nv];
+}
+static id ktaDeviceObject(id device, const void *key, id (^make)(void)) {  // one per device, made on first use
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&lock);
+    id object = objc_getAssociatedObject(device, key);
+    if (!object) {
+        object = make();
+        if (object) objc_setAssociatedObject(device, key, object, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    os_unfair_lock_unlock(&lock);
+    return object;
+}
+static id<MTLBuffer> ktaBacking(id<MTLTexture> texture) {  // the buffer item 58 made for it, or for the texture it views
+    for (id<MTLTexture> t = texture; t; t = t.parentTexture) {
+        id<MTLBuffer> buffer = objc_getAssociatedObject(t, kKTABufferKey);
+        if (buffer) return buffer;
+    }
+    return nil;
+}
+
+typedef id (*KTANewTextureIMP)(id, SEL, MTLTextureDescriptor *) RETURNS_RETAINED;  // a new-family method: +1, as s42 checks
+static KTANewTextureIMP ktaOrigNewTexture;
+static id ktaNewTexture(id self, SEL _cmd, MTLTextureDescriptor *d) RETURNS_RETAINED;
+static id ktaNewTexture(id self, SEL _cmd, MTLTextureDescriptor *d) {
+    if (!ktaOn || !(d.usage & kUsageShaderAtomic) || d.textureType != MTLTextureType2D || d.mipmapLevelCount != 1 ||
+        d.sampleCount != 1 || (d.usage & MTLTextureUsageRenderTarget) || !d.width || !d.height ||
+        (d.pixelFormat != MTLPixelFormatR32Uint && d.pixelFormat != MTLPixelFormatR32Sint))
+        return ktaOrigNewTexture(self, _cmd, d);
+    id<MTLDevice> device = self;
+    NSUInteger align = MAX([device minimumLinearTextureAlignmentForPixelFormat:d.pixelFormat], (NSUInteger)4);
+    NSUInteger row = (d.width * 4 + align - 1) / align * align, header = MAX(align, (NSUInteger)256);
+    MTLStorageMode mode = d.storageMode == MTLStorageModeMemoryless ? MTLStorageModePrivate : d.storageMode;
+    MTLResourceOptions options = (d.resourceOptions & ~MTLResourceStorageModeMask) | (mode << MTLResourceStorageModeShift);
+    id<MTLBuffer> buffer = [device newBufferWithLength:header + row * d.height options:options];
+    MTLTextureDescriptor *linear = [d copy];
+    linear.usage = (d.usage & ~kUsageShaderAtomic) | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    linear.storageMode = mode;
+    id<MTLTexture> texture = buffer ? [buffer newTextureWithDescriptor:linear offset:header bytesPerRow:row] : nil;
+    const uint32_t words[4] = {kKTAMagic, (uint32_t)(row / 4), (uint32_t)d.width, (uint32_t)d.height};
+    BOOL written = NO;
+    if (texture && mode != MTLStorageModePrivate) {
+        memcpy(buffer.contents, words, sizeof words);
+        if (mode == MTLStorageModeManaged) [buffer didModifyRange:NSMakeRange(0, sizeof words)];
+        written = YES;
+    } else if (texture) {  // private: a blit from a shared copy, finished before the app can use the texture
+        id<MTLCommandQueue> queue = ktaDeviceObject(device, kKTAQueueKey, ^id { return [device newCommandQueue]; });
+        id<MTLBuffer> staging = [device newBufferWithBytes:words length:sizeof words options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:staging sourceOffset:0 toBuffer:buffer destinationOffset:0 size:sizeof words];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        written = cb.status == MTLCommandBufferStatusCompleted;
+    }
+    if (!written) {
+        report("texture atomics: no linear texture for %lux%lu, a tiled one instead",
+                                               (unsigned long)d.width, (unsigned long)d.height);
+        return ktaOrigNewTexture(self, _cmd, d);
+    }
+    objc_setAssociatedObject(texture, kKTABufferKey, buffer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    report("texture atomics: %lux%lu texture made linear (%lu bytes a row)",
+                                           (unsigned long)d.width, (unsigned long)d.height, (unsigned long)row);
+    return texture;
+}
+
+// The adapter's hidden indices for one stage, from its reflection arguments.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"  // the reflection API macOS 12 has too (MTLArgument)
+static void ktaStageBindings(NSArray<MTLArgument *> *arguments, uint8_t stage, NSMutableData *out) {
+    BOOL used[31] = {NO};
+    NSMutableArray<MTLArgument *> *textures = [NSMutableArray array];
+    for (MTLArgument *a in arguments) {
+        if (a.type == MTLArgumentTypeBuffer) {
+            if (stage == 0 && [a.name hasPrefix:@"vertexBuffer."]) continue;  // the vertex descriptor's: not arguments to the adapter
+            for (NSUInteger k = 0; k < MAX(a.arrayLength, (NSUInteger)1); k++)
+                if (a.index + k < 31) used[a.index + k] = YES;
+        } else if (a.type == MTLArgumentTypeTexture && a.textureType == MTLTextureType2D && a.access == MTLArgumentAccessReadWrite &&
+                   (a.textureDataType == MTLDataTypeUInt || a.textureDataType == MTLDataTypeInt) && a.arrayLength <= 1 && a.index < 0x10000) {
+            [textures addObject:a];
+        }
+    }
+    [textures sortUsingComparator:^NSComparisonResult(MTLArgument *x, MTLArgument *y) {
+        return x.index < y.index ? NSOrderedAscending : x.index > y.index ? NSOrderedDescending : NSOrderedSame;
+    }];
+    NSMutableData *bindings = [NSMutableData data];
+    int next = 30, lowest = stage == 0 ? 17 : 0;
+    for (MTLArgument *t in textures) {
+        while (next >= lowest && used[next]) next--;
+        if (next < lowest) return;  // the adapter left this function alone
+        KTABinding b = {stage, (uint8_t)next--, (uint16_t)t.index};
+        [bindings appendBytes:&b length:sizeof b];
+    }
+    // item 62: an ANGLE function (its ANGLE_angleUniforms argument) with a texture argument that isn't a depth texture
+    // gets the depth / stencil mask at the next index, as the adapter (NVAIR_DEPTH_CHANNELS) works it out
+    if (ktaDepthChannels && stage < 2) {
+        BOOL angle = NO, texture = NO;
+        for (MTLArgument *a in arguments) {
+            angle |= a.type == MTLArgumentTypeBuffer && [a.name isEqualToString:@"ANGLE_angleUniforms"];
+            texture |= a.type == MTLArgumentTypeTexture && !a.isDepthTexture;
+        }
+        while (angle && texture && next >= lowest && used[next]) next--;
+        if (angle && texture && next >= lowest) {
+            KTABinding b = {stage, (uint8_t)next--, kKTADepthMask};
+            [bindings appendBytes:&b length:sizeof b];
+        }
+    }
+    [out appendData:bindings];
+}
+static void ktaAttach(id pipeline, NSArray *vertex, NSArray *fragment, NSArray *compute) {
+    if (!pipeline) return;
+    NSMutableData *bindings = [NSMutableData data];
+    ktaStageBindings(vertex, 0, bindings);
+    ktaStageBindings(fragment, 1, bindings);
+    ktaStageBindings(compute, 2, bindings);
+    if (!bindings.length) return;
+    objc_setAssociatedObject(pipeline, kKTABindingsKey, bindings, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    ktaTracking = YES;
+    report("texture atomics: pipeline with %lu atomic-capable texture(s) at hidden buffer indices",
+                                           (unsigned long)(bindings.length / sizeof(KTABinding)));
+}
+
+static const MTLPipelineOption kKTAReflection = MTLPipelineOptionArgumentInfo;
+static ABRenderReflIMP ktaOrigRenderRefl;
+static ABRenderOptAsyncIMP ktaOrigRenderOptAsync;
+static ABComputeFnReflIMP ktaOrigComputeFnRefl;
+static ABComputeDescReflIMP ktaOrigComputeDescRefl;
+static ABComputeFnOptAsyncIMP ktaOrigComputeFnOptAsync;
+static ABComputeDescOptAsyncIMP ktaOrigComputeDescOptAsync;
+static id ktaRenderRefl(id self, SEL _cmd, MTLRenderPipelineDescriptor *d, MTLPipelineOption options,
+                        MTLAutoreleasedRenderPipelineReflection *reflection, NSError **error) RETURNS_RETAINED;
+static id ktaRenderRefl(id self, SEL _cmd, MTLRenderPipelineDescriptor *d, MTLPipelineOption options,
+                        MTLAutoreleasedRenderPipelineReflection *reflection, NSError **error) {
+    if (!ktaDevice(self)) return ktaOrigRenderRefl(self, _cmd, d, options, reflection, error);
+    MTLAutoreleasedRenderPipelineReflection r = nil;
+    id pipeline = ktaOrigRenderRefl(self, _cmd, d, options | kKTAReflection, &r, error);
+    ktaAttach(pipeline, r.vertexArguments, r.fragmentArguments, nil);
+    if (reflection) *reflection = r;
+    return pipeline;
+}
+static void ktaRenderOptAsync(id self, SEL _cmd, MTLRenderPipelineDescriptor *d, MTLPipelineOption options,
+                              MTLNewRenderPipelineStateWithReflectionCompletionHandler handler) {
+    if (!ktaDevice(self)) return ktaOrigRenderOptAsync(self, _cmd, d, options, handler);
+    ktaOrigRenderOptAsync(self, _cmd, d, options | kKTAReflection, ^(id<MTLRenderPipelineState> p, MTLRenderPipelineReflection *r, NSError *e) {
+        ktaAttach(p, r.vertexArguments, r.fragmentArguments, nil);
+        handler(p, r, e);
+    });
+}
+static id ktaComputeFnRefl(id self, SEL _cmd, id<MTLFunction> f, MTLPipelineOption options,
+                           MTLAutoreleasedComputePipelineReflection *reflection, NSError **error) RETURNS_RETAINED;
+static id ktaComputeFnRefl(id self, SEL _cmd, id<MTLFunction> f, MTLPipelineOption options,
+                           MTLAutoreleasedComputePipelineReflection *reflection, NSError **error) {
+    if (!ktaDevice(self)) return ktaOrigComputeFnRefl(self, _cmd, f, options, reflection, error);
+    MTLAutoreleasedComputePipelineReflection r = nil;
+    id pipeline = ktaOrigComputeFnRefl(self, _cmd, f, options | kKTAReflection, &r, error);
+    ktaAttach(pipeline, nil, nil, r.arguments);
+    if (reflection) *reflection = r;
+    return pipeline;
+}
+static id ktaComputeDescRefl(id self, SEL _cmd, MTLComputePipelineDescriptor *d, MTLPipelineOption options,
+                             MTLAutoreleasedComputePipelineReflection *reflection, NSError **error) RETURNS_RETAINED;
+static id ktaComputeDescRefl(id self, SEL _cmd, MTLComputePipelineDescriptor *d, MTLPipelineOption options,
+                             MTLAutoreleasedComputePipelineReflection *reflection, NSError **error) {
+    if (!ktaDevice(self)) return ktaOrigComputeDescRefl(self, _cmd, d, options, reflection, error);
+    MTLAutoreleasedComputePipelineReflection r = nil;
+    id pipeline = ktaOrigComputeDescRefl(self, _cmd, d, options | kKTAReflection, &r, error);
+    ktaAttach(pipeline, nil, nil, r.arguments);
+    if (reflection) *reflection = r;
+    return pipeline;
+}
+static void ktaComputeFnOptAsync(id self, SEL _cmd, id<MTLFunction> f, MTLPipelineOption options,
+                                 MTLNewComputePipelineStateWithReflectionCompletionHandler handler) {
+    if (!ktaDevice(self)) return ktaOrigComputeFnOptAsync(self, _cmd, f, options, handler);
+    ktaOrigComputeFnOptAsync(self, _cmd, f, options | kKTAReflection, ^(id<MTLComputePipelineState> p, MTLComputePipelineReflection *r, NSError *e) {
+        ktaAttach(p, nil, nil, r.arguments);
+        handler(p, r, e);
+    });
+}
+static void ktaComputeDescOptAsync(id self, SEL _cmd, MTLComputePipelineDescriptor *d, MTLPipelineOption options,
+                                   MTLNewComputePipelineStateWithReflectionCompletionHandler handler) {
+    if (!ktaDevice(self)) return ktaOrigComputeDescOptAsync(self, _cmd, d, options, handler);
+    ktaOrigComputeDescOptAsync(self, _cmd, d, options | kKTAReflection, ^(id<MTLComputePipelineState> p, MTLComputePipelineReflection *r, NSError *e) {
+        ktaAttach(p, nil, nil, r.arguments);
+        handler(p, r, e);
+    });
+}
+#pragma clang diagnostic pop
+
+// What a Kepler encoder has bound, per stage, and its pipeline's hidden bindings.
+enum { kKTATextures = 128 };
+@interface MTLShimKTAState : NSObject {
+  @public
+    __strong id buffers[3][31];
+    NSUInteger offsets[3][31];
+    __strong NSData *bytes[3][31];
+    __strong id textures[3][kKTATextures];
+    __strong NSData *bindings;
+}
+@end
+@implementation MTLShimKTAState
+@end
+static MTLShimKTAState *ktaState(__unsafe_unretained id encoder) {
+    MTLShimKTAState *s = objc_getAssociatedObject(encoder, kKTAStateKey);
+    if (!s) {
+        s = [MTLShimKTAState new];
+        objc_setAssociatedObject(encoder, kKTAStateKey, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return s;
+}
+typedef void (*KTASetTextureIMP)(id, SEL, id, NSUInteger);
+typedef void (*KTASetTexturesIMP)(id, SEL, const id __unsafe_unretained *, NSRange);
+static ABSetBufferIMP ktaOrigSetBuffer[3];
+static ABSetOffsetIMP ktaOrigSetOffset[3];
+static ABSetBuffersIMP ktaOrigSetBuffers[3];
+static ABSetBytesIMP ktaOrigSetBytes[3];
+static KTASetTextureIMP ktaOrigSetTexture[3];
+static KTASetTexturesIMP ktaOrigSetTextures[3];
+static ABSetPipelineIMP ktaOrigSetRenderPipeline, ktaOrigSetComputePipeline;
+static SEL ktaSetBufferSel[3], ktaSetBytesSel[3];
+static void ktaRecordBuffer(__unsafe_unretained id encoder, int stage, __unsafe_unretained id buffer, NSUInteger offset, NSUInteger index) {
+    if (index >= 31) return;
+    MTLShimKTAState *s = ktaState(encoder);
+    s->buffers[stage][index] = buffer;
+    s->offsets[stage][index] = offset;
+    s->bytes[stage][index] = nil;
+}
+#define KTA_STAGE_HOOKS(name, stage)                                                                                    \
+    static void ktaSetBuffer##name(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id buffer, NSUInteger offset, NSUInteger index) {                  \
+        if (ktaTracking) ktaRecordBuffer(self, stage, buffer, offset, index);                                            \
+        NVO(ktaOrigSetBuffer[stage])(self, _cmd, buffer, offset, index);                                                      \
+    }                                                                                                                    \
+    static void ktaSetOffset##name(__unsafe_unretained id self, SEL _cmd, NSUInteger offset, NSUInteger index) {                             \
+        if (ktaTracking && index < 31) ktaState(self)->offsets[stage][index] = offset;                                   \
+        NVO(ktaOrigSetOffset[stage])(self, _cmd, offset, index);                                                              \
+    }                                                                                                                    \
+    static void ktaSetBuffers##name(__unsafe_unretained id self, SEL _cmd, const id __unsafe_unretained *buffers, const NSUInteger *offsets, \
+                                    NSRange range) {                                                                     \
+        for (NSUInteger i = 0; ktaTracking && i < range.length; i++)                                                     \
+            ktaRecordBuffer(self, stage, buffers[i], offsets[i], range.location + i);                                    \
+        NVO(ktaOrigSetBuffers[stage])(self, _cmd, buffers, offsets, range);                                                   \
+    }                                                                                                                    \
+    static void ktaSetBytes##name(__unsafe_unretained id self, SEL _cmd, const void *bytes, NSUInteger length, NSUInteger index) {           \
+        if (ktaTracking && index < 31) {                                                                                 \
+            MTLShimKTAState *s = ktaState(self);                                                                         \
+            s->buffers[stage][index] = nil;                                                                              \
+            s->bytes[stage][index] = length <= 4096 ? [NSData dataWithBytes:bytes length:length] : nil;                   \
+        }                                                                                                                \
+        NVO(ktaOrigSetBytes[stage])(self, _cmd, bytes, length, index);                                                        \
+    }                                                                                                                    \
+    static void ktaSetTexture##name(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id texture, NSUInteger index) {                                   \
+        if (ktaTracking && index < kKTATextures) ktaState(self)->textures[stage][index] = texture;                       \
+        NVO(ktaOrigSetTexture[stage])(self, _cmd, texture, index);                                                            \
+    }                                                                                                                    \
+    static void ktaSetTextures##name(__unsafe_unretained id self, SEL _cmd, const id __unsafe_unretained *textures, NSRange range) {         \
+        MTLShimKTAState *s = ktaTracking ? ktaState(self) : nil;                                                         \
+        for (NSUInteger i = 0; s && i < range.length; i++)                                                               \
+            if (range.location + i < kKTATextures) s->textures[stage][range.location + i] = textures[i];                 \
+        NVO(ktaOrigSetTextures[stage])(self, _cmd, textures, range);                                                          \
+    }
+KTA_STAGE_HOOKS(Vertex, 0)
+KTA_STAGE_HOOKS(Fragment, 1)
+KTA_STAGE_HOOKS(Compute, 2)
+static void ktaSetRenderPipeline(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id pipeline) {
+    if (!ktaTracking) return NVO(ktaOrigSetRenderPipeline)(self, _cmd, pipeline);
+    NSData *bindings = objc_getAssociatedObject(pipeline, kKTABindingsKey);
+    MTLShimKTAState *s = bindings ? ktaState(self) : objc_getAssociatedObject(self, kKTAStateKey);
+    if (s) s->bindings = bindings;
+    NVO(ktaOrigSetRenderPipeline)(self, _cmd, pipeline);
+}
+static void ktaSetComputePipeline(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id pipeline) {
+    if (!ktaTracking) return NVO(ktaOrigSetComputePipeline)(self, _cmd, pipeline);
+    NSData *bindings = objc_getAssociatedObject(pipeline, kKTABindingsKey);
+    MTLShimKTAState *s = bindings ? ktaState(self) : objc_getAssociatedObject(self, kKTAStateKey);
+    if (s) s->bindings = bindings;
+    NVO(ktaOrigSetComputePipeline)(self, _cmd, pipeline);
+}
+static BOOL ktaDepthOrStencil(MTLPixelFormat f) {
+    switch (f) {
+        case MTLPixelFormatDepth16Unorm: case MTLPixelFormatDepth32Float: case MTLPixelFormatStencil8:
+        case MTLPixelFormatDepth24Unorm_Stencil8: case MTLPixelFormatDepth32Float_Stencil8:
+        case MTLPixelFormatX32_Stencil8: case MTLPixelFormatX24_Stencil8: return YES;
+        default: return NO;
+    }
+}
+// Binds each atomic-capable texture's buffer at its hidden index (restore NO), or puts back what the app had bound there.
+static void ktaBind(__unsafe_unretained id encoder, BOOL restore) {
+    if (!ktaTracking) return;
+    MTLShimKTAState *s = objc_getAssociatedObject(encoder, kKTAStateKey);
+    if (!s || !s->bindings) return;
+    const KTABinding *b = s->bindings.bytes;
+    id<MTLBuffer> dummy = nil;
+    for (NSUInteger k = 0; k < s->bindings.length / sizeof(KTABinding); k++) {
+        int st = b[k].stage, h = b[k].hidden;
+        if (restore) {
+            if (s->buffers[st][h]) NVOR(ktaOrigSetBuffer[st], encoder)(encoder, ktaSetBufferSel[st], s->buffers[st][h], s->offsets[st][h], h);
+            else if (s->bytes[st][h]) NVOR(ktaOrigSetBytes[st], encoder)(encoder, ktaSetBytesSel[st], s->bytes[st][h].bytes, s->bytes[st][h].length, h);
+            continue;
+        }
+        if (b[k].texture == kKTADepthMask) {  // item 62: bit n set when texture n has a depth or stencil format
+            uint32_t mask[kKTATextures / 32] = {0};
+            for (int t = 0; t < kKTATextures; t++)
+                if (s->textures[st][t] && ktaDepthOrStencil([(id<MTLTexture>)s->textures[st][t] pixelFormat])) mask[t / 32] |= 1u << (t % 32);
+            NVOR(ktaOrigSetBytes[st], encoder)(encoder, ktaSetBytesSel[st], mask, sizeof mask, h);
+            continue;
+        }
+        id<MTLBuffer> buffer = b[k].texture < kKTATextures ? ktaBacking(s->textures[st][b[k].texture]) : nil;  // (beyond: not tracked)
+        if (!buffer) {
+            if (!dummy) {
+                id<MTLDevice> device = [encoder device];
+                dummy = ktaDeviceObject(device, kKTADummyKey, ^id {  // zeros: no magic
+                    id<MTLBuffer> d = [device newBufferWithLength:256 options:MTLResourceStorageModeManaged];
+                    memset(d.contents, 0, 256);
+                    [d didModifyRange:NSMakeRange(0, 256)];
+                    return d;
+                });
+            }
+            buffer = dummy;
+        }
+        if (buffer) NVOR(ktaOrigSetBuffer[st], encoder)(encoder, ktaSetBufferSel[st], buffer, 0, h);
+    }
+}
+#define KTA_DRAW(name, params, args)                                                                                    \
+    typedef void (*KTADraw##name##IMP) params;                                                                           \
+    static KTADraw##name##IMP ktaOrigDraw##name;                                                                         \
+    static void ktaDraw##name params {                                                                                  \
+        ktaBind(self, NO);                                                                                               \
+        NVO(ktaOrigDraw##name) args;                                                                                          \
+        ktaBind(self, YES);                                                                                              \
+    }
+KTA_DRAW(P, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger s, NSUInteger c), (self, _cmd, t, s, c))
+KTA_DRAW(PI, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger s, NSUInteger c, NSUInteger i), (self, _cmd, t, s, c, i))
+KTA_DRAW(PIB, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger s, NSUInteger c, NSUInteger i, NSUInteger b), (self, _cmd, t, s, c, i, b))
+KTA_DRAW(PInd, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, __unsafe_unretained id ib, NSUInteger o), (self, _cmd, t, ib, o))
+KTA_DRAW(X, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger c, NSUInteger it, __unsafe_unretained id ib, NSUInteger io), (self, _cmd, t, c, it, ib, io))
+KTA_DRAW(XI, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger c, NSUInteger it, __unsafe_unretained id ib, NSUInteger io, NSUInteger i), (self, _cmd, t, c, it, ib, io, i))
+KTA_DRAW(XIB, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger c, NSUInteger it, __unsafe_unretained id ib, NSUInteger io, NSUInteger i, NSInteger bv, NSUInteger bi),
+         (self, _cmd, t, c, it, ib, io, i, bv, bi))
+KTA_DRAW(XInd, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger it, __unsafe_unretained id ib, NSUInteger io, __unsafe_unretained id indirect, NSUInteger o), (self, _cmd, t, it, ib, io, indirect, o))
+KTA_DRAW(DG, (__unsafe_unretained id self, SEL _cmd, MTLSize g, MTLSize t), (self, _cmd, g, t))
+KTA_DRAW(DT, (__unsafe_unretained id self, SEL _cmd, MTLSize g, MTLSize t), (self, _cmd, g, t))
+KTA_DRAW(DInd, (__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id indirect, NSUInteger o, MTLSize t), (self, _cmd, indirect, o, t))
+
+// 62. Kepler's sampler returns depth as (d, d, d, d) and stencil as (s, s, s, s), where OpenGL ES wants (d, 0, 0, 1);
+// ANGLE fixes that with swizzled views, only on Mac2, and this driver's come out empty. In ANGLE's shaders the Kepler
+// adapter (NVAIR_DEPTH_CHANNELS) makes each sample or read of texture argument n (x, 0, 0, 1) when bit n of a mask is
+// set, at the hidden buffer index after item 58's (worked out here the same way); before each draw the mask gets a bit
+// per depth or stencil texture bound. Test: n11 on the GTX 770.
+static void keplerTextureAtomics(void) {
+    static BOOL done;
+    static const char *const kDevice = "NVMTLDevice", *const kRender = "NVMTLRenderCommandEncoder_KEPLER_A",
+                             *const kCompute = "NVMTLComputeCommandEncoder_KEPLER_COMPUTE_A";
+    if (done || switchedOff("LEGACY_METAL_KEPLER_TEXTURE_ATOMICS") || !definesMethod(kDevice, "newTextureWithDescriptor:")) return;
+    const char *const stageClass[3] = {kRender, kRender, kCompute};
+    const char *const setBuffer[3] = {"setVertexBuffer:offset:atIndex:", "setFragmentBuffer:offset:atIndex:", "setBuffer:offset:atIndex:"};
+    const char *const setOffset[3] = {"setVertexBufferOffset:atIndex:", "setFragmentBufferOffset:atIndex:", "setBufferOffset:atIndex:"};
+    const char *const setBuffers[3] = {"setVertexBuffers:offsets:withRange:", "setFragmentBuffers:offsets:withRange:", "setBuffers:offsets:withRange:"};
+    const char *const setBytes[3] = {"setVertexBytes:length:atIndex:", "setFragmentBytes:length:atIndex:", "setBytes:length:atIndex:"};
+    const char *const setTexture[3] = {"setVertexTexture:atIndex:", "setFragmentTexture:atIndex:", "setTexture:atIndex:"};
+    const char *const setTextures[3] = {"setVertexTextures:withRange:", "setFragmentTextures:withRange:", "setTextures:withRange:"};
+    for (int st = 0; st < 3; st++)
+        if (!definesMethod(stageClass[st], setBuffer[st]) || !definesMethod(stageClass[st], setOffset[st]) ||
+            !definesMethod(stageClass[st], setBuffers[st]) || !definesMethod(stageClass[st], setBytes[st]) ||
+            !definesMethod(stageClass[st], setTexture[st]) || !definesMethod(stageClass[st], setTextures[st]))
+            return;  // not the Kepler driver these hooks know
+    if (!definesMethod(kRender, "setRenderPipelineState:") || !definesMethod(kCompute, "setComputePipelineState:")) return;
+    done = YES;
+    ktaDepthChannels = !switchedOff("LEGACY_METAL_KEPLER_DEPTH_CHANNELS");  // item 62 rides on these hooks
+    const IMP bufferHooks[3] = {(IMP)ktaSetBufferVertex, (IMP)ktaSetBufferFragment, (IMP)ktaSetBufferCompute};
+    const IMP offsetHooks[3] = {(IMP)ktaSetOffsetVertex, (IMP)ktaSetOffsetFragment, (IMP)ktaSetOffsetCompute};
+    const IMP buffersHooks[3] = {(IMP)ktaSetBuffersVertex, (IMP)ktaSetBuffersFragment, (IMP)ktaSetBuffersCompute};
+    const IMP bytesHooks[3] = {(IMP)ktaSetBytesVertex, (IMP)ktaSetBytesFragment, (IMP)ktaSetBytesCompute};
+    const IMP textureHooks[3] = {(IMP)ktaSetTextureVertex, (IMP)ktaSetTextureFragment, (IMP)ktaSetTextureCompute};
+    const IMP texturesHooks[3] = {(IMP)ktaSetTexturesVertex, (IMP)ktaSetTexturesFragment, (IMP)ktaSetTexturesCompute};
+    for (int st = 0; st < 3; st++) {
+        ktaSetBufferSel[st] = sel_registerName(setBuffer[st]);
+        ktaSetBytesSel[st] = sel_registerName(setBytes[st]);
+        ktaOrigSetBuffer[st] = (ABSetBufferIMP)keplerSwizzle(stageClass[st], setBuffer[st], bufferHooks[st]);
+        ktaOrigSetOffset[st] = (ABSetOffsetIMP)keplerSwizzle(stageClass[st], setOffset[st], offsetHooks[st]);
+        ktaOrigSetBuffers[st] = (ABSetBuffersIMP)keplerSwizzle(stageClass[st], setBuffers[st], buffersHooks[st]);
+        ktaOrigSetBytes[st] = (ABSetBytesIMP)keplerSwizzle(stageClass[st], setBytes[st], bytesHooks[st]);
+        ktaOrigSetTexture[st] = (KTASetTextureIMP)keplerSwizzle(stageClass[st], setTexture[st], textureHooks[st]);
+        ktaOrigSetTextures[st] = (KTASetTexturesIMP)keplerSwizzle(stageClass[st], setTextures[st], texturesHooks[st]);
+    }
+    ktaOrigSetRenderPipeline = (ABSetPipelineIMP)keplerSwizzle(kRender, "setRenderPipelineState:", (IMP)ktaSetRenderPipeline);
+    ktaOrigSetComputePipeline = (ABSetPipelineIMP)keplerSwizzle(kCompute, "setComputePipelineState:", (IMP)ktaSetComputePipeline);
+    const struct { const char *cls, *sel; IMP imp; IMP *orig; } draws[] = {
+        {kRender, "drawPrimitives:vertexStart:vertexCount:", (IMP)ktaDrawP, (IMP *)&ktaOrigDrawP},
+        {kRender, "drawPrimitives:vertexStart:vertexCount:instanceCount:", (IMP)ktaDrawPI, (IMP *)&ktaOrigDrawPI},
+        {kRender, "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", (IMP)ktaDrawPIB, (IMP *)&ktaOrigDrawPIB},
+        {kRender, "drawPrimitives:indirectBuffer:indirectBufferOffset:", (IMP)ktaDrawPInd, (IMP *)&ktaOrigDrawPInd},
+        {kRender, "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:", (IMP)ktaDrawX, (IMP *)&ktaOrigDrawX},
+        {kRender, "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:", (IMP)ktaDrawXI, (IMP *)&ktaOrigDrawXI},
+        {kRender, "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:",
+         (IMP)ktaDrawXIB, (IMP *)&ktaOrigDrawXIB},
+        {kRender, "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:", (IMP)ktaDrawXInd,
+         (IMP *)&ktaOrigDrawXInd},
+        {kCompute, "dispatchThreadgroups:threadsPerThreadgroup:", (IMP)ktaDrawDG, (IMP *)&ktaOrigDrawDG},
+        {kCompute, "dispatchThreads:threadsPerThreadgroup:", (IMP)ktaDrawDT, (IMP *)&ktaOrigDrawDT},
+        {kCompute, "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:", (IMP)ktaDrawDInd, (IMP *)&ktaOrigDrawDInd},
+    };
+    for (size_t i = 0; i < sizeof draws / sizeof *draws; i++)
+        if (definesMethod(draws[i].cls, draws[i].sel)) *draws[i].orig = keplerSwizzle(draws[i].cls, draws[i].sel, draws[i].imp);
+    const struct { const char *sel; IMP imp; IMP *orig; } pipelines[] = {
+        {"newRenderPipelineStateWithDescriptor:options:reflection:error:", (IMP)ktaRenderRefl, (IMP *)&ktaOrigRenderRefl},
+        {"newRenderPipelineStateWithDescriptor:options:completionHandler:", (IMP)ktaRenderOptAsync, (IMP *)&ktaOrigRenderOptAsync},
+        {"newComputePipelineStateWithFunction:options:reflection:error:", (IMP)ktaComputeFnRefl, (IMP *)&ktaOrigComputeFnRefl},
+        {"newComputePipelineStateWithDescriptor:options:reflection:error:", (IMP)ktaComputeDescRefl, (IMP *)&ktaOrigComputeDescRefl},
+        {"newComputePipelineStateWithFunction:options:completionHandler:", (IMP)ktaComputeFnOptAsync, (IMP *)&ktaOrigComputeFnOptAsync},
+        {"newComputePipelineStateWithDescriptor:options:completionHandler:", (IMP)ktaComputeDescOptAsync, (IMP *)&ktaOrigComputeDescOptAsync},
+    };
+    for (size_t i = 0; i < sizeof pipelines / sizeof *pipelines; i++)
+        if (definesMethod("_MTLDevice", pipelines[i].sel)) *pipelines[i].orig = replaceMethod("_MTLDevice", pipelines[i].sel, pipelines[i].imp);
+    // the variants without reflection go through the ones above
+    if (ktaOrigRenderRefl) {
+        replaceMethod("_MTLDevice", "newRenderPipelineStateWithDescriptor:error:", (IMP)abRender);
+        if (ktaOrigRenderOptAsync) replaceMethod("_MTLDevice", "newRenderPipelineStateWithDescriptor:completionHandler:", (IMP)abRenderAsync);
+    }
+    if (ktaOrigComputeFnRefl) {
+        replaceMethod("_MTLDevice", "newComputePipelineStateWithFunction:error:", (IMP)abComputeFn);
+        if (ktaOrigComputeFnOptAsync) replaceMethod("_MTLDevice", "newComputePipelineStateWithFunction:completionHandler:", (IMP)abComputeFnAsync);
+    }
+    ktaOrigNewTexture = (KTANewTextureIMP)replaceMethod(kDevice, "newTextureWithDescriptor:", (IMP)ktaNewTexture);
+    ktaOn = YES;
+    report("texture atomics on the Kepler GPU: linear textures and hidden bindings installed");
+}
+
+// 59. On the Kepler driver each draw under a visibility result mode overwrites the slot with its own count, so the slot
+// ends with the last draw's count instead of the pass's sum, and slots set without a draw keep old values. Such passes
+// get a private buffer of the library's with a slot per draw, and when the encoder ends a compute pass writes each app
+// slot the sum of its draws (0 for none, as Apple's GPUs). Test: n08 on the GTX 770.
+enum { kVisSlots = 16384 };
+static id (*visDriverNewBuffer)(id, SEL, NSUInteger, MTLResourceOptions) RETURNS_RETAINED;  // set by item 60
+@interface MTLShimVisState : NSObject {
+@public
+    id<MTLBuffer> app, slots;
+    id commandBuffer;
+    MTLVisibilityResultMode mode;
+    NSUInteger appOffset, used;
+    NSMutableData *records;  // uint32_t pairs: app slot index, draw slot index (~0: no draw, the app slot just gets 0)
+    NSMutableIndexSet *touched, *drawn;  // app slots a mode was set on / that got a draw
+}
+@end
+@implementation MTLShimVisState
+@end
+static const void *const kVisStateKey = &kVisStateKey;
+static RenderEncoderIMP visOrigEncoder;
+static EndEncodingIMP visOrigEndEncoding;
+typedef void (*VisModeIMP)(id, SEL, MTLVisibilityResultMode, NSUInteger);
+static VisModeIMP visOrigMode;
+static id visRenderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+    id<MTLBuffer> app = descriptor.visibilityResultBuffer;
+    if (!app) return visOrigEncoder(self, _cmd, descriptor);
+    id<MTLDevice> device = ((id<MTLCommandBuffer>)self).device;  // the driver's own method: every slot gets written, no zero fill (item 60)
+    id<MTLBuffer> slots = visDriverNewBuffer ? visDriverNewBuffer(device, @selector(newBufferWithLength:options:), kVisSlots * 8, MTLResourceStorageModePrivate)
+                                             : [device newBufferWithLength:kVisSlots * 8 options:MTLResourceStorageModePrivate];
+    if (!slots) return visOrigEncoder(self, _cmd, descriptor);
+    MTLRenderPassDescriptor *redirected = [descriptor copy];
+    redirected.visibilityResultBuffer = slots;
+    id encoder = visOrigEncoder(self, _cmd, redirected);
+    if (encoder) {
+        MTLShimVisState *state = [MTLShimVisState new];
+        state->app = app;
+        state->slots = slots;
+        state->commandBuffer = self;
+        state->mode = MTLVisibilityResultModeDisabled;
+        state->records = [NSMutableData data];
+        state->touched = [NSMutableIndexSet indexSet];
+        state->drawn = [NSMutableIndexSet indexSet];
+        objc_setAssociatedObject(encoder, kVisStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return encoder;
+}
+static void visSetMode(__unsafe_unretained id self, SEL _cmd, MTLVisibilityResultMode mode, NSUInteger offset) {
+    MTLShimVisState *state = objc_getAssociatedObject(self, kVisStateKey);
+    if (!state) { NVO(visOrigMode)(self, _cmd, mode, offset); return; }
+    state->mode = mode;
+    state->appOffset = offset;
+    if (mode == MTLVisibilityResultModeDisabled) NVO(visOrigMode)(self, _cmd, mode, 0);  // the draws set their slots
+    else [state->touched addIndex:offset / 8];
+}
+static inline void visBeforeDraw(__unsafe_unretained id self) {
+    MTLShimVisState *state = objc_getAssociatedObject(self, kVisStateKey);
+    if (!state || state->mode == MTLVisibilityResultModeDisabled) return;
+    NSUInteger slot = state->used < kVisSlots ? state->used++ : kVisSlots - 1;
+    NVO(visOrigMode)(self, @selector(setVisibilityResultMode:offset:), state->mode, slot * 8);
+    uint32_t record[2] = {(uint32_t)(state->appOffset / 8), (uint32_t)slot};
+    [state->records appendBytes:record length:sizeof record];
+    [state->drawn addIndex:state->appOffset / 8];
+}
+#define VIS_DRAW(name, params, args)                                                                                    \
+    typedef void (*VisDraw##name##IMP) params;                                                                           \
+    static VisDraw##name##IMP visOrigDraw##name;                                                                         \
+    static void visDraw##name params {                                                                                  \
+        visBeforeDraw(self);                                                                                             \
+        NVO(visOrigDraw##name) args;                                                                                     \
+    }
+VIS_DRAW(P, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger s, NSUInteger c), (self, _cmd, t, s, c))
+VIS_DRAW(PI, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger s, NSUInteger c, NSUInteger i), (self, _cmd, t, s, c, i))
+VIS_DRAW(PIB, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger s, NSUInteger c, NSUInteger i, NSUInteger b), (self, _cmd, t, s, c, i, b))
+VIS_DRAW(PInd, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, __unsafe_unretained id ib, NSUInteger o), (self, _cmd, t, ib, o))
+VIS_DRAW(X, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger c, NSUInteger it, __unsafe_unretained id ib, NSUInteger io), (self, _cmd, t, c, it, ib, io))
+VIS_DRAW(XI, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger c, NSUInteger it, __unsafe_unretained id ib, NSUInteger io, NSUInteger i), (self, _cmd, t, c, it, ib, io, i))
+VIS_DRAW(XIB, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger c, NSUInteger it, __unsafe_unretained id ib, NSUInteger io, NSUInteger i, NSInteger bv, NSUInteger bi),
+         (self, _cmd, t, c, it, ib, io, i, bv, bi))
+VIS_DRAW(XInd, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger it, __unsafe_unretained id ib, NSUInteger io, __unsafe_unretained id indirect, NSUInteger o), (self, _cmd, t, it, ib, io, indirect, o))
+static NSString *const kVisSumSource = @
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    // 64-bit values as uint2 (low, high): app slots first set to 0, then each draw slot added to its app slot
+    "kernel void shimVisibilitySum(device const uint2 *slots [[buffer(0)]], device const uint2 *records [[buffer(1)]],\n"
+    "                              device uint2 *app [[buffer(2)]], constant uint &count [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
+    "    if (i != 0) return;\n"
+    "    for (uint r = 0; r < count; r++) app[records[r].x] = uint2(0);\n"
+    "    for (uint r = 0; r < count; r++) {\n"
+    "        if (records[r].y == 0xffffffffu) continue;\n"
+    "        uint2 a = app[records[r].x], b = slots[records[r].y];\n"
+    "        uint lo = a.x + b.x;\n"
+    "        app[records[r].x] = uint2(lo, a.y + b.y + (lo < a.x ? 1u : 0u));\n"
+    "    }\n"
+    "}\n";
+static id<MTLComputePipelineState> visSumPipeline(id<MTLDevice> device) {
+    static const void *const kKey = &kKey;
+    id<MTLComputePipelineState> pipeline = objc_getAssociatedObject(device, kKey);
+    if (pipeline) return pipeline;
+    NSError *error = nil;
+    id<MTLLibrary> library = [device newLibraryWithSource:kVisSumSource options:nil error:&error];
+    id<MTLFunction> function = [library newFunctionWithName:@"shimVisibilitySum"];
+    pipeline = function ? [device newComputePipelineStateWithFunction:function error:&error] : nil;
+    if (pipeline) objc_setAssociatedObject(device, kKey, pipeline, OBJC_ASSOCIATION_RETAIN);
+    else report("visibility sums: no pipeline (%s)", error.localizedDescription.UTF8String);
+    return pipeline;
+}
+static void visEndEncoding(id self, SEL _cmd) {
+    MTLShimVisState *state = objc_getAssociatedObject(self, kVisStateKey);
+    NVO(visOrigEndEncoding)(self, _cmd);
+    if (!state) return;
+    objc_setAssociatedObject(self, kVisStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [state->touched removeIndexes:state->drawn];
+    [state->touched enumerateIndexesUsingBlock:^(NSUInteger appSlot, BOOL *stop) {
+        uint32_t record[2] = {(uint32_t)appSlot, 0xffffffffu};
+        [state->records appendBytes:record length:sizeof record];
+    }];
+    uint32_t count = (uint32_t)(state->records.length / 8);
+    if (!count) return;
+    id<MTLCommandBuffer> commandBuffer = state->commandBuffer;
+    id<MTLComputePipelineState> pipeline = visSumPipeline(commandBuffer.device);
+    if (!pipeline) return;
+    id<MTLBuffer> records = [commandBuffer.device newBufferWithBytes:state->records.bytes length:state->records.length options:MTLResourceStorageModeShared];
+    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:state->slots offset:0 atIndex:0];
+    [encoder setBuffer:records offset:0 atIndex:1];
+    [encoder setBuffer:state->app offset:0 atIndex:2];
+    [encoder setBytes:&count length:sizeof count atIndex:3];
+    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [encoder endEncoding];
+    report("visibility results: %u draw(s) and empty slot(s) written", count);
+}
+// 60. The Kepler driver doesn't zero new private buffers (a freed one's memory comes back as it was), nor the GPU copy
+// of new managed ones, though Metal documents newBufferWithLength:options: as clearing and Dawn relies on it. Every
+// private buffer, both copies of a managed one and a new counter sample buffer's result buffer are zero-filled by a
+// blit on a queue of the library's, waited for before they are returned (0.2-0.3 ms each). Heap buffers stay undefined, as
+// Metal specifies. Test: n09 on the GTX 770.
+typedef id (*NVNewBufferIMP)(id, SEL, NSUInteger, MTLResourceOptions) RETURNS_RETAINED;
+static NVNewBufferIMP origNVNewBuffer;
+static id<MTLCommandQueue> zeroQueue(id device) {  // the library's own queue on the device, for the fills
+    static const void *const kQueueKey = &kQueueKey;
+    id<MTLCommandQueue> queue;
+    @synchronized(device) {
+        queue = objc_getAssociatedObject(device, kQueueKey);
+        if (!queue) {
+            queue = [(id<MTLDevice>)device newCommandQueue];
+            if (queue) objc_setAssociatedObject(device, kQueueKey, queue, OBJC_ASSOCIATION_RETAIN);
+        }
+    }
+    return queue;
+}
+static void zeroFill(id<MTLCommandQueue> queue, id<MTLBuffer> buffer, NSUInteger length) {  // waited for
+    NSUInteger size = MIN((length + 3) & ~(NSUInteger)3, MAX(buffer.allocatedSize, length));
+    id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
+    [blit fillBuffer:buffer range:NSMakeRange(0, size & ~(NSUInteger)3) value:0];
+    [blit endEncoding];
+    [commandBuffer commit];
+    [commandBuffer waitUntilCompleted];
+}
+static id nvNewBuffer(id self, SEL _cmd, NSUInteger length, MTLResourceOptions options) RETURNS_RETAINED;
+static id nvNewBuffer(id self, SEL _cmd, NSUInteger length, MTLResourceOptions options) {
+    id<MTLBuffer> buffer = origNVNewBuffer(self, _cmd, length, options);
+    MTLResourceOptions mode = options & MTLResourceStorageModeMask;
+    if (!buffer || !length || (mode != MTLResourceStorageModePrivate && mode != MTLResourceStorageModeManaged)) return buffer;
+    id<MTLCommandQueue> queue = zeroQueue(self);
+    if (!queue) return buffer;
+    if (mode == MTLResourceStorageModeManaged) memset(buffer.contents, 0, length);  // the CPU copy too, so both agree
+    zeroFill(queue, buffer, length);
+    return buffer;
+}
+// Counter sample buffers keep their samples in a private buffer the driver allocates itself (counterResultBuffer), and a
+// freed one's samples came back in the next one: unsampled slots resolved to old timestamps (Metal: an error value;
+// fresh ones here: 0), and the WebGPU CTS read them from unused timestamp query slots (unused_slots_are_zero).
+typedef id (*NVNewCounterBufferIMP)(id, SEL, id, NSError **) RETURNS_RETAINED;
+static NVNewCounterBufferIMP origNVNewCounterBuffer;
+static id nvNewCounterBuffer(id self, SEL _cmd, id descriptor, NSError **error) RETURNS_RETAINED;
+static id nvNewCounterBuffer(id self, SEL _cmd, id descriptor, NSError **error) {
+    id sampleBuffer = origNVNewCounterBuffer(self, _cmd, descriptor, error);
+    SEL resultSel = sel_registerName("counterResultBuffer");
+    if (!sampleBuffer || ![sampleBuffer respondsToSelector:resultSel]) return sampleBuffer;
+    id<MTLBuffer> results = ((id (*)(id, SEL))objc_msgSend)(sampleBuffer, resultSel);
+    id<MTLCommandQueue> queue = zeroQueue(self);
+    if (results && queue) zeroFill(queue, results, results.length);
+    return sampleBuffer;
+}
+static void keplerZeroBuffers(void) {
+    static BOOL done;
+    if (done || switchedOff("LEGACY_METAL_KEPLER_ZERO_BUFFERS") || !definesMethod("NVMTLDevice", "newBufferWithLength:options:")) return;
+    done = YES;
+    origNVNewBuffer = (NVNewBufferIMP)replaceMethod("NVMTLDevice", "newBufferWithLength:options:", (IMP)nvNewBuffer);
+    visDriverNewBuffer = origNVNewBuffer;
+    if (definesMethod("NVMTLDevice", "newCounterSampleBufferWithDescriptor:error:"))
+        origNVNewCounterBuffer = (NVNewCounterBufferIMP)replaceMethod("NVMTLDevice", "newCounterSampleBufferWithDescriptor:error:", (IMP)nvNewCounterBuffer);
+    report("Kepler private buffers: zero-filled at creation");
+}
+// 82. On the Kepler driver a managed buffer released after didModifyRange: (or a texture after replaceRegion:) and
+// before a commit uploaded it was freed under that commit, which then crashed (a nil _res in -[NVMTLCommandBuffer
+// commit], or an over-release in the resource list); Safari's WebGPU frees managed buffers from any thread. Each such
+// buffer or texture is kept (retained in a set of its device's) until a commit that starts after the call has returned,
+// then freed on the committing thread. No lock is held across a call into the driver. Test: n50 on the GTX 770.
+typedef void (*NVModifyIMP)(id, SEL, NSRange);
+typedef void (*NVCommitIMP)(id, SEL);
+static NVModifyIMP origNVModify;
+static NVCommitIMP origNVCommit;
+static pthread_mutex_t nvModifiedLock = PTHREAD_MUTEX_INITIALIZER;
+static struct { void *device; CFMutableSetRef buffers; } nvModified[4];  // buffers and textures  // per device (a Mac Pro can have two Kepler cards)
+typedef void (*NVReplace4IMP)(id, SEL, MTLRegion, NSUInteger, const void *, NSUInteger);
+typedef void (*NVReplace6IMP)(id, SEL, MTLRegion, NSUInteger, NSUInteger, const void *, NSUInteger, NSUInteger);
+static NVReplace4IMP origNVReplace4;
+static NVReplace6IMP origNVReplace6;
+static void nvKeepModified(id resource) {  // until a commit that starts after this has returned
+    void *device = (__bridge void *)((id<MTLResource>)resource).device;
+    pthread_mutex_lock(&nvModifiedLock);
+    for (int i = 0; i < 4; i++) {
+        if (nvModified[i].device && nvModified[i].device != device) continue;
+        nvModified[i].device = device;  // devices live as long as the process: the pointer is never reused for another
+        if (!nvModified[i].buffers) nvModified[i].buffers = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
+        CFSetAddValue(nvModified[i].buffers, (__bridge const void *)resource);
+        break;
+    }
+    pthread_mutex_unlock(&nvModifiedLock);
+}
+static void nvModifyRange(id self, SEL _cmd, NSRange range) {
+    origNVModify(self, _cmd, range);
+    nvKeepModified(self);
+}
+static void nvReplace4(id self, SEL _cmd, MTLRegion region, NSUInteger level, const void *bytes, NSUInteger bytesPerRow) {
+    origNVReplace4(self, _cmd, region, level, bytes, bytesPerRow);
+    nvKeepModified(self);
+}
+static void nvReplace6(id self, SEL _cmd, MTLRegion region, NSUInteger level, NSUInteger slice, const void *bytes,
+                       NSUInteger bytesPerRow, NSUInteger bytesPerImage) {
+    origNVReplace6(self, _cmd, region, level, slice, bytes, bytesPerRow, bytesPerImage);
+    nvKeepModified(self);
+}
+static void nvCommit(id self, SEL _cmd) {
+    CFMutableSetRef kept = NULL;
+    void *device = (__bridge void *)((id<MTLCommandBuffer>)self).device;
+    pthread_mutex_lock(&nvModifiedLock);
+    for (int i = 0; i < 4 && nvModified[i].device; i++)
+        if (nvModified[i].device == device) {
+            if (nvModified[i].buffers && CFSetGetCount(nvModified[i].buffers)) { kept = nvModified[i].buffers; nvModified[i].buffers = NULL; }
+            break;
+        }
+    pthread_mutex_unlock(&nvModifiedLock);
+    origNVCommit(self, _cmd);
+    if (kept) CFRelease(kept);  // the commit has walked the list: those buffers may go now
+}
+static void keplerModifiedRetain(void) {
+    static BOOL done;
+    if (done || switchedOff("LEGACY_METAL_KEPLER_MODIFIED_RETAIN") || !definesMethod("NVMTLBuffer", "didModifyRange:") ||
+        !definesMethod("NVMTLCommandBuffer", "commit")) return;
+    done = YES;
+    origNVModify = (NVModifyIMP)replaceMethod("NVMTLBuffer", "didModifyRange:", (IMP)nvModifyRange);
+    origNVCommit = (NVCommitIMP)replaceMethod("NVMTLCommandBuffer", "commit", (IMP)nvCommit);
+    if (definesMethod("NVMTLTexture", "replaceRegion:mipmapLevel:withBytes:bytesPerRow:"))
+        origNVReplace4 = (NVReplace4IMP)replaceMethod("NVMTLTexture", "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", (IMP)nvReplace4);
+    if (definesMethod("NVMTLTexture", "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:"))
+        origNVReplace6 = (NVReplace6IMP)replaceMethod("NVMTLTexture", "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:", (IMP)nvReplace6);
+    report("Kepler managed buffers and textures: kept from didModifyRange: / replaceRegion: until the next commit");
+}
+// 61. The Kepler driver's resolveCounters:inRange:destinationBuffer:destinationOffset: reads the sample buffer's result
+// buffer without adding it to the command buffer's resources, so nothing makes it resident (a GPU fault, the context
+// killed). Each resolve first copies 4 bytes of that buffer to a small buffer of the library's in the same encoder.
+typedef void (*NVResolveCountersIMP)(id, SEL, id, NSRange, id, NSUInteger);
+static NVResolveCountersIMP origNVResolveCounters;
+static void nvResolveCounters(id self, SEL _cmd, id sampleBuffer, NSRange range, id destination, NSUInteger offset) {
+    SEL resultSel = sel_registerName("counterResultBuffer");
+    if ([sampleBuffer respondsToSelector:resultSel]) {
+        id<MTLBuffer> results = ((id (*)(id, SEL))objc_msgSend)(sampleBuffer, resultSel);
+        id<MTLDevice> device = results.device;
+        static const void *const kScratchKey = &kScratchKey;
+        id<MTLBuffer> scratch = nil;
+        if (device) @synchronized(device) {
+            scratch = objc_getAssociatedObject(device, kScratchKey);
+            if (!scratch) {
+                scratch = [device newBufferWithLength:16 options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+                if (scratch) objc_setAssociatedObject(device, kScratchKey, scratch, OBJC_ASSOCIATION_RETAIN);
+            }
+        }
+        if (results.length >= 4 && scratch)
+            [(id<MTLBlitCommandEncoder>)self copyFromBuffer:results sourceOffset:0 toBuffer:scratch destinationOffset:0 size:4];
+    }
+    NVO(origNVResolveCounters)(self, _cmd, sampleBuffer, range, destination, offset);
+}
+static void keplerResolveResidency(void) {
+    static BOOL done;
+    static const char *const kClass = "NVMTLBlitCommandEncoder_KEPLER_A", *const kSel = "resolveCounters:inRange:destinationBuffer:destinationOffset:";
+    if (done || switchedOff("LEGACY_METAL_KEPLER_RESOLVE_RESIDENCY") || !definesMethod(kClass, kSel)) return;
+    done = YES;
+    origNVResolveCounters = (NVResolveCountersIMP)keplerSwizzle(kClass, kSel, (IMP)nvResolveCounters);
+    report("Kepler counter resolves: result buffer made resident");
+}
+
+// Item 69's other half: the driver keeps drawing inside the viewport only through that tight guard band, since the
+// pixel clip rectangle it gives the GPU (VIEWPORT_HORIZ / VERT, methods 0xc00 / 0xc04) is the render target, not the
+// viewport. So the scissor rectangles the driver gets are the app's (none: unbounded) intersected with the viewports'
+// (pixel centers inside).
+typedef struct {
+    MTLViewport viewports[16];
+    MTLScissorRect scissors[16];
+    NSUInteger viewportCount, scissorCount;  // 0: not set by the app
+} NVClipState;
+typedef void (*ClipSetViewportIMP)(id, SEL, MTLViewport);
+typedef void (*ClipSetViewportsIMP)(id, SEL, const MTLViewport *, NSUInteger);
+typedef void (*ClipSetScissorIMP)(id, SEL, MTLScissorRect);
+typedef void (*ClipSetScissorsIMP)(id, SEL, const MTLScissorRect *, NSUInteger);
+static ClipSetViewportIMP origClipSetViewport;
+static ClipSetViewportsIMP origClipSetViewports;
+static ClipSetScissorIMP origClipSetScissor;
+static ClipSetScissorsIMP origClipSetScissors;
+static NVClipState *nvClipState(__unsafe_unretained id encoder) {
+    static const void *const kKey = &kKey;
+    NSMutableData *data = objc_getAssociatedObject(encoder, kKey);
+    if (!data) {
+        data = [NSMutableData dataWithLength:sizeof(NVClipState)];
+        objc_setAssociatedObject(encoder, kKey, data, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return data.mutableBytes;
+}
+static void nvClipSpan(double origin, double size, NSUInteger *lo, NSUInteger *hi) {  // the pixels whose centers are inside
+    double a = ceil(origin - 0.5), b = ceil(origin + size - 0.5);
+    a = fmin(fmax(a, 0), 16384), b = fmin(fmax(b, a), 16384);
+    *lo = (NSUInteger)a, *hi = (NSUInteger)b;
+}
+static void nvClipApply(__unsafe_unretained id self, const NVClipState *st) {
+    MTLScissorRect out[16];
+    NSUInteger n = st->viewportCount;
+    for (NSUInteger i = 0; i < n; i++) {
+        NSUInteger x0, x1, y0, y1;
+        nvClipSpan(st->viewports[i].originX, st->viewports[i].width, &x0, &x1);
+        nvClipSpan(st->viewports[i].originY, st->viewports[i].height, &y0, &y1);
+        if (st->scissorCount) {  // a single app rectangle serves every viewport, as the driver repeats slot 0
+            MTLScissorRect r = st->scissors[i < st->scissorCount ? i : st->scissorCount - 1];
+            x0 = MAX(x0, r.x), y0 = MAX(y0, r.y), x1 = MIN(x1, r.x + r.width), y1 = MIN(y1, r.y + r.height);
+        }
+        out[i] = (MTLScissorRect){x0, y0, x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0};
+    }
+    if (n == 1) NVO(origClipSetScissor)(self, @selector(setScissorRect:), out[0]);
+    else if (n > 1) NVO(origClipSetScissors)(self, @selector(setScissorRects:count:), out, n);
+}
+static void clipSetViewport(__unsafe_unretained id self, SEL _cmd, MTLViewport viewport) {
+    NVO(origClipSetViewport)(self, _cmd, viewport);
+    NVClipState *st = nvClipState(self);
+    st->viewports[0] = viewport, st->viewportCount = 1;
+    nvClipApply(self, st);
+}
+static void clipSetViewports(__unsafe_unretained id self, SEL _cmd, const MTLViewport *viewports, NSUInteger count) {
+    NVO(origClipSetViewports)(self, _cmd, viewports, count);
+    if (!viewports || !count) return;
+    NVClipState *st = nvClipState(self);
+    st->viewportCount = MIN(count, (NSUInteger)16);
+    memcpy(st->viewports, viewports, st->viewportCount * sizeof *viewports);
+    nvClipApply(self, st);
+}
+static void clipSetScissor(__unsafe_unretained id self, SEL _cmd, MTLScissorRect rect) {
+    NVClipState *st = nvClipState(self);
+    st->scissors[0] = rect, st->scissorCount = 1;
+    if (st->viewportCount) nvClipApply(self, st);
+    else NVO(origClipSetScissor)(self, _cmd, rect);
+}
+static void clipSetScissors(__unsafe_unretained id self, SEL _cmd, const MTLScissorRect *rects, NSUInteger count) {
+    NVClipState *st = nvClipState(self);
+    if (rects && count) {
+        st->scissorCount = MIN(count, (NSUInteger)16);
+        memcpy(st->scissors, rects, st->scissorCount * sizeof *rects);
+    }
+    if (st->viewportCount && rects && count) nvClipApply(self, st);
+    else NVO(origClipSetScissors)(self, _cmd, rects, count);
+}
+
+// 69. The Kepler driver sets SET_VIEWPORT_CLIP_CONTROL (method 0x193c) to 0x49d (0xc9d before a viewport is set). Bit 7
+// makes the geometry guard band the viewport itself, so triangles crossing its edge are clipped and drawn as fans whose
+// seams run the fragment function once per part with part of the samples; with it clear the guard band is 256 times the
+// viewport, as nouveau has it. Bit 10 does the same for points (wide points centered outside were culled whole;
+// LEGACY_METAL_KEPLER_POINT_GUARD_BAND=0 keeps it). The value is an immediate in the driver's code, the same instruction pair in
+// 10 places for each of the two; those 20 bytes are patched once the driver is in, if all 20 are there. (n20, n23, n24)
+static void keplerGuardBand(void) {
+    static BOOL done;
+    BOOL geometry = !switchedOff("LEGACY_METAL_KEPLER_GUARD_BAND"), points = !switchedOff("LEGACY_METAL_KEPLER_POINT_GUARD_BAND");
+    Class device = objc_getClass("NVMTLDevice");
+    Dl_info info;
+    static const char *const kRender = "NVMTLRenderCommandEncoder_KEPLER_A";
+    if (done || (!geometry && !points) || !device || !dladdr((__bridge const void *)device, &info) ||
+        !strstr(info.dli_fname, "/GeForceMTLDriver.bundle/") || !definesMethod(kRender, "setViewport:") ||
+        !definesMethod(kRender, "setViewports:count:") || !definesMethod(kRender, "setScissorRect:") ||
+        !definesMethod(kRender, "setScissorRects:count:"))
+        return;  // without the scissor half the wider guard bands would draw outside smaller viewports
+    done = YES;
+    unsigned long size = 0;
+    unsigned char *text = getsectiondata((const struct mach_header_64 *)info.dli_fbase, "__TEXT", "__text", &size);
+    // movl $0x49d, %eax; orl 0xad0(%rdi), %eax  /  movl $0xc9d, %eax; movq 0x20(%rdi), %r8
+    static const unsigned char kViewport[7] = {0xb8, 0x9d, 0x04, 0x00, 0x00, 0x0b, 0x87}, kDefault[7] = {0xb8, 0x9d, 0x0c, 0x00, 0x00, 0x4c, 0x8b};
+    unsigned char *sites[20];
+    int viewport = 0, fallback = 0;
+    for (unsigned long i = 0; text && i + sizeof kViewport <= size; i++) {
+        BOOL v = !memcmp(text + i, kViewport, sizeof kViewport), d = !v && !memcmp(text + i, kDefault, sizeof kDefault);
+        if (!v && !d) continue;
+        if (viewport + fallback == 20) return;  // more than the driver builds we know: leave it
+        sites[viewport + fallback] = text + i;
+        v ? viewport++ : fallback++;
+    }
+    if (viewport != 10 || fallback != 10) return;
+    int patched = 0;
+    for (int i = 0; i < 20; i++) {
+        vm_address_t page = (vm_address_t)(sites[i] + 1) & ~(vm_address_t)(vm_page_size - 1);
+        if (vm_protect(mach_task_self(), page, vm_page_size * 2, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) continue;
+        if (geometry) sites[i][1] &= (unsigned char)~0x80;  // 0x49d -> 0x41d, 0xc9d -> 0xc1d
+        if (points) sites[i][2] &= (unsigned char)~0x04;    // and -> 0x01d, 0x81d
+        vm_protect(mach_task_self(), page, vm_page_size * 2, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+        patched++;
+    }
+    if (patched && !switchedOff("LEGACY_METAL_KEPLER_VIEWPORT_SCISSOR")) {  // =0 only to see what the scissor half prevents
+        origClipSetViewport = (ClipSetViewportIMP)keplerSwizzle(kRender, "setViewport:", (IMP)clipSetViewport);
+        origClipSetViewports = (ClipSetViewportsIMP)keplerSwizzle(kRender, "setViewports:count:", (IMP)clipSetViewports);
+        origClipSetScissor = (ClipSetScissorIMP)keplerSwizzle(kRender, "setScissorRect:", (IMP)clipSetScissor);
+        origClipSetScissors = (ClipSetScissorsIMP)keplerSwizzle(kRender, "setScissorRects:count:", (IMP)clipSetScissors);
+    }
+    report("Kepler guard band: viewport clip control patched at %d of 20 places", patched);
+}
+
+// 70. The Kepler driver's setViewport: / setViewports:count: store z as scale |zfar - znear| and translate min(znear,
+// zfar), so reversed depth ranges (Metal allows them; MoltenVK passes them on) weren't reversed. After the driver's
+// setter such a viewport's z scale becomes zfar - znear and its translate znear, in the encoder's six-float state
+// (scale x y z, translate x y z, 0x18 bytes apart from 0x950), the offset its setter reads first; both setters' code is
+// checked for the stores this relies on. (n21)
+typedef void (*NVSetViewportIMP)(id, SEL, MTLViewport);
+typedef void (*NVSetViewportsIMP)(id, SEL, const MTLViewport *, NSUInteger);
+static NVSetViewportIMP origNVSetViewport;
+static NVSetViewportsIMP origNVSetViewports;
+static ptrdiff_t nvRenderStateOffset = -1, nvRenderStateOffsetB = -1;  // _KEPLER_A, _KEPLER_B
+static void nvReverseDepth(id self, const MTLViewport *viewports, NSUInteger count) {
+    ptrdiff_t offset = nvIsKeplerB(self) ? nvRenderStateOffsetB : nvRenderStateOffset;
+    if (offset < 0) return;
+    char *state = *(char **)((char *)(__bridge void *)self + offset);
+    for (NSUInteger i = 0; state && viewports && i < count && i < 16; i++)
+        if (viewports[i].znear > viewports[i].zfar) {
+            float *transform = (float *)(state + 0x950 + 0x18 * i);
+            transform[2] = (float)(viewports[i].zfar - viewports[i].znear);
+            transform[5] = (float)viewports[i].znear;
+        }
+}
+static void nvSetViewport(id self, SEL _cmd, MTLViewport viewport) {
+    NVO(origNVSetViewport)(self, _cmd, viewport);
+    nvReverseDepth(self, &viewport, 1);
+}
+static void nvSetViewports(id self, SEL _cmd, const MTLViewport *viewports, NSUInteger count) {
+    NVO(origNVSetViewports)(self, _cmd, viewports, count);
+    nvReverseDepth(self, viewports, count);
+}
+// The ivar offset a Kepler setter loads first (push rbp; mov rbp, rsp; mov disp(%rip), %rax; mov (%rdi,%rax), %rax), if
+// its first `length` bytes also hold every one of `stores`; -1 otherwise
+static ptrdiff_t nvSetterStateOffset(const char *cls, const char *sel, size_t length, const unsigned char (*stores)[9], int storeCount) {
+    Method m = class_getInstanceMethod(objc_getClass(cls), sel_registerName(sel));
+    const unsigned char *code = m ? (const unsigned char *)method_getImplementation(m) : NULL;
+    Dl_info info;
+    static const unsigned char kHead[7] = {0x55, 0x48, 0x89, 0xe5, 0x48, 0x8b, 0x05}, kLoad[4] = {0x48, 0x8b, 0x04, 0x07};
+    if (!code || !dladdr(code, &info) || !strstr(info.dli_fname, "/GeForceMTLDriver.bundle/") || memcmp(code, kHead, 7) ||
+        memcmp(code + 11, kLoad, 4))
+        return -1;
+    for (int s = 0; s < storeCount; s++) {
+        BOOL found = NO;
+        for (size_t i = 15; !found && i + 9 <= length; i++) found = !memcmp(code + i, stores[s], 9);
+        if (!found) return -1;
+    }
+    int32_t displacement;
+    memcpy(&displacement, code + 7, 4);
+    return *(const ptrdiff_t *)(code + 11 + displacement);
+}
+static void keplerReversedDepth(void) {
+    static BOOL done;
+    static const char *const kClass = "NVMTLRenderCommandEncoder_KEPLER_A";
+    if (done || switchedOff("LEGACY_METAL_KEPLER_REVERSED_DEPTH") || !definesMethod(kClass, "setViewport:") || !definesMethod(kClass, "setViewports:count:"))
+        return;
+    done = YES;
+    // movupd %xmm0, 0x950(%rax) / movss %xmm1, 0x964(%rax) (padded to 9 with the next instruction's first byte), and the
+    // array forms movupd %xmm2, 0x950(%rax,%rdi) / movss %xmm0, 0x964(%rax,%rdi)
+    static const unsigned char kOne[2][9] = {{0x66, 0x0f, 0x11, 0x80, 0x50, 0x09, 0x00, 0x00, 0xf3}, {0xf3, 0x0f, 0x11, 0x90, 0x64, 0x09, 0x00, 0x00, 0xc6}};
+    static const unsigned char kMany[2][9] = {{0x66, 0x0f, 0x11, 0x94, 0x38, 0x50, 0x09, 0x00, 0x00}, {0xf3, 0x0f, 0x11, 0x84, 0x38, 0x64, 0x09, 0x00, 0x00}};
+    ptrdiff_t one = nvSetterStateOffset(kClass, "setViewport:", 0xb7, kOne, 2), many = nvSetterStateOffset(kClass, "setViewports:count:", 0xe8, kMany, 2);
+    if (one < 0 || one != many) return;
+    nvRenderStateOffset = one;
+    static const char *const kClassB = "NVMTLRenderCommandEncoder_KEPLER_B";  // checked the same way; its setters are left as they are if not
+    ptrdiff_t oneB = nvSetterStateOffset(kClassB, "setViewport:", 0xb7, kOne, 2), manyB = nvSetterStateOffset(kClassB, "setViewports:count:", 0xe8, kMany, 2);
+    if (oneB >= 0 && oneB == manyB) nvRenderStateOffsetB = oneB;
+    origNVSetViewport = (NVSetViewportIMP)keplerSwizzle(kClass, "setViewport:", (IMP)nvSetViewport);
+    origNVSetViewports = (NVSetViewportsIMP)keplerSwizzle(kClass, "setViewports:count:", (IMP)nvSetViewports);
+    report("Kepler reversed viewport depth ranges: setters wrapped");
+}
+
+// 71. Kepler's 2x and 8x sample patterns use the standard positions in another order than Metal reports
+// (getDefaultSamplePositions:count:, only in _MTLDevice). NVMTLDevice gets its own, with the order measured
+// on a GTX 770 for 2 and 8 samples (n22) and Metal's for other counts.
+typedef void (*SamplePositionsIMP)(id, SEL, MTLSamplePosition *, NSUInteger);
+static SamplePositionsIMP origSamplePositions;
+static void nvSamplePositions(id self, SEL _cmd, MTLSamplePosition *positions, NSUInteger count) {
+    static const MTLSamplePosition k2[2] = {{0.25f, 0.25f}, {0.75f, 0.75f}};
+    static const MTLSamplePosition k8[8] = {{0.0625f, 0.4375f}, {0.3125f, 0.1875f}, {0.1875f, 0.8125f}, {0.4375f, 0.6875f},
+                                            {0.5625f, 0.3125f}, {0.9375f, 0.0625f}, {0.6875f, 0.9375f}, {0.8125f, 0.5625f}};
+    if (positions && count == 2) memcpy(positions, k2, sizeof k2);
+    else if (positions && count == 8) memcpy(positions, k8, sizeof k8);
+    else origSamplePositions(self, _cmd, positions, count);
+}
+static void keplerSamplePositions(void) {
+    static BOOL done;
+    Class device = objc_getClass("NVMTLDevice");
+    SEL sel = sel_registerName("getDefaultSamplePositions:count:");
+    Method inherited = device ? class_getInstanceMethod(device, sel) : NULL;
+    if (done || switchedOff("LEGACY_METAL_KEPLER_SAMPLE_POSITIONS") || !inherited || definesMethod("NVMTLDevice", "getDefaultSamplePositions:count:") ||
+        !definesMethod("NVMTLRenderCommandEncoder_KEPLER_A", "setViewport:"))
+        return;
+    done = YES;
+    origSamplePositions = (SamplePositionsIMP)method_getImplementation(inherited);
+    if (class_addMethod(device, sel, (IMP)nvSamplePositions, method_getTypeEncoding(inherited)))
+        report("Kepler 2x / 8x sample positions: reported in the hardware's order");
+}
+static void keplerVisibilitySums(void) {
+    static BOOL done;
+    static const char *const kBuffer = "NVMTLCommandBuffer", *const kRender = "NVMTLRenderCommandEncoder_KEPLER_A";
+    if (done || switchedOff("LEGACY_METAL_KEPLER_VISIBILITY_SUM") || !definesMethod(kBuffer, "renderCommandEncoderWithDescriptor:") ||
+        !definesMethod(kRender, "endEncoding") || !definesMethod(kRender, "setVisibilityResultMode:offset:"))
+        return;
+    done = YES;
+    struct { const char *sel; IMP hook; IMP *orig; } draws[] = {
+        {"drawPrimitives:vertexStart:vertexCount:", (IMP)visDrawP, (IMP *)&visOrigDrawP},
+        {"drawPrimitives:vertexStart:vertexCount:instanceCount:", (IMP)visDrawPI, (IMP *)&visOrigDrawPI},
+        {"drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", (IMP)visDrawPIB, (IMP *)&visOrigDrawPIB},
+        {"drawPrimitives:indirectBuffer:indirectBufferOffset:", (IMP)visDrawPInd, (IMP *)&visOrigDrawPInd},
+        {"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:", (IMP)visDrawX, (IMP *)&visOrigDrawX},
+        {"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:", (IMP)visDrawXI, (IMP *)&visOrigDrawXI},
+        {"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:", (IMP)visDrawXIB, (IMP *)&visOrigDrawXIB},
+        {"drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:", (IMP)visDrawXInd, (IMP *)&visOrigDrawXInd},
+    };
+    for (unsigned i = 0; i < sizeof draws / sizeof *draws; i++)
+        if (definesMethod(kRender, draws[i].sel)) *draws[i].orig = keplerSwizzle(kRender, draws[i].sel, draws[i].hook);
+    visOrigMode = (VisModeIMP)keplerSwizzle(kRender, "setVisibilityResultMode:offset:", (IMP)visSetMode);
+    visOrigEndEncoding = (EndEncodingIMP)keplerSwizzle(kRender, "endEncoding", (IMP)visEndEncoding);
+    visOrigEncoder = (RenderEncoderIMP)replaceMethod(kBuffer, "renderCommandEncoderWithDescriptor:", (IMP)visRenderEncoder);
+    report("Kepler visibility results: per-draw slots summed at the end of each pass");
+}
+
+// 89. Kepler binds a buffer in the constant address space at offsets in 256-byte steps (the driver rounds an offset
+// down), as Metal's macOS rule allows, but its argument encoder reported 8-byte alignment. MoltenVK 1.4 packs its
+// descriptor sets (Metal argument buffers, its default) at that alignment in one buffer and binds each at its offset, so
+// every set but the first read another's bytes: wrong textures and, in a render pass, texture handle 0, a GPU fault at
+// address 0 that the driver reports on the next command buffer (Invalid Resource: Godot lost the device with glow or
+// auto exposure on, as in its editor). The encoder's alignment is at least 256. LEGACY_METAL_KEPLER_ARGUMENT_ALIGNMENT=0 leaves
+// the driver's. Test: s92.
+static NSUInteger (*origNVArgumentAlignment)(id, SEL);
+static NSUInteger nvArgumentAlignment(id self, SEL _cmd) {
+    NSUInteger alignment = origNVArgumentAlignment(self, _cmd);
+    return alignment < 256 ? 256 : alignment;
+}
+static void keplerArgumentAlignment(void) {
+    static const char *const kEncoder = "NVMTLIndirectArgumentEncoder";
+    if (origNVArgumentAlignment || switchedOff("LEGACY_METAL_KEPLER_ARGUMENT_ALIGNMENT") || !definesMethod(kEncoder, "alignment")) return;
+    origNVArgumentAlignment = (NSUInteger (*)(id, SEL))replaceMethod(kEncoder, "alignment", (IMP)nvArgumentAlignment);
+}
+
+// ---- 57. MPSGraph's softmax on Kepler --------------------------------------------------------------------------------
+// -[MPSGraph softMaxWithTensor:axis:name:] over any axis but the last comes out wrong on Kepler (the last axis, and
+// each operation it's made of, are right; MPSGraph fuses them back). With the Kepler driver loaded, a softmax over
+// another axis of a tensor of static shape is done over the last axis between two transposes. Test: i71 on the GTX 770.
+typedef id (*SoftMaxIMP)(id, SEL, id, NSInteger, id);
+static SoftMaxIMP origSoftMax;
+static id compositeSoftMax(id self, SEL _cmd, id tensor, NSInteger axis, id name) {
+    // the rank, from a static shape only
+    NSArray *shape = ((NSArray *(*)(id, SEL))objc_msgSend)(tensor, @selector(shape));
+    NSInteger rank = shape ? (NSInteger)shape.count : 0, last = rank - 1, a = axis < 0 ? axis + rank : axis;
+    if (rank < 2 || a < 0 || a >= last) return origSoftMax(self, _cmd, tensor, axis, name);
+    typedef id (*Transpose)(id, SEL, id, NSUInteger, NSUInteger, id);
+    SEL transpose = @selector(transposeTensor:dimension:withDimension:name:);
+    id moved = ((Transpose)objc_msgSend)(self, transpose, tensor, (NSUInteger)a, (NSUInteger)last, nil);
+    id soft = moved ? origSoftMax(self, _cmd, moved, last, nil) : nil;
+    if (!soft) return origSoftMax(self, _cmd, tensor, axis, name);
+    report("MPSGraph softmax over axis %ld of %ld done over the last axis", (long)a, (long)rank);
+    return ((Transpose)objc_msgSend)(self, transpose, soft, (NSUInteger)a, (NSUInteger)last, name);
+}
+static void installMPSGraphSoftMax(void) {
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static BOOL done;
+    if (done) return;
+    os_unfair_lock_lock(&lock);
+    Class graph = objc_getClass("MPSGraph");
+    if (done || switchedOff("LEGACY_METAL_KEPLER_SOFTMAX")) done = YES;
+    else if (graph) {
+        done = YES;  // one try once the class is there
+        Method m = class_getInstanceMethod(graph, @selector(softMaxWithTensor:axis:name:));
+        if (m && !strcmp(method_getTypeEncoding(m), "@40@0:8@16q24@32") &&
+            class_getInstanceMethod(graph, @selector(reductionMaximumWithTensor:axis:name:)) &&
+            class_getInstanceMethod(graph, @selector(reductionSumWithTensor:axis:name:))) {
+            origSoftMax = (SoftMaxIMP)method_setImplementation(m, (IMP)compositeSoftMax);
+            report("MPSGraph softmax hook installed");
+        }
+    }
+    os_unfair_lock_unlock(&lock);
+}
+
+// ---- 44. MetalFX's temporal scaler -----------------------------------------------------------------------------------
+// +[MTLFXTemporalScalerDescriptor supportsDevice:] says yes for Kepler, but its compiler can't build the quad_shuffle_xor,
+// quad_sum and simd_sum the temporal pass uses, and the first encode crashed in the driver. It's reported unsupported
+// and not created; the spatial scaler works. Test: s58.
+typedef BOOL (*SupportsDeviceIMP)(id, SEL, id);
+typedef id (*NewTemporalIMP)(id, SEL, id) RETURNS_RETAINED;
+typedef id (*NewTemporalCompilerIMP)(id, SEL, id, id) RETURNS_RETAINED;
+static SupportsDeviceIMP origTemporalSupportsDevice;
+static NewTemporalIMP origNewTemporalScaler;
+static NewTemporalCompilerIMP origNewTemporalScalerCompiler;
+
+static BOOL noQuadGroupDevice(id device) {
+    return device && !strncmp(object_getClassName(device), "NVMTL", 5);
+}
+
+static BOOL temporalSupportsDevice(id self, SEL _cmd, id device) {
+    return noQuadGroupDevice(device) ? NO : origTemporalSupportsDevice(self, _cmd, device);
+}
+static id newTemporalScaler(id self, SEL _cmd, id device) RETURNS_RETAINED;
+static id newTemporalScaler(id self, SEL _cmd, id device) {
+    if (!noQuadGroupDevice(device)) return origNewTemporalScaler(self, _cmd, device);
+    report("MetalFX temporal scaler: not on this GPU (no quad-group functions)");
+    return nil;
+}
+static id newTemporalScalerCompiler(id self, SEL _cmd, id device, id compiler) RETURNS_RETAINED;
+static id newTemporalScalerCompiler(id self, SEL _cmd, id device, id compiler) {
+    return noQuadGroupDevice(device) ? nil : origNewTemporalScalerCompiler(self, _cmd, device, compiler);
+}
+
+static void installMetalFXTemporalLimit(void) {
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static BOOL done;
+    if (done) return;
+    os_unfair_lock_lock(&lock);
+    Class descriptor = objc_getClass("MTLFXTemporalScalerDescriptor");
+    if (done || switchedOff("LEGACY_METAL_METALFX_TEMPORAL")) done = YES;
+    else if (descriptor) {
+        done = YES;
+        Method supports = class_getClassMethod(descriptor, @selector(supportsDevice:));
+        Method create = class_getInstanceMethod(descriptor, @selector(newTemporalScalerWithDevice:));
+        Method createCompiler = class_getInstanceMethod(descriptor, sel_registerName("newTemporalScalerWithDevice:compiler:"));
+        if (supports && !strcmp(method_getTypeEncoding(supports), "c24@0:8@16"))
+            origTemporalSupportsDevice = (SupportsDeviceIMP)method_setImplementation(supports, (IMP)temporalSupportsDevice);
+        if (create && !strcmp(method_getTypeEncoding(create), "@24@0:8@16"))
+            origNewTemporalScaler = (NewTemporalIMP)method_setImplementation(create, (IMP)newTemporalScaler);
+        if (createCompiler && !strcmp(method_getTypeEncoding(createCompiler), "@32@0:8@16@24"))
+            origNewTemporalScalerCompiler = (NewTemporalCompilerIMP)method_setImplementation(createCompiler, (IMP)newTemporalScalerCompiler);
+        report("MetalFX temporal scaler limit installed");
+    }
+    os_unfair_lock_unlock(&lock);
+}
+
+// MPSGraph and MetalFX can load after the driver, and this library with it: their fixes go in then. The Objective-C
+// runtime holds its lock while it calls this, also for the images already loaded, so classes are looked up afterwards.
+static void *installFrameworkFixes(void *unused) {
+    installMPSGraphSoftMax();
+    installMetalFXTemporalLimit();
+    return NULL;
+}
+extern const char *dyld_image_path_containing_address(const void *address);  // mach-o/dyld_priv.h
+static void imageLoaded(const struct mach_header *header) {
+    const char *path = dyld_image_path_containing_address(header);
+    pthread_t thread;  // a dispatch queue would do, but ARC retains it, which needs the same lock
+    if (path && (strstr(path, "/MetalPerformanceShadersGraph.framework/") || strstr(path, "/MetalFX.framework/")) &&
+        !pthread_create(&thread, NULL, installFrameworkFixes, NULL))
+        pthread_detach(thread);
+}
+
+void installKeplerFixes(void) {
+    static BOOL done;
+    if (done || !objc_getClass("NVMTLDevice")) return;
+    done = YES;
+    @autoreleasepool {
+        keplerMissingMethods();
+        keplerResolveLevels();
+        keplerViewsOfViews();
+        keplerTextureAtomics();
+        keplerVisibilitySums();
+        keplerZeroBuffers();
+        keplerModifiedRetain();
+        keplerArgumentAlignment();
+        keplerResolveResidency();
+        keplerReversedDepth();
+        keplerGuardBand();
+        keplerSamplePositions();
+        nvStencilUploadOrder();
+        nvVolumeCopies();
+        installFrameworkFixes(NULL);
+        objc_addLoadImageFunc(imageLoaded);
+    }
+}
