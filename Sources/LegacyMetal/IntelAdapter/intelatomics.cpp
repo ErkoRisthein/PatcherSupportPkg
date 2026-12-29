@@ -5062,13 +5062,16 @@ static unsigned flattenBranchChains(LLVMModuleRef module) {
 // libLLVM) first rewrites such functions into single-entry single-exit regions steered by flow predicates, after merging
 // their returns into one. Only where escapes nest deeply: some structurized functions fail in iCBE (vectorscale's and
 // crt-guest-advanced's, whose escapes the emitter handles; a vectorscale pass with 11 on one path, 31 CALLs), so milder
-// cases (i89's helper inlined 5 to 7 times) are left as they were. Measure: the most escaping edges on one path through
-// a function, a call counting its callee's most (the plugin inlines later); from INTEL_STRUCTURIZE_MIN (default 16, where
-// cleanEdge has 22) that function and its callees with escapes are rewritten, those without loops.
+// cases (i89's helper inlined 5 times) are left as they were. Measure: the most escaping edges on one path through
+// a function, a call counting its callee's most (the plugin inlines later); from INTEL_STRUCTURIZE_MIN (default 16 on Ivy
+// Bridge, where cleanEdge has 22; 12 on Haswell, where that many already made a 750 KB shader, more than its driver's
+// buffer takes: the first draw crashed the app) that function and its callees with escapes are rewritten, those without loops.
 
 extern "C" void *createUnifyFunctionExitNodesPass() asm("__ZN4llvm32createUnifyFunctionExitNodesPassEv");
 extern "C" void *createLowerSwitchPass() asm("__ZN4llvm21createLowerSwitchPassEv");
 extern "C" void *createStructurizeCFGPass(bool skipUniformRegions) asm("__ZN4llvm24createStructurizeCFGPassEb");
+extern "C" void *globalPassRegistry() asm("_LLVMGetGlobalPassRegistry");
+extern "C" void registerLoopInfo(void *passRegistry) asm("__ZN4llvm33initializeLoopInfoWrapperPassPassERNS_12PassRegistryE");
 // legacy::FunctionPassManager::add(Pass *), which LLVMCreateFunctionPassManagerForModule's manager is
 extern "C" void functionPassManagerAdd(LLVMPassManagerRef passes, void *pass) asm("__ZN4llvm6legacy19FunctionPassManager3addEPNS_4PassE");
 
@@ -5229,6 +5232,7 @@ static void markWithCallees(LLVMValueRef f, const Functions &functions, std::set
 }  // namespace escapes
 
 static LLVMPassManagerRef newStructurizingPasses(LLVMModuleRef module) {
+    registerLoopInfo(globalPassRegistry());  // StructurizeCFG needs it but doesn't register it, and neither does Haswell's plugin
     LLVMPassManagerRef passes = LLVMCreateFunctionPassManagerForModule(module);
     functionPassManagerAdd(passes, createUnifyFunctionExitNodesPass());  // StructurizeCFG leaves a function's top region as it is
     functionPassManagerAdd(passes, createLowerSwitchPass());
@@ -5239,7 +5243,7 @@ static LLVMPassManagerRef newStructurizingPasses(LLVMModuleRef module) {
 static unsigned structurizeNestedEscapes(LLVMModuleRef module) {
     if (disabled("INTEL_STRUCTURIZE_FIX")) return 0;
     const char *setting = getenv("INTEL_STRUCTURIZE_MIN");
-    const unsigned minimum = setting ? (unsigned)atoi(setting) : 16;
+    const unsigned minimum = setting ? (unsigned)atoi(setting) : ivyBridgePlugin ? 16 : 12;
     escapes::Functions functions;
     std::set<LLVMValueRef> marked;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
@@ -6098,7 +6102,7 @@ static const ModuleFix kModuleFixes[] = {
     {flattenBranchChains, "%u short branch(es) folded into selects"},
     {selectBufferIndices, "%u select(s) of pointers into one buffer turned into a selected index or loads of both fields"},  // after flattenBranchChains, whose selects can pick pointers
     {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
-    {structurizeNestedEscapes, "%u function(s) with nested early exits structurized", kIvyBridgeOnly},  // after the rewrites that change the control flow
+    {structurizeNestedEscapes, "%u function(s) with nested early exits structurized"},  // after the rewrites that change the control flow
     {bitTestCompares, "%u compare(s) of a 0/1 value with 1 in a vertex/fragment module done as a compare with 0"},
     {expandRenderInt64, "%u 64-bit division(s) / variable shift(s) in a vertex/fragment function done on 32-bit halves"},
     {widenNarrowVectorCompares, "%u compare(s), select(s) and operation(s) on byte / halfword vectors in a vertex/fragment module done on 32-bit lanes"},

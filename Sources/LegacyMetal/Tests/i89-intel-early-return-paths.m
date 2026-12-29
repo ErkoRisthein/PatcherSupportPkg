@@ -1,12 +1,15 @@
 // i89-intel-early-return-paths: a fragment function that inlines a helper returning from deep in nested branches several
-// times must compile in time and draw right. The Ivy Bridge plugin's IGIL emitter makes every block more than one branch
+// times must compile in time and draw right. The plugin's IGIL emitter makes every block more than one branch
 // reaches a subroutine called from each path, and the paths of the inlined copies multiply: RetroArch's cleanEdge took
-// minutes to build and its first draw hung the GPU. Fix: IntelTextureAtomics INTEL_STRUCTURIZE_FIX (StructurizeCFG).
-// Checks: eight inlined copies (I89_COPIES=n, up to 8; 16 escapes on one path, the fix's threshold) of a helper with
-// eleven returns build in 60 s and draw what the CPU computes, on a 16x16 target. Argument: GPU name.
+// minutes to build and its first draw hung the GPU. On Haswell the shader outgrows the driver's buffer and the first draw
+// crashes. Fix: IntelTextureAtomics INTEL_STRUCTURIZE_FIX (StructurizeCFG).
+// Checks: six and eight inlined copies (12 and 16 escapes on one path, the fix's thresholds on Haswell and Ivy Bridge;
+// I89_COPIES=n: only n, up to 8) of a helper with eleven returns build in 60 s and draw what the CPU computes, on a 16x16
+// target. Argument: GPU name.
 #import "repro.h"
 
-enum { Side = 16 };
+static const char *const bug = "i89-intel-early-return-paths";
+enum { Side = 16, FewestCopiesThatCrashedHaswell = 6 };
 
 // The helper, as Metal source and as C for the reference: each arm does more work than INTEL_BRANCH_CHAIN_FIX folds.
 #define I89_HELPERS \
@@ -71,13 +74,8 @@ static NSString *fragmentSource(int copies) {
     return [NSString stringWithFormat:@"fragment float4 f(VOut in [[stage_in]], constant float4 &k [[buffer(0)]]) {\n%@  return float4(r, 0, 0, 1); }\n", body];
 }
 
-int main(int argc, char **argv) { @autoreleasepool {
-    const char *bug = "i89-intel-early-return-paths";
-    id<MTLDevice> dev = reproDevice(argc, argv, "Intel");
-    if (!dev) return SKIP(bug, "no such GPU");
+static int checkCopies(id<MTLDevice> dev, int copies) {
     const char *name = dev.name.UTF8String;
-    int copies = getenv("I89_COPIES") ? atoi(getenv("I89_COPIES")) : MaxCopies;
-    if (copies < 1 || copies > MaxCopies) copies = MaxCopies;
     NSString *src = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n%s\n"
         "struct VOut { float4 position [[position]]; float2 p; };\n"
         "vertex VOut v(uint id [[vertex_id]]) {\n"
@@ -143,4 +141,11 @@ int main(int argc, char **argv) { @autoreleasepool {
         return FAIL(bug, "%s: %d of %d pixels wrong; (%d, %d) is %.5f, want %.5f", name, wrong, Side * Side, firstX, firstY, got, want);
     return PASS(bug, "%s: %d inlined copies of a helper with eleven early returns build in %.1f s and draw what the CPU computes",
                 name, copies, seconds);
+}
+
+int main(int argc, char **argv) { @autoreleasepool {
+    id<MTLDevice> dev = reproDevice(argc, argv, "Intel");
+    if (!dev) return SKIP(bug, "no such GPU");
+    if (getenv("I89_COPIES")) return checkCopies(dev, MAX(1, MIN(atoi(getenv("I89_COPIES")), MaxCopies)));
+    return checkCopies(dev, FewestCopiesThatCrashedHaswell) || checkCopies(dev, MaxCopies);
 }}
