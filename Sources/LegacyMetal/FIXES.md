@@ -337,6 +337,7 @@ The rest of `LegacyMetalCompat/`, on OCLP 3.0.0's slimmed 3802 sets: one file pe
 | Tests | Problem | Fix (file) | Off switch |
 |---|---|---|---|
 | s31, s63, s69 | Safari's ANGLE turns down Macs from before 2016, GPUs of family 1 and NVIDIA's, so there is no WebGL. Its WebGPU wants family 2 too. | WebKit gets the answers it needs, and ANGLE leaves out what the drivers lack (`WebKitANGLE.m`). Other apps bring their own ANGLE and aren't covered. | `LEGACY_METAL_WEBKIT_ANGLE=0` |
+| s28 | On every Intel processor, a web page that draws to a WebGPU canvas texture after resizing the canvas crashes Safari's GPU process: WebKit divides by zero, which gives 0 on Apple silicon and traps here. Every page then loses WebGL and WebGPU. | A division by zero in WebGPU's own code gives 0 here too, so the page gets the validation error it should (`WebGPUDivideByZero.m`). | `LEGACY_METAL_WEBGPU_DIVIDE=0` |
 | s79, s85 | Metal ends an app that renders without attachments on a GPU below family 2 (MoltenVK's subpasses, Safari's WebGPU). | The pipeline and the pass get a color attachment that is never written (`WithoutAttachments.m`). | `LEGACY_METAL_NO_ATTACHMENTS=0` |
 | s27 | Safari's WebGPU uses memoryless textures, which only Apple's GPUs have. | They become private (`MemorylessTextures.m`). | — |
 | n49 | Stencil clear values above 255 (Safari's WebGPU) leave Kepler's stencil unwritten or fail the command buffer. | Only the low 8 bits are kept (`StencilClearValue.m`). | — |
