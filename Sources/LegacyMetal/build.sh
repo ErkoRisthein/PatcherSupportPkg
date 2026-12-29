@@ -7,7 +7,8 @@
 #   12.0 Beta 6-3802 and 12.0 Beta 6-3802-24 GeForceAIRPlugin.bundle/Contents/MacOS/ (Kepler)
 #                         GeForceAIRPlugin_real.dylib (+ weak load of GeForceAIRCompat.dylib), GeForceAIRCompat.dylib
 #   all of these and 12.0 Beta 6-3802-25: the GPU's MTLDriver.bundle/Contents/MacOS/
-#                         the MTLDriver (+ weak load of LegacyMetalCompat.dylib), LegacyMetalCompat.dylib
+#                         the MTLDriver (+ weak load of LegacyMetalCompat.dylib; Intel's calls PatchSamplerObject through a pointer,
+#                         tools/redirect_sampler_call.py), LegacyMetalCompat.dylib
 #   12.7.6-GCN-Extended-24 and -25 AMDMTLBronzeDriver.bundle/Contents/MacOS/ (GCN 1-3 without AVX2)
 #                         AMDMTLBronzeDriver with the texture descriptor's offsets of that macOS (tools/fix_bronze_texture_descriptor.py)
 # The stock inputs come from git (STOCK_REF, default: the merge base with origin/HEAD, the upstream default branch), never from
@@ -70,6 +71,7 @@ weak ivy-bridge-plugin IntelTextureAtomics.dylib
 weak kepler-plugin GeForceAIRCompat.dylib
 for entry in "${DRIVERS[@]}"; do weak "${entry/\//-}" LegacyMetalCompat.dylib; done
 cd "$B"
+for driver in AppleIntelHD*-3802 AppleIntelHD*-3802-24; do python3 -I "$HERE/tools/redirect_sampler_call.py" "$driver" "$driver"; done
 for darwin in $BRONZE_DARWINS; do
     cp "stock/bronze-$darwin" "bronze-$darwin"
     codesign --remove-signature "bronze-$darwin"

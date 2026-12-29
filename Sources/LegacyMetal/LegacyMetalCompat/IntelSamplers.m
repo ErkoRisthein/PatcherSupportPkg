@@ -1,8 +1,7 @@
 // Samplers the Haswell and Ivy Bridge drivers set up wrong.
 #import "IntelDrivers.h"
 #include <dlfcn.h>
-#include <mach/mach.h>
-#include <sys/mman.h>
+#include <mach-o/getsect.h>
 
 static ptrdiff_t stateOffset;  // of MTLIGSampler's samplerState, a Gen7 SAMPLER_STATE
 static uint32_t *samplerState(void *sampler) { return (uint32_t *)((char *)sampler + stateOffset); }
@@ -54,17 +53,16 @@ static void limitEncoderLods(void) {
 
 // CHAL_INTEL::ChalContext::PatchSamplerObject copies a sampler argument into a compute kernel's sampler state, but not its compare
 // function (depth compares always gave 0) nor its LOD PreClamp Enable (the filter choice ignored lodMinClamp). Both are copied after
-// it. The function has no Objective-C name, so its first instructions are replaced, if they are the ones known here. (s50, s51)
+// it. ../tools/redirect_sampler_call.py makes the driver call it through a pointer. (s50, s51)
 typedef struct {
-    size_t copied;                // whole instructions, at least the 12 bytes the jump takes
-    ptrdiff_t heapOffset;         // of the state heap in tagCHALCommandPacket
+    ptrdiff_t heapOffset;  // of the state heap in tagCHALCommandPacket
     size_t length;
     unsigned char code[42];
 } KnownFunction;
-static const KnownFunction kHaswell = {12, 0x1d8, 42, {
+static const KnownFunction kHaswell = {0x1d8, 42, {
     0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0xff, 0x87, 0x6c, 0x06, 0x00, 0x00, 0x4c, 0x8b,
     0x1a, 0x4d, 0x85, 0xdb, 0x0f, 0x84, 0x13, 0x04, 0x00, 0x00, 0x4c, 0x8b, 0x89, 0xd8, 0x01, 0x00, 0x00, 0x44, 0x8b, 0x56, 0x0c}};
-static const KnownFunction kIvyBridge = {17, 0x1f0, 40, {
+static const KnownFunction kIvyBridge = {0x1f0, 40, {
     0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0xff, 0x87, 0x64, 0x06, 0x00, 0x00, 0x4c, 0x8b, 0x12,
     0x4d, 0x85, 0xd2, 0x0f, 0x84, 0xf9, 0x03, 0x00, 0x00, 0x4c, 0x8b, 0x89, 0xf0, 0x01, 0x00, 0x00, 0x44, 0x8b, 0x5e, 0x0c}};
 static const KnownFunction *known;
@@ -83,37 +81,29 @@ static void patchSampler(void *context, const void *patchInfo, const void *argum
     to[0] = (to[0] & ~kLodPreClamp) | (from[0] & kLodPreClamp);
 }
 
-enum { kJumpLength = 12 };
-static unsigned char *writeJump(unsigned char *at, const void *target) {  // mov rax, target; jmp rax
-    const uint64_t address = (uint64_t)target;
-    *at++ = 0x48, *at++ = 0xb8;
-    memcpy(at, &address, sizeof address);
-    at += sizeof address;
-    *at++ = 0xff, *at++ = 0xe0;
-    return at;
-}
-// Returns a copy of the first `copied` bytes that goes on in the function after them; the function itself now jumps to `replacement`.
-static void *replaceFunction(unsigned char *function, size_t copied, void *replacement) {
-    unsigned char *original = mmap(NULL, vm_page_size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-    if (original == MAP_FAILED) return NULL;
-    memcpy(original, function, copied);
-    writeJump(original + copied, function + copied);
-    vm_address_t page = trunc_page((vm_address_t)function);
-    vm_size_t size = round_page((vm_address_t)function + kJumpLength) - page;
-    if (mprotect(original, vm_page_size, PROT_READ | PROT_EXEC) ||
-        vm_protect(mach_task_self(), page, size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS)
-        return NULL;
-    writeJump(function, replacement);
-    vm_protect(mach_task_self(), page, size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-    return original;
+// The pointer that the driver's call goes through: a stub in front of the driver's first section loads it.
+static void **callPointer(const void *function) {
+    enum { kStubSize = 32 };
+    static const unsigned char kLoad[] = {0x48, 0x8b, 0x05}, kJump[] = {0x48, 0x85, 0xc0, 0x74, 0x02, 0xff, 0xe0, 0xe9};  // mov rax, [rip + offset]
+    Dl_info driver;
+    unsigned long size;
+    if (!dladdr(function, &driver)) return NULL;
+    const unsigned char *text = getsectiondata(driver.dli_fbase, "__TEXT", "__text", &size);
+    if (!text) return NULL;
+    const unsigned char *stub = text - kStubSize;
+    int32_t offset;
+    if (memcmp(stub, kLoad, sizeof kLoad) || memcmp(stub + sizeof kLoad + sizeof offset, kJump, sizeof kJump)) return NULL;
+    memcpy(&offset, stub + sizeof kLoad, sizeof offset);
+    return (void **)(stub + sizeof kLoad + sizeof offset + offset);
 }
 static void fixComputeSamplers(void) {
-    unsigned char *function = dlsym(RTLD_DEFAULT, "_ZN10CHAL_INTEL11ChalContext18PatchSamplerObjectEPKNS_20tagArgumentPatchInfoERK16"
-                                                  "sSamplerArgumentPNS_20tagCHALCommandPacketEPK16sTextureArgument");
-    const KnownFunction *candidate = isIvyBridgeDriver() ? &kIvyBridge : &kHaswell;
-    if (!function || memcmp(function, candidate->code, candidate->length)) return report("PatchSamplerObject isn't the known one");
-    known = candidate;
-    originalPatchSampler = (PatchSampler)replaceFunction(function, known->copied, (void *)patchSampler);
+    void *function = dlsym(RTLD_DEFAULT, "_ZN10CHAL_INTEL11ChalContext18PatchSamplerObjectEPKNS_20tagArgumentPatchInfoERK16"
+                                         "sSamplerArgumentPNS_20tagCHALCommandPacketEPK16sTextureArgument");
+    known = isIvyBridgeDriver() ? &kIvyBridge : &kHaswell;
+    void **pointer = function && !memcmp(function, known->code, known->length) ? callPointer(function) : NULL;
+    if (!pointer) return report("PatchSamplerObject isn't the known one, or its call isn't redirected");
+    originalPatchSampler = (PatchSampler)function;
+    __atomic_store_n(pointer, (void *)patchSampler, __ATOMIC_RELEASE);
 }
 
 void installIntelSamplers(void) {
