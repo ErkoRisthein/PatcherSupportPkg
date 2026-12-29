@@ -5062,8 +5062,8 @@ static unsigned flattenBranchChains(LLVMModuleRef module) {
     return rewrites;
 }
 
-// ---- early exits from nested ifs (Ivy Bridge) ----------------------------------------------------------------------
-// The Ivy Bridge plugin's IGIL emitter writes only nested IF/ELSE/ENDIF. An edge that leaves an if somewhere other than
+// ---- early exits from nested ifs -----------------------------------------------------------------------------------
+// The plugin's IGIL emitter writes only nested IF/ELSE/ENDIF. An edge that leaves an if somewhere other than
 // where its arms meet (an early return from deep in nested ifs) makes the block it reaches an IGIL subroutine called from
 // each path there, together with all the code after it, and the escapes in that code multiply the paths again. In
 // RetroArch's cleanEdge (three inlined sliceDist calls, each returning from many arms) that gave 4068 CALLs and 5560
@@ -5072,10 +5072,10 @@ static unsigned flattenBranchChains(LLVMModuleRef module) {
 // libLLVM) first rewrites such functions into single-entry single-exit regions steered by flow predicates, after merging
 // their returns into one. Only where escapes nest deeply: some structurized functions fail in iCBE (vectorscale's and
 // crt-guest-advanced's, whose escapes the emitter handles; a vectorscale pass with 11 on one path, 31 CALLs), so milder
-// cases (i89's helper inlined 5 times) are left as they were. Measure: the most escaping edges on one path through
-// a function, a call counting its callee's most (the plugin inlines later); from INTEL_STRUCTURIZE_MIN (default 16 on Ivy
-// Bridge, where cleanEdge has 22; 12 on Haswell, where that many already made a 750 KB shader, more than its driver's
-// buffer takes: the first draw crashed the app) that function and its callees with escapes are rewritten, those without loops.
+// cases are left as they were. Measure: the most escaping edges on one path through a function, a call counting its
+// callee's most (the plugin inlines later); from INTEL_STRUCTURIZE_MIN (default 12: that many made a shader bigger than the
+// driver's buffer, and the first draw crashed the app; cleanEdge has 22) that function and its callees with escapes are
+// rewritten, those without loops.
 
 extern "C" void *createUnifyFunctionExitNodesPass() asm("__ZN4llvm32createUnifyFunctionExitNodesPassEv");
 extern "C" void *createLowerSwitchPass() asm("__ZN4llvm21createLowerSwitchPassEv");
@@ -5252,7 +5252,7 @@ static LLVMPassManagerRef newStructurizingPasses(LLVMModuleRef module) {
 }
 static unsigned structurizerMinimum() {
     const char *setting = getenv("INTEL_STRUCTURIZE_MIN");
-    return setting ? (unsigned)atoi(setting) : ivyBridgePlugin ? 16 : 12;
+    return setting ? (unsigned)atoi(setting) : 12;
 }
 // The functions whose escapes nest deeply, with their callees.
 static std::set<LLVMValueRef> functionsToStructurize(LLVMModuleRef module, escapes::Functions &functions) {
