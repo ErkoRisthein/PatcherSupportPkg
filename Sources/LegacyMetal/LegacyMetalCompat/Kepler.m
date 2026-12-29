@@ -1390,54 +1390,29 @@ static void clipSetScissors(__unsafe_unretained id self, SEL _cmd, const MTLScis
     else NVO(origClipSetScissors)(self, _cmd, rects, count);
 }
 
-// 69. The Kepler driver sets SET_VIEWPORT_CLIP_CONTROL (method 0x193c) to 0x49d (0xc9d before a viewport is set). Bit 7
-// makes the geometry guard band the viewport itself, so triangles crossing its edge are clipped and drawn as fans whose
-// seams run the fragment function once per part with part of the samples; with it clear the guard band is 256 times the
-// viewport, as nouveau has it. Bit 10 does the same for points (wide points centered outside were culled whole;
-// LEGACY_METAL_KEPLER_POINT_GUARD_BAND=0 keeps it). The value is an immediate in the driver's code, the same instruction pair in
-// 10 places for each of the two; those 20 bytes are patched once the driver is in, if all 20 are there. (n20, n23, n24)
+// 69. The Kepler driver makes the viewport itself the guard band, so triangles crossing its edge are clipped and drawn as fans whose
+// seams run the fragment function once per part with part of the samples, and wide points centered outside are culled whole. The driver
+// file is changed to a guard band 256 times the viewport, as nouveau has it (tools/fix_kepler_driver.py). The driver kept drawing inside
+// the viewport only through the tight one: the scissors above do that now, and go in only with a changed driver. (n20, n23, n24)
+static BOOL hasWideGuardBands(const struct mach_header_64 *driver) {
+    static const unsigned char kViewport[7] = {0xb8, 0x1d, 0x00, 0x00, 0x00, 0x0b, 0x87};  // movl $0x1d, %eax; orl 0xad0(%rdi), %eax
+    unsigned long size = 0;
+    const unsigned char *text = getsectiondata(driver, "__TEXT", "__text", &size);
+    return text && memmem(text, size, kViewport, sizeof kViewport);
+}
 static void keplerGuardBand(void) {
     static BOOL done;
-    BOOL geometry = !switchedOff("LEGACY_METAL_KEPLER_GUARD_BAND"), points = !switchedOff("LEGACY_METAL_KEPLER_POINT_GUARD_BAND");
     Class device = objc_getClass("NVMTLDevice");
     Dl_info info;
     static const char *const kRender = "NVMTLRenderCommandEncoder_KEPLER_A";
-    if (done || (!geometry && !points) || !device || !dladdr((__bridge const void *)device, &info) ||
-        !strstr(info.dli_fname, "/GeForceMTLDriver.bundle/") || !definesMethod(kRender, "setViewport:") ||
-        !definesMethod(kRender, "setViewports:count:") || !definesMethod(kRender, "setScissorRect:") ||
-        !definesMethod(kRender, "setScissorRects:count:"))
-        return;  // without the scissor half the wider guard bands would draw outside smaller viewports
-    done = YES;
-    unsigned long size = 0;
-    unsigned char *text = getsectiondata((const struct mach_header_64 *)info.dli_fbase, "__TEXT", "__text", &size);
-    // movl $0x49d, %eax; orl 0xad0(%rdi), %eax  /  movl $0xc9d, %eax; movq 0x20(%rdi), %r8
-    static const unsigned char kViewport[7] = {0xb8, 0x9d, 0x04, 0x00, 0x00, 0x0b, 0x87}, kDefault[7] = {0xb8, 0x9d, 0x0c, 0x00, 0x00, 0x4c, 0x8b};
-    unsigned char *sites[20];
-    int viewport = 0, fallback = 0;
-    for (unsigned long i = 0; text && i + sizeof kViewport <= size; i++) {
-        BOOL v = !memcmp(text + i, kViewport, sizeof kViewport), d = !v && !memcmp(text + i, kDefault, sizeof kDefault);
-        if (!v && !d) continue;
-        if (viewport + fallback == 20) return;  // more than the driver builds we know: leave it
-        sites[viewport + fallback] = text + i;
-        v ? viewport++ : fallback++;
-    }
-    if (viewport != 10 || fallback != 10) return;
-    int patched = 0;
-    for (int i = 0; i < 20; i++) {
-        vm_address_t page = (vm_address_t)(sites[i] + 1) & ~(vm_address_t)(vm_page_size - 1);
-        if (vm_protect(mach_task_self(), page, vm_page_size * 2, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) continue;
-        if (geometry) sites[i][1] &= (unsigned char)~0x80;  // 0x49d -> 0x41d, 0xc9d -> 0xc1d
-        if (points) sites[i][2] &= (unsigned char)~0x04;    // and -> 0x01d, 0x81d
-        vm_protect(mach_task_self(), page, vm_page_size * 2, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-        patched++;
-    }
-    if (patched && !switchedOff("LEGACY_METAL_KEPLER_VIEWPORT_SCISSOR")) {  // =0 only to see what the scissor half prevents
-        origClipSetViewport = (ClipSetViewportIMP)keplerSwizzle(kRender, "setViewport:", (IMP)clipSetViewport);
-        origClipSetViewports = (ClipSetViewportsIMP)keplerSwizzle(kRender, "setViewports:count:", (IMP)clipSetViewports);
-        origClipSetScissor = (ClipSetScissorIMP)keplerSwizzle(kRender, "setScissorRect:", (IMP)clipSetScissor);
-        origClipSetScissors = (ClipSetScissorsIMP)keplerSwizzle(kRender, "setScissorRects:count:", (IMP)clipSetScissors);
-    }
-    report("Kepler guard band: viewport clip control patched at %d of 20 places", patched);
+    if (done || switchedOff("LEGACY_METAL_KEPLER_VIEWPORT_SCISSOR") || !device || !dladdr((__bridge const void *)device, &info)) return;
+    done = YES;  // looked for once: it reads the driver's whole code
+    if (!hasWideGuardBands((const struct mach_header_64 *)info.dli_fbase)) return;
+    origClipSetViewport = (ClipSetViewportIMP)keplerSwizzle(kRender, "setViewport:", (IMP)clipSetViewport);
+    origClipSetViewports = (ClipSetViewportsIMP)keplerSwizzle(kRender, "setViewports:count:", (IMP)clipSetViewports);
+    origClipSetScissor = (ClipSetScissorIMP)keplerSwizzle(kRender, "setScissorRect:", (IMP)clipSetScissor);
+    origClipSetScissors = (ClipSetScissorsIMP)keplerSwizzle(kRender, "setScissorRects:count:", (IMP)clipSetScissors);
+    report("Kepler guard band: scissors keep drawing inside the viewports");
 }
 
 // 70. The Kepler driver's setViewport: / setViewports:count: store z as scale |zfar - znear| and translate min(znear,

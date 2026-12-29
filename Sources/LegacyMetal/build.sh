@@ -62,6 +62,7 @@ for job in $(jobs -p); do wait "$job"; done
 weak() {  # <stock file> <dylib beside it>
     cp "$B/stock/$1" "$B/$1.unsigned"
     codesign --remove-signature "$B/$1.unsigned"
+    case $1 in GeForceMTLDriver-*) python3 -I "$HERE/tools/fix_kepler_driver.py" "$B/$1.unsigned" ;; esac
     python3 -I "$HERE/tools/add_weak_dylib.py" "$B/$1.unsigned" "$B/$1" "@loader_path/$2"
 }
 weak haswell-plugin IntelTextureAtomics.dylib
