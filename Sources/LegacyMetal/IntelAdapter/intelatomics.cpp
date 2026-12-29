@@ -5318,6 +5318,110 @@ static void hookBuildRequest(void *plugin) {
     if (logging()) fprintf(stderr, "[inteltex] MTLCompilerBuildRequestWithOptions %s\n", originalBuildRequest ? "hooked" : "NOT hooked");
 }
 
+// ---- private arrays that are never in use together ------------------------------------------------------------------
+// The plugin gives every private array its own scratch memory, and the driver refuses a pipeline whose fragment shader needs
+// more than 64 KB of it per thread (allocatePerUnitThreadCount: "Compilation failed"), 8 KB for each of 8 pixels.
+// RetroArch's crt-geom keeps the tables of 24 phosphor masks in branches of their own, in two inlined copies of a function:
+// 40 arrays, 13 KB. In a fragment function with more than kPrivateBudget bytes of private variables, arrays of one type share
+// their memory if no path through the function uses both. (Arrays used one after the other could share too, but the back end may
+// forward the first one's loads past the stores to the second: i17, i87.)
+namespace sharing {
+enum { kPrivateBudget = 6144, kArrayKind = 11, kStructKind = 10 };  // the rest of the 8 KB is for the registers iCBE spills
+static unsigned privateBytes(LLVMTypeRef type) {  // roughly: no padding between struct members
+    int kind = LLVMGetTypeKind(type);
+    if (kind == kArrayKind) return LLVMGetArrayLength(type) * privateBytes(LLVMGetElementType(type));
+    if (kind == kStructKind) {
+        unsigned bytes = 0;
+        for (unsigned i = 0; i < LLVMCountStructElementTypes(type); i++) bytes += privateBytes(LLVMStructGetTypeAtIndex(type, i));
+        return bytes;
+    }
+    if (unsigned n = lanes(type)) return (n == 3 ? 4 : n) * privateBytes(LLVMGetElementType(type));
+    if (kind == kTypeKindInteger) return (LLVMGetIntTypeWidth(type) + 7) / 8;
+    return kind == 1 /* half */ ? 2 : kind == 2 /* float */ ? 4 : 8;
+}
+static bool isConstantOne(LLVMValueRef value) { return LLVMIsAConstantInt(value) && LLVMConstIntGetZExtValue(value) == 1; }
+using Blocks = std::set<int>;
+static void collectBlocks(LLVMValueRef pointer, const std::map<LLVMBasicBlockRef, int> &indexOf, Blocks &blocks) {  // that use the array
+    for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
+        LLVMValueRef user = LLVMGetUser(u);
+        if (LLVMIsAGetElementPtrInst(user) || LLVMIsABitCastInst(user))
+            collectBlocks(user, indexOf, blocks);
+        else
+            blocks.insert(indexOf.at(LLVMGetInstructionParent(user)));
+    }
+}
+static bool hasVariableIndex(LLVMValueRef pointer) {
+    for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
+        LLVMValueRef user = LLVMGetUser(u);
+        if (LLVMIsAGetElementPtrInst(user))
+            for (int i = 1; i < LLVMGetNumOperands(user); i++)
+                if (!LLVMIsAConstantInt(LLVMGetOperand(user, i))) return true;
+        if ((LLVMIsAGetElementPtrInst(user) || LLVMIsABitCastInst(user)) && hasVariableIndex(user)) return true;
+    }
+    return false;
+}
+using Reach = std::vector<std::vector<char>>;  // [a][b]: a path of at least one edge leads from block a to block b
+static bool exclusive(const Blocks &some, const Blocks &others, const Reach &reach) {
+    for (int a : some)
+        for (int b : others)
+            if (a == b || reach[a][b] || reach[b][a]) return false;
+    return true;
+}
+struct Slot {  // an array that others were folded into
+    LLVMValueRef array;
+    std::vector<Blocks> users;
+};
+static unsigned shareWithin(LLVMValueRef f) {
+    std::vector<LLVMValueRef> arrays;
+    unsigned total = 0;
+    for (LLVMValueRef inst = LLVMGetFirstInstruction(LLVMGetFirstBasicBlock(f)); inst; inst = LLVMGetNextInstruction(inst)) {
+        if (!LLVMIsAAllocaInst(inst) || !isConstantOne(LLVMGetOperand(inst, 0))) continue;
+        LLVMTypeRef type = LLVMGetAllocatedType(inst);
+        total += privateBytes(type);
+        int kind = LLVMGetTypeKind(type);
+        if ((kind == kArrayKind || kind == kStructKind) && onlyDirectAccesses(inst)) arrays.push_back(inst);
+    }
+    if (total <= kPrivateBudget) return 0;
+    escapes::Graph g = escapes::graphOf(f);
+    std::map<LLVMBasicBlockRef, int> indexOf;
+    Reach reach(g.exit, std::vector<char>(g.exit + 1));
+    for (int block = 0; block < g.exit; block++) {
+        indexOf[g.blocks[block]] = block;
+        for (int s : g.successors[block])
+            if (!reach[block][s])
+                for (int reached : escapes::postOrder(g.successors, s)) reach[block][reached] = 1;
+    }
+    // Arrays with constant indices only leave the memory, unless they share it with one that has a variable index
+    std::map<std::pair<LLVMTypeRef, bool>, std::vector<Slot>> slots;
+    unsigned shared = 0;
+    for (LLVMValueRef array : arrays) {
+        Blocks blocks;
+        collectBlocks(array, indexOf, blocks);
+        std::vector<Slot> &candidates = slots[{LLVMGetAllocatedType(array), hasVariableIndex(array)}];
+        auto slot = std::find_if(candidates.begin(), candidates.end(), [&](const Slot &s) {
+            return LLVMGetAlignment(s.array) == LLVMGetAlignment(array) &&
+                   std::all_of(s.users.begin(), s.users.end(), [&](const Blocks &other) { return exclusive(blocks, other, reach); });
+        });
+        if (slot == candidates.end()) {
+            candidates.push_back({array, {blocks}});
+            continue;
+        }
+        slot->users.push_back(blocks);
+        LLVMReplaceAllUsesWith(array, slot->array);  // the slot's own alloca comes first in the entry block
+        LLVMInstructionEraseFromParent(array);
+        shared++;
+    }
+    return shared;
+}
+}  // namespace sharing
+static unsigned sharePrivateArrays(LLVMModuleRef module) {
+    if (disabled("INTEL_PRIVATE_SHARING_FIX")) return 0;
+    unsigned shared = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+        if (LLVMGetFirstBasicBlock(f) && isEntry(module, "air.fragment", f)) shared += sharing::shareWithin(f);
+    return shared;
+}
+
 // ---- halfword vectors viewed as bytes in vertex and fragment functions --------------------------------------------
 // as_type<uchar4>(ushort2) and as_type<char4>(short2) abort the compile of a vertex or fragment function in
 // IGILTargetLowering::ReplaceNodeResults (i62; compute functions are right). In such modules each of these bitcasts
@@ -6169,6 +6273,7 @@ static const ModuleFix kModuleFixes[] = {
     {splitPrivatePointerSelects, "%u load(s)/store(s) through a select of private pointers split per pointer"},
     {widenNarrowPrivateArrays, "%u private array(s) of bytes / halfwords done on 32-bit words"},  // before selectPrivateArrayIndices, which then rewrites the i32 arrays
     {selectPrivateArrayIndices, "%u variable-index private array access(es) done at constant indices"},
+    {sharePrivateArrays, "%u private array(s) put in the memory of one that no path uses with them"},
     {volatilizePunnedAccesses, "%u access(es) to a buffer viewed as different types made volatile"},
     {expandConstantCopies, "%u constant-length copie(s) done as 32-bit loads and stores"},  // after volatilizePunnedAccesses (see there)
     {flattenBranchChains, "%u short branch(es) folded into selects"},
