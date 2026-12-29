@@ -1,5 +1,6 @@
 // The blit encoder's copies, fills and mipmaps on the Haswell and Ivy Bridge drivers.
 #import "IntelDrivers.h"
+#include <pthread.h>
 
 static const char kEncoder[] = "MTLIGAccelBlitCommandEncoder";
 #define BUFFER_TO_TEXTURE "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"
@@ -21,28 +22,35 @@ void copyBetween(id<MTLBlitCommandEncoder> blit, Place from, MTLSize size, Place
 
 // Every fill and copy on Ivy Bridge runs a kernel set up from state that all command buffers share, so two threads that blit at once
 // crash (SIGFPE): there the driver gets one at a time. (s87)
-static id oneAtATime;  // nil on Haswell, where @synchronized does nothing then
+// Recursive, as @synchronized is, which takes twice as long as the driver's copy.
+static pthread_mutex_t driverLock;
+static BOOL driverSharesState;  // on Ivy Bridge
+static BOOL enterDriver(void) {
+    if (driverSharesState) pthread_mutex_lock(&driverLock);
+    return driverSharesState;
+}
+static void leaveDriver(BOOL *entered) {
+    if (*entered) pthread_mutex_unlock(&driverLock);
+}
+#define ONE_AT_A_TIME __attribute__((cleanup(leaveDriver), unused)) BOOL entered = enterDriver()  // until the end of the scope
 
 static void (*originalToTexture)(id, SEL, id, NSUInteger, NSUInteger, NSUInteger, MTLSize, id, NSUInteger, NSUInteger, MTLOrigin, MTLBlitOption);
 static void (*originalToBuffer)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigin, MTLSize, id, NSUInteger, NSUInteger, NSUInteger, MTLBlitOption);
 static void (*originalBetween)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigin, MTLSize, id, NSUInteger, NSUInteger, MTLOrigin, MTLBlitOption);
 static void driverToTexture(id blit, Rows from, MTLSize size, Place to, MTLBlitOption options) {
-    @synchronized(oneAtATime) {
-        originalToTexture(blit, sel_registerName(BUFFER_TO_TEXTURE "options:"), from.buffer, from.offset, from.bytesPerRow, from.bytesPerImage, size,
-                          to.texture, to.slice, to.level, to.origin, options);
-    }
+    ONE_AT_A_TIME;
+    originalToTexture(blit, sel_registerName(BUFFER_TO_TEXTURE "options:"), from.buffer, from.offset, from.bytesPerRow, from.bytesPerImage, size,
+                      to.texture, to.slice, to.level, to.origin, options);
 }
 static void driverToBuffer(id blit, Place from, MTLSize size, Rows to, MTLBlitOption options) {
-    @synchronized(oneAtATime) {
-        originalToBuffer(blit, sel_registerName(TEXTURE_TO_BUFFER "options:"), from.texture, from.slice, from.level, from.origin, size, to.buffer,
-                         to.offset, to.bytesPerRow, to.bytesPerImage, options);
-    }
+    ONE_AT_A_TIME;
+    originalToBuffer(blit, sel_registerName(TEXTURE_TO_BUFFER "options:"), from.texture, from.slice, from.level, from.origin, size, to.buffer,
+                     to.offset, to.bytesPerRow, to.bytesPerImage, options);
 }
 static void driverBetween(id blit, Place from, MTLSize size, Place to, MTLBlitOption options) {
-    @synchronized(oneAtATime) {
-        originalBetween(blit, sel_registerName(TEXTURE_TO_TEXTURE "options:"), from.texture, from.slice, from.level, from.origin, size, to.texture,
-                        to.slice, to.level, to.origin, options);
-    }
+    ONE_AT_A_TIME;
+    originalBetween(blit, sel_registerName(TEXTURE_TO_TEXTURE "options:"), from.texture, from.slice, from.level, from.origin, size, to.texture,
+                    to.slice, to.level, to.origin, options);
 }
 
 // On Ivy Bridge a copy from or into a view ignores where the view starts in its texture. (s65)
@@ -70,6 +78,10 @@ static void toTexture(id self, SEL _cmd, id buffer, NSUInteger offset, NSUIntege
                       NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLBlitOption options) {
     Rows from = {buffer, offset, bytesPerRow, bytesPerImage};
     Place to = placeInTexture(texture, slice, level, origin);
+    if (!holdsDepthOrStencil(to.texture.pixelFormat)) {
+        driverToTexture(self, from, size, to, options);
+        return textureWrittenByBlit(self, to.texture);
+    }
     id<MTLTexture> temporary = stencilTemporary(to, size, from, options);
     if (temporary) {
         copyBetween(self, to, size, startOf(temporary));
@@ -97,6 +109,7 @@ static void toBuffer(id self, SEL _cmd, id texture, NSUInteger slice, NSUInteger
                      NSUInteger offset, NSUInteger bytesPerRow, NSUInteger bytesPerImage, MTLBlitOption options) {
     Place from = placeInTexture(texture, slice, level, origin);
     Rows to = {buffer, offset, bytesPerRow, bytesPerImage};
+    if (!holdsDepthOrStencil(from.texture.pixelFormat)) return driverToBuffer(self, from, size, to, options);
     id<MTLTexture> temporary = stencilTemporary(from, size, to, options);
     if (temporary) {
         copyBetween(self, from, size, startOf(temporary));
@@ -131,6 +144,7 @@ static Place withoutViews(Place place) {
     return place;
 }
 static BOOL copyBetweenVariants(id self, Place from, MTLSize size, Place to) {
+    if (from.texture.pixelFormat == to.texture.pixelFormat && !from.texture.parentTexture && !to.texture.parentTexture) return NO;
     Place source = withoutViews(from), target = withoutViews(to);
     MTLPixelFormat formats[] = {from.texture.pixelFormat, to.texture.pixelFormat, source.texture.pixelFormat, target.texture.pixelFormat};
     Block block = srgbVariantBlock(formats[0]);
@@ -154,6 +168,10 @@ static void between(id self, SEL _cmd, id source, NSUInteger sourceSlice, NSUInt
                     NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLBlitOption options) {
     Place from = placeInTexture(source, sourceSlice, sourceLevel, sourceOrigin), to = placeInTexture(target, slice, level, origin);
     if (copyBetweenVariants(self, from, size, to)) return;  // through toTexture
+    if (!holdsDepthOrStencil(from.texture.pixelFormat) && !holdsDepthOrStencil(to.texture.pixelFormat)) {
+        driverBetween(self, from, size, to, options);
+        return textureWrittenByBlit(self, to.texture);
+    }
     if (copiesDepthLevelWrong(from, size, options) || copiesDepthLevelWrong(to, size, options))
         return afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) {
             NSUInteger bytesPerRow = size.width * depthBytes(from.texture.pixelFormat), bytes = bytesPerRow * size.height;
@@ -184,25 +202,35 @@ static void plainBetween(id self, SEL _cmd, id source, NSUInteger sourceSlice, N
 // A fill of 8 bytes at 4 beyond a multiple of 8 fills the 8 bytes before it as well: it is made as two of 4 bytes. (s20)
 static void (*originalFill)(id, SEL, id, NSRange, uint8_t);
 static void fill(id self, SEL _cmd, id buffer, NSRange range, uint8_t value) {
-    @synchronized(oneAtATime) {
-        if (range.length != 8 || range.location % 8 != 4) return originalFill(self, _cmd, buffer, range, value);
-        originalFill(self, _cmd, buffer, NSMakeRange(range.location, 4), value);
-        originalFill(self, _cmd, buffer, NSMakeRange(range.location + 4, 4), value);
-    }
+    ONE_AT_A_TIME;
+    if (range.length != 8 || range.location % 8 != 4) return originalFill(self, _cmd, buffer, range, value);
+    originalFill(self, _cmd, buffer, NSMakeRange(range.location, 4), value);
+    originalFill(self, _cmd, buffer, NSMakeRange(range.location + 4, 4), value);
 }
 static void (*originalBufferCopy)(id, SEL, id, NSUInteger, id, NSUInteger, NSUInteger);
 static void bufferCopy(id self, SEL _cmd, id from, NSUInteger fromOffset, id to, NSUInteger toOffset, NSUInteger size) {
-    @synchronized(oneAtATime) { originalBufferCopy(self, _cmd, from, fromOffset, to, toOffset, size); }
+    ONE_AT_A_TIME;
+    originalBufferCopy(self, _cmd, from, fromOffset, to, toOffset, size);
 }
 static void (*originalMipmaps)(id, SEL, id);
 static void mipmaps(id self, SEL _cmd, id texture) {
-    @synchronized(oneAtATime) { originalMipmaps(self, _cmd, texture); }
+    {
+        ONE_AT_A_TIME;
+        originalMipmaps(self, _cmd, texture);
+    }
     textureWrittenByBlit(self, texture);
 }
 
 void installIntelCopies(void) {
     if (originalFill || !objc_getClass(kEncoder) || switchedOff("LEGACY_METAL_INTEL_COPIES")) return;
-    if (isIvyBridgeDriver()) oneAtATime = [NSObject new];
+    if (isIvyBridgeDriver()) {
+        pthread_mutexattr_t recursive;
+        pthread_mutexattr_init(&recursive);
+        pthread_mutexattr_settype(&recursive, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&driverLock, &recursive);
+        pthread_mutexattr_destroy(&recursive);
+        driverSharesState = YES;
+    }
     originalFill = (void *)replaceMethod(kEncoder, "fillBuffer:range:value:", (IMP)fill);
     originalBufferCopy = (void *)replaceMethod(kEncoder, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:", (IMP)bufferCopy);
     originalMipmaps = (void *)replaceMethod(kEncoder, "generateMipmapsForTexture:", (IMP)mipmaps);
