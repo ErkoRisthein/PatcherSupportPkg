@@ -7,7 +7,7 @@ one small program for each id, which fails with OpenCore Legacy Patcher 3.0.0's 
 
 ## 1. `AMDTextureAtomics.dylib`
 
-Weak-loaded by AMDSharedOriginal.dylib (`12.7.6-GCN-Extended-22` and `-23`: GCN 1-3 on Macs without AVX2), so it runs on every shader compile for these GPUs. Source: `AMDAdapter/`; libAMDIL902 is the compiler's LLVM half, SC its machine-code back end.
+Weak-loaded by AMDSharedOriginal.dylib (`12.7.6-GCN-Extended-22` and `-23`: GCN 1-3 on Macs without AVX2) and by AMDShared (`12.5` and `12.5-GCN-25`: Polaris, and Vega up to macOS 15, on Macs without AVX2), so it runs on every shader compile for these GPUs. Both sets have the same libAMDIL902 code, linked at two addresses; the library knows each file by its UUID and the hash of its code, and does nothing in any other. Source: `AMDAdapter/`; libAMDIL902 is the compiler's LLVM half, SC its machine-code back end.
 
 | Tests | Problem | Fix | Off switch |
 |---|---|---|---|
@@ -52,7 +52,7 @@ Weak-loaded by AMDSharedOriginal.dylib (`12.7.6-GCN-Extended-22` and `-23`: GCN 
 | r02 | A loaded 3-lane vector extended whole reads lane 2 from the struct's padding: `MPSImageAdd` and `MPSImageMultiply` wrote nothing about half the time. | Each lane is extended on its own. | `AMD_NARROW_LOAD3_FIX=0` (this part of a16 only) |
 | a09 | GCN clamps the cube-array slice (`8 * index + face`), so a negative index reads the first cube's first face; WebKit and Firefox pass WGSL's index on as is. | The index is raised to 0 first. | `AMD_CUBE_ARRAY_FIX=0` |
 | a10 | LLVM shrinks a `threadgroup bool` to an `i1` global, and libAMDIL902 miscompiles the `zext` of its load, so it always reads false. | The byte is loaded and compared with 0. | `AMD_LDS_BOOL_FIX=0` |
-| a11 | The Bronze driver OCLP 2.5 installed on Sequoia never set the FMASK table for render stages, so a `texture2d_ms` read loaded from address 0 and reset the GPU. OCLP 3.0.0's driver sets it. | Off. `AMD_FMASK_FIX=1` turns each FMASK lookup into the identity map. From riptidewave93. | — |
+| a11 | The `12.5-24` Bronze driver (Polaris on Sequoia) never set the FMASK table for render stages, so a `texture2d_ms` read loaded from address 0 and reset the GPU: seen on a MacPro6,1, which got that driver from OCLP 2.5. The `12.7.6-GCN-Extended` driver and the `12.5` sets of Tahoe set it. | Each FMASK lookup becomes the identity map on Sequoia when `impostor.dylib` lies beside the Bronze driver (`12.5-24`, `12.5-GCN-SKL-24`); off elsewhere, where it would read the wrong samples. `AMD_FMASK_FIX=1` or `=0` decides instead. From riptidewave93. | — |
 | a12 | libAMDIL902's `unpack_snorm2x16_to_float` / `unpack_unorm2x16_to_float` are up to 6 / 2 ulp off where GLSL ES 3.0 allows 1, so WebGL 2's dEQP unpack tests fail. | Each call becomes the specification's arithmetic, snorm clamped at -1. | `AMD_UNPACK_FIX=0` |
 | a13 | SC keeps small private arrays in registers and loses updates around variable-index writes (`v_movreld`); ANGLE's `metal::array` hit it in WebGL. | Such arrays, `metal::array` included, are accessed at constant indexes only: conditional stores per element, select chains for loads. | `AMD_PRIVATE_STORE_FIX=0` |
 | a35 | SC takes two stores of the same value to the same address for one memory state, so a load after the second got the value of a load after the first, though a store to the loaded address came between: `(*a)++; *b = 7; (*a)++; *b = 7; (*a)++;` with pointers that may be equal added 2, and a loop of `*f = x; (*e)++; (*f)++;` (unrolled into equal stores) added 1 to `*e` once in all (R9 fuzz, `ALIAS=1` seeds 67, 76, 81, 100, 463). A fence between the two stores doesn't keep them apart. | A memory fence goes right before a load of an address that an earlier load in the same block read before two stores or more, the last of them to another address and no fence since. | `AMD_REPEATED_STORE_FIX=0` |
@@ -83,7 +83,7 @@ riptidewave93 ported and tested patches 2-4 on a Mac Pro 6,1.
 
 ## 3. `IntelTextureAtomics.dylib`
 
-Weak-loaded by libMTLIntelCompilerPlugin_real.dylib (`12.7.6-3802` and `-24` for Haswell; `11.7.10-3802` and `-24` for Ivy Bridge), so it runs on Intel shader compiles only. Source: `IntelAdapter/`. Fixes apply to both GPUs unless the row says otherwise; iCBE is the plugin's code generator, and "IGIL text" is the intermediate code it reads.
+Weak-loaded by libMTLIntelCompilerPlugin_real.dylib (`12.7.6-3802` and `-24` for Haswell; `11.7.10-3802` and `-24` for Ivy Bridge) and by macOS 12's libMTLIntelCompilerPlugin.dylib (`11.7.10-3802-21`: the same plugin but for its install name), so it runs on Intel shader compiles only. Source: `IntelAdapter/`. Fixes apply to both GPUs unless the row says otherwise; iCBE is the plugin's code generator, and "IGIL text" is the intermediate code it reads.
 
 | Tests | Problem | Fix | Off switch |
 |---|---|---|---|
@@ -197,7 +197,7 @@ Weak-loaded by libMTLIntelCompilerPlugin_real.dylib (`12.7.6-3802` and `-24` for
 
 ## 4. `AMDBronzeCompat.dylib`
 
-Weak-loaded by AMDMTLBronzeDriver (`12.7.6-GCN-Extended-24` and `-25`), so it runs in every process using the AMD driver. Source: `BronzeCompat/BronzeCompat.m`, based on riptidewave93's bronzefix; `AMD_BRONZE_COMPAT=0` turns all of it off.
+Weak-loaded by AMDMTLBronzeDriver (`12.7.6-GCN-Extended-22` to `-25` for GCN 1-3; `12.5`, `12.5-24`, `12.5-25` and `12.5-GCN-SKL-22` to `-25` for Polaris), so it runs in every process using the AMD driver. The eleven drivers are one build: their code differs only in the addresses it was linked at and, in `12.5`, four offsets of the pipeline descriptor. The driver also loads its copy of `LegacyMetalCompat.dylib` (section 8). Item 15 needs OCLP's `GCN31001Compat` of macOS 15 and 26 and stays out elsewhere. Source: `BronzeCompat/BronzeCompat.m`, based on riptidewave93's bronzefix; `AMD_BRONZE_COMPAT=0` turns all of it off.
 
 | Tests | Problem | Fix | Off switch |
 |---|---|---|---|
@@ -219,7 +219,7 @@ Weak-loaded by AMDMTLBronzeDriver (`12.7.6-GCN-Extended-24` and `-25`), so it ru
 | n21 | The driver stores a reversed viewport depth range's clamp unordered, so every fragment's depth became zfar. | `tools/fix_bronze_driver.py` patches `amdMtlBronzeSetViewports` in all seven driver variants to store it ordered. | — |
 | n23 | The driver's discard band sits at the viewport, so a wide point centred outside it drew nothing, not even its part inside. | The same script sets the discard band to the guard band, as in radeonsi. | — |
 
-`AMDMTLBronzeDriver` itself is also changed, in `12.7.6-GCN-Extended-24` and `-25`: it read a texture's usage and storage mode where Monterey's Metal keeps them. Newer versions have them elsewhere, so no texture counted as private or as a render target, and private textures got a slow layout. `tools/fix_bronze_texture_descriptor.py` corrects the offsets. On the R9 M370X blending is 1.7 times as fast, and 4.6 times with 4x MSAA. Found by scarabeeta. There is no off switch.
+`AMDMTLBronzeDriver` itself is also changed, in `12.7.6-GCN-Extended-24` and `-25`: it read a texture's usage and storage mode where Monterey's Metal keeps them. Newer versions have them elsewhere, so no texture counted as private or as a render target, and private textures got a slow layout. `tools/fix_bronze_texture_descriptor.py` corrects the offsets. On the R9 M370X blending is 1.7 times as fast, and 4.6 times with 4x MSAA. Found by scarabeeta. There is no off switch. The other sets keep the driver's own reads: in `12.5-25` and `12.5-GCN-SKL-22` to `-25` OCLP's `impostor.dylib` already moves the fields to where the driver reads them, and for `12.5`, `12.5-24` and `12.7.6-GCN-Extended-22` and `-23` see the known limitations.
 
 ## 5. Haswell's framebuffer: Linux's RC6 thresholds
 
@@ -227,7 +227,7 @@ Weak-loaded by AMDMTLBronzeDriver (`12.7.6-GCN-Extended-24` and `-25`), so it ru
 
 ## 6. `GeForceAIRCompat.dylib` (Kepler)
 
-Weak-loaded by GeForceAIRPlugin_real.dylib (`12.0 Beta 6-3802` and `-24`), the Kepler (GTX 600/700) shader compiler, for Kepler compiles only. Source: `NVIDIAAdapter/`. Like the Intel adapter, it redirects the plugin's call to `llvm::legacy::PassManager::run` on the shared 3802 libLLVM and rewrites each module first; `NVAIR_LOG=1` logs what it rewrites, and `NVAIR_DUMP_INPUT=<dir>` writes each module as it reaches the pass manager.
+Weak-loaded by GeForceAIRPlugin_real.dylib (`12.0 Beta 6-3802` and `-24`) and by macOS 12's GeForceAIRPlugin (`12.0 Beta 6`: the same plugin but for its install name), the Kepler (GTX 600/700) shader compiler, for Kepler compiles only. Source: `NVIDIAAdapter/`. Like the Intel adapter, it redirects the plugin's call to `llvm::legacy::PassManager::run` on the shared 3802 libLLVM and rewrites each module first; `NVAIR_LOG=1` logs what it rewrites, and `NVAIR_DUMP_INPUT=<dir>` writes each module as it reaches the pass manager.
 
 **64-bit integers**
 
@@ -409,7 +409,10 @@ The rest of `LegacyMetalCompat/`, on OCLP 3.0.0's slimmed 3802 sets: one file pe
 | GPUs | Limitation | Tests / notes |
 |---|---|---|
 | AMD GCN 1-3 on Macs with AVX2 | OCLP 3.0.0 leaves macOS's own AMD driver in place there, so none of the AMD fixes are loaded. | For example the 2015 MacBook Pro with an R9 M370X |
-| AMD Polaris and Vega on Macs without AVX2 | They keep OCLP's `12.5` compiler, which the AMD fixes don't know. | Untested |
+| AMD Polaris and Vega on Macs without AVX2 | Nobody has run these files on a Polaris or Vega card. Their sets get the compiler fixes (`12.5`, `12.5-GCN-25`) and, for Polaris, the driver fixes (`12.5`, `12.5-24`, `12.5-25`, `12.5-GCN-SKL-22` to `-25`): the same sources as the tested set, on a driver with the same code. An earlier version of the `12.5` files ran on an R9 M370X; against those files the new ones differ in the ten layout calls that now go through a pointer, in the second weak load command, and in nothing else. Vega's Metal driver gets no fixes, and on Tahoe Vega's compiler (`12.5-25`, another build of libAMDIL902) gets none either. | Untested |
+| AMD Polaris on macOS 15 without a Skylake CPU | No full blending speed: the `12.5-24` driver keeps reading a texture's usage and storage mode at Monterey's offsets, and its `impostor.dylib` doesn't move them. The offsets of macOS 15 would fit, but the FMASK fix (a11) was tested on that driver as it is. | — |
+| AMD on macOS 13 and 14 | `12.5` and `12.7.6-GCN-Extended-22` and `-23` keep the driver's texture descriptor reads too: macOS 13 has the fields where Monterey has them as far as the type encoding shows, and macOS 14's offsets aren't confirmed. | — |
+| Ivy Bridge and Kepler on macOS 12 | Only the shader compiler fixes are added (`11.7.10-3802-21`, `12.0 Beta 6`), none of the driver fixes, and they haven't run on macOS 12. | Untested |
 | Ivy Bridge | Reading a mipmapped depth 2D array or cube through a texture view that starts at level 1 or higher destroys part of level 0 of another slice, for reads and samples alike (HiZ). | WebGPU CTS `textureSampleCompare` `arrayed_2d_coords` and `textureSampleLevel` cube cases, depth24plus only (the CTS reads its expected values back that way) |
 | Ivy Bridge (Chrome) | In the WebGPU CTS file `web_platform,copyToTexture,ImageBitmap:from_canvas`, copying a flipped ImageBitmap of a 1x1 or 1x2 canvas reads zeros, but only after the file's unflipped `colorSpaceConversion: "default"` cases ran. | Cause not found; not reproduced outside the CTS; the R9 and the Iris Pro pass |
 | Ivy Bridge, Haswell | A `component::y` gather from a cube or cube-array texture in a 64-bit RG format (RG32Float, RG32Uint) returns the first component: a Gen7 bug Mesa works around per format, which a shader can't know. | CTS `textureGather` `sampled_3d_coords` and `sampled_array_3d_coords`, `rg32float` |
@@ -484,4 +487,4 @@ The rest of `LegacyMetalCompat/`, on OCLP 3.0.0's slimmed 3802 sets: one file pe
 | R9 M370X | A self-referential struct (`struct L { device L *next; int v; }`) still leaves an entry in the map libAMDIL902 patch 5 fixes, as the objects keep each other alive; the memory stays valid, and a later compile reading a stale layout from it hasn't been seen. | Patch 5 (c04) |
 | R9 M370X | Stencil8 textures read wrong beyond slice 0 of level 0 (blits are right) in Safari and Firefox; the texture descriptor (T#) layout looks wrong, and a fix would mean remapping Stencil8 to a combined format in the driver. | Chrome avoids it with a combined format |
 | R9 M370X (Tahoe) | One Tahoe run with the 13.x compiler ended in a GPU reset loop in Firefox while compiler experiments ran alongside it; not seen since on 14.2, cause unknown. | — |
-| AMD GCN 1-3 | Tested on Tahoe on one R9 M370X, with `12.7.6-GCN-Extended-25` installed by hand, since OCLP gives that Mac (it has AVX2) Apple's own driver. The Sequoia set and the Macs that do get these files, such as the MacPro6,1, haven't been tested yet. Earlier versions of these fixes ran on a MacPro6,1. | s25, s26, a11; the GCN 1.0 fixes check the GPU family; thanks to riptidewave93 and dyorgio |
+| AMD GCN 1-3 | Tested on Tahoe on one R9 M370X, with `12.7.6-GCN-Extended-25` installed by hand, since OCLP gives that Mac (it has AVX2) Apple's own driver. The Sequoia set, the sets of macOS 13 and 14 (`-22`, `-23`, whose drivers now get the driver fixes too) and the Macs that do get these files, such as the MacPro6,1, haven't been tested yet. Earlier versions of these fixes ran on a MacPro6,1. | s25, s26, a11; the GCN 1.0 fixes check the GPU family; thanks to riptidewave93 and dyorgio |
