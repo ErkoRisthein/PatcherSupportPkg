@@ -143,15 +143,15 @@ BOOL copiesFaceTooEarly(Place from) {
     return from.slice && isCube(texture) && isIvyBridgeDriver() && hasHiZ(texture) && texture.pixelFormat != MTLPixelFormatStencil8 &&
            (texture.usage & MTLTextureUsageRenderTarget) && !texture.parentTexture;
 }
-static void emptyPassOnFirstFace(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> cube) {
+void emptyPassOnFirstSlice(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture) {
     MTLRenderPassDescriptor *empty = [MTLRenderPassDescriptor renderPassDescriptor];
-    empty.depthAttachment.texture = cube;
+    empty.depthAttachment.texture = texture;
     empty.depthAttachment.loadAction = MTLLoadActionLoad;
     empty.depthAttachment.storeAction = MTLStoreActionStore;
     [[commandBuffer renderCommandEncoderWithDescriptor:empty] endEncoding];
 }
 void copyAfterEmptyPass(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> cube, void (^copy)(id<MTLBlitCommandEncoder> encoder)) {
-    emptyPassOnFirstFace(commandBuffer, cube);
+    emptyPassOnFirstSlice(commandBuffer, cube);
     blit(commandBuffer, copy);
     report("empty pass on a depth cube's first face before a copy of another");
 }
@@ -159,7 +159,7 @@ void copyAfterEmptyPass(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> cube,
 // Before the next copy or compute read of a texture the kernel driver writes what passes left in the HiZ out, over all levels: a copy of
 // one texel makes it do that now.
 void settleDepth(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture) {
-    if (isCube(texture)) emptyPassOnFirstFace(commandBuffer, texture);
+    if (isCube(texture)) emptyPassOnFirstSlice(commandBuffer, texture);
     id<MTLBuffer> scratch = madeOnce(@"settled depth", ^id {
         return [texture.device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
     });
