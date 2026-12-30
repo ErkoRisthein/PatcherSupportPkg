@@ -2319,6 +2319,139 @@ static unsigned fixDepthChannels(LLVMModuleRef module, Gen &g) {
     return fixed;
 }
 
+// ---- texture levels in writes, and in reads of read_write textures (LegacyMetalCompat/Kepler.m) ---------------------------
+// The plugin stores through a surface of one level, the texture's first, and drops the level a shader names. A texture is a
+// handle to it (its index, and the access above bit 32), and a view of one level has a handle of its own: a call with a level
+// other than a constant 0 goes through that level's, from a table at the next hidden buffer index (item 101 fills it per draw):
+// 16 words per texture argument, {levels, handle index of level 1, 2, ...}. A level the texture doesn't have is outside of it:
+// not written, read as 0. The code has a store to the table that never runs: with it the driver lists the buffer as written,
+// which tells item 101 that this pipeline needs the table. NVAIR_TEXTURE_LEVELS. (n89)
+enum { kLevelTextures = 64, kLevelWords = 16 };
+// i64 (record, handle, level): the handle of the level, or a negative number when there is no such level
+static LLVMValueRef levelHandleHelper(Gen &g, LLVMTypeRef record) {
+    if (LLVMValueRef f = LLVMGetNamedFunction(g.module, "nvair.level.handle")) return f;
+    LLVMTypeRef types[3] = {record, g.i64, g.i32};
+    LLVMValueRef f = LLVMAddFunction(g.module, "nvair.level.handle", LLVMFunctionType(g.i64, types, 3, 0));
+    markInline(g.context, f);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    auto block = [&](const char *name) { return LLVMAppendBasicBlockInContext(g.context, f, name); };
+    LLVMBasicBlockRef entry = block("entry"), own = block("own"), other = block("other"), found = block("found"), missing = block("missing"),
+                      never = block("never"), outside = block("outside");
+    LLVMValueRef handle = LLVMGetParam(f, 1), level = LLVMGetParam(f, 2);
+    auto word = [&](LLVMValueRef index) { return LLVMBuildGEP(b, LLVMGetParam(f, 0), &index, 1, ""); };
+    LLVMPositionBuilderAtEnd(b, entry);
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, level, g.c32(0), ""), own, other);
+    LLVMPositionBuilderAtEnd(b, own);
+    LLVMBuildRet(b, handle);
+    LLVMPositionBuilderAtEnd(b, other);
+    LLVMValueRef levels = LLVMBuildLoad(b, word(g.c32(0)), "");
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntULT, level, levels, ""), found, missing);
+    LLVMPositionBuilderAtEnd(b, found);
+    LLVMValueRef index = LLVMBuildZExt(b, LLVMBuildLoad(b, word(level), ""), g.i64, "");
+    LLVMBuildRet(b, LLVMBuildOr(b, LLVMBuildAnd(b, handle, g.c64(0xffffffff00000000ull), ""), index, ""));
+    LLVMPositionBuilderAtEnd(b, missing);
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, levels, g.c32(0xffffffffu), ""), never, outside);
+    LLVMPositionBuilderAtEnd(b, never);
+    LLVMBuildStore(b, level, word(g.c32(kLevelWords - 1)));
+    LLVMBuildBr(b, outside);
+    LLVMPositionBuilderAtEnd(b, outside);
+    LLVMBuildRet(b, g.c64(0x8000000000000000ull));
+    LLVMDisposeBuilder(b);
+    return f;
+}
+// The calls of a function with a level that isn't a constant 0, on a texture argument in `textures` (binding, parameter)
+static std::vector<std::pair<LLVMValueRef, long>> callsWithLevels(LLVMValueRef function, const std::vector<std::pair<long, long>> &textures) {
+    static const char *const kKinds[] = {"2d.", "2d_array.", "3d.", "cube.", "cube_array."};
+    std::vector<std::pair<LLVMValueRef, long>> calls;
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(function); bb; bb = LLVMGetNextBasicBlock(bb))
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+            if (!LLVMIsACallInst(inst)) continue;
+            LLVMValueRef callee = calledFunction(inst);
+            const char *name = callee ? LLVMGetValueName(callee) : "";
+            const bool isWrite = startsWith(name, "air.write_texture_");
+            if (!isWrite && !startsWith(name, "air.read_texture_")) continue;
+            const char *kind = name + strlen(isWrite ? "air.write_texture_" : "air.read_texture_");
+            if (std::none_of(std::begin(kKinds), std::end(kKinds), [&](const char *k) { return startsWith(kind, k); })) continue;
+            const unsigned count = LLVMGetNumArgOperands(inst);
+            if (count < 4) continue;
+            LLVMValueRef level = LLVMGetOperand(inst, count - 2), access = LLVMGetOperand(inst, count - 1);
+            if (!isInt(LLVMTypeOf(level), 32) && !isInt(LLVMTypeOf(level), 16)) continue;
+            if (LLVMIsAConstantInt(level) && !LLVMConstIntGetZExtValue(level)) continue;
+            if (!isWrite && !(LLVMIsAConstantInt(access) && LLVMConstIntGetZExtValue(access) == 3)) continue;  // 3: read_write
+            for (auto &t : textures)
+                if (LLVMGetOperand(inst, 0) == LLVMGetParam(function, (unsigned)t.second)) calls.push_back({inst, t.first});
+        }
+    return calls;
+}
+static void useLevelHandle(Gen &g, LLVMBuilderRef b, LLVMValueRef call, LLVMValueRef table, long binding) {
+    LLVMPositionBuilderBefore(b, call);
+    const unsigned at = LLVMGetNumArgOperands(call) - 2;
+    LLVMValueRef texture = LLVMGetOperand(call, 0), level = LLVMGetOperand(call, at), first = g.c32((unsigned)binding * kLevelWords);
+    LLVMValueRef args[3] = {LLVMBuildGEP(b, table, &first, 1, ""), LLVMBuildPtrToInt(b, texture, g.i64, ""), isInt(LLVMTypeOf(level), 32) ? level : LLVMBuildZExt(b, level, g.i32, "")};
+    LLVMValueRef handle = LLVMBuildCall(b, levelHandleHelper(g, LLVMTypeOf(table)), args, 3, "");
+    LLVMValueRef isOutside = LLVMBuildICmp(b, LLVMIntSLT, handle, g.c64(0), "");
+    LLVMValueRef coordinates = LLVMGetOperand(call, 1), x = LLVMBuildExtractElement(b, coordinates, g.c32(0), "");
+    x = LLVMBuildSelect(b, isOutside, LLVMConstInt(LLVMTypeOf(x), ~0ull, 0), x, "");
+    LLVMValueRef own = LLVMBuildSelect(b, isOutside, args[1], handle, "");
+    LLVMSetOperand(call, 1, LLVMBuildInsertElement(b, coordinates, x, g.c32(0), ""));
+    LLVMSetOperand(call, 0, LLVMBuildIntToPtr(b, own, LLVMTypeOf(texture), ""));
+    LLVMSetOperand(call, at, LLVMConstNull(LLVMTypeOf(level)));
+}
+static unsigned fixTextureLevels(LLVMModuleRef module, Gen &g) {
+    unsigned fixed = 0;
+    LLVMBuilderRef b = nullptr;
+    for (const char *list : {"air.kernel", "air.fragment", "air.vertex"})
+        for (EntryPoint &entry : entryPoints(module, list)) {
+            if (isDriversOwn(entry.function)) continue;  // Kepler.m doesn't see its pipelines
+            bool used[kBufferIndexCount] = {false}, angle = false, hasColorTexture = false, done = false;
+            std::vector<std::pair<long, long>> textures, atomicTextures;  // (binding, parameter)
+            std::vector<LLVMValueRef> own;                                 // without the other hidden buffers
+            std::vector<int> taken;
+            for (LLVMValueRef arg : entry.args) {
+                std::vector<LLVMValueRef> f = metadataOperands(arg);
+                if (f.size() < 2 || !LLVMIsAConstantInt(f[0])) continue;
+                done |= argumentNamed(f, "__nvlv");
+                if (argumentNamed(f, "__nvta_") || argumentNamed(f, "__nvds")) continue;
+                own.push_back(arg);
+                if (isBufferArgument(f)) {
+                    markBufferIndices(f, used);
+                    angle |= argumentNamed(f, "ANGLE_angleUniforms");
+                } else if (isString(f[1], "air.texture")) {
+                    hasColorTexture |= !depthTextureArgument(f);
+                    const long binding = metadataFieldAfter(f, "air.location_index");
+                    const bool isWritable = std::any_of(f.begin(), f.end(), [](LLVMValueRef v) { return isString(v, "air.write") || isString(v, "air.read_write"); });
+                    if (isWritable && binding >= 0 && binding < kLevelTextures && metadataFieldAfter(f, "air.location_index", 2) == 1)
+                        textures.push_back({binding, (long)LLVMConstIntGetZExtValue(f[0])});
+                }
+            }
+            if (done || textures.empty()) continue;
+            std::vector<std::pair<LLVMValueRef, long>> calls = callsWithLevels(entry.function, textures);
+            if (calls.empty() || !atomicTextureBuffers(own, lowestHiddenBuffer(list), atomicTextures, taken)) continue;
+            int hidden = freeBufferIndex(used, taken.empty() ? kHighestHiddenBuffer : taken.back() - 1, lowestHiddenBuffer(list));
+            if (hidden >= 0 && angle && hasColorTexture && strcmp(list, "air.kernel")) hidden = freeBufferIndex(used, hidden - 1, lowestHiddenBuffer(list));  // item 62's
+            if (hidden < 0) {
+                if (logging()) fprintf(stderr, "[nvair] %s: texture levels, but no free buffer index for them\n", LLVMGetValueName(entry.function));
+                continue;
+            }
+            const unsigned params = LLVMCountParams(entry.function);
+            LLVMValueRef rebuilt = rebuildWithParameters(module, entry.function, LLVMPointerType(g.i32, 1), 1, ".nvlv");
+            LLVMValueRef table = LLVMGetParam(rebuilt, params);
+            LLVMSetValueName(table, "__nvlv");
+            std::vector<LLVMValueRef> args = entry.args;
+            args.push_back(hiddenBufferArgument(g, params, hidden, "air.read_write", "__nvlv"));
+            if (!updateEntryPoint(g, entry.node, rebuilt, args)) continue;
+            if (!b) b = LLVMCreateBuilderInContext(g.context);
+            for (auto &c : calls) {
+                useLevelHandle(g, b, c.first, table, c.second);
+                fixed++;
+            }
+            if (logging())
+                fprintf(stderr, "[nvair] %s: %zu texture access(es) at a level, table at buffer %d\n", LLVMGetValueName(rebuilt), calls.size(), hidden);
+        }
+    if (b) LLVMDisposeBuilder(b);
+    return fixed;
+}
+
 // ---- large copies as loops ------------------------------------------------------------------------------------------
 // The back end's time is about cubic in a constant-length memcpy's size (a WebGPU CTS kernel took 13 minutes): copies
 // of 64 bytes or more, whole words, become word loops with the trip count behind the opaque min. NVAIR_LARGE_COPY_LOOP.
@@ -3953,6 +4086,7 @@ static const ModuleFix kModuleFixes[] = {
     {"NVAIR_LARGE_CONSTANT_FIX", moveLargeConstants, "[nvair] %u constant pointer(s) made device pointers\n", false},  // before the hidden arguments
     {"NVAIR_TEXTURE_ATOMICS", lowerTextureAtomics, "[nvair] %u texture atomic(s) made global atomics on linear texture buffers\n", false},
     {"NVAIR_DEPTH_CHANNELS", fixDepthChannels, nullptr, false},
+    {"NVAIR_TEXTURE_LEVELS", fixTextureLevels, nullptr, false},
     {"NVAIR_CUBE_READ_LEVEL", fixCubeReadLevels, "[nvair] %u cube read body(ies) given the level's size and a mip-filtered sampler\n", false},
     {"NVAIR_CUBE_READ_FACE", fixCubeReadFaces, "[nvair] %u read(s) of a read_write cube given the face as the layer\n", false},
     {"NVAIR_ARRAY_LAYER_CLAMP", clampArrayLayers, "[nvair] %u texture-array layer(s) clamped at 0\n", false},
