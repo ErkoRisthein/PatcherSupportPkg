@@ -2887,7 +2887,9 @@ static LLVMValueRef selectedLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMVa
     return clampedLevel(b, module, texture, type, rounded);
 }
 static bool integerResult(const char *name, size_t length) {
-    return length >= 8 && (!strcmp(name + length - 8, ".s.v4i32") || !strcmp(name + length - 8, ".u.v4i32"));
+    for (const char *result : {".s.v4i32", ".u.v4i32", ".s.v4i16", ".u.v4i16"})
+        if (length >= 8 && !strcmp(name + length - 8, result)) return true;
+    return false;
 }
 
 // Gradient samples from integer textures in compute kernels, and those with an offset anywhere: explicit-level samples
@@ -2923,7 +2925,7 @@ static unsigned lowerIntegerGradients(LLVMModuleRef module) {
                 LLVMValueRef texture = LLVMGetOperand(call, 0), dPdx = LLVMGetOperand(call, kind.gradient), dPdy = LLVMGetOperand(call, kind.gradient + 1);
                 bool offset = !LLVMIsAConstantAggregateZero(LLVMGetOperand(call, kind.gradient + 3));
                 if (lanes(LLVMTypeOf(dPdx)) != kind.dims || lanes(LLVMTypeOf(dPdy)) != kind.dims ||
-                    !((kernels && isEntry(module, "air.kernel", callerOf(call))) || (offsets && offset)))
+                    !((kernels && kernelOnly(module, callerOf(call))) || (offsets && offset)))
                     continue;
                 if (!b) b = LLVMCreateBuilderInContext(context);
                 LLVMPositionBuilderBefore(b, call);
@@ -2938,7 +2940,7 @@ static unsigned lowerIntegerGradients(LLVMModuleRef module) {
                 std::vector<LLVMTypeRef> params;
                 for (LLVMValueRef arg : args) params.push_back(LLVMTypeOf(arg));
                 char plain[96];
-                snprintf(plain, sizeof plain, "%s%s", kind.plain, name + length - 7);  // s.v4i32 / u.v4i32
+                snprintf(plain, sizeof plain, "%s%s", kind.plain, name + length - 7);  // s.v4i32, u.v4i16...
                 LLVMValueRef target = LLVMGetNamedFunction(module, plain);
                 if (!target) target = LLVMAddFunction(module, plain, LLVMFunctionType(LLVMTypeOf(call), params.data(), (unsigned)params.size(), 0));
                 LLVMValueRef replacement = LLVMBuildCall(b, target, args.data(), (unsigned)args.size(), "");
@@ -3182,7 +3184,7 @@ static unsigned foldIntegerSampleOffsets(LLVMModuleRef module) {
                 LLVMValueRef texture = LLVMGetOperand(call, 0), lod = LLVMConstInt(i32, 0, false);
                 if (sample && LLVMConstIntGetZExtValue(hasLevel)) {
                     lod = clampedLevel(b, module, texture, kind.size, LLVMBuildFAdd(b, level, LLVMConstReal(f32, 0.5), ""));
-                } else if (sample && !bound && isEntry(module, "air.fragment", callerOf(call))) {  // made explicit
+                } else if (sample && !bound && onlyIn(module, "air.fragment", callerOf(call))) {  // made explicit
                     char name[32];
                     snprintf(name, sizeof name, "air.dfdx.v%uf32", kind.dims);
                     LLVMValueRef dPdx = LLVMBuildCall(b, declared(module, name, LLVMTypeOf(coord), LLVMTypeOf(coord)), &coord, 1, "");
