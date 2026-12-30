@@ -123,7 +123,7 @@ static void drawStencil(id<MTLCommandBuffer> commandBuffer, Rows from, MTLSize s
 }
 
 BOOL hasSeveralParts(id<MTLTexture> texture) {
-    return texture.mipmapLevelCount > 1 || texture.arrayLength > 1 || (isCube(texture) && isIvyBridgeDriver());
+    return texture.mipmapLevelCount > 1 || texture.arrayLength > 1 || isCube(texture);
 }
 
 // Render passes don't see stencil that a copy wrote, nor its depth where the texture has HiZ. Such a region is written again by a pass

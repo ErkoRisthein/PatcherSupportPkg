@@ -65,7 +65,7 @@ BOOL copiesFaceTooEarly(Place from);
 void copyAfterEmptyPass(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> cube, void (^copy)(id<MTLBlitCommandEncoder> encoder));
 void emptyPassOnFirstSlice(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture);
 void settleDepth(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture);
-BOOL hasSeveralParts(id<MTLTexture> texture);  // levels, slices or, on Ivy Bridge, faces
+BOOL hasSeveralParts(id<MTLTexture> texture);  // levels, slices or faces
 BOOL kernelsCopyStencil(id<MTLTexture> texture);
 void copyStencilWithKernel(id<MTLBlitCommandEncoder> blit, Place place, MTLSize size, Rows rows, BOOL intoTexture);
 void copyDepthThroughBuffer(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize size, Place to);

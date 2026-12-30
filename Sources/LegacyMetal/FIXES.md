@@ -367,7 +367,7 @@ The rest of `LegacyMetalCompat/`, on OCLP 3.0.0's slimmed 3802 sets: one file pe
 | s24 | both | Some clears miss texels: targets at most 2 wide below row 16, R8 and RG8 at level 1+, BGRA8 at some levels 2+. | Cleared in a temporary texture and copied. |
 | s15a, n61 | both | An MSAA resolve always lands in level 0, slice 0, and one into a level above 0 crashes the app. | Resolved into a temporary texture that is copied to its place. |
 | s23, s106 | both | Drawing into a plane of a 3D texture's level 1+ writes other planes. | Drawn into a temporary 2D texture. |
-| s47, s106 | both | Passes and copies disagree on stencil textures with several levels or slices. | Such passes go through a temporary texture. |
+| s47, s106, s114, s115 | both | Passes and copies disagree on stencil textures with several levels or slices, or cube faces. | Such passes go through a temporary texture. |
 | s108, n64 | both | The driver splits a parallel pass into parts that neither store nor load in between. Depth clears are lost, and so is all that the fixes in this table keep in temporary textures. | Every part stores and loads. |
 | s56 | both | Only viewport 0 has a default, so primitives sent to another one are dropped. | All 16 get it. |
 | s71 | both | Depth32Float clears keep only about 16 bits; on Ivy Bridge some clears of slices above 0 are lost. | The pass starts with a full-screen draw of the clear depth. |
