@@ -17,7 +17,7 @@ void renderStencilThroughTemporary(IntelPass *pass) {
     if (depth.texture && !sameTexture) return;
     NSUInteger level = attached.level, slice = attached.slice;
     id<MTLTexture> target = rootTexture(attached.texture, &level, &slice);
-    if (!hasSeparateStencil(target) || (target.mipmapLevelCount < 2 && target.arrayLength < 2) || target.textureType == MTLTextureType3D) return;
+    if (!hasSeparateStencil(target) || !hasSeveralParts(target) || target.textureType == MTLTextureType3D) return;
     id<MTLCommandBuffer> commandBuffer = pass->commandBuffer;
     id<MTLTexture> temporary =
         temporaryTarget(commandBuffer.device, target.pixelFormat, widthAt(target, level), heightAt(target, level), target.sampleCount);

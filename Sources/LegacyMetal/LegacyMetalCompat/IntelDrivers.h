@@ -53,6 +53,7 @@ static inline NSUInteger depthBytes(MTLPixelFormat format) { return format == MT
 
 // IntelTextures.m: whether the texture's depth has the driver's HiZ, which copies don't keep up to date.
 BOOL hasHiZ(id<MTLTexture> texture);
+id<MTLTexture> stencilOf(id<MTLTexture> texture, NSUInteger level, NSUInteger slice);  // a view that kernels can also write
 BOOL losesHiZ(id<MTLTexture> texture, NSUInteger level);  // whether using the level takes the HiZ from the texture, which isn't a view
 void prepareDepthLevel(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level);  // before each pass on it
 // IntelBlitEnds.m: work after a blit encoder's end, in order. With `wait` the encoder's later commands run after it too.
@@ -64,7 +65,11 @@ BOOL copiesFaceTooEarly(Place from);
 void copyAfterEmptyPass(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> cube, void (^copy)(id<MTLBlitCommandEncoder> encoder));
 void emptyPassOnFirstSlice(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture);
 void settleDepth(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture);
-void keepingDeeperDepth(id<MTLBlitCommandEncoder> blit, Place to, BOOL writesStencil, dispatch_block_t copy);
+BOOL hasSeveralParts(id<MTLTexture> texture);  // levels, slices or, on Ivy Bridge, faces
+BOOL kernelsCopyStencil(id<MTLTexture> texture);
+void copyStencilWithKernel(id<MTLBlitCommandEncoder> blit, Place place, MTLSize size, Rows rows, BOOL intoTexture);
+void copyDepthThroughBuffer(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize size, Place to);
+void copyStencilBetween(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize size, Place to);
 // IntelSwizzledViews.m: called for each texture written, so that swizzled copies of it follow
 void textureWrittenByBlit(id<MTLBlitCommandEncoder> blit, id<MTLTexture> texture);
 void texturesWrittenByPass(IntelPass *pass);

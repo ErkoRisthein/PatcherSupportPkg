@@ -161,6 +161,14 @@ static void *initView(void *self, SEL _cmd, void *parent, MTLPixelFormat format,
     report("2D-array view from slice %u: surface state built again", slice);
     return view;
 }
+id<MTLTexture> stencilOf(id<MTLTexture> texture, NSUInteger level, NSUInteger slice) {  // the framework refuses without the usage for views
+    const MTLPixelFormat format = texture.pixelFormat == MTLPixelFormatStencil8 ? MTLPixelFormatStencil8 : MTLPixelFormatX32_Stencil8;
+    void *(*init)(void *, SEL, void *, MTLPixelFormat, MTLTextureType, NSRange, NSRange) = (void *)objc_msgSend;
+    void *view = (__bridge_retained void *)[objc_getClass(kTexture) alloc];
+    view = init(view, sel_registerName("initWithTexture:pixelFormat:textureType:levels:slices:"), (__bridge void *)texture, format,
+                MTLTextureType2D, NSMakeRange(level, 1), NSMakeRange(slice, 1));
+    return (__bridge_transfer id)view;
+}
 
 // In the state for writable 2D-array views in fragment functions, the min LOD is 0 and Depth the whole texture's, so size queries
 // returned level 0's size and the texture's layer count. Only queries read either field. (s45, s49)

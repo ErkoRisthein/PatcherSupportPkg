@@ -91,6 +91,7 @@ static void toTexture(id self, SEL _cmd, id buffer, NSUInteger offset, NSUIntege
         driverToTexture(self, from, size, to, options);
         return textureWrittenByBlit(self, to.texture);
     }
+    if (holdsStencil(to.texture.pixelFormat, options) && kernelsCopyStencil(to.texture)) return copyStencilWithKernel(self, to, size, from, YES);
     if (waitsForHiZ(self, to)) return copyToTexture(self, from, size, to, options);
     id<MTLTexture> temporary = stencilTemporary(to, size, from, options);
     if (temporary) {
@@ -98,8 +99,7 @@ static void toTexture(id self, SEL _cmd, id buffer, NSUInteger offset, NSUIntege
         copyToTexture(self, from, size, startOf(temporary), options);  // not driverToTexture: the copy before may have to wait
         return copyBetween(self, startOf(temporary), size, to);
     }
-    BOOL writesStencil = (options & MTLBlitOptionStencilFromDepthStencil) != 0;
-    keepingDeeperDepth(self, to, writesStencil, ^{ driverToTexture(self, from, size, to, options); });
+    driverToTexture(self, from, size, to, options);
     rewriteCopied(self, to, size, options);
     textureWrittenByBlit(self, to.texture);
 }
@@ -118,6 +118,7 @@ static void toBuffer(id self, SEL _cmd, id texture, NSUInteger slice, NSUInteger
     Place from = placeInTexture(texture, slice, level, origin);
     Rows to = {buffer, offset, bytesPerRow, bytesPerImage};
     if (!holdsDepthOrStencil(from.texture.pixelFormat)) return driverToBuffer(self, from, size, to, options);
+    if (holdsStencil(from.texture.pixelFormat, options) && kernelsCopyStencil(from.texture)) return copyStencilWithKernel(self, from, size, to, NO);
     if (waitsForHiZ(self, from)) return copyToBuffer(self, from, size, to, options);
     id<MTLTexture> temporary = stencilTemporary(from, size, to, options);
     if (temporary) {
@@ -183,15 +184,24 @@ static void between(id self, SEL _cmd, id source, NSUInteger sourceSlice, NSUInt
         driverBetween(self, from, size, to, options);
         return textureWrittenByBlit(self, to.texture);
     }
-    if (waitsForHiZ(self, from) || waitsForHiZ(self, to))  // not sent to self again: this method isn't public, so it may not be recorded
+    // Not sent to self again: this method isn't public, so it may not be recorded
+    void (^copyInNextEncoder)(id<MTLCommandBuffer>, MTLBlitOption) = ^(id<MTLCommandBuffer> commandBuffer, MTLBlitOption planes) {
+        id<MTLBlitCommandEncoder> next = [commandBuffer blitCommandEncoder];
+        between(next, _cmd, from.texture, from.slice, from.level, from.origin, size, to.texture, to.slice, to.level, to.origin, planes);
+        [next endEncoding];
+    };
+    const BOOL hasDepth = to.texture.pixelFormat != MTLPixelFormatStencil8, onlyDepth = hasDepth && (options & MTLBlitOptionDepthFromDepthStencil);
+    if (!onlyDepth && (kernelsCopyStencil(from.texture) || kernelsCopyStencil(to.texture)))
         return afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) {
-            id<MTLBlitCommandEncoder> next = [commandBuffer blitCommandEncoder];
-            between(next, _cmd, from.texture, from.slice, from.level, from.origin, size, to.texture, to.slice, to.level, to.origin, options);
-            [next endEncoding];
+            const BOOL copiesDepth = hasDepth && !(options & MTLBlitOptionStencilFromDepthStencil);
+            if (copiesDepth && to.texture.mipmapLevelCount > 1) copyDepthThroughBuffer(commandBuffer, from, size, to);
+            else if (copiesDepth) copyInNextEncoder(commandBuffer, MTLBlitOptionDepthFromDepthStencil);
+            copyStencilBetween(commandBuffer, from, size, to);
         });
-    BOOL writesStencil = !(options & MTLBlitOptionDepthFromDepthStencil);
+    if (waitsForHiZ(self, from) || waitsForHiZ(self, to))
+        return afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) { copyInNextEncoder(commandBuffer, options); });
     void (^copy)(id<MTLBlitCommandEncoder>) = ^(id<MTLBlitCommandEncoder> encoder) {
-        keepingDeeperDepth(encoder, to, writesStencil, ^{ driverBetween(encoder, from, size, to, options); });
+        driverBetween(encoder, from, size, to, options);
         rewriteCopied(encoder, to, size, options);
         textureWrittenByBlit(encoder, to.texture);
     };

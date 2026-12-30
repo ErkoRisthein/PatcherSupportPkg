@@ -384,14 +384,14 @@ The rest of `LegacyMetalCompat/`, on OCLP 3.0.0's slimmed 3802 sets: one file pe
 |---|---|---|---|
 | s87 | Ivy Bridge | Two threads that blit at once crash. | The driver gets one blit at a time. |
 | s65 | Ivy Bridge | A copy from or into a view ignores where the view starts. | It goes to the texture itself, offsets added. |
-| s41, s46, s55 | both | Stencil copied between a buffer and a level or slice above 0 is shifted or lost. | Through a temporary texture, unless offset and row length are multiples of 256. |
+| s41, s46, s55 | Haswell | Stencil copied between a buffer and a level or slice above 0 is shifted or lost. | Through a temporary texture, unless offset and row length are multiples of 256. |
+| s37, s41, s43, s46, s48, s55, s90, s114, n59 | Ivy Bridge | The driver's copies put the stencil of levels and slices elsewhere than shaders look for it, or nowhere, and can clear the depth of deeper levels on the way. | Kernels copy that stencil: they reach it through a view of one level and slice, for writing as well. |
 | s62 | Ivy Bridge | Only the first row of stencil arrives in a buffer with padded rows. | Row by row. |
 | s73 | both | Copies between a format and its sRGB variant convert the texels, or garble BC blocks. | The bytes go through a buffer. |
 | s20 | both | An 8-byte fill at 4 beyond a multiple of 8 also fills the 8 bytes before it. | Two fills of 4 bytes. |
 | s22, s32, s42 | both | Render passes don't see the depth or stencil a copy wrote, because of HiZ (WebGL's `blitFramebuffer`, which copies into views). | Haswell: such textures are made without HiZ. Ivy Bridge: a pass writes the region again. |
 | s70, s71, s72, s105 | Ivy Bridge | HiZ loses clears, draws and copies in the levels of mipmapped depth textures, or damages other levels and slices. | Such a texture loses its HiZ, a flag in the driver's object, when a level above 0 is first used (`IntelTextures.m`). Until then it keeps it: drawing is up to 16 times faster with it. Off: `LEGACY_METAL_INTEL_DEPTH_LEVELS=0`. |
 | s107, s109 | Ivy Bridge | A new depth texture loses drawings when its passes run in another order than they were encoded, for example because several threads encode them. A mipmapped one can also get an older picture back. | The driver prepares a texture's HiZ in the first pass encoded on it. That, and writing the HiZ out before a texture loses it, now runs at once in a command buffer of its own, ahead of all passes that aren't committed yet: an app's next commit waits until the GPU has it, 20 ms at most (`IntelTextures.m`). Not for textures in heaps. |
-| s90 | Ivy Bridge | Stencil copied into a level of a mipmapped texture clears the depth of deeper levels. | Those are kept aside. |
 | s104 | Ivy Bridge | A copy out of a depth cube's face holds the face's old contents if it was drawn alone, without the first face (`blitFramebuffer` out of a cube map in Chrome). | An empty pass on the first face before the copy. |
 | s94 | both | MoltenVK's command buffers don't keep what is encoded, and would lose the temporary resources above. | They keep it (`IntelCommandBuffers.m`). |
 
@@ -455,7 +455,6 @@ The rest of `LegacyMetalCompat/`, on OCLP 3.0.0's slimmed 3802 sets: one file pe
 | Ivy Bridge | A `component::w` gather from an integer texture without alpha (R and RG formats) returns the bits of 1.0f (1065353216) instead of 1. | a17; only the WebGPU CTS gathers that component |
 | Ivy Bridge | Arrays of textures or samplers and nested argument buffers inside argument buffers aren't emulated; what ANGLE and Safari's WebGPU put there is. | — |
 | Ivy Bridge | Argument buffers in the functions of tessellated draws aren't bound, and a direct tessellated draw after an indirect draw keeps its base instance (i13). | n60; no worse than OCLP 3.0.0 without these files |
-| Ivy Bridge | Stencil at mip level 2 or higher holds nothing through blits, and shaders reading stencil at level 1 or higher through a view get 0 (Gen7 can't sample its W-tiled stencil directly). | s37, s41, s43, s48, n59, s46 still fail; WebGPU CTS ground |
 | Ivy Bridge | A single-sample Stencil8 texture attached as stencil only loses the stencil of draws whose fragment function writes `[[sample_mask]]`, since s67's fix needs a depth attachment. | s67, s40; WebGL doesn't hit it |
 | Ivy Bridge, Haswell | `read()` of a cube texture in a fragment function returns the wrong texel; `sample()` and reads in kernels are right. | WebGL 2 and WebGPU have no such read |
 | Haswell | An integer cube texture sampled in a fragment function with a nearest sampler written into the shader (`constexpr sampler`) reads 0 in the last corner texel of every face. | s34 fixes it for the app's own samplers, which WebGL and WebGPU use |

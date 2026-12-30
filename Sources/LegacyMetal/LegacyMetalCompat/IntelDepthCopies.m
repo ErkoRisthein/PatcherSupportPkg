@@ -16,6 +16,18 @@ static NSString *const kSource =
     "fragment void writeStencilBit(float4 p [[position]], constant Region &r [[buffer(0)]], device const uchar *s [[buffer(1)]],\n"
     "                              constant uint &bit [[buffer(2)]]) {\n"
     "    if (bit && !(s[row(p, r) + uint(p.x) - r.x] & bit)) discard_fragment();\n"
+    "}\n"
+    "kernel void readStencil(uint2 at [[thread_position_in_grid]], constant Region &r [[buffer(0)]], device uchar *s [[buffer(1)]],\n"
+    "                        texture2d<uint> t [[texture(0)]]) {\n"
+    "    s[r.offset + at.y * r.bytesPerRow + at.x] = t.read(at + uint2(r.x, r.y)).x;\n"
+    "}\n"
+    "kernel void writeStencil(uint2 at [[thread_position_in_grid]], constant Region &r [[buffer(0)]], device const uchar *s [[buffer(1)]],\n"
+    "                         texture2d<uint, access::write> t [[texture(0)]]) {\n"
+    "    t.write(uint4(s[r.offset + at.y * r.bytesPerRow + at.x]), at + uint2(r.x, r.y));\n"
+    "}\n"
+    "kernel void copyStencil(uint2 at [[thread_position_in_grid]], constant uint4 &corners [[buffer(0)]],\n"
+    "                        texture2d<uint> from [[texture(0)]], texture2d<uint, access::write> to [[texture(1)]]) {\n"
+    "    to.write(from.read(at + corners.xy), at + corners.zw);\n"
     "}\n";
 typedef struct { uint32_t x, y, slice, level, offset, bytesPerRow; } Region;
 static Region region(Place place, Rows rows) {
@@ -110,13 +122,17 @@ static void drawStencil(id<MTLCommandBuffer> commandBuffer, Rows from, MTLSize s
     [encoder endEncoding];
 }
 
+BOOL hasSeveralParts(id<MTLTexture> texture) {
+    return texture.mipmapLevelCount > 1 || texture.arrayLength > 1 || (isCube(texture) && isIvyBridgeDriver());
+}
+
 // Render passes don't see stencil that a copy wrote, nor its depth where the texture has HiZ. Such a region is written again by a pass
 // once the blit encoder has ended. Not stencil with several levels or slices, which passes get through a temporary
 // (IntelStencilTargets.m). (s22, s32)
 void rewriteCopied(id<MTLBlitCommandEncoder> encoder, Place to, MTLSize size, MTLBlitOption options) {
     id<MTLTexture> texture = to.texture;
     MTLPixelFormat format = texture.pixelFormat;
-    BOOL combined = format == MTLPixelFormatDepth32Float_Stencil8, onePlane = texture.mipmapLevelCount == 1 && texture.arrayLength == 1;
+    BOOL combined = format == MTLPixelFormatDepth32Float_Stencil8, onePlane = !hasSeveralParts(texture);
     BOOL depth = format == MTLPixelFormatDepth16Unorm || format == MTLPixelFormatDepth32Float ||
                  (combined && onePlane && !(options & MTLBlitOptionStencilFromDepthStencil));
     BOOL stencil = onePlane && (format == MTLPixelFormatStencil8 || (combined && !(options & MTLBlitOptionDepthFromDepthStencil)));
@@ -169,25 +185,66 @@ void settleDepth(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture) {
     });
 }
 
-// On Ivy Bridge stencil copied into level 1 of a Depth32Float_Stencil8 texture can zero the depth of every deeper level, so that is
-// copied out before and back in after. Not for arrays and cubes, which still lose it. (s90)
-void keepingDeeperDepth(id<MTLBlitCommandEncoder> encoder, Place to, BOOL writesStencil, dispatch_block_t copy) {
-    id<MTLTexture> texture = to.texture;
-    NSUInteger levels = texture.mipmapLevelCount;
-    if (!writesStencil || !to.level || to.level + 1 >= levels || texture.pixelFormat != MTLPixelFormatDepth32Float_Stencil8 ||
-        texture.textureType != MTLTextureType2D || !isIvyBridgeDriver())
-        return copy();
-    NSMutableArray<id<MTLBuffer>> *kept = [NSMutableArray array];
-    void (^eachDeeperLevel)(void (^)(Place, MTLSize, Rows)) = ^(void (^body)(Place, MTLSize, Rows)) {
-        for (NSUInteger level = to.level + 1, i = 0; level < levels; level++, i++) {
-            MTLSize size = MTLSizeMake(widthAt(texture, level), heightAt(texture, level), 1);
-            NSUInteger bytesPerRow = (size.width * 4 + 255) & ~255ul, bytes = bytesPerRow * size.height;
-            if (kept.count == i) [kept addObject:[texture.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate]];
-            body((Place){texture, to.slice, level, MTLOriginMake(0, 0, 0)}, size, (Rows){kept[i], 0, bytesPerRow, bytes});
-        }
-    };
-    eachDeeperLevel(^(Place level, MTLSize size, Rows rows) { copyToBuffer(encoder, level, size, rows, MTLBlitOptionDepthFromDepthStencil); });
-    copy();
-    eachDeeperLevel(^(Place level, MTLSize size, Rows rows) { copyToTexture(encoder, rows, size, level, MTLBlitOptionDepthFromDepthStencil); });
-    report("depth of the levels below %lu kept over a stencil copy", (unsigned long)to.level);
+// On Ivy Bridge the driver's copies miss the stencil of levels above 1, and of others where a level's sides aren't multiples of 8. Shaders
+// find all of it, and can write it through a view of one level and slice. (s114, n59)
+BOOL kernelsCopyStencil(id<MTLTexture> texture) {
+    MTLPixelFormat format = texture.pixelFormat;
+    return hasSeveralParts(texture) && (format == MTLPixelFormatStencil8 || format == MTLPixelFormatDepth32Float_Stencil8) &&
+           texture.sampleCount == 1 && !texture.parentTexture && isIvyBridgeDriver();
+}
+typedef void (^Bindings)(id<MTLComputeCommandEncoder> compute);
+static void runStencilKernel(id<MTLCommandBuffer> commandBuffer, NSString *name, MTLSize size, Bindings bind) {
+    id<MTLDevice> device = commandBuffer.device;
+    id<MTLComputePipelineState> pipeline = madeOnce(name, ^id {
+        return [device newComputePipelineStateWithFunction:function(device, name) error:nil];
+    });
+    if (!pipeline) return;
+    id<MTLComputeCommandEncoder> compute = [commandBuffer computeCommandEncoder];
+    [compute setComputePipelineState:pipeline];
+    bind(compute);
+    [compute dispatchThreads:MTLSizeMake(size.width, size.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [compute endEncoding];
+    report("%s: stencil of a level or slice", name.UTF8String);
+}
+static void runStencilKernelOnRows(id<MTLCommandBuffer> commandBuffer, NSString *name, Place place, MTLSize size, Rows rows) {
+    runStencilKernel(commandBuffer, name, size, ^(id<MTLComputeCommandEncoder> compute) {
+        const Region where = region(place, rows);
+        [compute setTexture:stencilOf(place.texture, place.level, place.slice) atIndex:0];
+        [compute setBytes:&where length:sizeof where atIndex:0];
+        [compute setBuffer:rows.buffer offset:0 atIndex:1];
+    });
+}
+void copyStencilWithKernel(id<MTLBlitCommandEncoder> encoder, Place place, MTLSize size, Rows rows, BOOL intoTexture) {
+    if (!size.width || !size.height) return;
+    afterBlit(encoder, YES, ^(id<MTLCommandBuffer> commandBuffer) {
+        runStencilKernelOnRows(commandBuffer, intoTexture ? @"writeStencil" : @"readStencil", place, size, rows);
+    });
+}
+// The driver's copy between textures writes stencil even when told to copy depth only, which clears the depth of deeper levels. (s90)
+void copyDepthThroughBuffer(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize size, Place to) {
+    if (!size.width || !size.height) return;
+    Rows rows = tightRows(to.texture.device, size, depthBytes(to.texture.pixelFormat));
+    blit(commandBuffer, ^(id<MTLBlitCommandEncoder> encoder) {
+        copyToBuffer(encoder, from, size, rows, MTLBlitOptionDepthFromDepthStencil);
+        copyToTexture(encoder, rows, size, to, MTLBlitOptionDepthFromDepthStencil);
+    });
+}
+void copyStencilBetween(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize size, Place to) {
+    if (!size.width || !size.height) return;
+    const BOOL readsWithKernel = kernelsCopyStencil(from.texture), writesWithKernel = kernelsCopyStencil(to.texture);
+    if (writesWithKernel && !from.texture.heap)  // shaders don't find the stencil of a heap's textures
+        return runStencilKernel(commandBuffer, @"copyStencil", size, ^(id<MTLComputeCommandEncoder> compute) {
+            const uint32_t corners[] = {(uint32_t)from.origin.x, (uint32_t)from.origin.y, (uint32_t)to.origin.x, (uint32_t)to.origin.y};
+            [compute setTexture:stencilOf(from.texture, from.level, from.slice) atIndex:0];
+            [compute setTexture:stencilOf(to.texture, to.level, to.slice) atIndex:1];
+            [compute setBytes:corners length:sizeof corners atIndex:0];
+        });
+    Rows rows = tightRows(to.texture.device, size, 1);
+    const MTLBlitOption stencil = stencilOnly(to.texture.pixelFormat);
+    if (readsWithKernel) runStencilKernelOnRows(commandBuffer, @"readStencil", from, size, rows);
+    else blit(commandBuffer, ^(id<MTLBlitCommandEncoder> encoder) { copyToBuffer(encoder, from, size, rows, stencil); });
+    // Passes and copies on a texture with one part don't see what a kernel wrote
+    if (writesWithKernel) runStencilKernelOnRows(commandBuffer, @"writeStencil", to, size, rows);
+    else if (to.texture.usage & MTLTextureUsageRenderTarget) drawStencil(commandBuffer, rows, size, to);
+    else blit(commandBuffer, ^(id<MTLBlitCommandEncoder> encoder) { copyToTexture(encoder, rows, size, to, stencil); });
 }
