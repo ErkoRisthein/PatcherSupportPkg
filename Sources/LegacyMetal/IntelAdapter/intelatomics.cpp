@@ -6169,6 +6169,54 @@ static unsigned inlineBufferCallees(LLVMModuleRef module) {
     return inlined;
 }
 
+// In vertex and fragment functions the plugin can't load or store a vector of 64-bit integers from or to a buffer (it looked
+// up the name of an operation it doesn't have), nor store one of 3 lanes below 32 bits ("Store of vector3 i8
+// unsupported!"): both ended the compiler (i103). They are done lane by lane.
+static unsigned laneBytes(LLVMTypeRef vector) {
+    LLVMTypeRef lane = LLVMGetElementType(vector);
+    switch (LLVMGetTypeKind(lane)) {
+        case kTypeKindInteger: return LLVMGetIntTypeWidth(lane) / 8;
+        case kTypeKindHalf: return 2;
+        default: return 4;
+    }
+}
+static unsigned splitRenderVectors(LLVMModuleRef module) {
+    if (disabled("INTEL_RENDER_VECTOR_FIX")) return 0;
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(context);
+    std::vector<LLVMValueRef> found;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        if (!LLVMGetFirstBasicBlock(f) || kernelOnly(module, f)) continue;
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                bool load = LLVMIsALoadInst(inst);
+                if ((!load && !LLVMIsAStoreInst(inst)) || !choices::isBufferPointer(LLVMGetOperand(inst, load ? 0 : 1))) continue;
+                LLVMTypeRef type = LLVMTypeOf(load ? inst : LLVMGetOperand(inst, 0));
+                if (lanes(type) && (laneBytes(type) == 8 || (!load && lanes(type) == 3 && laneBytes(type) < 4))) found.push_back(inst);
+            }
+    }
+    if (found.empty()) return 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    for (LLVMValueRef inst : found) {
+        LLVMPositionBuilderBefore(b, inst);
+        bool load = LLVMIsALoadInst(inst);
+        LLVMValueRef vector = load ? nullptr : LLVMGetOperand(inst, 0), pointer = LLVMGetOperand(inst, load ? 0 : 1);
+        LLVMTypeRef type = LLVMTypeOf(load ? inst : vector), lanePointer = LLVMPointerType(LLVMGetElementType(type), LLVMGetPointerAddressSpace(LLVMTypeOf(pointer)));
+        LLVMValueRef first = LLVMBuildBitCast(b, pointer, lanePointer, ""), loaded = LLVMGetUndef(type);
+        for (unsigned lane = 0; lane < lanes(type); lane++) {
+            LLVMValueRef index = LLVMConstInt(i32, lane, false), at = LLVMBuildGEP(b, first, &index, 1, "");
+            LLVMValueRef access = load ? LLVMBuildLoad(b, at, "") : LLVMBuildStore(b, LLVMBuildExtractElement(b, vector, index, ""), at);
+            LLVMSetAlignment(access, laneBytes(type));
+            LLVMSetVolatile(access, LLVMGetVolatile(inst));
+            if (load) loaded = LLVMBuildInsertElement(b, loaded, access, index, "");
+        }
+        if (load) LLVMReplaceAllUsesWith(inst, loaded);
+        LLVMInstructionEraseFromParent(inst);
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)found.size();
+}
+
 static unsigned expandRenderInt64(LLVMModuleRef module) {
     using namespace int64;
     if (disabled("INTEL_RENDER_INT64_FIX")) return 0;
@@ -6897,6 +6945,7 @@ static const ModuleFix kModuleFixes[] = {
     {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
     {structurizeNestedEscapes, "%u function(s) with nested early exits structurized"},  // after the rewrites that change the control flow
     {bitTestCompares, "%u compare(s) of a 0/1 value with 1 in a vertex/fragment module done as a compare with 0"},
+    {splitRenderVectors, "%u vector load(s)/store(s) in a vertex/fragment function done lane by lane"},
     {expandRenderInt64, "%u 64-bit division(s) / variable shift(s) in a vertex/fragment function done on 32-bit halves"},
     {widenNarrowVectorCompares, "%u compare(s), select(s) and operation(s) on byte / halfword vectors in a vertex/fragment module done on 32-bit lanes"},
     {splitHalfwordBytes, "%u bitcast(s) of halfwords to bytes in a vertex/fragment module done lane by lane"},  // after the rewrites above, which see the module as before
