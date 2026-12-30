@@ -77,8 +77,10 @@ int main(int argc, char **argv) {
                             : [from newTextureViewWithPixelFormat:kFormats[f].view textureType:MTLTextureType2DArray levels:NSMakeRange(0, levels.length)
                                                            slices:NSMakeRange(0, slices.length)];
                         if (!view) return FAIL(bug, "%s: no view of %s", name, kFormats[f].name);
-                        if (view.pixelFormat != kFormats[f].view || view.mipmapLevelCount != levels.length || view.arrayLength != slices.length ||
-                            view.width != MAX(kSize >> levels.location, 1))
+                        if (view.pixelFormat != kFormats[f].view)
+                            return FAIL(bug, "%s: %s, %s: it says pixel format %lu, want %lu", name, kFormats[f].name, kWays[way],
+                                        (unsigned long)view.pixelFormat, (unsigned long)kFormats[f].view);
+                        if (view.mipmapLevelCount != levels.length || view.arrayLength != slices.length || view.width != MAX(kSize >> levels.location, 1))
                             return FAIL(bug, "%s: %s, %s: it says %lu wide, %lu levels, %lu slices, want %d, %lu, %lu", name, kFormats[f].name, kWays[way],
                                         view.width, view.mipmapLevelCount, view.arrayLength, kSize >> levels.location, levels.length, slices.length);
                         id<MTLBuffer> out = [dev newBufferWithLength:8 * 8 * 4 options:MTLResourceStorageModeShared];
