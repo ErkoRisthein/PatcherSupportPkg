@@ -1,0 +1,50 @@
+commands 63a0 | blit
+commands c170 | blit
+commands 0cb0 | blit
+commands 7620 | blit
+commands 1600 | blit
+commands 1600 | blit
+commands ffd0 | blit
+commands 0db0 | blit
+commands 2bf0 | blit
+commands 3e80 | compute
+       2 x 1x1x1 groups of 1x1x1 | unknown-1:cmdFillBuffer
+commands 3e80 | render | color 0: 960x600 format 80 samples 1
+       1 x 6 indexes, 1 instances | shader-vs-acc8774cab68fad5 + shader-fs-b8a0b165aacf7165
+commands 2980 | blit
+commands 1c40 | blit
+commands f630 | blit
+commands 0450 | blit
+commands 0450 | render | color 0: 32x32 format 70 samples 1
+commands 0450 | render | color 0: 32x32 format 70 samples 1
+commands 0450 | render | color 0: 32x32 format 70 samples 1
+commands 0450 | render | color 0: 32x32 format 70 samples 1
+commands 0450 | render | color 0: 32x32 format 70 samples 1
+commands 0450 | render | color 0: 128x128 format 70 samples 1
+commands 0450 | render | color 0: 128x128 format 70 samples 1
+commands 0450 | render | color 0: 128x128 format 70 samples 1
+commands 0450 | render | color 0: 128x128 format 70 samples 1
+commands 0450 | render | color 0: 128x128 format 70 samples 1
+commands 0450 | render | color 0: 128x128 format 70 samples 1
+commands 0450 | render | color 0: 128x128 format 70 samples 1
+commands 0450 | render | color 0: 128x128 format 70 samples 1
+commands 0450 | render | color 0: 32x32 format 70 samples 1
+commands 0450 | render | color 0: 32x32 format 70 samples 1
+commands 0450 | render | color 0: 32x32 format 70 samples 1
+commands 0450 | render | color 0: 32x32 format 70 samples 1
+commands 0450 | render | color 0: 32x32 format 70 samples 1
+commands 0450 | render | color 0: 128x128 format 70 samples 1
+commands 0450 | render | color 0: 128x128 format 70 samples 1
+commands 0450 | render | color 0: 128x128 format 70 samples 1
+commands 0450 | render | color 0: 128x128 format 70 samples 1
+commands 0450 | render | color 0: 128x128 format 70 samples 1
+commands 0450 | render | color 0: 128x128 format 70 samples 1
+commands 0450 | render | color 0: 128x128 format 70 samples 1
+commands 0450 | render | color 0: 128x128 format 70 samples 1
+commands 0450 | compute
+       2 x 1x1x1 groups of 1x1x1 | unknown-1:cmdFillBuffer
+commands 0450 | render | color 0: 960x600 format 90 samples 1 | depth: 960x600 format 255 samples 1
+     638 x 6 indexes, 1 instances | shader-vs-29a7289b565d0b1a + shader-fs-809c5c78bb22b094
+     127 x 6 indexes, 1 instances | shader-vs-5b628a5ad4acd302 + shader-fs-93f88934546d9e16
+       9 x 6 indexes, 1 instances | shader-vs-5b628a5ad4acd302 + shader-fs-b960c708f73f0e16
+      28 x 12672 indexes, 1 instances | shader-vs-29a7289b565d0b1a + shader-fs-809c5c78bb22b094
