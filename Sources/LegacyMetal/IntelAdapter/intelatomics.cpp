@@ -8066,7 +8066,7 @@ static unsigned kernelGradientSamples(LLVMModuleRef module) {
 
 // ---- computed texel offsets ----------------------------------------------------------------------------------------
 // The compiler only knows texel offsets that are constants. A computed one crashes it in kernels and vertex functions, whose pass for samplers
-// with pixel coordinates reads the offset's parts as constants without a look, and Ivy Bridge's refuses it in fragment functions (i115). Such
+// with pixel coordinates reads the offset's parts as constants without a look, and it refuses all but gathers in fragment functions (i115). Such
 // offsets go into the coordinates, as texels of the level that is read. Where the sampler blends two levels, each has texels of its own, so both
 // are read and blended here. Whether a sampler of the app's does shows in one more sample, at the level between the two: without a blend it
 // gives the nearer level's texels. Neighbouring pixels may differ in their offsets, so where the GPU would pick the level it is worked out from
@@ -8108,7 +8108,7 @@ static bool isOffsetWrong(LLVMModuleRef module, const OffsetSample &sample) {
     LLVMValueRef function = callerOf(sample.call), offset = arguments[sample.offset];
     if (LLVMIsAConstantAggregateZero(offset)) return false;
     if (isWrittenWithPixelCoordinates(arguments[1]) && !kernelOnly(module, function)) return true;
-    return !LLVMIsAConstant(offset) && (!onlyIn(module, "air.fragment", function) || (ivyBridgePlugin && !sample.isGather));
+    return !LLVMIsAConstant(offset) && (!onlyIn(module, "air.fragment", function) || !sample.isGather);
 }
 
 // The level a sample asks for, a float: given, selected by its gradients or, in fragment functions, by those of its coordinates
