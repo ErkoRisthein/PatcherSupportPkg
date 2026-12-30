@@ -7823,6 +7823,86 @@ static unsigned lowerCoherentAccesses(LLVMModuleRef module) {
     return disabled("INTEL_COHERENT_FIX") ? 0 : coherent::lowerAccesses(module, emitSimdgroupBarrier);
 }
 
+// ---- loops whose rounds fork ------------------------------------------------------------------------------------------
+// The IGIL emitter goes through the code after an `if` once for each side, unless the sides meet before they can go elsewhere. A round of
+// "if (a) { ...; if (b) break; } else { ...; if (c) break; }" goes on from both sides, so in a loop that the plugin unrolls each round
+// doubled the code: 8 rounds made 762 calls, 12 rounds 12282, and with 16 the compiler filled the memory until the Mac restarted (i114;
+// the stock compiler too). Such loops are marked to stay loops.
+namespace rolled {
+struct Loop {
+    int start;
+    std::vector<char> has;       // by block
+    std::vector<int> lastBlocks;  // those that go back to the start
+};
+static std::vector<Loop> loopsOf(const escapes::Graph &g, const escapes::DominatorTree &idom) {
+    std::map<int, Loop> loops;
+    for (int block = 0; block < g.exit; block++)
+        for (int start : g.successors[block]) {
+            if (start == g.exit || !idom.dominates(start, block)) continue;
+            Loop &loop = loops.insert({start, {start, std::vector<char>(g.exit + 1), {}}}).first->second;
+            loop.lastBlocks.push_back(block);
+            loop.has[start] = 1;
+            for (std::vector<int> open{block}; !open.empty();) {
+                const int inside = open.back();
+                open.pop_back();
+                if (loop.has[inside]) continue;
+                loop.has[inside] = 1;
+                open.insert(open.end(), g.predecessors[inside].begin(), g.predecessors[inside].end());
+            }
+        }
+    std::vector<Loop> found;
+    for (auto &entry : loops) found.push_back(std::move(entry.second));
+    return found;
+}
+// A round goes on from both sides of a branch that only meet again outside the loop.
+static bool roundsFork(const escapes::Graph &g, const escapes::DominatorTree &ipdom, const Loop &loop) {
+    for (int block = 0; block < g.exit; block++) {
+        if (!loop.has[block] || g.successors[block].size() < 2 || ipdom[block] < 0 || loop.has[ipdom[block]]) continue;
+        int sidesInLoop = 0;
+        for (int side : g.successors[block]) sidesInLoop += loop.has[side];
+        if (sidesInLoop > 1) return true;
+    }
+    return false;
+}
+// Loop metadata is a node whose first operand is the node itself; the last blocks of a loop have to share it.
+static bool keepRolled(LLVMContextRef context, const escapes::Graph &g, const Loop &loop) {
+    static const char kUnroll[] = "llvm.loop.unroll.";
+    const unsigned kind = LLVMGetMDKindIDInContext(context, "llvm.loop", 9);
+    LLVMValueRef nothing = LLVMMDNodeInContext(context, nullptr, 0), disable = LLVMMDStringInContext(context, "llvm.loop.unroll.disable", 24);
+    std::vector<LLVMValueRef> operands{nothing};
+    if (LLVMValueRef known = LLVMGetMetadata(LLVMGetBasicBlockTerminator(g.blocks[loop.lastBlocks[0]]), kind)) {
+        const std::vector<LLVMValueRef> old = metadataOperands(known);
+        for (size_t k = 1; k < old.size(); k++) {
+            const std::vector<LLVMValueRef> hint = metadataOperands(old[k]);
+            unsigned length = 0;
+            const char *name = hint.empty() || !hint[0] ? nullptr : LLVMGetMDString(hint[0], &length);
+            if (name && length >= sizeof kUnroll - 1 && !memcmp(name, kUnroll, sizeof kUnroll - 1)) {
+                if (isString(hint[0], "llvm.loop.unroll.disable")) return false;
+                continue;  // [[unroll]] would win
+            }
+            operands.push_back(old[k]);
+        }
+    }
+    operands.push_back(LLVMMDNodeInContext(context, &disable, 1));
+    LLVMValueRef node = LLVMMDNodeInContext(context, operands.data(), (unsigned)operands.size());
+    mdNodeReplaceOperand(metadataOf(node), 0, metadataOf(node));
+    for (int block : loop.lastBlocks) LLVMSetMetadata(LLVMGetBasicBlockTerminator(g.blocks[block]), kind, node);
+    return true;
+}
+}  // namespace rolled
+static unsigned keepForkingLoopsRolled(LLVMModuleRef module) {
+    if (disabled("INTEL_FORKING_LOOP_FIX")) return 0;
+    unsigned kept = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        if (!LLVMGetFirstBasicBlock(f)) continue;
+        const escapes::Graph g = escapes::graphOf(f);
+        const escapes::DominatorTree idom(g.successors, g.predecessors, 0), ipdom(g.predecessors, g.successors, g.exit);
+        for (const rolled::Loop &loop : rolled::loopsOf(g, idom))
+            if (rolled::roundsFork(g, ipdom, loop)) kept += rolled::keepRolled(LLVMGetModuleContext(module), g, loop);
+    }
+    return kept;
+}
+
 // ---- SIMD groups of one ----------------------------------------------------------------------------------------------
 // The plugin builds five SIMD-group functions, the broadcast and shuffles by index, and crashes on the rest. MoltenVK 1.4.0 and
 // 1.4.1 offer Vulkan's subgroups even so, and Godot's Forward+ renderer takes them. In a module that uses one of the others, every
@@ -8006,6 +8086,7 @@ static const ModuleFix kModuleFixes[] = {
     {keepBufferSteps, "%u load(s) in a vertex/fragment function done at an offset in bytes from the buffer's start"},
     {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
     {structurizeNestedEscapes, "%u function(s) with nested early exits structurized"},  // after the rewrites that change the control flow
+    {keepForkingLoopsRolled, "%u loop(s) whose rounds fork kept from unrolling"},
     {bitTestCompares, "%u compare(s) of a 0/1 value with 1 in a vertex/fragment module done as a compare with 0"},
     {splitRenderVectors, "%u vector load(s)/store(s) in a vertex/fragment function done lane by lane"},
     {expandRenderInt64, "%u 64-bit division(s) / variable shift(s) in a vertex/fragment function done on 32-bit halves"},
