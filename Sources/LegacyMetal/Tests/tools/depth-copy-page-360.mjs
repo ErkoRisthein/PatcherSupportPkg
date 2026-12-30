@@ -1,0 +1,7 @@
+// run.mjs <Chromium app> <page file> [flags...]: opens a local page with a throwaway profile, sandbox on; prints its console lines with "dsblit" or "apps.sh"
+import { spawn, execFileSync } from 'node:child_process'; import { mkdtempSync, rmSync } from 'node:fs'; import { tmpdir } from 'node:os'; import { pathToFileURL } from 'node:url';
+const [app, page, ...flags] = process.argv.slice(2), profile = mkdtempSync(tmpdir() + '/dcp-'), sleep = ms => new Promise(d => setTimeout(d, ms));
+const b = spawn(`${app}/Contents/MacOS/${execFileSync('defaults', ['read', `${app}/Contents/Info`, 'CFBundleExecutable']).toString().trim()}`, [`--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--use-mock-keychain', '--enable-logging=stderr', '--disable-backgrounding-occluded-windows', ...flags, pathToFileURL(page).href], { stdio: ['ignore', 'ignore', 'pipe'] });
+let log = ''; b.stderr.on('data', d => log += d); for (let i = 0; i < 80 && !/"apps\.sh: /.test(log); i++) await sleep(500); await sleep(300);
+for (const l of log.split('\n')) { const m = l.match(/CONSOLE:\d+\] "((?:dsblit|apps\.sh): .*?)", source/); if (m) console.log(m[1]); } const bad = log.split('\n').filter(l => /ERROR:.*(gl_utils|gpu_process|command_buffer|metal)/i.test(l)); console.log('GPU error lines', bad.length, bad[0]?.slice(0, 200) ?? '');
+b.kill(); await sleep(800); try { execFileSync('pkill', ['-f', profile]); } catch {} await sleep(400); rmSync(profile, { recursive: true, force: true }); process.exit(0);
