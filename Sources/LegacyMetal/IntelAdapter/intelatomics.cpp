@@ -3067,6 +3067,33 @@ static unsigned wideGathers(LLVMModuleRef module) {
     return (unsigned)calls.size();
 }
 
+// In kernels the compiler sets up a nearest sampler that is written in the shader itself, and keeps it within the face where a cube holds
+// integers (see IntelSamplers.m). It goes by the texture's type in the argument's description, but takes short and ushort for float (i119).
+static unsigned shortCubesAsInt(LLVMModuleRef module) {
+    if (disabled("INTEL_SHORT_CUBE_FIX")) return 0;
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    return rewriteEachArgument(module, [&](LLVMValueRef function, std::vector<LLVMValueRef> description) {
+        const std::vector<LLVMValueRef> unchanged;
+        if (!function || !kernelOnly(module, function)) return unchanged;
+        for (size_t k = 0; k + 1 < description.size(); k++) {
+            if (!isString(description[k], "air.arg_type_name")) continue;
+            unsigned length = 0;
+            const char *text = LLVMGetMDString(description[k + 1], &length);
+            std::string type = text ? std::string(text, length) : "";
+            const size_t cube = type.find("texturecube"), texel = cube == std::string::npos ? cube : type.find('<', cube);
+            if (texel == std::string::npos) return unchanged;
+            const std::string rest = type.substr(texel + 1);
+            for (const char *narrow : {"short", "ushort"}) {
+                if (rest.compare(0, strlen(narrow) + 1, std::string(narrow) + ",")) continue;
+                type.replace(texel + 1, strlen(narrow), *narrow == 'u' ? "uint" : "int");
+                description[k + 1] = LLVMMDStringInContext(context, type.data(), (unsigned)type.size());
+                return description;
+            }
+        }
+        return unchanged;
+    });
+}
+
 // Ivy Bridge's gather4 of an alpha that an integer format doesn't have returns the bits of 1.0f instead of 1 (i96). The shader can't tell the
 // formats apart, but a sample does return 1 then, or 0 in the corner of a cube: where all four texels have those bits and it returns that,
 // they are 1.
@@ -8241,6 +8268,7 @@ static const ModuleFix kModuleFixes[] = {
     {cubeReads, "%u cube read(s) in vertex/fragment functions given the hardware's coordinates"},
     {cubeArrayReads, "%u cube array read(s) in vertex/fragment functions done as samples"},
     {wideGathers, "%u gather(s) of 16-bit integers done with 32 bits"},
+    {shortCubesAsInt, "%u 16-bit integer cube(s) in a kernel called 32-bit ones"},
     {alphaGathers, "%u alpha gather(s) from integer textures checked against a sample", kIvyBridgeOnly},  // before the next, whose sampler is for gathers only
     {linearCubeGathers, "%u cube gather(s) given a linear constexpr sampler (seamless at face edges)"},
     {greenGathers, "%u green gather(s) checked against a red one, sampled where the two agree"},  // before foldIntegerSampleOffsets, which then fixes the offsets of both gathers
