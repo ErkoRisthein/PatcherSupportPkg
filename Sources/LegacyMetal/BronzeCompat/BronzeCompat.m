@@ -23,7 +23,7 @@
 // AMD_BRONZE_STENCIL_VIEW=0 only item 1's stencil view descriptors, AMD_BRONZE_STENCIL8=0 only item 11,
 // AMD_BRONZE_STENCIL_DEPTH=0 only item 12 (AMD_BRONZE_STENCIL_DEPTH_STATE=0 only its depth/stencil state copies),
 // AMD_BRONZE_VIEWPORTS=0 only item 13, AMD_BRONZE_VIEW_UPLOADS=0 only item 14,
-// AMD_BRONZE_LOGIC_OPERATION=0 only item 15;
+// AMD_BRONZE_LOGIC_OPERATION=0 only item 15, AMD_BRONZE_PARALLEL=0 only the changes to parallel passes;
 // AMD_BRONZE_VERBOSE=1 logs.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -404,7 +404,7 @@ static void installTrilinearFix(const char *driverPath) {
 // edges come out too dark (WebGPU conformance render_pass,resolve:render_pass_resolve). The resolve is taken off the pass,
 // which stores its samples instead, and when the encoder ends one render pass per attachment reads the samples (decoded),
 // averages them and writes the target (encoded). Only 2D multisample attachments whose store action is known when the
-// pass starts; a deferred store action or a parallel encoder keeps the driver's resolve. Test: s25.
+// pass starts; a deferred store action keeps the driver's resolve. Test: s25.
 typedef id (*RenderEncoderIMP)(id, SEL, MTLRenderPassDescriptor *);
 static RenderEncoderIMP origRenderEncoder;
 static EndEncodingIMP origRenderEndEncoding;
@@ -534,29 +534,63 @@ static void setDefaultViewport(id<MTLRenderCommandEncoder> encoder, MTLRenderPas
     [encoder setViewport:(MTLViewport){0, 0, (double)width, (double)height, 0, 1}];
 }
 
+// What the items above change in a pass, and what's left to do when its encoder ends.
+static MTLRenderPassDescriptor *changedPass(id commandBuffer, MTLRenderPassDescriptor *descriptor, BOOL *depthAdded, NSMutableArray **resolves, NSArray **route) {
+    MTLRenderPassDescriptor *parented = stencilViewToParent(descriptor), *withDepth = stencilOnlyWithDepth(parented);
+    *depthAdded = withDepth != parented;
+    return routeDepthMipStencil(commandBuffer, takeSrgbResolves(withDepth, resolves), route);
+}
+static void rememberChanges(id encoder, id commandBuffer, BOOL depthAdded, NSArray *resolves, NSArray *route) {
+    if (!encoder) return;
+    if (depthAdded && origSetDepthStencilState)  // item 12
+        objc_setAssociatedObject(encoder, kDepthAddedForStencil, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!resolves && !route) return;
+    objc_setAssociatedObject(encoder, kPendingResolves, resolves, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(encoder, kDepthMipRoute, route, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(encoder, kResolveCommandBuffer, commandBuffer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+// A parallel encoder clears the attachments itself, and its parts, which come through here as passes that neither load nor clear, only draw.
+// So the changes are made to the parallel pass as a whole, and its parts get none of their own. Tests: s106, s110.
+static _Thread_local BOOL inParallelPart;
+
 static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
     NSMutableArray *resolves = nil;
     NSArray *route = nil;
-    MTLRenderPassDescriptor *parented = stencilViewToParent(descriptor), *withDepth = stencilOnlyWithDepth(parented);
-    MTLRenderPassDescriptor *fixed = takeSrgbResolves(withDepth, &resolves);
-    fixed = routeDepthMipStencil(self, fixed, &route);
-    id encoder = origRenderEncoder(self, _cmd, fixed);
+    BOOL depthAdded = NO;
+    MTLRenderPassDescriptor *changed = inParallelPart ? descriptor : changedPass(self, descriptor, &depthAdded, &resolves, &route);
+    id encoder = origRenderEncoder(self, _cmd, changed);
     if (encoder && viewportFix) setDefaultViewport(encoder, descriptor);
-    if (encoder && withDepth != parented && origSetDepthStencilState)  // item 12
-        objc_setAssociatedObject(encoder, kDepthAddedForStencil, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (encoder && (resolves || route)) {
-        objc_setAssociatedObject(encoder, kPendingResolves, resolves, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(encoder, kDepthMipRoute, route, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(encoder, kResolveCommandBuffer, self, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
+    rememberChanges(encoder, self, depthAdded, resolves, route);
     return encoder;
 }
 
-static void renderEndEncoding(id self, SEL _cmd) {
+static RenderEncoderIMP origParallelEncoder;
+static id parallelEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+    NSMutableArray *resolves = nil;
+    NSArray *route = nil;
+    BOOL depthAdded = NO;
+    id encoder = origParallelEncoder(self, _cmd, changedPass(self, descriptor, &depthAdded, &resolves, &route));
+    rememberChanges(encoder, self, depthAdded, resolves, route);
+    return encoder;
+}
+
+static id (*origParallelPart)(id, SEL);
+static id parallelPart(id self, SEL _cmd) {
+    inParallelPart = YES;
+    id encoder = origParallelPart(self, _cmd);
+    inParallelPart = NO;
+    if (encoder && objc_getAssociatedObject(self, kDepthAddedForStencil))
+        objc_setAssociatedObject(encoder, kDepthAddedForStencil, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return encoder;
+}
+
+static EndEncodingIMP origParallelEndEncoding;
+static void endWithChanges(id self, SEL _cmd, EndEncodingIMP original) {
     NSArray *resolves = objc_getAssociatedObject(self, kPendingResolves);
     NSArray *route = objc_getAssociatedObject(self, kDepthMipRoute);
     id<MTLCommandBuffer> commandBuffer = objc_getAssociatedObject(self, kResolveCommandBuffer);
-    origRenderEndEncoding(self, _cmd);
+    original(self, _cmd);
     if (!resolves && !route) return;
     objc_setAssociatedObject(self, kPendingResolves, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(self, kDepthMipRoute, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -580,6 +614,19 @@ static void renderEndEncoding(id self, SEL _cmd) {
     }
 }
 
+static void renderEndEncoding(id self, SEL _cmd) { endWithChanges(self, _cmd, origRenderEndEncoding); }
+static void parallelEndEncoding(id self, SEL _cmd) { endWithChanges(self, _cmd, origParallelEndEncoding); }
+
+static void installParallelPassHooks(Class commandBuffer) {
+    Class encoder = objc_getClass("BronzeMtlParallelRenderCmdEncoder");
+    if (disabled("AMD_BRONZE_PARALLEL") || !definesMethod(commandBuffer, @selector(parallelRenderCommandEncoderWithDescriptor:)) ||
+        !definesMethod(encoder, @selector(renderCommandEncoder)) || !definesMethod(encoder, @selector(endEncoding)))
+        return;
+    origParallelEndEncoding = (EndEncodingIMP)swizzle(encoder, @selector(endEncoding), (IMP)parallelEndEncoding);
+    origParallelPart = (id (*)(id, SEL))swizzle(encoder, @selector(renderCommandEncoder), (IMP)parallelPart);
+    origParallelEncoder = (RenderEncoderIMP)swizzle(commandBuffer, @selector(parallelRenderCommandEncoderWithDescriptor:), (IMP)parallelEncoder);
+}
+
 static void installRenderPassHooks(void) {
     Class commandBuffer = objc_getClass("BronzeMtlCmdBuffer"), encoder = objc_getClass("BronzeMtlRenderCmdEncoder");
     if (!definesMethod(commandBuffer, @selector(renderCommandEncoderWithDescriptor:))) return;
@@ -588,8 +635,9 @@ static void installRenderPassHooks(void) {
         origRenderEndEncoding = (EndEncodingIMP)swizzle(encoder, @selector(endEncoding), (IMP)renderEndEncoding);
     srgbResolveFix = srgbResolve && origRenderEndEncoding;
     viewportFix = !disabled("AMD_BRONZE_VIEWPORTS") && definesMethod(encoder, @selector(setViewport:));
-    if (origViewInit || origRenderEndEncoding || viewportFix)
-        origRenderEncoder = (RenderEncoderIMP)swizzle(commandBuffer, @selector(renderCommandEncoderWithDescriptor:), (IMP)renderEncoder);
+    if (!origViewInit && !origRenderEndEncoding && !viewportFix) return;
+    origRenderEncoder = (RenderEncoderIMP)swizzle(commandBuffer, @selector(renderCommandEncoderWithDescriptor:), (IMP)renderEncoder);
+    if (origRenderEndEncoding) installParallelPassHooks(commandBuffer);
 }
 
 // ---- 5. Depth or stencil to a buffer with row pitch 0 --------------------------------------------------------------
@@ -987,7 +1035,6 @@ static int addrComputeSurfaceInfo(void *lib, const void *in, void *out) {
 // format: the subresource's depth and stencil are copied in (if the pass loads them), the pass renders there, and they are
 // copied back when the encoder ends (if the pass stores them), each way through buffers, which use the stencil plane's own
 // layout, as shaders do.
-// Parallel render encoders aren't routed.
 static const void *kDepthMipLevels = &kDepthMipLevels;
 
 static BOOL depthMipFixInstalled(void) { return origAddrComputeSurfaceInfo != NULL; }
