@@ -1,7 +1,8 @@
 // n87-kepler-short-coordinates: read(ushort) of a texture buffer and read(ushort2, ushort) of a multisampled integer texture are
 // functions the plugin's library lacks, and unlike the other textures' it doesn't make them the 32-bit ones, so the pipelines failed with
-// "Compilation failed". Fix: GeForceAIRCompat NVAIR_SHORT_COORDINATES. Checks: values read near the end of a 40,000-element texture
-// buffer (float, half, uint; indices above 32,767) and all samples of 4x textures (uint, int, float). Argument: GPU name (default: NVIDIA).
+// "Compilation failed"; write(color, ushort) to a texture buffer did nothing. Fix: GeForceAIRCompat NVAIR_SHORT_COORDINATES. Checks: values
+// read (float, half, uint) and written (uint, ushort) near the end of 40,000-element texture buffers, so at indices above 32,767, and all
+// samples of 4x textures (uint, int, float). Argument: GPU name (default: NVIDIA).
 #import "repro.h"
 
 enum { kElements = 40000, kReads = 256, kSide = 16, kSamples = 4 };
@@ -10,6 +11,8 @@ static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace meta
     "                        device float4 *out [[buffer(0)]], constant uint &first [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
     "    ushort at = ushort(first + i);\n"
     "    out[i * 3] = f.read(at); out[i * 3 + 1] = float4(h.read(at)); out[i * 3 + 2] = float4(u.read(at));\n}\n"
+    "kernel void writeBuffer(texture_buffer<T, access::write> t [[texture(0)]], constant uint &first [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+    "    t.write(vec<T, 4>(T(i + 1)), ushort(first + i));\n}\n"
     "kernel void readSamples(texture2d_ms<T, access::read> t [[texture(0)]], device float4 *out [[buffer(0)]], uint3 p [[thread_position_in_grid]]) {\n"
     "    out[(p.y * 16 + p.x) * 4 + p.z] = float4(t.read(ushort2(p.xy), ushort(p.z)));\n}\n"
     "vertex float4 whole(uint v [[vertex_id]]) { return float4(float2((v << 1) & 2, v & 2) * 2 - 1, 0, 1); }\n"
@@ -23,7 +26,7 @@ static id<MTLTexture> textureBuffer(id<MTLDevice> dev, MTLPixelFormat format, NS
     id<MTLBuffer> data = [dev newBufferWithLength:kElements * bytes options:MTLResourceStorageModeShared];
     for (uint32_t i = 0; i < kElements; i++) fill((char *)data.contents + i * bytes, i);
     MTLTextureDescriptor *td = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:format width:kElements resourceOptions:MTLResourceStorageModeShared
-                                                                                      usage:MTLTextureUsageShaderRead];
+                                                                                      usage:MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite];
     return [data newTextureWithDescriptor:td offset:0 bytesPerRow:kElements * bytes];
 }
 
@@ -63,6 +66,26 @@ int main(int argc, char **argv) {
                     for (uint32_t k = 0; k < 3; k++) wrong += o[(i * 3 + k) * 4 + c] != want[k];
                 }
             if (wrong) return FAIL(bug, "%s: texture buffers: %d of %d values wrong", name, wrong, kReads * 12);
+        }
+
+        for (int isShort = 0; isShort < 2; isShort++) {  // the color of a 16-bit texture isn't a coordinate
+            const char *type = isShort ? "ushort" : "uint";
+            ps = [dev newComputePipelineStateWithFunction:function(dev, type, @"writeBuffer", &err) error:&err];
+            if (!ps) return FAIL(bug, "%s: a write to a texture buffer of %s: %s", name, type, err.localizedDescription.UTF8String);
+            id<MTLTexture> t = textureBuffer(dev, MTLPixelFormatR32Uint, 4, ^(void *e, uint32_t i) { *(uint32_t *)e = 0; });
+            uint32_t first = kElements - kReads;
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+            [ce setComputePipelineState:ps];
+            [ce setTexture:t atIndex:0];
+            [ce setBytes:&first length:4 atIndex:0];
+            [ce dispatchThreads:MTLSizeMake(kReads, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [ce endEncoding];
+            if (!reproRun(cb)) return FAIL(bug, "%s: a write to a texture buffer of %s: command buffer failed", name, type);
+            const uint32_t *o = (const uint32_t *)((const char *)t.buffer.contents + t.bufferOffset);
+            int wrong = 0;
+            for (uint32_t i = 0; i < kElements; i++) wrong += o[i] != (i < first ? 0 : i - first + 1);
+            if (wrong) return FAIL(bug, "%s: %d of %d values written to a texture buffer of %s are wrong", name, wrong, kReads, type);
         }
 
         const struct { const char *type; MTLPixelFormat format; } kinds[] = {{"uint", MTLPixelFormatRGBA8Uint}, {"int", MTLPixelFormatRGBA8Sint}, {"float", MTLPixelFormatRGBA32Float}};
@@ -107,6 +130,6 @@ int main(int argc, char **argv) {
             }
             if (wrong) return FAIL(bug, "%s: 4x %s: %d of %d samples wrong", name, kinds[k].type, wrong, kSide * kSide * kSamples);
         }
-        return PASS(bug, "%s: texture buffers and 4x textures read with 16-bit coordinates", name);
+        return PASS(bug, "%s: texture buffers read and written and 4x textures read with 16-bit coordinates", name);
     }
 }
