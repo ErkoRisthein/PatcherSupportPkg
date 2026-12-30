@@ -42,7 +42,22 @@ static void driverToTexture(id blit, Rows from, MTLSize size, Place to, MTLBlitO
     originalToTexture(blit, sel_registerName(BUFFER_TO_TEXTURE "options:"), from.buffer, from.offset, from.bytesPerRow, from.bytesPerImage, size,
                       to.texture, to.slice, to.level, to.origin, options);
 }
+// On Ivy Bridge a copy of 16-bit depth from an odd column gets other texels if it is at least 8 wide but holds no whole block of 8 columns. It
+// is made as two, on either side of the block's edge. (s119)
+static NSUInteger columnsToSplitOff(Place from, MTLSize size) {
+    enum { kBlock = 8 };
+    const NSUInteger inBlock = from.origin.x % kBlock;
+    const BOOL goesWrong = inBlock % 2 && size.width >= kBlock && inBlock + size.width < 2 * kBlock;
+    return goesWrong && from.texture.pixelFormat == MTLPixelFormatDepth16Unorm && isIvyBridgeDriver() ? kBlock - inBlock : 0;
+}
 static void driverToBuffer(id blit, Place from, MTLSize size, Rows to, MTLBlitOption options) {
+    const NSUInteger columns = columnsToSplitOff(from, size);
+    if (columns) {
+        driverToBuffer(blit, from, MTLSizeMake(columns, size.height, size.depth), to, options);
+        from.origin.x += columns;
+        size.width -= columns;
+        to.offset += columns * sizeof(uint16_t);
+    }
     ONE_AT_A_TIME;
     originalToBuffer(blit, sel_registerName(TEXTURE_TO_BUFFER "options:"), from.texture, from.slice, from.level, from.origin, size, to.buffer,
                      to.offset, to.bytesPerRow, to.bytesPerImage, options);
