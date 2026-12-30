@@ -1,13 +1,14 @@
 // n72-kepler-lane-moves: simd_shuffle_rotate_up/_down and simd_shuffle_and_fill_up/_down gave other lanes' values: Kepler's compiler plugin
-// makes all four simd_shuffle_xor, with the filling value as the mask. Fix: GeForceAIRCompat, NVAIR_ROTATE_FIX.
+// makes all four simd_shuffle_xor, with the filling value as the mask. Fix: GeForceAIRCompat, NVAIR_ROTATE_FIX. Intel's plugin doesn't know
+// the four at all. Fix: IntelTextureAtomics, INTEL_SIMD_GROUP_FIX.
 // Checks, in a kernel and in a fragment function: every thread tells who is in which lane (simd_shuffle) and what it got, and the CPU works
-// out what it should have; for scalars and vectors of 8, 16 and 32 bits, distances that are constant and not, and fills in rows of 2 to 32
-// lanes. Argument: GPU name.
+// out what it should have; for scalars and vectors of 8, 16 and 32 bits, distances that are constant and not, and fills in rows of 2 lanes
+// to the whole SIMD group. Argument: GPU name.
 #import "repro.h"
 
 static const char *const bug = "n72-kepler-lane-moves";
 enum { kSide = 64, kThreads = kSide * kSide, kLanes = 32, kMoves = 16, kWho = 32, kFields = 64 };
-typedef struct { const char *call; bool up, fills; int distance, row; unsigned mask; } Move;  // $: a kernel can leave the row out; mask: the bits the type keeps
+typedef struct { const char *call; bool up, fills; int distance, row; unsigned mask; } Move;  // $: a kernel can leave the row out; a row is at most the group; mask: the bits the type keeps
 static const Move kMove[kMoves] = {
     {"simd_shuffle_rotate_up(x, ushort(1))", true, false, 1, 32, ~0u}, {"simd_shuffle_rotate_down(x, ushort(1))", false, false, 1, 32, ~0u},
     {"simd_shuffle_rotate_up(x, d[7])", true, false, 7, 32, ~0u}, {"simd_shuffle_rotate_down(ushort2(0, x), d[7]).y", false, false, 7, 32, 0xffff},
@@ -22,17 +23,17 @@ static uint32_t dataOf(uint32_t thread) { return thread * 7 + 3; }
 static uint32_t fillingOf(uint32_t thread) { return thread * 5 + 100001; }
 
 static NSString *bodyFor(bool fragment) {
-    NSMutableString *body = [NSMutableString stringWithFormat:@"    uint x = i * 7 + 3, y = i * 5 + 100001, r[%d] = {lane};\n"
+    NSMutableString *body = [NSMutableString stringWithFormat:@"    uint x = i * 7 + 3, y = i * 5 + 100001, r[%d] = {lane, size};\n"
         "    for (uint n = 0; n < 32; n++) r[%d + n] = simd_shuffle(i, ushort(n));\n", kFields, kWho];
-    for (int n = 0; n < kMoves; n++) [body appendFormat:@"    r[%d] = %@;\n", 8 + n, [@(kMove[n].call) stringByReplacingOccurrencesOfString:@"$" withString:fragment ? @", ushort(32)" : @""]];
+    for (int n = 0; n < kMoves; n++) [body appendFormat:@"    r[%d] = %@;\n", 8 + n, [@(kMove[n].call) stringByReplacingOccurrencesOfString:@"$" withString:fragment ? @", ushort(size)" : @""]];
     [body appendFormat:@"    for (uint n = 0; n < %d; n++) out[i * %d + n] = r[n];\n", kFields, kFields];
     return body;
 }
 static NSString *source(void) {
     return [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
-        "kernel void k(uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]], device const ushort *d [[buffer(0)]], device uint *out [[buffer(1)]]) {\n%@}\n"
+        "kernel void k(uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint size [[threads_per_simdgroup]], device const ushort *d [[buffer(0)]], device uint *out [[buffer(1)]]) {\n%@}\n"
         "vertex float4 v(uint i [[vertex_id]]) { return float4(i == 1 ? 0.9 : -0.97, i == 2 ? 0.95 : i ? -0.3 : -0.9, 0, 1); }\n"
-        "fragment float4 f(float4 p [[position]], uint lane [[thread_index_in_simdgroup]], device const ushort *d [[buffer(0)]], device uint *out [[buffer(1)]]) {\n"
+        "fragment float4 f(float4 p [[position]], uint lane [[thread_index_in_simdgroup]], uint size [[threads_per_simdgroup]], device const ushort *d [[buffer(0)]], device uint *out [[buffer(1)]]) {\n"
         "    uint i = uint(p.x) + uint(p.y) * 64;\n%@    return 1;\n}\n", bodyFor(false), bodyFor(true)];
 }
 
@@ -41,14 +42,14 @@ static int wrongValues(const uint32_t *r, bool fragment, int *checked, NSMutable
     int wrong = 0;
     for (uint32_t i = 0; i < kThreads; i++) {
         const uint32_t *mine = r + i * kFields;
-        uint32_t lane = mine[0];
+        const uint32_t lane = mine[0], size = mine[1];
         if (lane == 0xeeeeeeee) continue;  // not drawn
-        if (lane >= kLanes || mine[kWho + lane] != i) { if (!wrong++ && !first.length) [first appendFormat:@"thread %u isn't in its lane %u", i, lane]; continue; }
+        if (lane >= size || size > kLanes || mine[kWho + lane] != i) { if (!wrong++ && !first.length) [first appendFormat:@"thread %u isn't in its lane %u", i, lane]; continue; }
         for (int n = 0; n < kMoves; n++) {
             const Move *m = &kMove[n];
-            int place = lane % m->row, from = place + (m->up ? -m->distance : m->distance);
-            bool filled = m->fills && (from < 0 || from >= m->row);
-            uint32_t sourceLane = lane - place + (from + m->row) % m->row, thread = mine[kWho + sourceLane];
+            const int row = MIN(m->row, (int)size), place = lane % row, from = place + (m->up ? -m->distance : m->distance);
+            const bool filled = m->fills && (from < 0 || from >= row);
+            uint32_t sourceLane = lane - place + (from + row) % row, thread = mine[kWho + sourceLane];
             if (thread >= kThreads || r[thread * kFields] != sourceLane) continue;  // nobody there, or a helper thread
             uint32_t want = (filled ? fillingOf(thread) : dataOf(thread)) & m->mask, got = mine[8 + n];
             ++*checked;
