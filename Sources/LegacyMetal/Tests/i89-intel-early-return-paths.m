@@ -67,7 +67,7 @@ static float expected(float x, float y, int copies) {
 
 static NSString *fragmentSource(int copies) {
     static const char *const kLanes = "xyzw";
-    NSMutableString *body = [NSMutableString stringWithString:@"  float x = in.p.x, y = in.p.y, r = 0.5;\n"];
+    NSMutableString *body = [NSMutableString stringWithString:@"  float x = in.position.x / 8 - 1, y = 1 - in.position.y / 8, r = 0.5;\n"];
     for (int i = 0; i < copies; i++)
         [body appendFormat:@"  { float s = slice(x * %g + y * %g, y * %g - x * %g, k.%c, k.%c, k.%c, k.%c); if (s >= 0) r = s; }\n", kA[i],
                            kB[i], kC[i], kD[i], kLanes[i % 4], kLanes[(i + 1) % 4], kLanes[(i + 2) % 4], kLanes[(i + 3) % 4]];
