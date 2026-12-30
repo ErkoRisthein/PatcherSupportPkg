@@ -7,11 +7,6 @@ static const char kEncoder[] = "MTLIGAccelBlitCommandEncoder";
 #define TEXTURE_TO_BUFFER "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"
 #define TEXTURE_TO_TEXTURE "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"
 
-@protocol CopyWithOptions  // not in the public headers
-- (void)copyFromTexture:(id)from sourceSlice:(NSUInteger)fromSlice sourceLevel:(NSUInteger)fromLevel sourceOrigin:(MTLOrigin)fromOrigin
-             sourceSize:(MTLSize)size toTexture:(id)to destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
-      destinationOrigin:(MTLOrigin)origin options:(MTLBlitOption)options;
-@end
 void copyToTexture(id<MTLBlitCommandEncoder> blit, Rows from, MTLSize size, Place to, MTLBlitOption options) {
     [blit copyFromBuffer:from.buffer sourceOffset:from.offset sourceBytesPerRow:from.bytesPerRow sourceBytesPerImage:from.bytesPerImage sourceSize:size
                toTexture:to.texture destinationSlice:to.slice destinationLevel:to.level destinationOrigin:to.origin options:options];
@@ -187,17 +182,12 @@ static void between(id self, SEL _cmd, id source, NSUInteger sourceSlice, NSUInt
         driverBetween(self, from, size, to, options);
         return textureWrittenByBlit(self, to.texture);
     }
-    if (waitsForHiZ(self, from) || waitsForHiZ(self, to))
-        return [(id<CopyWithOptions>)self copyFromTexture:from.texture
-                                              sourceSlice:from.slice
-                                              sourceLevel:from.level
-                                             sourceOrigin:from.origin
-                                               sourceSize:size
-                                                toTexture:to.texture
-                                         destinationSlice:to.slice
-                                         destinationLevel:to.level
-                                        destinationOrigin:to.origin
-                                                  options:options];
+    if (waitsForHiZ(self, from) || waitsForHiZ(self, to))  // not sent to self again: this method isn't public, so it may not be recorded
+        return afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) {
+            id<MTLBlitCommandEncoder> next = [commandBuffer blitCommandEncoder];
+            between(next, _cmd, from.texture, from.slice, from.level, from.origin, size, to.texture, to.slice, to.level, to.origin, options);
+            [next endEncoding];
+        });
     BOOL writesStencil = !(options & MTLBlitOptionDepthFromDepthStencil);
     void (^copy)(id<MTLBlitCommandEncoder>) = ^(id<MTLBlitCommandEncoder> encoder) {
         keepingDeeperDepth(encoder, to, writesStencil, ^{ driverBetween(encoder, from, size, to, options); });
