@@ -14,7 +14,10 @@ static const char *const kTotalNames[Totals] = {"sum", "number of threads", "max
 enum { Ballots, Votes, Prefixes, Products, Fills, Rotations, Places, Mistakes };
 static const char *const kMistakeNames[Mistakes] = {"ballots", "votes", "prefix sums", "prefix products", "shuffles with fill", "rotations", "places"};
 
-static NSString *source(void) {
+// Apple offers this from the Apple8 family on, so not on the GPUs of Intel Macs, and AMD's compiler doesn't know it. The Intel fix covers it.
+static const char *const kFillsAreWrong = "simd_shuffle_and_fill_up(x, y, ushort(1)) != (lane ? x - 7 : y + (size - 1) * 7) || simd_shuffle_and_fill_up(x, y, ushort(0)) != x || simd_shuffle_and_fill_down(x, y, ushort(1)) != (lane + 1 < size ? x + 7 : y - (size - 1) * 7)";
+
+static NSString *source(bool checksFills) {
     return [NSString stringWithFormat:@"#include <metal_stdlib>\n#include <metal_simdgroup>\nusing namespace metal;\n"
         "static uint bits(simd_vote vote) { return popcount(uint2(as_type<uint2>((simd_vote::vote_t)vote))).x + popcount(uint2(as_type<uint2>((simd_vote::vote_t)vote))).y; }\n"
         "static uint inTurn(uint value) { for (int round = 0; round < 64; round++) { uint next = simd_broadcast_first(value); if (next == value) return next; } return 1000000; }\n"
@@ -29,13 +32,13 @@ static NSString *source(void) {
         "        simd_all(x > 0) != true || simd_any(x == low) != true || simd_all(x == low) != (low == high) || simd_ballot(x > 0).all() != true || simd_ballot(x == 0).any() != false,\n"
         "        simd_prefix_inclusive_sum(x) - simd_prefix_exclusive_sum(x) != x || simd_prefix_exclusive_sum(half2(1)).y != half(simd_prefix_inclusive_sum(1u) - 1),\n"
         "        simd_prefix_inclusive_product(1u + (lane & 1)) != simd_prefix_exclusive_product(1u + (lane & 1)) * (1 + (lane & 1)) || simd_product(2.0f) != exp2(float(count)),\n"
-        "        simd_shuffle_and_fill_up(x, y, ushort(1)) != (lane ? x - 7 : y + (size - 1) * 7) || simd_shuffle_and_fill_up(x, y, ushort(0)) != x || simd_shuffle_and_fill_down(x, y, ushort(1)) != (lane + 1 < size ? x + 7 : y - (size - 1) * 7),\n"
+        "        %s,\n"
         "        simd_shuffle_rotate_up(x, ushort(1)) != (lane ? x - 7 : x + (size - 1) * 7) || simd_shuffle_rotate_down(x, ushort(1)) != (lane + 1 < size ? x + 7 : x - (size - 1) * 7), lane >= size || group * size + lane >= %d};\n"
         "    for (int n = 0; n < %d; n++) if (wrong[n]) atomic_fetch_add_explicit(mistakes + n, 1, memory_order_relaxed);\n"
         "    if (!wrong[%d]) atomic_fetch_add_explicit(places + group * size + lane, 1, memory_order_relaxed); }\n"
         "vertex float4 v(uint i [[vertex_id]]) { return float4(i == 1 ? 1 : -1, i == 2 ? 1 : -1, %u * 1e-12, 1); }\n"
         "fragment float4 f(float4 p [[position]], device atomic_uint *drawn [[buffer(0)]]) { uint x = uint(p.x) + uint(p.y) * %d; if (!simd_is_helper_thread()) atomic_fetch_add_explicit(drawn, 1, memory_order_relaxed); return float4(inTurn(x %% %d) + 1); }",
-        Sum, Count, Maximum, Minimum, Or, Xor, Real, TakenInTurn, Values, Mistakes, Threads, Mistakes, Places, arc4random() >> 8, Side, Values];  // a new shader for each run, not a cached one
+        Sum, Count, Maximum, Minimum, Or, Xor, Real, TakenInTurn, Values, Mistakes, checksFills ? kFillsAreWrong : "false", Threads, Mistakes, Places, arc4random() >> 8, Side, Values];  // a new shader for each run, not a cached one
 }
 
 static NSString *kernelFault(id<MTLDevice> dev, id<MTLLibrary> lib) {
@@ -111,7 +114,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLDevice> dev = reproDevice(argc, argv, "Intel");
     if (!dev) return SKIP(bug, "no such GPU");
     NSError *error = nil;
-    id<MTLLibrary> lib = [dev newLibraryWithSource:source() options:nil error:&error];
+    id<MTLLibrary> lib = [dev newLibraryWithSource:source([dev.name containsString:@"Intel"]) options:nil error:&error];
     if (!lib) return FAIL(bug, "%s: no library: %s", dev.name.UTF8String, error.localizedDescription.UTF8String);
     NSString *fault = kernelFault(dev, lib) ?: drawingFault(dev, lib);
     if (fault) return FAIL(bug, "%s: %s", dev.name.UTF8String, fault.UTF8String);
