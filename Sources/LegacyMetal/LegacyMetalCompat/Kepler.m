@@ -2146,8 +2146,11 @@ static SupportsDeviceIMP origTemporalSupportsDevice;
 static NewTemporalIMP origNewTemporalScaler;
 static NewTemporalCompilerIMP origNewTemporalScalerCompiler;
 
+// Kepler has them from the compiler adapter (NVAIR_SIMD_GROUPS, NVAIR_ROTATE_FIX, NVAIR_QUAD_ARGUMENTS; n74), with which the
+// scaler encodes and upscales: the limit is left for an adapter with those switched off.
 static BOOL noQuadGroupDevice(id device) {
-    return device && !strncmp(object_getClassName(device), "NVMTL", 5);
+    if (!device || strncmp(object_getClassName(device), "NVMTL", 5)) return NO;
+    return switchedOff("NVAIR_SIMD_GROUPS") || switchedOff("NVAIR_ROTATE_FIX") || switchedOff("NVAIR_QUAD_ARGUMENTS");
 }
 
 static BOOL temporalSupportsDevice(id self, SEL _cmd, id device) {
