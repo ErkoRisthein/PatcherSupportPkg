@@ -521,6 +521,7 @@ The rest of `LegacyMetalCompat/`, on OCLP 3.0.0's slimmed 3802 sets: one file pe
 | All (Sequoia) | Safari's WebGPU can't be tested on Sequoia (`navigator.gpu` is absent), so on Sequoia s28 ran only in a test app with WebGPU switched on, and Safari's other fixes were checked through WebGL. | s28 |
 | All | Apps using WKWebView get the system WebKit from the shared cache; `LegacyMetalCompat` reaches it. WebGL and WebGPU work in a small WKWebView test app; no other app of that kind has been tested. | — |
 | R9 M370X (Tahoe) | A shader reading a `texture2d_ms_array` doesn't compile: OCLP's `libLLVM_helper` aborts converting it for the 14.2 compiler, with the stock files too. | Compiles on Sequoia; `depth2d_ms_array` works; the Iris Pro has no multisampled arrays |
+| GCN 1-3 | `simd_is_helper_thread()` says yes for every pixel, so a fragment function that skips its writes in helper threads writes nothing. | i94; no worse than OCLP 3.0.0 without these files |
 | R9 M370X | The compiler can't build a depth comparison with gradients (`sample_compare(..., gradient2d(...))`), in fragment functions too. | n05; ANGLE doesn't use one on it |
 | R9 M370X | Bytes reinterpreted as halfwords and tested on a few bits can test too many: libAMDIL902's GCN code drops the `and` of an `as_type<short2>(char4(...))` with a 0/1 comparison among the bytes. | No real shader known; an adapter rewrite only moved the bug |
 | R9 M370X | A few MPS kernels crash the compiler service: one in `libAMDIL902` (on 13.x too), another in `libSC` (only seen on 14.2). | — |
