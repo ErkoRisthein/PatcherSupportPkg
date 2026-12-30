@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""fix_kepler_driver.py <GeForceMTLDriver>: two changes to the Kepler driver's file, the guard bands (n20, n23) and the pauses in its command programs (n66).
+"""fix_kepler_driver.py <GeForceMTLDriver>: three changes to the Kepler driver's file, the guard bands (n20, n23), the depth clamp (n70) and the pauses in its command programs (n66).
 
 The driver sets SET_VIEWPORT_CLIP_CONTROL (method 0x193c) to 0x49d, or 0xc9d before a viewport is set. Bit 7 makes the viewport itself the
 guard band, so triangles across its edge are drawn as fans and edge pixels run the fragment function more than once; bit 10 culls wide
 points whose center is outside. Both bits are cleared at the 10 places of each value. LegacyMetalCompat/Kepler.m adds the other half,
 scissors that keep drawing inside smaller viewports, when it finds the driver changed.
+
+Bit 0 of that value has the GPU clamp depth to [0, 1] when clipping is off, instead of to the viewport's depth range (n70). The driver ORs
+its clip mode into the value; those bits don't overlap, so XOR gives the same and lets LegacyMetalCompat take bit 0 out where it's needed.
 
 The programs the driver loads into the GPU's command processor (MME) select a constant buffer and, when it's another one than before, send
 PIPE_NOP (method 0x1a2c) three times. While fragments run a loop and read a `device` buffer, that ends in an MMU fault at address 0 and the
@@ -16,8 +19,8 @@ afterwards.
 import struct
 import sys
 
-# movl $0x49d, %eax; orl 0xad0(%rdi), %eax  /  movl $0xc9d, %eax; movq 0x20(%rdi), %r8
-PLACES = ((bytes.fromhex("b89d0400000b87"), bytes.fromhex("b81d0000000b87")), (bytes.fromhex("b89d0c00004c8b"), bytes.fromhex("b81d0800004c8b")))
+# movl $0x49d, %eax; orl (after: xorl) 0xad0(%rdi), %eax  /  movl $0xc9d, %eax; movq 0x20(%rdi), %r8
+PLACES = ((bytes.fromhex("b89d0400000b87"), bytes.fromhex("b81d0000003387")), (bytes.fromhex("b89d0c00004c8b"), bytes.fromhex("b81d0800004c8b")))
 EACH = 10
 
 # "method 0x1a2c, send 0" and "r0 = 0"; bit 7 ends the program after the next word and stays
