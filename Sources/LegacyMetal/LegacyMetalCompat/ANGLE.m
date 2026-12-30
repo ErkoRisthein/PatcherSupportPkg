@@ -44,7 +44,7 @@ static void changeEnvironment(const FeatureList *list, BOOL addOurs) {
     if (value) setenv(list->variable, value.UTF8String, 1);
     else unsetenv(list->variable);
 }
-// ANGLE reads them when it starts on a GPU, after it has asked for that GPU's family. A browser can start it on both GPUs of a MacBook Pro.
+// ANGLE reads them when it starts on a GPU. A browser can start it on both GPUs of a MacBook Pro.
 static void chooseFeatures(Asker asker, BOOL driverLacksFamily2) {
     static FeatureList off = {"ANGLE_FEATURE_OVERRIDES_DISABLED", kFeaturesOff, nil}, on = {"ANGLE_FEATURE_OVERRIDES_ENABLED", kFeaturesOnInWebKit, nil};
     static BOOL oursAreSet;
@@ -90,10 +90,20 @@ static BOOL supportsFamily(id self, SEL _cmd, MTLGPUFamily family) {
     return YES;
 }
 
+// The last thing ANGLE asks a GPU before it reads the features; for the family it asks only afterwards. Without this it starts on the second
+// GPU with the first one's features.
+static uint64_t (*originalRegistryID)(id, SEL);
+static uint64_t registryID(id self, SEL _cmd) {
+    const Asker asker = askerAt(__builtin_return_address(0));
+    if (asker & AskedByANGLE) chooseFeatures(asker, !originalSupportsFamily(self, @selector(supportsFamily:), MTLGPUFamilyMac2));
+    return originalRegistryID(self, _cmd);
+}
+
 void installANGLE(void) {
     if (originalSupportsFamily || switchedOff("LEGACY_METAL_ANGLE")) return;
     Method method = class_getInstanceMethod(objc_getClass("_MTLDevice"), @selector(supportsFamily:));
     if (!method) return;
     originalSupportsFamily = (BOOL (*)(id, SEL, MTLGPUFamily))method_setImplementation(method, (IMP)supportsFamily);
+    originalRegistryID = (uint64_t (*)(id, SEL))replaceMethod("MTLIOAccelDevice", "registryID", (IMP)registryID);
     installModelCheck();
 }
