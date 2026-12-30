@@ -7,9 +7,9 @@ import glob, os, re, sys
 kind, folder, parts = sys.argv[1], sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 4
 headers = '/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/[0-9]*/Libraries/lib/clang/*/include/metal/__bits'
 include = max(glob.glob(headers), key=lambda p: int(re.search(r'Versions/(\d+)', p).group(1)))
-# An argument by its name, else by its type. u: coordinates; n: integer coordinates in x, y and z, level or sample in w; o: offsets, all
+# An argument by its name, else by its type. u: coordinates; n: integer coordinates in x, y and z, level in w; o: offsets, all
 # read from the buffer. A 16-bit argument and an offset in o have the same value as the 32-bit and the constant one (texture_values.py).
-NAMES = {'array': 'n.z', 'face': '(n.x + n.y) % 6', 'lod': 'n.w', 'sample': 'n.w', 'compare_value': 'fract(u.x * 3)', 'color': 'color', 'operand': 'color', 'desired': 'color'}
+NAMES = {'array': 'n.z', 'face': '(n.x + n.y) % 6', 'lod': 'n.w', 'sample': '(n.x + n.z) % 4', 'compare_value': 'fract(u.x * 3)', 'color': 'color', 'operand': 'color', 'desired': 'color'}
 COORDINATES = {'float': 'u.x', 'float2': 'u.xy', 'float3': 'u.xyz', 'uint': 'n.x', 'uint2': 'n.xy', 'uint3': 'n.xyz'}
 TYPES = {'level': 'level(u.w)', 'bias': 'bias(u.w - 1)', 'min_lod_clamp': 'min_lod_clamp(u.w)', 'gradient2d': 'gradient2d(u.xy * 0.2, u.zw * 0.2)',
          'gradient3d': 'gradient3d(u.xyz * 0.2, u.yzw * 0.2)', 'gradientcube': 'gradientcube(u.xyz * 0.2, u.yzw * 0.2)', 'component': 'component::y', 'vec<T, 4>*': '&expected'}

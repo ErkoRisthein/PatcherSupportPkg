@@ -34,6 +34,35 @@ static float load(const uint8_t *at, MTLPixelFormat format, NSUInteger lane) {  
         default: memcpy(&f, at + lane * 4, 4); return f;
     }
 }
+// Fills a multisampled texture by drawing: sample s of a pixel gets texel(x, y, s, 0, lane)
+static id<MTLTexture> drawn(id<MTLCommandQueue> queue, MTLTextureDescriptor *td, NSString *component) {
+    const bool isDepth = td.pixelFormat == MTLPixelFormatDepth32Float;
+    NSString *source = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\ntypedef %@ T;\nstruct Out { %@; };\n"
+        "vertex float4 v(uint i [[vertex_id]]) { return float4(float2((i << 1) & 2, i & 2) * 2 - 1, 0, 1); }\n"
+        "fragment Out f(float4 at [[position]], uint s [[sample_id]]) { uint4 t = (uint(at.x) * 7 + uint(at.y) * 13 + s * 29 + uint4(0, 71, 142, 213)) %% 251; Out o; %@; return o; }\n",
+        component, isDepth ? @"float d [[depth(any)]]" : @"vec<T, 4> c [[color(0)]]", isDepth ? @"o.d = float(t.x) / 256" : @"o.c = vec<T, 4>(t)"];
+    NSError *error = nil;
+    id<MTLLibrary> library = [queue.device newLibraryWithSource:source options:nil error:&error];
+    MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+    rd.vertexFunction = [library newFunctionWithName:@"v"], rd.fragmentFunction = [library newFunctionWithName:@"f"], rd.rasterSampleCount = td.sampleCount;
+    if (isDepth) rd.depthAttachmentPixelFormat = td.pixelFormat; else rd.colorAttachments[0].pixelFormat = td.pixelFormat;
+    id<MTLRenderPipelineState> state = library ? [queue.device newRenderPipelineStateWithDescriptor:rd error:&error] : nil;
+    if (!state) return fprintf(stderr, "no multisampled texture of %s: %s\n", component.UTF8String, error.localizedDescription.UTF8String), nil;
+    id<MTLTexture> texture = [queue.device newTextureWithDescriptor:td];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    MTLRenderPassAttachmentDescriptor *target = isDepth ? (MTLRenderPassAttachmentDescriptor *)rp.depthAttachment : rp.colorAttachments[0];
+    target.texture = texture, target.loadAction = MTLLoadActionClear, target.storeAction = MTLStoreActionStore;
+    MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+    dd.depthCompareFunction = MTLCompareFunctionAlways, dd.depthWriteEnabled = isDepth;
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+    [re setRenderPipelineState:state];
+    [re setDepthStencilState:[queue.device newDepthStencilStateWithDescriptor:dd]];
+    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [re endEncoding];
+    [cb commit];
+    return texture;
+}
 // "texture2d_array<half, access::sample>"; the same one again unless the shader writes it
 static bool isAtomic(NSString *call) { return [call containsString:@" atomic_"]; }
 static id<MTLTexture> textureFor(id<MTLCommandQueue> queue, NSString *type, bool isWritten, bool isAtomic) {
@@ -44,10 +73,11 @@ static id<MTLTexture> textureFor(id<MTLCommandQueue> queue, NSString *type, bool
     if (made[key]) return made[key];
     NSArray<NSString *> *parts = [[type stringByReplacingOccurrencesOfString:@">" withString:@""] componentsSeparatedByString:@"<"];
     NSString *kind = [parts[0] stringByReplacingOccurrencesOfString:@"depth" withString:@"texture"], *component = [parts[1] componentsSeparatedByString:@","][0];
-    if ([kind containsString:@"_ms"]) return nil;
+    if ([kind containsString:@"_ms_array"]) return nil;
+    const bool isMultisampled = [kind hasSuffix:@"_ms"];
     const bool isDepth = [type hasPrefix:@"depth"], isWritable = [type hasSuffix:@"read_write>"], isBuffer = [kind isEqualToString:@"texture_buffer"];
     const bool isArray = [kind hasSuffix:@"_array"], isCube = [kind containsString:@"cube"], isOne = [kind containsString:@"1d"], isVolume = [kind containsString:@"3d"];
-    NSDictionary *types = @{@"texture1d": @(MTLTextureType1D), @"texture1d_array": @(MTLTextureType1DArray), @"texture2d": @(MTLTextureType2D), @"texture2d_array": @(MTLTextureType2DArray),
+    NSDictionary *types = @{@"texture2d_ms": @(MTLTextureType2DMultisample), @"texture1d": @(MTLTextureType1D), @"texture1d_array": @(MTLTextureType1DArray), @"texture2d": @(MTLTextureType2D), @"texture2d_array": @(MTLTextureType2DArray),
                             @"texture3d": @(MTLTextureType3D), @"texturecube": @(MTLTextureTypeCube), @"texturecube_array": @(MTLTextureTypeCubeArray), @"texture_buffer": @(MTLTextureTypeTextureBuffer)};
     const bool isFloat = [component isEqualToString:@"float"] || [component isEqualToString:@"half"], isShort = [@[@"half", @"short", @"ushort"] containsObject:component], isUnsigned = [component hasPrefix:@"u"];
     MTLTextureDescriptor *td = [MTLTextureDescriptor new];
@@ -58,10 +88,16 @@ static id<MTLTexture> textureFor(id<MTLCommandQueue> queue, NSString *type, bool
                                   : (isFloat ? MTLPixelFormatRGBA32Float : isUnsigned ? MTLPixelFormatRGBA32Uint : MTLPixelFormatRGBA32Sint);
     const NSUInteger lanes = isDepth || isWritable ? 1 : 4, bytes = lanes * (isShort && !isWritable && !isDepth ? 2 : 4);
     td.width = isBuffer ? 64 : 8, td.height = isOne || isBuffer ? 1 : 8, td.depth = isVolume ? 8 : 1, td.arrayLength = isArray ? 8 : 1;
-    td.mipmapLevelCount = isOne || isBuffer || isAtomic ? 1 : 4;  // Kepler has atomics on textures of one level only (FIXES.md, limits)
+    td.mipmapLevelCount = isOne || isBuffer || isAtomic || isMultisampled ? 1 : 4;  // Kepler has atomics on textures of one level only (FIXES.md, limits)
     td.usage = MTLTextureUsageShaderRead | ([type hasSuffix:@"write>"] ? MTLTextureUsageShaderWrite : 0);
     if (@available(macOS 14, *)) if (isAtomic) td.usage |= MTLTextureUsageShaderAtomic;
     td.storageMode = isBuffer ? MTLStorageModeShared : MTLStorageModePrivate;
+    if (isMultisampled) {
+        td.sampleCount = 4, td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        id<MTLTexture> texture = drawn(queue, td, component);
+        if (texture) made[key] = texture;
+        return texture;
+    }
     const NSUInteger slices = td.arrayLength * (isCube ? 6 : 1);
     id<MTLBuffer> data = [queue.device newBufferWithLength:td.width * td.height * bytes * (isBuffer ? 1 : 8 * slices * 8) options:MTLResourceStorageModeShared];
     if (isBuffer) {

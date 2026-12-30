@@ -7,7 +7,7 @@
 # - reads, sizes, and samples and gathers of all but cubes with what the CPU gives (filtered ones have room for 8-bit weights);
 # - writes with what compile.m then copies out of the texture.
 # - atomics with the texel after all calls, whose operand depends on the texel alone; their return values depend on the order.
-# Not run: multisampled textures. Not checked: bias() outside fragment functions, which Metal leaves undefined.
+# Not run: arrays of multisampled textures. Not checked: bias() outside fragment functions, which Metal leaves undefined.
 # Known on Kepler, with and without the libraries: sample_compare at a level above 0 compares with level 0, and a read_write texture is read
 # and written at level 0 whatever level the call names (FIXES.md, limits).
 import collections, glob, math, os, random, re, struct, sys
@@ -46,6 +46,7 @@ class Call:
         self.key = (self.texture, self.isInteger, self.name, tuple(self.arguments), self.takesLevelFromNeighbors, kind if 'gradient3d' in given else '')
     def place(self, n):  # the texel of a read, write or atomic
         cube, one, deep = 'cube' in self.texture, '1d' in self.texture or 'buffer' in self.texture, '3d' in self.texture or 'array' in self.texture
+        if self.texture.endswith('_ms'): return n[0], n[1], (n[0] + n[2]) % 4  # compile.m draws the samples like layers
         return n[0], 0 if one else n[1], (n[2] * deep * 6 + (n[0] + n[1]) % 6) if cube else n[2] * deep
     def expected(self, u, n, calls):  # up to 4 lanes, or None: no reference; calls: how many had this texel
         size = lambda level: 64 if self.texture == 'texture_buffer' else SIDE >> level
@@ -53,7 +54,7 @@ class Call:
         a = self.arguments
         if self.name.startswith('get_'):
             level = n[3] if a == ['n.w'] else 0
-            v = {'get_width': size(level), 'get_height': size(level), 'get_depth': size(level), 'get_array_size': 8, 'get_num_mip_levels': 1 if one else LEVELS}.get(self.name)
+            v = {'get_width': size(level), 'get_height': size(level), 'get_depth': size(level), 'get_array_size': 8, 'get_num_samples': 4, 'get_num_mip_levels': 1 if one else LEVELS}.get(self.name)
             return None if v is None else [v] * 4
         scale = 256 if self.texture.startswith('depth') else 1
         def fetch(x, y, z, level):
