@@ -206,7 +206,13 @@ static id<MTLTexture> viewedTexture(id<MTLTexture> texture, NSUInteger *level, N
     return texture;
 }
 
-// Copies each {temporary, destination, level, slice, depth plane, attachment} of an encoder's pending list to its destination, but for
+// Keeps the library's own objects until the GPU is done with them, in a command buffer that doesn't retain what it uses (MoltenVK's).
+// (n62)
+static void nvKeepUntilDone(id<MTLCommandBuffer> commandBuffer, id objects) {
+    if (!commandBuffer.retainedReferences) [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)objects; }];
+}
+
+// Copies each {temporary, destination, level, slice, depth plane, attachment, view it resolves into} of an encoder's pending list to its destination, but for
 // the attachments in its third part, which don't resolve (item 55).
 static void copyOutOfTemporaries(NSArray *pending) {
     id<MTLBlitCommandEncoder> blit = [(id<MTLCommandBuffer>)pending[0] blitCommandEncoder];
@@ -235,7 +241,7 @@ static BOOL nvResolves(MTLStoreAction action) {
 // `encode` makes the encoder with the descriptor it's given
 static id nvEncoderWithResolves(id<MTLCommandBuffer> commandBuffer, MTLRenderPassDescriptor *descriptor, id (^encode)(MTLRenderPassDescriptor *)) {
     MTLRenderPassDescriptor *redirected = nil;
-    NSMutableArray *copies = nil;  // {temporary, destination, level, slice, depth plane, attachment}
+    NSMutableArray *copies = nil;  // {temporary, destination, level, slice, depth plane, attachment, view it resolves into}
     NSMutableIndexSet *unresolved = nil;  // attachments without a resolving store action so far
     MTLRenderPassColorAttachmentDescriptorArray *attachments = nvResolveLevels ? descriptor.colorAttachments : nil;
     for (NSUInteger i = 0; attachments && i < 8; i++) {
@@ -262,12 +268,14 @@ static id nvEncoderWithResolves(id<MTLCommandBuffer> commandBuffer, MTLRenderPas
         r.resolveTexture = resolved;
         r.resolveLevel = r.resolveSlice = r.resolveDepthPlane = 0;
         if (!nvResolves(a.storeAction)) [unresolved addIndex:i];
-        [copies addObject:@[temporary, target, @(level), @(slice), @(a.resolveDepthPlane), @(i)]];
+        [copies addObject:@[temporary, target, @(level), @(slice), @(a.resolveDepthPlane), @(i), resolved]];
         report("resolve into level %lu slice %lu through a temporary texture", (unsigned long)level, (unsigned long)slice);
     }
     id encoder = encode(redirected ?: descriptor);
-    if (encoder && copies.count)
+    if (encoder && copies.count) {
         objc_setAssociatedObject(encoder, kPendingResolveCopies, @[commandBuffer, copies, unresolved], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        nvKeepUntilDone(commandBuffer, copies);
+    }
     return encoder;
 }
 static id nvRenderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
@@ -1253,6 +1261,7 @@ static id visRenderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descripto
         state->drawn = [NSMutableIndexSet indexSet];
         visTracking = YES;
         nvState(encoder)->visibility = state;
+        nvKeepUntilDone(self, slots);
     }
     return encoder;
 }
@@ -1338,6 +1347,7 @@ static void visEndEncoding(id self, SEL _cmd) {
     id<MTLComputePipelineState> pipeline = visSumPipeline(commandBuffer.device);
     if (!pipeline) return;
     id<MTLBuffer> records = [commandBuffer.device newBufferWithBytes:state->records.bytes length:state->records.length options:MTLResourceStorageModeShared];
+    nvKeepUntilDone(commandBuffer, records);
     id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
     [encoder setComputePipelineState:pipeline];
     [encoder setBuffer:state->slots offset:0 atIndex:0];
