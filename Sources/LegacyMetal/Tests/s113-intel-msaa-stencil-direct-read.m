@@ -112,8 +112,9 @@ int main(int argc, char **argv) {
             [blit endEncoding];
             if (!reproRun(commands)) return FAIL(bug, "%s, %lux%lu: drawing failed", name, (unsigned long)size.width, (unsigned long)size.height);
 
-            enum Reader { Kernel, CopyInKernel, ArgumentBuffer, Vertex, Fragment, Readers };
-            static const char *const readers[] = {"a kernel", "a kernel, from a copy,", "a kernel, through an argument buffer,", "a vertex function", "a fragment function"};
+            enum Reader { Kernel, CopyInKernel, ViewInKernel, ArgumentBuffer, Vertex, Fragment, Readers };
+            static const char *const readers[] = {"a kernel", "a kernel, from a copy,", "a kernel, through a view in the texture's own format,", "a kernel, through an argument buffer,", "a vertex function", "a fragment function"};
+            id<MTLTexture> sameFormatView = [texture newTextureViewWithPixelFormat:texture.pixelFormat];
             for (int reader = Kernel; reader < Readers; reader++) {
                 id<MTLBuffer> read = [device newBufferWithLength:texels * kSamples * sizeof(uint32_t) options:MTLResourceStorageModeShared];
                 memset(read.contents, 0xff, read.length);
@@ -121,7 +122,7 @@ int main(int argc, char **argv) {
                 if (reader <= ArgumentBuffer) {
                     id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
                     [encoder setComputePipelineState:reader == ArgumentBuffer ? inArgumentBuffer : inKernel];
-                    [encoder setTexture:reader == CopyInKernel ? copy : texture atIndex:0];
+                    [encoder setTexture:reader == CopyInKernel ? copy : reader == ViewInKernel ? sameFormatView : texture atIndex:0];
                     [encoder setBuffer:read offset:0 atIndex:0];
                     if (reader == ArgumentBuffer) {
                         id<MTLArgumentEncoder> arguments = [argumentReader newArgumentEncoderWithBufferIndex:1];
@@ -154,6 +155,6 @@ int main(int argc, char **argv) {
                 if (wrong) return FAIL(bug, "%s, %lux%lu: %s reads the wrong stencil: %s", name, (unsigned long)size.width, (unsigned long)size.height, readers[reader], wrong.UTF8String);
             }
         }
-        return PASS(bug, "%s: 4x stencil textures of four sizes read right in kernels, vertex and fragment functions, through an argument buffer and after a copy", name);
+        return PASS(bug, "%s: 4x stencil textures of four sizes read right in kernels, vertex and fragment functions, through an argument buffer, a view and after a copy", name);
     }
 }
