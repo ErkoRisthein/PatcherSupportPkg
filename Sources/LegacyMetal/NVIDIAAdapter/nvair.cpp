@@ -2467,7 +2467,7 @@ static unsigned fixPrivateConstantLoads(LLVMModuleRef module, Gen &g) {
         // in the threadgroup (below 1024) if it has it, else in the grid; a fragment function's position (x, a float of
         // at least 0, whose bits are below 2^31); a vertex function's vertex_id. None: left alone
         LLVMValueRef position = nullptr;
-        bool inGroup = false;
+        bool inGroup = false, vertexId = false;
         for (LLVMValueRef arg : parts.size() > 2 ? metadataOperands(parts[2]) : std::vector<LLVMValueRef>()) {
             std::vector<LLVMValueRef> fields = metadataOperands(arg);
             if (fields.size() < 2 || !LLVMIsAConstantInt(fields[0]) || LLVMConstIntGetZExtValue(fields[0]) >= LLVMCountParams(f)) continue;
@@ -2476,7 +2476,7 @@ static unsigned fixPrivateConstantLoads(LLVMModuleRef module, Gen &g) {
                 bool group = isString(fields[1], "air.thread_position_in_threadgroup") || isString(fields[1], "air.thread_index_in_threadgroup");
                 if ((group && !inGroup) || (!position && isString(fields[1], "air.thread_position_in_grid"))) position = param, inGroup = group;
             } else if (!position && (isString(fields[1], "air.position") || isString(fields[1], "air.vertex_id"))) {
-                position = param;
+                position = param, vertexId = isString(fields[1], "air.vertex_id");
             }
         }
         if (!position) continue;
@@ -2513,7 +2513,7 @@ static unsigned fixPrivateConstantLoads(LLVMModuleRef module, Gen &g) {
                         if (LLVMGetTypeKind(LLVMTypeOf(x)) == LLVMVectorTypeKind) x = LLVMBuildExtractElement(b, x, LLVMConstInt(g.i32, 0, 0), "");
                         if (LLVMTypeOf(x) == LLVMFloatTypeInContext(g.context)) x = LLVMBuildBitCast(b, x, g.i32, "");  // position.x
                         if (!isInt(LLVMTypeOf(x), 32)) break;
-                        zero = x;
+                        zero = vertexId ? g.opaqueMin(b, x, g.c32(0x3fffffff)) : x;  // an id can be 2^31 or more (n80)
                     }
                     // each load its own 0, (position.x + k) >> 31: one shared 0 would leave the addresses equal to the back end
                     LLVMValueRef k = LLVMGetOperand(gep, 2);  // the index, in its own type (i64 from Metal's front end)
