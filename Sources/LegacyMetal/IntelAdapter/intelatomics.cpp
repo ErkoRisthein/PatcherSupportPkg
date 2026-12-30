@@ -5936,10 +5936,10 @@ static long hookedCompilePixelShaderIVB(void *compiler, int platform, void *a3, 
 // lifetime interval is set aside. CTreeScanColorPool::ColorPhiDestinationInterval asks for that once for each block that leads to the
 // merge point, so from the second one on the interval is aside already. It enters the list of those again, follows itself, and the
 // compile never ends (i93). A second time now counts as finding nothing to displace: the pool gives up, iCBE takes back what this
-// allocator did, and its older one, which colors a graph, allocates the registers. Only the Ivy Bridge build (checked by hash): it links
-// the intervals set aside at 0x88 and 0x90, the pool starts their list at 0x160 and gives up with 0x198.
-static const uint64_t kDisplaceHashIVB = 0xa8c5e65905bd32aULL;
-static const size_t kDisplaceSizeIVB = 780;
+// allocator did, and its older one, which colors a graph, allocates the registers. Only the builds checked by hash: they link the
+// intervals set aside at 0x88 and 0x90, the pool starts their list at 0x160 and gives up with 0x198.
+static const uint64_t kDisplaceHashIvyBridge = 0xa8c5e65905bd32aULL, kDisplaceHashHaswell = 0xa8580b4155b7d70aULL;
+static const size_t kDisplaceSize = 780;
 enum { kNothingToDisplace = 2 };
 typedef int (*DisplaceFn)(char *pool, void *instruction, void *block, void *from, void *to, bool setAside, char *interval, bool a8, bool a9, void **fresh);
 static DisplaceFn originalDisplace;
@@ -5960,9 +5960,10 @@ static int hookedDisplace(char *pool, void *instruction, void *block, void *from
 static void hookDisplace(void *iCBE) {
     unsigned char *displace = (unsigned char *)dlsym(iCBE, "_ZN3USC18CTreeScanColorPool8DisplaceERN4iSTD11CLinkedListIPNS_19CGen4LIRInstructionENS_10"
                                                            "CAllocatorEE9CIteratorEPNS_18CGen4LIRBasicBlockENS_9TimeStampESB_bPNS_16LifetimeIntervalEbbRSD_");
-    if (displace && fnv1a(displace, kDisplaceSizeIVB) == kDisplaceHashIVB && !disabled("INTEL_DISPLACED_TWICE_FIX"))
+    const uint64_t hash = displace ? fnv1a(displace, kDisplaceSize) : 0;
+    if ((hash == kDisplaceHashIvyBridge || hash == kDisplaceHashHaswell) && !disabled("INTEL_DISPLACED_TWICE_FIX"))
         originalDisplace = (DisplaceFn)hookFunction(displace, (void *)hookedDisplace);
-    if (logging()) fprintf(stderr, "[inteltex] Ivy Bridge iCBE Displace %s\n", originalDisplace ? "hooked" : "NOT hooked");
+    if (logging()) fprintf(stderr, "[inteltex] iCBE Displace %s\n", originalDisplace ? "hooked" : "NOT hooked");
 }
 static void installICBEHook() {
     static bool done;
@@ -5983,6 +5984,7 @@ static void installICBEHook() {
     for (const char *path : kICBEPaths) if ((h = dlopen(path, RTLD_NOLOAD | RTLD_LAZY))) break;
     for (const char *path : kICBEPaths) if (!h && (h = dlopen(path, RTLD_LAZY))) break;  // the plugin loads it on demand
     unsigned char *entry = h ? (unsigned char *)dlsym(h, "CompilePixelShaderOpenGL") : nullptr;
+    if (h) hookDisplace(h);
     if (entry) originalCompilePixelShader = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShader);
     if (logging()) fprintf(stderr, "[inteltex] iCBE CompilePixelShaderOpenGL %s\n", originalCompilePixelShader ? "hooked" : "NOT hooked");
 }
