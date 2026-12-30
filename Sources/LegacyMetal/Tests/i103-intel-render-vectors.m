@@ -118,7 +118,7 @@ int main(int argc, char **argv) {
             tried++;
             if (!run(queue, source(stores ? "" : load->body, stores ? store->body : storeWords, inVertex), in, out, &why)) {
                 [failed addObject:[NSString stringWithFormat:@"%@: %@", what, why]];
-                continue;
+                break;  // after a compiler crash macOS can take 30 s for the next shader
             }
             int wrong = countWrong(in.contents, out.contents, stores ? store->want : load->want, stores ? store->layout : kFourLongs);
             if (wrong) [failed addObject:[NSString stringWithFormat:@"%@: %d of %d wrong", what, wrong, kCount]];
