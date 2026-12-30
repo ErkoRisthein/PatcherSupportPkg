@@ -19,7 +19,7 @@ page_file=${PAGE:-apps-page.html}
 out=$(mktemp -d)
 trap 'pkill -f "pageserver.py $port" 2>/dev/null; rm -rf "$out"' EXIT
 python3 -I "$T/tools/pageserver.py" "$port" "$out/result" > /dev/null 2>&1 &
-sleep 1
+curl -s -o /dev/null --retry 20 --retry-delay 1 --retry-connrefused "http://127.0.0.1:$port/$page_file"  # a busy Mac takes more than a second
 "$T/tools/crashwatch.sh" start "$out/reports"
 open -g -a Safari "http://127.0.0.1:$port/$page_file?report=1"
 for ((i = 0; i < secs; i++)); do [ -s "$out/result" ] && break; sleep 1; done
