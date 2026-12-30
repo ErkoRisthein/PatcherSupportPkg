@@ -90,9 +90,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     const char *id_ = "n91-kepler-read-write-formats";
     if (!(dev = reproDevice(argc, argv, "NVIDIA"))) return SKIP(id_, "no such GPU");
     if (dev.readWriteTextureSupport == MTLReadWriteTextureTierNone) return SKIP(id_, "%s has no read_write textures", dev.name.UTF8String);
-    // By Metal's rules a tier 1 GPU has these reads for the three R32 formats only. Kepler can do more; the HD 4000 hangs in them (its GPU is reset).
-    if (dev.readWriteTextureSupport == MTLReadWriteTextureTier1 && ![dev.name containsString:@"NVIDIA"] && !getenv("N91_ANY_GPU"))
-        return SKIP(id_, "%s reads only R32 formats in read_write textures, and others can hang it (N91_ANY_GPU=1 runs this anyway)", dev.name.UTF8String);
+    // By Metal's rules a tier 1 GPU has these reads for the three R32 formats only. Kepler and Haswell can do more; the HD 4000's GPU hangs in them.
+    if ([dev.name containsString:@"HD Graphics 4000"] && !getenv("N91_ANY_GPU"))
+        return SKIP(id_, "without the Intel adapter's fix this hangs %s (N91_ANY_GPU=1 runs it)", dev.name.UTF8String);
     NSError *error = nil;
     MTLCompileOptions *options = [MTLCompileOptions new];
     options.languageVersion = MTLLanguageVersion2_4;
