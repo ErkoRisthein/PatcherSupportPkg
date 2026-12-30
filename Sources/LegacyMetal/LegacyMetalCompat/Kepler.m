@@ -3,7 +3,7 @@
 // (NVIDIAAdapter/); items 58 and 62 need both. Methods are found by name and patched code by its bytes; what isn't recognised is left
 // alone. The item numbers are the ones in FIXES.md. LEGACY_METAL_KEPLER_<name>=0 turns one off.
 //
-//  44. MetalFX's temporal scaler, which needs quad-group functions: reported unsupported
+//  44. MetalFX's temporal scaler, which needs quad-group functions: reported unsupported if the adapter's are switched off
 //  53. small stencil uploads not ordered before the blit encoder's next command: ordered
 //  54. methods the driver lacks (swizzled views, indirect command buffers): a plain view where that's the same, no ICB
 //  55. MSAA resolves into level 1+ never arrived after a pass that draws: through a temporary texture
@@ -2258,8 +2258,9 @@ static void installMPSGraphSoftMax(void) {
 
 // ---- 44. MetalFX's temporal scaler -----------------------------------------------------------------------------------
 // +[MTLFXTemporalScalerDescriptor supportsDevice:] says yes for Kepler, but its compiler can't build the quad_shuffle_xor,
-// quad_sum and simd_sum the temporal pass uses, and the first encode crashed in the driver. It's reported unsupported
-// and not created; the spatial scaler works. Test: s58.
+// quad_sum and simd_sum the temporal pass uses, and the first encode crashed in the driver. The compiler adapter has them now
+// (NVAIR_SIMD_GROUPS, NVAIR_ROTATE_FIX, NVAIR_QUAD_ARGUMENTS; n81), with which the scaler encodes and upscales: only with one
+// of those switched off is it reported unsupported and not created. Tests: s58, n82.
 typedef BOOL (*SupportsDeviceIMP)(id, SEL, id);
 typedef id (*NewTemporalIMP)(id, SEL, id) RETURNS_RETAINED;
 typedef id (*NewTemporalCompilerIMP)(id, SEL, id, id) RETURNS_RETAINED;
@@ -2267,8 +2268,6 @@ static SupportsDeviceIMP origTemporalSupportsDevice;
 static NewTemporalIMP origNewTemporalScaler;
 static NewTemporalCompilerIMP origNewTemporalScalerCompiler;
 
-// Kepler has them from the compiler adapter (NVAIR_SIMD_GROUPS, NVAIR_ROTATE_FIX, NVAIR_QUAD_ARGUMENTS; n74), with which the
-// scaler encodes and upscales: the limit is left for an adapter with those switched off.
 static BOOL noQuadGroupDevice(id device) {
     if (!device || strncmp(object_getClassName(device), "NVMTL", 5)) return NO;
     return switchedOff("NVAIR_SIMD_GROUPS") || switchedOff("NVAIR_ROTATE_FIX") || switchedOff("NVAIR_QUAD_ARGUMENTS");
