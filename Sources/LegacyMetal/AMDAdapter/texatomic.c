@@ -2149,6 +2149,67 @@ static unsigned narrowUnsignedConstants(void *module) {
     return rewritten;
 }
 
+// libAMDIL902 crashes on a lane of a 64-bit vector whose number is only known at run time (`wide[i] = x`, and `x = wide[i]` for a vector that
+// isn't read from memory just then). Each lane is compared with the number instead. (a43, i122)
+enum { kOpcodeInsertElement = 60, kMostWideLanes = 4 };
+static bool pickedAtRunTime(void *inst) {
+    const bool puts = isInstruction(inst, kOpcodeInsertElement);
+    uint64_t constant;
+    if ((!puts && !isInstruction(inst, kOpcodeExtractElement)) || hungOffUses(inst) || numOperands(inst) != (puts ? 3 : 2)) return false;
+    void *vector = operand(inst, 0), *lane = elementType(typeOf(vector));
+    return typeID(lane) == kTypeInteger && intBits(lane) == 64 && arrayLength(typeOf(vector)) <= kMostWideLanes &&
+           !constantIntValue(operand(inst, puts ? 2 : 1), &constant) && (puts || !isInstruction(vector, kOpcodeLoad));
+}
+static void *wideLane(void *vector, void *index, void *before) {
+    void *lane = api.userNew(96, 2);
+    api.extractElement(lane, vector, index, &kNoName, before);
+    return lane;
+}
+static void *eitherOf(void *condition, void *yes, void *no, void *before) {
+    void *select = api.userNew(96, 3);
+    api.selectInit(select, condition, yes, no, &kNoName, before);
+    return select;
+}
+static unsigned wideLanesByIndex(void *module) {
+    if (disabled("AMD_WIDE_LANE_FIX") || !api.cmpCreate || !api.extractElement || !api.insertElement || !api.selectInit || !api.userNew) return 0;
+    enum { kMax = 256 };
+    void *found[kMax];
+    unsigned count = 0;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *fn = nextNode(functions); fn != functions; fn = nextNode(fn)) {
+        char *function = fn - kFunctionNode, *blocks = function + kFunctionBlocks;
+        if (*(void **)(function + kFunctionParent) != module) return 0;  // layout mismatch: leave the module alone
+        for (char *bn = nextNode(blocks); bn != blocks; bn = nextNode(bn)) {
+            char *block = bn - kBlockNode, *insts = block + kBlockInstructions;
+            if (*(void **)(block + kBlockParent) != function) return 0;
+            for (char *in = nextNode(insts); in != insts; in = nextNode(in)) {
+                char *inst = in - kInstructionNode;
+                if (*(void **)(inst + kInstructionParent) != block) return 0;
+                if (count < kMax && pickedAtRunTime(inst)) found[count++] = inst;
+            }
+        }
+    }
+    for (unsigned c = 0; c < count; c++) {
+        void *inst = found[c], *vector = operand(inst, 0);
+        const bool puts = isInstruction(inst, kOpcodeInsertElement);
+        void *picked = operand(inst, puts ? 2 : 1), *i32 = api.getInt32Ty(api.getContext(inst)), *result = puts ? vector : NULL;
+        for (unsigned k = 0; k < arrayLength(typeOf(vector)); k++) {
+            void *index = api.constantIntGet(i32, k, false), *lane = wideLane(vector, index, inst);
+            void *isPicked = api.cmpCreate(kOpcodeICmp, kPredicateEQ, picked, api.constantIntGet(typeOf(picked), k, false), &kNoName, inst);
+            if (puts) {
+                void *merged = api.userNew(96, 3);
+                api.insertElement(merged, result, eitherOf(isPicked, operand(inst, 1), lane, inst), index, &kNoName, inst);
+                result = merged;
+            } else {
+                result = result ? eitherOf(isPicked, lane, result, inst) : lane;
+            }
+        }
+        api.replaceAllUsesWith(inst, result);
+        api.eraseFromParent(inst);
+    }
+    return count;
+}
+
 // libAMDIL902's setcc on i64 operands has an i64 result, which no select or brcond pattern takes ("Cannot select")
 // when the result is sign-extended or branched on (a20). Every i64 comparison is done on the 32-bit halves.
 enum { kWideXor = 28, kPredicateUGE = 35, kPredicateSGE = 39 };
@@ -2208,7 +2269,7 @@ static unsigned wideCompares(void *module) {
 // whose i64 result no brcond pattern takes ("Cannot select: brcond (i64 setcc ...)") (a21). The DAG is built per
 // block, so in code with 64-bit integers every conditional branch tests `extract_bits(zext c, 0, 1) != 0` and 32-bit
 // switch values go through extract_bits, which the combiner doesn't look into.
-enum { kOpcodeBr = 2, kOpcodeSwitch = 3, kOpcodeSExtWide = 38, kOpcodeInsertElement = 60 };
+enum { kOpcodeBr = 2, kOpcodeSwitch = 3, kOpcodeSExtWide = 38 };
 static bool maskedSwitch(void *term, void *i32, void **x, unsigned *bits) {  // singleBitTests: switch (x & (2^w - 1))
     if (!isInstruction(term, kOpcodeSwitch) || !hungOffUses(term)) return false;
     void *cond = anyOperand(term, 0), *a = cond;
@@ -3100,6 +3161,7 @@ static const ModuleFix kModuleFixes[] = {
     {wideMulHi, "%u 64-bit mul_hi call(s) built from 32-bit halves"},
     {zextShiftHalves, "%u zext shift(s) built from halves"},
     {constantMinMax, "%u min/max/clamp call(s) with constant arguments folded"},
+    {wideLanesByIndex, "%u lane(s) of 64-bit vectors picked with comparisons"},
     {wideCompares, "%u 64-bit comparison(s) done on the 32-bit halves"},
     {wideBitBranches, "%u branch(es) on bits of a 64-bit value tested through extract_bits"},
     {shiftedDividends, "%u signed division(s) of a cut 64-bit value: dividend built from the halves"},
