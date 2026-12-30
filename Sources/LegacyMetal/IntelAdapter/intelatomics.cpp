@@ -6223,6 +6223,42 @@ static unsigned expandConstantCopies(LLVMModuleRef module) {
     return (unsigned)copies.size();
 }
 
+// Private arrays indexed with a variable whose size isn't a multiple of 16 bytes, as `int n[17] = {}`: where the array is cleared or copied whole,
+// the back end merges the stores into wider ones, takes the array to start at a multiple of their size from then on and makes addresses in it
+// with an or. But the copies of a SIMD group's threads lie one right after the other, so with 68 bytes the second thread's starts at 4, and its
+// n[1] was n[0] and its n[3] was n[2] (i95, in kernels; the stock compiler too). Such variables are padded to a multiple of 16 bytes. Runs after
+// selectPrivateArrayIndices, which wants to see the arrays as the front end declared them.
+static unsigned padUnevenArrays(LLVMModuleRef module) {
+    const char *dataLayout = LLVMGetDataLayoutStr(module);
+    if (disabled("INTEL_UNEVEN_ARRAY_FIX") || !dataLayout) return 0;
+    enum { kWidestStore = 16 };
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMTypeRef i8 = LLVMInt8TypeInContext(context), i32 = LLVMInt32TypeInContext(context);
+    LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    unsigned padded = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        LLVMBasicBlockRef entry = LLVMGetFirstBasicBlock(f);
+        for (LLVMValueRef inst = entry ? LLVMGetFirstInstruction(entry) : nullptr, next; inst; inst = next) {
+            next = LLVMGetNextInstruction(inst);
+            if (!LLVMIsAAllocaInst(inst) || !sharing::isConstantOne(LLVMGetOperand(inst, 0)) || !sharing::hasVariableIndex(inst)) continue;
+            const unsigned uneven = LLVMABISizeOfType(layout, LLVMGetAllocatedType(inst)) % kWidestStore;
+            if (!uneven) continue;
+            LLVMTypeRef members[] = {LLVMGetAllocatedType(inst), LLVMArrayType(i8, kWidestStore - uneven)};
+            LLVMPositionBuilderBefore(b, inst);
+            LLVMValueRef variable = LLVMBuildAlloca(b, LLVMStructTypeInContext(context, members, 2, false), "");
+            LLVMSetAlignment(variable, LLVMGetAlignment(inst));
+            LLVMValueRef firstMember[] = {LLVMConstInt(i32, 0, 0), LLVMConstInt(i32, 0, 0)};
+            LLVMReplaceAllUsesWith(inst, LLVMBuildGEP(b, variable, firstMember, 2, ""));
+            LLVMInstructionEraseFromParent(inst);
+            padded++;
+        }
+    }
+    LLVMDisposeBuilder(b);
+    LLVMDisposeTargetData(layout);
+    return padded;
+}
+
 // ---- inline asm ---------------------------------------------------------------------------------------------------
 // ANGLE writes __asm__("") into every loop it translates; IGILInstructionCleanup asks every call for its callee's name
 // and dereferences null for inline asm, crashing the compiler service (i81; Electron windows with Skia's blur shadows
@@ -6298,6 +6334,7 @@ static const ModuleFix kModuleFixes[] = {
     {splitPrivatePointerSelects, "%u load(s)/store(s) through a select of private pointers split per pointer"},
     {widenNarrowPrivateArrays, "%u private array(s) of bytes / halfwords done on 32-bit words"},  // before selectPrivateArrayIndices, which then rewrites the i32 arrays
     {selectPrivateArrayIndices, "%u variable-index private array access(es) done at constant indices"},
+    {padUnevenArrays, "%u private array(s) padded to a multiple of 16 bytes"},
     {sharePrivateArrays, "%u private array(s) put in the memory of one that no path uses with them"},
     {volatilizePunnedAccesses, "%u access(es) to a buffer viewed as different types made volatile"},
     {expandConstantCopies, "%u constant-length copie(s) done as 32-bit loads and stores"},  // after volatilizePunnedAccesses (see there)
