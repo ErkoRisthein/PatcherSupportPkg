@@ -1,5 +1,5 @@
 // s58-intel-metalfx-temporal: a temporal scaler MetalFX says is supported must encode; on Haswell / Ivy Bridge it
-// crashed the app. Fix: MetalOldCompat item 44 MTLSHIM_METALFX_TEMPORAL.
+// crashed the app, since the compiler plugin lacks the quad-group functions it uses. Fix: IntelTextureAtomics, INTEL_SIMD_GROUP_FIX (n81).
 // Checks: if supported, a 256 -> 512 scaler encodes a frame; if not, none is created. Argument: GPU name.
 #import "repro.h"
 #import <MetalFX/MetalFX.h>
