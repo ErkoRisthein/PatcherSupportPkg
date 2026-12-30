@@ -1265,10 +1265,21 @@ static void keplerTextureAtomics(void) {
 // slot the sum of its draws (0 for none, as Apple's GPUs). Test: n08 on the GTX 770.
 enum { kVisSlots = 16384, kVisLateSlots = 32768 };  // Metal takes offsets below 256 KB
 static id (*visDriverNewBuffer)(id, SEL, NSUInteger, MTLResourceOptions) RETURNS_RETAINED;  // set by item 60
+// The buffers are used again when their command buffer is done: a new one for every pass took half the time this adds to it.
+enum { kVisRecordBytes = 4096, kVisKeptBuffers = 64 };
+NAMED_FOR_DRIVER("KeplerVisibilityBuffers")
+@interface KeplerVisibilityBuffers : NSObject {
+@public
+    id<MTLBuffer> slots, records;  // records: shared, for up to kVisRecordBytes
+}
+@end
+@implementation KeplerVisibilityBuffers
+@end
 NAMED_FOR_DRIVER("KeplerVisibilityState")
 @interface KeplerVisibilityState : NSObject {
 @public
-    id<MTLBuffer> app, slots;
+    id<MTLBuffer> app;
+    KeplerVisibilityBuffers *buffers;
     id commandBuffer;
     MTLVisibilityResultMode mode;
     NSUInteger appOffset, used;
@@ -1284,32 +1295,64 @@ static RenderEncoderIMP visOrigEncoder;
 static EndEncodingIMP visOrigEndEncoding;
 typedef void (*VisModeIMP)(id, SEL, MTLVisibilityResultMode, NSUInteger);
 static VisModeIMP visOrigMode;
-static id<MTLBuffer> visNewSlots(id<MTLDevice> device, id<MTLBuffer> app) {
+static os_unfair_lock visLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray<KeplerVisibilityBuffers *> *visFreeBuffers(id<MTLDevice> device) {  // under visLock
+    static const void *const kKey = &kKey;
+    NSMutableArray *list = objc_getAssociatedObject(device, kKey);
+    if (!list) objc_setAssociatedObject(device, kKey, list = [NSMutableArray array], OBJC_ASSOCIATION_RETAIN);
+    return list;
+}
+static KeplerVisibilityBuffers *visTakeBuffers(id<MTLDevice> device, id<MTLBuffer> app) {
     NSUInteger length = (kVisSlots + MIN((app.length + 7) / 8, kVisLateSlots)) * 8;  // the draws' slots, then one for each of the app's (visBeforeDraw)
-    return visDriverNewBuffer ? visDriverNewBuffer(device, @selector(newBufferWithLength:options:), length, MTLResourceStorageModePrivate)
-                              : [device newBufferWithLength:length options:MTLResourceStorageModePrivate];
+    KeplerVisibilityBuffers *buffers = nil;
+    os_unfair_lock_lock(&visLock);
+    NSMutableArray<KeplerVisibilityBuffers *> *list = visFreeBuffers(device);
+    for (NSUInteger i = list.count; i-- > 0 && !buffers;)
+        if (list[i]->slots.length >= length) {
+            buffers = list[i];
+            [list removeObjectAtIndex:i];
+        }
+    os_unfair_lock_unlock(&visLock);
+    if (buffers) return buffers;
+    buffers = [KeplerVisibilityBuffers new];  // the driver's own method: only slots that were written get read, no zero fill (item 60)
+    buffers->slots = visDriverNewBuffer ? visDriverNewBuffer(device, @selector(newBufferWithLength:options:), length, MTLResourceStorageModePrivate)
+                                        : [device newBufferWithLength:length options:MTLResourceStorageModePrivate];
+    buffers->records = [device newBufferWithLength:kVisRecordBytes options:MTLResourceStorageModeShared];
+    return buffers->slots && buffers->records ? buffers : nil;
+}
+static void visGiveBack(id<MTLDevice> device, KeplerVisibilityBuffers *buffers) {
+    NS_VALID_UNTIL_END_OF_SCOPE KeplerVisibilityBuffers *oldest = nil;  // released after the lock
+    os_unfair_lock_lock(&visLock);
+    NSMutableArray<KeplerVisibilityBuffers *> *list = visFreeBuffers(device);
+    [list addObject:buffers];
+    if (list.count > kVisKeptBuffers) {
+        oldest = list[0];
+        [list removeObjectAtIndex:0];
+    }
+    os_unfair_lock_unlock(&visLock);
+}
+static KeplerVisibilityState *visNewState(id commandBuffer, id<MTLBuffer> app, KeplerVisibilityBuffers *buffers) {
+    KeplerVisibilityState *state = [KeplerVisibilityState new];
+    state->app = app;
+    state->buffers = buffers;
+    state->commandBuffer = commandBuffer;
+    state->mode = MTLVisibilityResultModeDisabled;
+    state->records = [NSMutableData data];
+    state->touched = [NSMutableIndexSet indexSet];
+    state->drawn = [NSMutableIndexSet indexSet];
+    return state;
 }
 static id visRenderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
     id<MTLBuffer> app = descriptor.visibilityResultBuffer;
     if (!app) return visOrigEncoder(self, _cmd, descriptor);
-    id<MTLDevice> device = ((id<MTLCommandBuffer>)self).device;  // the driver's own method: every slot gets written, no zero fill (item 60)
-    id<MTLBuffer> slots = visNewSlots(device, app);
-    if (!slots) return visOrigEncoder(self, _cmd, descriptor);
+    KeplerVisibilityBuffers *buffers = visTakeBuffers(((id<MTLCommandBuffer>)self).device, app);
+    if (!buffers) return visOrigEncoder(self, _cmd, descriptor);
     MTLRenderPassDescriptor *redirected = [descriptor copy];
-    redirected.visibilityResultBuffer = slots;
+    redirected.visibilityResultBuffer = buffers->slots;
     id encoder = visOrigEncoder(self, _cmd, redirected);
     if (encoder) {
-        KeplerVisibilityState *state = [KeplerVisibilityState new];
-        state->app = app;
-        state->slots = slots;
-        state->commandBuffer = self;
-        state->mode = MTLVisibilityResultModeDisabled;
-        state->records = [NSMutableData data];
-        state->touched = [NSMutableIndexSet indexSet];
-        state->drawn = [NSMutableIndexSet indexSet];
         visTracking = YES;
-        nvState(encoder)->visibility = state;
-        keepUntilCompleted(self, slots);
+        nvState(encoder)->visibility = visNewState(self, app, buffers);
     }
     return encoder;
 }
@@ -1413,15 +1456,22 @@ static void visWriteSums(KeplerVisibilityState *state) {
         [state->records appendBytes:record length:sizeof record];
     }];
     uint32_t count = (uint32_t)(state->records.length / 8);
-    if (!count) return;
     id<MTLCommandBuffer> commandBuffer = state->commandBuffer;
-    id<MTLComputePipelineState> pipeline = visSumPipeline(commandBuffer.device);
+    id<MTLDevice> device = commandBuffer.device;
+    KeplerVisibilityBuffers *buffers = state->buffers;
+    if (!count && commandBuffer.retainedReferences) {  // the GPU writes and reads nothing in them
+        visGiveBack(device, buffers);
+        return;
+    }
+    [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> completed) { visGiveBack(device, buffers); }];
+    id<MTLComputePipelineState> pipeline = count ? visSumPipeline(device) : nil;
     if (!pipeline) return;
-    id<MTLBuffer> records = [commandBuffer.device newBufferWithBytes:state->records.bytes length:state->records.length options:MTLResourceStorageModeShared];
-    keepUntilCompleted(commandBuffer, records);
+    id<MTLBuffer> records = buffers->records;
+    if (state->records.length <= kVisRecordBytes) memcpy(records.contents, state->records.bytes, state->records.length);
+    else keepUntilCompleted(commandBuffer, records = [device newBufferWithBytes:state->records.bytes length:state->records.length options:MTLResourceStorageModeShared]);
     id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
     [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:state->slots offset:0 atIndex:0];
+    [encoder setBuffer:buffers->slots offset:0 atIndex:0];
     [encoder setBuffer:records offset:0 atIndex:1];
     [encoder setBuffer:state->app offset:0 atIndex:2];
     [encoder setBytes:&count length:sizeof count atIndex:3];
@@ -1436,30 +1486,15 @@ static const void *const kVisParallelKey = &kVisParallelKey;
 static RenderEncoderIMP visOrigParallelEncoder;
 static EndEncodingIMP visOrigParallelEnd;
 static id (*visOrigPart)(id, SEL);
-static KeplerVisibilityState *visNewState(id commandBuffer, id<MTLBuffer> app, id<MTLBuffer> slots) {
-    KeplerVisibilityState *state = [KeplerVisibilityState new];
-    state->app = app;
-    state->slots = slots;
-    state->commandBuffer = commandBuffer;
-    state->mode = MTLVisibilityResultModeDisabled;
-    state->records = [NSMutableData data];
-    state->touched = [NSMutableIndexSet indexSet];
-    state->drawn = [NSMutableIndexSet indexSet];
-    return state;
-}
 static id visParallelEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
     id<MTLBuffer> app = descriptor.visibilityResultBuffer;
     if (!app) return visOrigParallelEncoder(self, _cmd, descriptor);
-    id<MTLDevice> device = ((id<MTLCommandBuffer>)self).device;
-    id<MTLBuffer> slots = visNewSlots(device, app);
-    if (!slots) return visOrigParallelEncoder(self, _cmd, descriptor);
+    KeplerVisibilityBuffers *buffers = visTakeBuffers(((id<MTLCommandBuffer>)self).device, app);
+    if (!buffers) return visOrigParallelEncoder(self, _cmd, descriptor);
     MTLRenderPassDescriptor *redirected = [descriptor copy];
-    redirected.visibilityResultBuffer = slots;
+    redirected.visibilityResultBuffer = buffers->slots;
     id encoder = visOrigParallelEncoder(self, _cmd, redirected);
-    if (encoder) {
-        objc_setAssociatedObject(encoder, kVisParallelKey, visNewState(self, app, slots), OBJC_ASSOCIATION_RETAIN);
-        keepUntilCompleted(self, slots);
-    }
+    if (encoder) objc_setAssociatedObject(encoder, kVisParallelKey, visNewState(self, app, buffers), OBJC_ASSOCIATION_RETAIN);
     return encoder;
 }
 static id visPart(id self, SEL _cmd) {
