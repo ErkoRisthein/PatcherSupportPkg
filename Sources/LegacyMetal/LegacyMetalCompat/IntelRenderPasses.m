@@ -149,10 +149,34 @@ static void endEncoding(id self, SEL _cmd) {
     for (dispatch_block_t work in afterwards) work();
 }
 
+// The driver splits a parallel pass into parts, each an encoder of its own: one that loads or clears, the app's, and one that stores. In
+// between they neither load nor store, which loses a clear in the HiZ, and what the changes above keep in temporaries. So every part does
+// both, and is a whole pass to them. (s108)
+static const char kParallelEncoder[] = "MTLIGAccelParallelRenderCommandEncoder";
+static MTLRenderPassDescriptor *partOf(id parallelEncoder, const char *name) {
+    return object_getIvar(parallelEncoder, class_getInstanceVariable(objc_getClass(kParallelEncoder), name));
+}
+static void storeAndLoadBetween(MTLRenderPassAttachmentDescriptor *first, MTLRenderPassAttachmentDescriptor *app, MTLRenderPassAttachmentDescriptor *last) {
+    if (!app.texture) return;
+    first.storeAction = app.storeAction = MTLStoreActionStore;
+    app.loadAction = last.loadAction = MTLLoadActionLoad;
+}
+static void (*originalMakeParts)(id, SEL, MTLRenderPassDescriptor *);
+static void makeParts(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+    originalMakeParts(self, _cmd, descriptor);
+    MTLRenderPassDescriptor *first = partOf(self, "loadRenderPassDescriptor"), *app = partOf(self, "mainRenderPassDescriptor"),
+                            *last = partOf(self, "storeRenderPassDescriptor");
+    for (NSUInteger i = 0; i < kColorAttachments; i++) storeAndLoadBetween(first.colorAttachments[i], app.colorAttachments[i], last.colorAttachments[i]);
+    storeAndLoadBetween(first.depthAttachment, app.depthAttachment, last.depthAttachment);
+    storeAndLoadBetween(first.stencilAttachment, app.stencilAttachment, last.stencilAttachment);
+    report("parts of a parallel pass load and store");
+}
+
 void installIntelRenderPasses(void) {
     if (originalEncoder || !objc_getClass(kCommandBuffer) || switchedOff("LEGACY_METAL_INTEL_PASSES")) return;
     installIntelStencilTargets();
     originalEncoder = (void *)replaceMethod(kCommandBuffer, "renderCommandEncoderWithDescriptor:", (IMP)renderEncoder);
     originalEndEncoding = (void *)replaceMethod(kEncoder, "endEncoding", (IMP)endEncoding);
     originalSetColorStoreAction = (void *)replaceMethod(kEncoder, "setColorStoreAction:atIndex:", (IMP)setColorStoreAction);
+    originalMakeParts = (void *)replaceMethod(kParallelEncoder, "generateRenderPassDescriptors:", (IMP)makeParts);
 }
