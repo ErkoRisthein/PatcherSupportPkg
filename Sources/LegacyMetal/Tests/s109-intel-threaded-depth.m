@@ -72,14 +72,17 @@ static double drawing(id<MTLCommandQueue> queue, int levels) {
     [cb commit];
     return milliseconds() - start;
 }
+// The handlers draw on a queue of their own: they run on the thread that gives a queue its used command buffers back, so they'd wait forever for one
+// once the loop has taken all 64.
 static double slowestInHandlers(id<MTLCommandQueue> queue, BOOL scheduled) {
+    id<MTLCommandQueue> handlersQueue = [queue.device newCommandQueue];
     __block double slowest = 0;
     dispatch_group_t group = dispatch_group_create();
     for (int i = 0; i < 50; i++) {
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         dispatch_group_enter(group);
         MTLCommandBufferHandler handler = ^(id<MTLCommandBuffer> done) {
-            const double took = drawing(queue, 1 + i % 2 * 2);
+            const double took = drawing(handlersQueue, 1 + i % 2 * 2);
             @synchronized(queue) { slowest = MAX(slowest, took); }
             dispatch_group_leave(group);
         };
