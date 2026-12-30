@@ -1,13 +1,13 @@
 // s32-intel-depth-stencil-blit: depth and stencil blitted in must be seen by later passes; on the 12.x Intel driver
 // they tested as the old values (ANGLE's stencil copy). Fix: MetalOldCompat item 27. Checks: depth and stencil blitted
-// into a cleared 4x4 Depth32Float_Stencil8, then a draw testing both. Argument: GPU name.
+// into a cleared 4x4 Depth32Float_Stencil8 or into a view of it, as ANGLE does, then a draw testing both. Argument: GPU name.
 #import "repro.h"
 
 enum Case { kStencilFromBuffer, kDepthFromBuffer, kTextureToTexture };
 static const char *const kCaseNames[] = {"stencil from a buffer", "depth from a buffer", "depth and stencil from another texture"};
 
 // 1 if the draw passed the depth and stencil tests, 0 if not, -1 if something failed
-static int run(id<MTLDevice> dev, enum Case c) {
+static int run(id<MTLDevice> dev, enum Case c, BOOL throughView) {
     NSError *error = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:[@"#include <metal_stdlib>\nusing namespace metal;\n"
         "vertex float4 v(uint id [[vertex_id]]) { float2 p = float2((id << 1) & 2, id & 2); return float4(p * 2 - 1, 0.5, 1); }\n"
@@ -29,9 +29,13 @@ static int run(id<MTLDevice> dev, enum Case c) {
     id<MTLDepthStencilState> state = [dev newDepthStencilStateWithDescriptor:dsd];
 
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8 width:4 height:4 mipmapped:NO];
-    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
     td.storageMode = MTLStorageModePrivate;
     id<MTLTexture> target = [dev newTextureWithDescriptor:td], source = [dev newTextureWithDescriptor:td];
+    if (throughView) {
+        target = [target newTextureViewWithPixelFormat:target.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)];
+        source = [source newTextureViewWithPixelFormat:source.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)];
+    }
     MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO];
     cd.usage = MTLTextureUsageRenderTarget;
     cd.storageMode = MTLStorageModeManaged;
@@ -95,10 +99,12 @@ int main(int argc, char **argv) {
         id<MTLDevice> dev = reproDevice(argc, argv, "Intel");
         if (!dev) return SKIP(bug, "no such GPU");
         NSMutableArray<NSString *> *lost = [NSMutableArray array];
-        for (int c = 0; c < 3; c++) {
-            int result = run(dev, (enum Case)c);
+        for (int i = 0; i < 6; i++) {
+            const int c = i % 3;
+            const BOOL throughView = i >= 3;
+            int result = run(dev, (enum Case)c, throughView);
             if (result < 0) return FAIL(bug, "%s: %s: a pipeline or the command buffer failed", dev.name.UTF8String, kCaseNames[c]);
-            if (!result) [lost addObject:@(kCaseNames[c])];
+            if (!result) [lost addObject:[NSString stringWithFormat:@"%s%s", kCaseNames[c], throughView ? " into a view" : ""]];
         }
         if (lost.count)
             return FAIL(bug, "%s: copied in by a blit, a later render pass tests against the value from before it: %s", dev.name.UTF8String,
