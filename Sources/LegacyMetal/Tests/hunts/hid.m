@@ -1,0 +1,51 @@
+// hunt-k: hidden buffer slots (items 58 / 62) with shaders that have a read_write uint texture but no atomics; scissor rect arrays; parallel encoders with visibility
+#import "repro.h"
+enum { S = 64 };
+static id<MTLDevice> dev; static id<MTLCommandQueue> q; static id<MTLTexture> target;
+static NSString *const head = @"#include <metal_stdlib>\nusing namespace metal;\nstruct U { float4 x; };\nvertex float4 v(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }\n";
+static id<MTLRenderPipelineState> makePipe(NSString *body, BOOL show) { NSError *e = nil; id<MTLLibrary> l = [dev newLibraryWithSource:[head stringByAppendingString:body] options:nil error:&e]; if (!l) { printf("   compile: %s\n", e.localizedDescription.UTF8String); return nil; }
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new]; pd.vertexFunction = [l newFunctionWithName:@"v"]; pd.fragmentFunction = [l newFunctionWithName:@"f"]; pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; MTLRenderPipelineReflection *refl = nil;
+    id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:pd options:MTLPipelineOptionArgumentInfo reflection:&refl error:&e]; if (!p) printf("   pipeline: %s\n", e.localizedDescription.UTF8String);
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (show) { printf("   reflection:"); for (MTLArgument *a in refl.fragmentArguments) printf(" %s(type %d, index %d, active %d)", a.name.UTF8String, (int)a.type, (int)a.index, (int)a.active); puts(""); } return p; }
+static MTLRenderPassDescriptor *rpd(void) { MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor]; rp.colorAttachments[0].texture = target; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore; return rp; }
+static uint8_t px[S * S * 4];
+static void finish(id<MTLCommandBuffer> c) { id<MTLBlitCommandEncoder> b = [c blitCommandEncoder]; [b synchronizeResource:target]; [b endEncoding]; [c commit]; [c waitUntilCompleted]; [target getBytes:px bytesPerRow:S * 4 fromRegion:MTLRegionMake2D(0, 0, S, S) mipmapLevel:0]; if (c.error) printf("   ERROR %s\n", c.error.localizedDescription.UTF8String); }
+static const uint8_t *at(int x, int y) { return px + (y * S + x) * 4; }
+int main(int argc, char **argv) { @autoreleasepool {
+    dev = reproDevice(argc, argv, "NVIDIA"); q = [dev newCommandQueue];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:S height:S mipmapped:NO]; td.usage = MTLTextureUsageRenderTarget; target = [dev newTextureWithDescriptor:td];
+    td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO]; id<MTLTexture> color = [dev newTextureWithDescriptor:td]; uint8_t cp[64]; for (int i = 0; i < 16; i++) cp[i * 4] = 51, cp[i * 4 + 1] = 102, cp[i * 4 + 2] = 153, cp[i * 4 + 3] = 204; [color replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:cp bytesPerRow:16];
+    id<MTLBuffer> u = [dev newBufferWithLength:256 options:0], k30 = [dev newBufferWithLength:256 options:0]; float kv[4] = {0.2f, 0.4f, 0.6f, 0.8f}; memcpy(k30.contents, kv, 16);
+    // 1: an ANGLE-named function with a read_write uint texture (no atomics) and a color texture at index 1; the uint texture with and without atomic usage
+    const char *one[][2] = {{"read_write texture unused", ""}, {"read_write texture read", "c.r += float(img.read(uint2(0, 0)).x);"}};
+    for (int k = 0; k < 2; k++) for (int atomic = 0; atomic < 2; atomic++) { printf("1 %s, %s atomic usage\n", one[k][0], atomic ? "with" : "without");
+        id<MTLRenderPipelineState> p = makePipe([NSString stringWithFormat:@"fragment float4 f(constant U &ANGLE_angleUniforms [[buffer(0)]], texture2d<uint, access::read_write> img [[texture(0)]], texture2d<float> color [[texture(1)]]) { float4 c = color.read(uint2(0, 0)); %s return c + ANGLE_angleUniforms.x; }", one[k][1]], atomic == 0); if (!p) continue;
+        td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:S height:S mipmapped:NO]; td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; if (atomic) { if (@available(macOS 14, *)) td.usage |= MTLTextureUsageShaderAtomic; }
+        id<MTLTexture> img = [dev newTextureWithDescriptor:td]; static uint32_t zero[S * S]; [img replaceRegion:MTLRegionMake2D(0, 0, S, S) mipmapLevel:0 withBytes:zero bytesPerRow:S * 4];
+        id<MTLCommandBuffer> c = [q commandBuffer]; id<MTLRenderCommandEncoder> r = [c renderCommandEncoderWithDescriptor:rpd()]; [r setRenderPipelineState:p]; [r setFragmentBuffer:u offset:0 atIndex:0]; [r setFragmentTexture:img atIndex:0]; [r setFragmentTexture:color atIndex:1]; [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [r endEncoding]; finish(c);
+        printf("   color texture read: %d %d %d %d, want 51 102 153 204\n", at(32, 32)[0], at(32, 32)[1], at(32, 32)[2], at(32, 32)[3]); }
+    // 2: reflection only (no draw): an ANGLE-named function with an unused buffer at index 30
+    puts("2 unused buffer(30) in an ANGLE-named function"); makePipe(@"fragment float4 f(constant U &ANGLE_angleUniforms [[buffer(0)]], constant U &dead [[buffer(30)]], texture2d<float> color [[texture(1)]]) { return color.read(uint2(0, 0)) + ANGLE_angleUniforms.x; }", YES);
+    // 3: the app's own buffer at index 30 around a pipeline whose read_write texture has no atomics
+    { id<MTLRenderPipelineState> a = makePipe(@"fragment float4 f(texture2d<uint, access::read_write> img [[texture(0)]]) { return float4(float(img.read(uint2(0, 0)).x), 1, 0, 1); }", NO), b = makePipe(@"fragment float4 f(constant U &k [[buffer(30)]]) { return k.x; }", NO);
+      td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:S height:S mipmapped:NO]; td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; if (@available(macOS 14, *)) td.usage |= MTLTextureUsageShaderAtomic; id<MTLTexture> img = [dev newTextureWithDescriptor:td]; static uint32_t zero[S * S]; [img replaceRegion:MTLRegionMake2D(0, 0, S, S) mipmapLevel:0 withBytes:zero bytesPerRow:S * 4];
+      for (int order = 0; order < 4 && a && b; order++) { id<MTLCommandBuffer> c = [q commandBuffer]; id<MTLRenderCommandEncoder> r = [c renderCommandEncoderWithDescriptor:rpd()];
+          if (order == 0) [r setFragmentBuffer:k30 offset:0 atIndex:30]; if (order == 3) [r setFragmentBytes:kv length:16 atIndex:30];
+          [r setRenderPipelineState:a]; [r setFragmentTexture:img atIndex:0]; if (order == 1) [r setFragmentBuffer:k30 offset:0 atIndex:30]; [r setScissorRect:(MTLScissorRect){0, 0, 32, 64}]; [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+          if (order == 2) { id<MTLBuffer> bs[1] = {k30}; NSUInteger os[1] = {0}; [r setFragmentBuffers:bs offsets:os withRange:NSMakeRange(30, 1)]; [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; }
+          [r setRenderPipelineState:b]; [r setScissorRect:(MTLScissorRect){32, 0, 32, 64}]; [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [r endEncoding]; finish(c);
+          const char *names[] = {"buffer set before the texture pipeline", "buffer set while it is current", "setFragmentBuffers while it is current, a draw between", "setFragmentBytes before"};
+          printf("3 %-56s left %d %d %d %d (want 0 255 0 255), right %d %d %d %d (want 51 102 153 204)\n", names[order], at(8, 32)[0], at(8, 32)[1], at(8, 32)[2], at(8, 32)[3], at(48, 32)[0], at(48, 32)[1], at(48, 32)[2], at(48, 32)[3]); } }
+    // 4: setScissorRects:count: with one viewport
+    { id<MTLRenderPipelineState> p = makePipe(@"fragment float4 f() { return 1; }", NO); MTLScissorRect rs[3] = {{8, 8, 16, 16}, {0, 0, 64, 64}, {40, 40, 8, 8}};
+      for (int order = 0; order < 4 && p; order++) { id<MTLCommandBuffer> c = [q commandBuffer]; id<MTLRenderCommandEncoder> r = [c renderCommandEncoderWithDescriptor:rpd()]; [r setRenderPipelineState:p]; MTLViewport vp = {4, 4, 40, 40, 0, 1};
+          if (order == 0) { [r setViewport:vp]; [r setScissorRects:rs count:3]; } if (order == 1) { [r setScissorRects:rs count:3]; [r setViewport:vp]; } if (order == 2) { [r setScissorRects:rs count:3]; [r setViewports:&vp count:1]; [r setScissorRects:rs + 1 count:1]; } if (order == 3) { [r setViewport:vp]; [r setScissorRects:rs + 2 count:1]; [r setViewport:(MTLViewport){0, 0, 64, 64, 0, 1}]; }
+          [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [r endEncoding]; finish(c); int lit = 0, x0 = 99, x1 = -1, y0 = 99, y1 = -1; for (int i = 0; i < S * S; i++) if (px[i * 4]) { lit++; int x = i % S, y = i / S; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+          printf("4 scissor array order %d: lit %d (x %d..%d, y %d..%d)\n", order, lit, x0, x1, y0, y1); } }
+    // 5: a parallel encoder with a visibility buffer: two encoders, one draw each in a slot of its own, encoded in turn
+    { id<MTLRenderPipelineState> p = makePipe(@"fragment float4 f() { return 1; }", NO); id<MTLBuffer> vis = [dev newBufferWithLength:64 options:0]; memset(vis.contents, 0xee, 64); MTLRenderPassDescriptor *rp = rpd(); rp.visibilityResultBuffer = vis;
+      id<MTLCommandBuffer> c = [q commandBuffer]; id<MTLParallelRenderCommandEncoder> pr = [c parallelRenderCommandEncoderWithDescriptor:rp]; id<MTLRenderCommandEncoder> r1 = [pr renderCommandEncoder], r2 = [pr renderCommandEncoder];
+      [r1 setRenderPipelineState:p]; [r2 setRenderPipelineState:p]; [r1 setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0]; [r2 setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8]; [r1 setScissorRect:(MTLScissorRect){0, 0, 3, 1}]; [r2 setScissorRect:(MTLScissorRect){0, 0, 7, 1}];
+      [r2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [r1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [r2 endEncoding]; [r1 endEncoding]; [pr endEncoding]; [c commit]; [c waitUntilCompleted]; uint64_t *w = vis.contents; printf("5 parallel encoder, slots: %llu %llu (want 3 7)%s\n", w[0], w[1], c.error ? " ERROR" : ""); }
+    } return 0; }

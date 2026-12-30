@@ -1,0 +1,84 @@
+// hunt-a: compute kernels over 256 (a, b) pairs of 64-bit edge values, results compared with the CPU's
+#import "repro.h"
+#include <mach/mach_time.h>
+typedef unsigned long long U; typedef long long L;
+enum { N = 256 };
+typedef U (^F)(U a, U b); static unsigned gI;
+static double now(void) { static mach_timebase_info_data_t i; if (!i.denom) mach_timebase_info(&i); return mach_absolute_time() * 1e-9 * i.numer / i.denom; }
+static unsigned clz32(unsigned x) { return x ? __builtin_clz(x) : 32; } static unsigned ctz32(unsigned x) { return x ? __builtin_ctz(x) : 32; }
+int main(int argc, char **argv) { @autoreleasepool {
+    id<MTLDevice> dev = reproDevice(argc, argv, "NVIDIA"); id<MTLCommandQueue> q = [dev newCommandQueue];
+    static const U E[16] = {0, 1, 5, 0x7fffffff, 0x80000000ull, 0xffffffffull, 0x100000000ull, 0x8000000000000000ull, ~0ull, 31, 32, 33, 63, 1000003, 0x123456789abcdefull, (U)-7};
+    id<MTLBuffer> in = [dev newBufferWithLength:N * 16 options:0], out = [dev newBufferWithLength:N * 8 options:0], acc = [dev newBufferWithLength:8192 options:0];
+    for (int i = 0; i < N; i++) ((U *)in.contents)[i * 2] = E[i / 16], ((U *)in.contents)[i * 2 + 1] = E[i % 16];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor new]; td.textureType = MTLTextureType2DArray; td.pixelFormat = MTLPixelFormatR32Float; td.width = td.height = 4; td.arrayLength = 4; id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    for (int l = 0; l < 4; l++) { float v[16]; for (int i = 0; i < 16; i++) v[i] = 10 * (l + 1); [tex replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 slice:l withBytes:v bytesPerRow:16 bytesPerImage:64]; }
+    td = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatR32Float size:8 mipmapped:YES]; id<MTLTexture> cube = [dev newTextureWithDescriptor:td];
+    for (int f = 0; f < 6; f++) for (int lv = 0; lv < 4; lv++) { float v[64]; int sz = 8 >> lv; for (int i = 0; i < sz * sz; i++) v[i] = f * 1000 + lv * 100 + (i / sz) * 8 + i % sz; [cube replaceRegion:MTLRegionMake2D(0, 0, sz, sz) mipmapLevel:lv slice:f withBytes:v bytesPerRow:sz * 4 bytesPerImage:sz * sz * 4]; }
+    td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:4 height:4 mipmapped:NO]; td.mipmapLevelCount = 2; td.storageMode = MTLStorageModePrivate; id<MTLTexture> depth = [dev newTextureWithDescriptor:td];
+    { id<MTLBuffer> db = [dev newBufferWithLength:256 options:0]; for (int i = 0; i < 32; i++) ((float *)db.contents)[i] = i < 16 ? 0.25f : 0.75f; id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+      for (int lv = 0; lv < 2; lv++) [bl copyFromBuffer:db sourceOffset:lv * 64 sourceBytesPerRow:(4 >> lv) * 4 sourceBytesPerImage:64 sourceSize:MTLSizeMake(4 >> lv, 4 >> lv, 1) toTexture:depth destinationSlice:0 destinationLevel:lv destinationOrigin:MTLOriginMake(0, 0, 0)]; [bl endEncoding]; [cb commit]; [cb waitUntilCompleted]; }
+    NSMutableString *many = [NSMutableString stringWithString:@"r = a;"]; for (int k = 0; k < 24; k++) [many appendFormat:@" r = r / (b | %d) + a;", k * 2 + 1];
+    NSMutableString *many96 = [NSMutableString stringWithString:@"r = a;"]; for (int k = 0; k < 96; k++) [many96 appendFormat:@" r = r / (b | %d) + a;", k * 2 + 1];
+    struct { const char *name, *pre, *body; F f; long accWant; } C[] = {
+        {"udiv", "", "r = b ? a / b : 7;", ^U(U a, U b) { return b ? a / b : 7; }, -1},
+        {"urem", "", "r = b ? a % b : 7;", ^U(U a, U b) { return b ? a % b : 7; }, -1},
+        {"sdiv", "", "long x = a, y = b; r = (y == 0 || (y == -1 && x == (long)0x8000000000000000ul)) ? 7 : ulong(x / y);", ^U(U a, U b) { L x = a, y = b; return (y == 0 || (y == -1 && a == 0x8000000000000000ull)) ? 7 : (U)(x / y); }, -1},
+        {"srem", "", "long x = a, y = b; r = (y == 0 || (y == -1 && x == (long)0x8000000000000000ul)) ? 7 : ulong(x % y);", ^U(U a, U b) { L x = a, y = b; return (y == 0 || (y == -1 && a == 0x8000000000000000ull)) ? 7 : (U)(x % y); }, -1},
+        {"shl", "", "r = a << (b & 63);", ^U(U a, U b) { return a << (b & 63); }, -1},
+        {"lshr", "", "r = a >> (b & 63);", ^U(U a, U b) { return a >> (b & 63); }, -1},
+        {"ashr", "", "r = ulong(long(a) >> (b & 63));", ^U(U a, U b) { return (U)((L)a >> (b & 63)); }, -1},
+        {"shl of 1 by uint", "", "uint s = uint(b) & 63; r = 1ul << s;", ^U(U a, U b) { return 1ull << (b & 63); }, -1},
+        {"bool to ulong", "", "r = ulong(a > b) + ulong(a == b) * 3 + (a < b ? 0x100000000ul : 0ul);", ^U(U a, U b) { return (U)(a > b) + (U)(a == b) * 3 + (a < b ? 0x100000000ull : 0); }, -1},
+        {"bool to long, negative", "", "long m = -long(long(a) < long(b)); r = ulong(m) ^ a;", ^U(U a, U b) { L m = -(L)((L)a < (L)b); return (U)m ^ a; }, -1},
+        {"ulong2 divide", "", "ulong2 v = ulong2(a, b) / ulong2(b | 1, a | 1); r = v.x ^ (v.y << 1);", ^U(U a, U b) { return (a / (b | 1)) ^ ((b / (a | 1)) << 1); }, -1},
+        {"ulong2 shift", "", "ulong2 v = ulong2(a, b) << ulong2(b & 63, a & 63); r = v.x ^ (v.y >> 1);", ^U(U a, U b) { return (a << (b & 63)) ^ ((b << (a & 63)) >> 1); }, -1},
+        {"divide in a loop", "", "r = a; for (uint k = 0; k < 4; k++) r = r / (b | 1) + k + a;", ^U(U a, U b) { U r = a; for (unsigned k = 0; k < 4; k++) r = r / (b | 1) + k + a; return r; }, -1},
+        {"24 divisions", "", strdup(many.UTF8String), ^U(U a, U b) { U r = a; for (int k = 0; k < 24; k++) r = r / (b | (U)(k * 2 + 1)) + a; return r; }, -1},
+        {"struct around an array", "struct S { uint a[8]; };\n__attribute__((noinline)) uint sum(thread S *s) { uint t = 0; for (int k = 0; k < 8; k++) t += s->a[k] * (k + 1); return t; }\n",
+         "S s; for (uint k = 0; k < 8; k++) s.a[k] = uint(a) + k; s.a[uint(b) & 7] = 99; S u = s; u.a[(uint(a) >> 3) & 7] += 5; r = ulong(sum(&u)) << 32 | (s.a[uint(a) & 7] + u.a[3]);",
+         ^U(U a, U b) { unsigned s[8], t[8]; for (unsigned k = 0; k < 8; k++) s[k] = (unsigned)a + k; s[b & 7] = 99; memcpy(t, s, 32); t[((unsigned)a >> 3) & 7] += 5; unsigned m = 0; for (int k = 0; k < 8; k++) m += t[k] * (k + 1); return (U)m << 32 | (unsigned)(s[a & 7] + t[3]); }, -1},
+        {"struct around a byte array", "struct B { uchar a[8]; };\n", "B s; for (uint k = 0; k < 8; k++) s.a[k] = uchar(uint(a) + k * 37); s.a[uint(b) & 7] = uchar(uint(b) >> 3); B u = s; r = u.a[uint(a) & 7] + 256u * u.a[(uint(b) + 1) & 7] + 65536u * s.a[5];",
+         ^U(U a, U b) { unsigned char s[8]; for (unsigned k = 0; k < 8; k++) s[k] = (unsigned char)((unsigned)a + k * 37); s[b & 7] = (unsigned char)((unsigned)b >> 3); return (U)(s[a & 7] + 256u * s[((unsigned)b + 1) & 7] + 65536u * s[5]); }, -1},
+        {"clz, ctz, popcount (uint)", "", "r = clz(uint(a)) + 64 * ctz(uint(b)) + 4096 * popcount(uint(a ^ b));", ^U(U a, U b) { return clz32((unsigned)a) + 64 * ctz32((unsigned)b) + 4096 * (unsigned)__builtin_popcount((unsigned)(a ^ b)); }, -1},
+        {"int4 to bool4", "", "bool4 v = bool4(int4(int(a), int(b), int(a >> 32), int(b >> 32))); r = uint(v.x) + 2 * uint(v.y) + 4 * uint(v.z) + 8 * uint(v.w) + 16 * uint(bool(int(a)));",
+         ^U(U a, U b) { return (U)(((unsigned)a != 0) + 2 * ((unsigned)b != 0) + 4 * ((a >> 32) != 0) + 8 * ((b >> 32) != 0) + 16 * ((unsigned)a != 0)); }, -1},
+        {"atomic add after a branch", "", "uint v; if (g & 1) v = 3; else v = 5; atomic_fetch_add_explicit(acc, v, memory_order_relaxed); uint w = uint(b) & 1 ? uint(a) & 7 : 2; atomic_fetch_add_explicit(acc + 1, w, memory_order_relaxed); r = v;", ^U(U a, U b) { return 0; }, 1024},
+        {"array layer as uint", "", "constexpr sampler sm(filter::nearest); r = ulong(t.sample(sm, float2(0.5), uint(a), level(0)).x);", ^U(U a, U b) { return (unsigned)a > 3 ? 40 : 10 * ((unsigned)a + 1); }, -1},
+        {"array layer as uint, read()", "", "r = ulong(t.read(uint2(1, 1), min(uint(a), 3u), 0).x);", ^U(U a, U b) { return (unsigned)a > 3 ? 40 : 10 * ((unsigned)a + 1); }, -1},
+        {"pow of a negative base", "", "float x = -float(uint(a) & 7), y = float(uint(b) & 3); float p = pow(x, y); r = isnan(p) ? 777 : ulong(long(p));", ^U(U a, U b) { double x = -(double)(a & 7), y = (double)(b & 3); return (U)(L)pow(x, y); }, -1},
+        {"array layer, gather", "", "constexpr sampler sm(filter::nearest); r = ulong(t.gather(sm, float2(0.5), uint(a)).x);", ^U(U a, U b) { return (unsigned)a > 3 ? 40 : 10 * ((unsigned)a + 1); }, -1},
+        {"array layer 4..7 by uint", "", "constexpr sampler sm(filter::nearest); r = ulong(t.sample(sm, float2(0.5), uint(a) & 7, level(0)).x);", ^U(U a, U b) { return ((unsigned)a & 7) > 3 ? 40 : 10 * (((unsigned)a & 7) + 1); }, -1},
+        {"threadgroup bool", "", "threadgroup bool f; if ((g & 15) == 0) f = (a & 1) != 0; threadgroup_barrier(mem_flags::mem_threadgroup); r = f ? 5 : 9;", ^U(U a, U b) { return (a & 1) ? 5 : 9; }, -1},
+        {"bool2 to long2", "", "long2 m = long2(ulong2(a, b) > ulong2(b, a)); ulong2 z = ulong2(ulong2(a, b) == ulong2(b, 5)); r = ulong(m.x) + 2 * ulong(m.y) + 4 * z.x + 8 * z.y;", ^U(U a, U b) { return (U)(a > b) + 2 * (U)(b > a) + 4 * (U)(a == b) + 8 * (U)(b == 5); }, -1},
+        {"clz, ctz of narrow types", "", "r = uint(clz(ushort(a))) + 64 * uint(ctz(uchar(b))) + 4096 * uint(clz(uchar(a >> 4)));", ^U(U a, U b) { unsigned short x = (unsigned short)a; unsigned char y = (unsigned char)b, z = (unsigned char)(a >> 4); return (U)((x ? clz32(x) - 16 : 16) + 64 * (y ? ctz32(y) : 8) + 4096 * (z ? clz32(z) - 24 : 8)); }, -1},
+        {"96 divisions", "", strdup(many96.UTF8String), ^U(U a, U b) { U r = a; for (int k = 0; k < 96; k++) r = r / (b | (U)(k * 2 + 1)) + a; return r; }, -1},
+        {"atomics after a branch", "", "uint x; if (b & 1) x = uint(a) & 7; else x = g; atomic_fetch_sub_explicit(acc + 2, x, memory_order_relaxed); atomic_fetch_or_explicit(acc + 3, 1u << (x & 31), memory_order_relaxed); atomic_fetch_xor_explicit(acc + 4, x * 2654435761u, memory_order_relaxed); atomic_fetch_max_explicit(acc + 5, x, memory_order_relaxed); atomic_fetch_min_explicit(acc + 6, x + 3, memory_order_relaxed); atomic_fetch_and_explicit(acc + 7, ~(1u << (x & 31)), memory_order_relaxed); uint old = atomic_exchange_explicit(acc + 16 + g, x + 1, memory_order_relaxed); r = old + 1000ul * atomic_load_explicit(acc + 16 + g, memory_order_relaxed);",
+         ^U(U a, U b) { unsigned x = (b & 1) ? (unsigned)a & 7 : gI; return 1000ull * (x + 1); }, 2},
+        {"threadgroup cmpxchg", "", "threadgroup atomic_uint c; if ((g & 15) == 0) atomic_store_explicit(&c, uint(a) & 255, memory_order_relaxed); threadgroup_barrier(mem_flags::mem_threadgroup); uint e = (g & 15) < 8 ? uint(a) & 255 : 1000 + g; bool ok = atomic_compare_exchange_weak_explicit(&c, &e, e, memory_order_relaxed, memory_order_relaxed); r = uint(ok) + 2 * e;",
+         ^U(U a, U b) { return (U)((gI & 15) < 8 ? 1 + 2 * (a & 255) : 2 * (a & 255)); }, -1},
+        {"structs through calls", "struct S { uint a[8]; }; struct M { S s[2]; };\n__attribute__((noinline)) S twist(S s, uint k) { s.a[k & 7] += 1; return s; }\n__attribute__((noinline)) uint pick(M m, uint k) { return m.s[k & 1].a[(k >> 1) & 7]; }\n",
+         "S s; for (uint k = 0; k < 8; k++) s.a[k] = uint(a) * (k + 1); S u = twist(s, uint(b)); M m; m.s[0] = s; m.s[1] = u; m.s[uint(a) & 1].a[uint(b) & 7] ^= 0x55; r = ulong(pick(m, uint(b))) << 32 | uint(u.a[uint(b) & 7] - s.a[uint(b) & 7] + pick(m, uint(a)));",
+         ^U(U a, U b) { unsigned m[2][8]; for (unsigned k = 0; k < 8; k++) m[0][k] = m[1][k] = (unsigned)a * (k + 1); m[1][b & 7] += 1; m[a & 1][b & 7] ^= 0x55; unsigned kb = (unsigned)b, ka = (unsigned)a; return (U)m[kb & 1][(kb >> 1) & 7] << 32 | (unsigned)(1 + m[ka & 1][(ka >> 1) & 7]); }, -1},
+        {"narrow private arrays", "", "uchar c[16]; short h[8]; char sc[8]; for (uint k = 0; k < 16; k++) c[k] = uchar(uint(a) >> (k & 3)); for (uint k = 0; k < 8; k++) { h[k] = short(uint(b) * (k + 1)); sc[k] = char(uint(a) + k * 50); } c[uint(b) & 15] = uchar(uint(a) + 300); h[uint(a) & 7] = short(uint(b) >> 5); sc[uint(b) & 7] = char(uint(a) >> 9); int t0 = c[uint(a) & 15] + c[3]; int t1 = h[uint(b) & 7] + h[2]; int t2 = sc[uint(a) & 7] + sc[6]; r = ulong(uint(t0)) ^ (ulong(uint(t1)) << 16) ^ (ulong(uint(t2)) << 40);",
+         ^U(U a, U b) { unsigned char c[16]; short h[8]; signed char sc[8]; unsigned x = (unsigned)a, y = (unsigned)b; for (unsigned k = 0; k < 16; k++) c[k] = (unsigned char)(x >> (k & 3)); for (unsigned k = 0; k < 8; k++) { h[k] = (short)(y * (k + 1)); sc[k] = (signed char)(x + k * 50); } c[y & 15] = (unsigned char)(x + 300); h[x & 7] = (short)(y >> 5); sc[y & 7] = (signed char)(x >> 9); int t0 = c[x & 15] + c[3], t1 = h[y & 7] + h[2], t2 = sc[x & 7] + sc[6]; return (U)(unsigned)t0 ^ ((U)(unsigned)t1 << 16) ^ ((U)(unsigned)t2 << 40); }, -1},
+        {"cube read at a level", "", "uint face = g % 6, lv = (g / 6) % 4, sz = 8u >> lv, x = (g / 24) % sz, y = (g / 7) % sz; r = ulong(cu.read(uint2(x, y), face, lv).x);",
+         ^U(U a, U b) { unsigned g = gI, face = g % 6, lv = (g / 6) % 4, sz = 8u >> lv, x = (g / 24) % sz, y = (g / 7) % sz; return (U)(face * 1000 + lv * 100 + y * 8 + x); }, -1},
+        {"depth compare at level 0/1", "", "constexpr sampler cs(filter::nearest, mip_filter::nearest, compare_func::less); r = ulong(dp.sample_compare(cs, float2(0.5), 0.5, level(float(uint(a) & 1))) * 100);", ^U(U a, U b) { return (a & 1) ? 100 : 0; }, -1},
+    };
+    for (unsigned c = 0; c < sizeof C / sizeof *C; c++) {
+        if (argc > 2) { bool hit = false; for (int i = 2; i < argc; i++) hit |= strstr(C[c].name, argv[i]) != NULL; if (!hit) continue; }
+        NSString *src = [NSString stringWithFormat:@"%@#include <metal_stdlib>\nusing namespace metal;\n%skernel void k(device const ulong *in [[buffer(0)]], device ulong *out [[buffer(1)]], device atomic_uint *acc [[buffer(2)]], texture2d_array<float> t [[texture(0)]], texturecube<float> cu [[texture(1)]], depth2d<float> dp [[texture(2)]], uint3 gid [[thread_position_in_grid]]) { uint g = gid.x; ulong a = in[g * 2], b = in[g * 2 + 1]; ulong r = 0; %s out[g] = r; }\n", reproUniqueComment(), C[c].pre, C[c].body];
+        NSError *e = nil; double t0 = now(); id<MTLLibrary> l = [dev newLibraryWithSource:src options:nil error:&e]; if (!l) { printf("%-28s front end: %s\n", C[c].name, e.localizedDescription.UTF8String); continue; }
+        id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"k"] error:&e]; double t1 = now();
+        if (!p) { printf("%-28s NO PIPELINE (%.2f s): %s\n", C[c].name, t1 - t0, [e.localizedDescription substringToIndex:MIN(e.localizedDescription.length, 150)].UTF8String); fflush(stdout); continue; }
+        memset(out.contents, 0xee, N * 8); memset(acc.contents, 0, 8192); ((unsigned *)acc.contents)[6] = ((unsigned *)acc.contents)[7] = ~0u;
+        id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder]; [ce setComputePipelineState:p]; [ce setBuffer:in offset:0 atIndex:0]; [ce setBuffer:out offset:0 atIndex:1]; [ce setBuffer:acc offset:0 atIndex:2]; [ce setTexture:tex atIndex:0]; [ce setTexture:cube atIndex:1]; [ce setTexture:depth atIndex:2];
+        [ce dispatchThreadgroups:MTLSizeMake(N / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)]; [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        int wrong = 0, at = -1; U *o = out.contents, *n = in.contents;
+        if (C[c].accWant == 2) { unsigned *u = acc.contents, w[8] = {0, 0, 0, 0, 0, 0, ~0u, ~0u}; int bad = 0; for (unsigned i = 0; i < N; i++) { unsigned x = (n[i * 2 + 1] & 1) ? (unsigned)n[i * 2] & 7 : i; w[2] -= x; w[3] |= 1u << (x & 31); w[4] ^= x * 2654435761u; if (x > w[5]) w[5] = x; if (x + 3 < w[6]) w[6] = x + 3; w[7] &= ~(1u << (x & 31)); gI = i; bad += o[i] != C[c].f(n[i * 2], n[i * 2 + 1]); }
+            printf("%-28s compile %.2f s  xchg %d of %d wrong;", C[c].name, t1 - t0, bad, N); static const char *nm[] = {"", "", "sub", "or", "xor", "max", "min", "and"}; for (int k = 2; k < 8; k++) printf(" %s %s", nm[k], u[k] == w[k] ? "ok" : "WRONG"); printf("\n"); fflush(stdout); continue; }
+        if (C[c].accWant >= 0) { unsigned *u = acc.contents; long want1 = 0; for (int i = 0; i < N; i++) want1 += (n[i * 2 + 1] & 1) ? (n[i * 2] & 7) : 2; printf("%-28s compile %.2f s  sums %u (want %ld), %u (want %ld)%s\n", C[c].name, t1 - t0, u[0], C[c].accWant, u[1], want1, u[0] == C[c].accWant && u[1] == want1 ? "" : "  WRONG"); fflush(stdout); continue; }
+        for (int i = 0; i < N; i++) { gI = i; if (o[i] != C[c].f(n[i * 2], n[i * 2 + 1]) && !wrong++) at = i; } gI = at < 0 ? 0 : at;
+        printf("%-28s compile %.2f s  %d of %d wrong", C[c].name, t1 - t0, wrong, N); if (wrong) printf(", first a=0x%llx b=0x%llx: got 0x%llx want 0x%llx", n[at * 2], n[at * 2 + 1], o[at], C[c].f(n[at * 2], n[at * 2 + 1])); printf("\n"); fflush(stdout); }
+    return 0; } }
