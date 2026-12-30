@@ -1,7 +1,8 @@
-// n62-kepler-unretained-helpers: in a command buffer that retains nothing (commandBufferWithUnretainedReferences, MoltenVK's default) the
-// library's own temporary objects must live until the GPU is done. Fix: LegacyMetalCompat, Kepler.m (visibility slots of item 59, resolve
-// textures of item 55). Checks: visibility results and a resolve into level 1 in such command buffers, with everything the app itself
-// uses kept alive and other buffers and textures made and written between encoding and commit. Argument: GPU name.
+// n62-kepler-unretained-helpers: in a command buffer that retains nothing (commandBufferWithUnretainedReferences, or a descriptor that
+// says so: MoltenVK has both) the library's own temporary objects must live until the GPU is done. Fix: LegacyMetalCompat, Kepler.m
+// (visibility slots and records of item 59, resolve textures of item 55). Checks: visibility results and a resolve into level 1 in such
+// command buffers, with everything the app itself uses kept alive, and other buffers and textures made and written between encoding and
+// commit, which must keep what they hold. Argument: GPU name.
 #import "repro.h"
 
 static NSString *const src = @"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -27,7 +28,8 @@ int main(int argc, char **argv) {
         pd.rasterSampleCount = 4;
         id<MTLRenderPipelineState> pipeline = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
         if (!pipeline) return FAIL(bug, "%s: pipeline: %s", name, err.localizedDescription.UTF8String);
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:kSize height:kSize mipmapped:NO];
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:kSize height:kSize
+                                                                                  mipmapped:NO];
         td.textureType = MTLTextureType2DMultisample;
         td.sampleCount = 4;
         td.usage = MTLTextureUsageRenderTarget;
@@ -45,12 +47,14 @@ int main(int argc, char **argv) {
         id<MTLBuffer> visible = [dev newBufferWithLength:kRounds * 8 options:MTLResourceStorageModeShared];
         id<MTLBuffer> out = [dev newBufferWithLength:kSize * kSize * 4 options:MTLResourceStorageModeShared];
         id<MTLBuffer> contents = [dev newBufferWithLength:kLargest * 8 + kSize * kSize * 16 options:MTLResourceStorageModeShared];
+        MTLCommandBufferDescriptor *nothingRetained = [MTLCommandBufferDescriptor new];
+        nothingRetained.retainedReferences = NO;
         int wrongCounts = 0, wrongPixels = 0, overwritten = 0;
         uint64_t badCount = 0;
         unsigned badPixel = 0;
         const uint64_t want = kDraws * kSize * kSize * 2;  // 2 of 4 samples
         for (int round = 0; round < kRounds; round++) {
-            id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+            id<MTLCommandBuffer> cb = round & 1 ? [queue commandBufferWithDescriptor:nothingRetained] : [queue commandBufferWithUnretainedReferences];
             @autoreleasepool {
                 MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
                 rp.colorAttachments[0].texture = samples;
@@ -123,6 +127,6 @@ int main(int argc, char **argv) {
             return FAIL(bug, "%s: of %d rounds %d with a wrong visibility result (the first %llu, want %llu), %d with a wrong resolve (the first %u, "
                              "want 128), %d that wrote to memory of new buffers or textures", name, kRounds, wrongCounts, badCount, want, wrongPixels,
                         badPixel, overwritten);
-        return PASS(bug, "%s: %d command buffers without references: visibility results and resolves right", name, kRounds);
+        return PASS(bug, "%s: %d command buffers without references, made in both ways: visibility results and resolves right", name, kRounds);
     }
 }
