@@ -25,13 +25,16 @@ static Asker askerAt(const void *address) {
     enum { kPlaces = 1024, kAddressBits = 56 };
     static _Atomic(uint64_t) places[kPlaces];  // a calling address, and its asker in the bits above
     const uint64_t caller = (uintptr_t)address;
-    _Atomic(uint64_t) *place = &places[(caller ^ caller >> 10) % kPlaces];
-    uint64_t known = atomic_load_explicit(place, memory_order_relaxed);
-    if ((known & ((1ull << kAddressBits) - 1)) != caller) {
-        known = askerInImage(callerImage(address)) << kAddressBits | caller;
-        atomic_store_explicit(place, known, memory_order_relaxed);
+    // Two places to choose from: with one, two callers that share it would take it from each other at every call
+    _Atomic(uint64_t) *const choices[] = {&places[(caller ^ caller >> 10) % kPlaces], &places[(caller >> 4 ^ caller >> 17) % kPlaces]};
+    for (int i = 0; i < 2; i++) {
+        const uint64_t known = atomic_load_explicit(choices[i], memory_order_relaxed);
+        if ((known & ((1ull << kAddressBits) - 1)) == caller) return (Asker)(known >> kAddressBits);
     }
-    return (Asker)(known >> kAddressBits);
+    const uint64_t asker = askerInImage(callerImage(address));
+    const BOOL firstIsTaken = atomic_load_explicit(choices[0], memory_order_relaxed) != 0;
+    atomic_store_explicit(choices[firstIsTaken], asker << kAddressBits | caller, memory_order_relaxed);
+    return (Asker)asker;
 }
 
 static void addToEnvironment(const char *variable, const char *features) {
