@@ -4053,11 +4053,12 @@ static unsigned swapInstructions(uint8_t *code, size_t size, const Swap (&swaps)
     return swapped;
 }
 
-typedef int (*BuildRequest)(void *, void *, void *, unsigned, void *, uint8_t **, size_t *, void *, void *, void *, void *);
+typedef int (*BuildRequest)(void *, void *, void *, unsigned, void *, uint8_t **, size_t *, void *, void *, void *, void *, char **);
 static BuildRequest buildRequest;
-static int hookedBuildRequest(void *compiler, void *request, void *module, unsigned options, void *p, uint8_t **reply, size_t *size, void *o2, void *o3, void *o4, void *o5) {
+static int hookedBuildRequest(void *compiler, void *request, void *module, unsigned options, void *p, uint8_t **reply, size_t *size, void *o2, void *o3, void *o4, void *o5,
+                              char **message) {
     votesMade = helperReads = 0;
-    int error = buildRequest(compiler, request, module, options, p, reply, size, o2, o3, o4, o5);
+    int error = buildRequest(compiler, request, module, options, p, reply, size, o2, o3, o4, o5, message);
     if (!error && reply && *reply && size) {
         unsigned votes = votesMade ? swapInstructions(*reply, *size, kVoteSwaps) : 0, reads = helperReads ? swapInstructions(*reply, *size, kHelperSwaps) : 0;
         if (logging() && (votesMade || helperReads)) fprintf(stderr, "[nvair] %u of %u vote(s) and %u of %u helper register read(s) put into the finished code\n", votes, votesMade, reads, helperReads);
