@@ -4309,7 +4309,12 @@ static unsigned linearCubeGathers(LLVMModuleRef module) {
 // The driver describes a cube that a kernel only reads to the hardware as a 2D array, but not one that a vertex or fragment function
 // reads (i99). Gen7's plain read (ld) of a cube takes its three coordinates for a direction to choose the face, as floats, and then the two
 // that aren't on the face's axis for the texel, as integers. So the axis gets 1.0 or -1.0, larger than any texel's bits are as a float.
-// Haswell's modules reach the pass manager twice, so rewritten reads are marked.
+// Haswell's modules reach the pass manager twice, so rewritten reads are marked. Textures with access::read_write are read another way,
+// which takes the texel and the face as they are.
+static bool readsWritable(LLVMValueRef read) {  // the last argument: access::sample 0, read 1, read_write 3
+    LLVMValueRef access = LLVMGetOperand(read, LLVMGetNumArgOperands(read) - 1);
+    return LLVMIsAConstantInt(access) && LLVMConstIntGetZExtValue(access) == 3;
+}
 static unsigned cubeReads(LLVMModuleRef module) {
     if (disabled("INTEL_CUBE_READ_FIX") || runtimeNamesBound(module)) return 0;
     enum { kIntEQ = 32 };
@@ -4329,7 +4334,7 @@ static unsigned cubeReads(LLVMModuleRef module) {
         for (LLVMUseRef u = LLVMGetFirstUse(f); u; u = LLVMGetNextUse(u)) calls.push_back(LLVMGetUser(u));
         for (LLVMValueRef call : calls) {  // texture, [i32,] coordinates, face, level, i32
             const unsigned coordinates = isDepth ? 2 : 1, face = coordinates + 1;
-            if (!LLVMIsACallInst(call) || LLVMGetNumOperands(call) != (int)face + 4 || LLVMGetOperand(call, face + 3) != f || kernelOnly(module, callerOf(call)) ||
+            if (!LLVMIsACallInst(call) || LLVMGetNumOperands(call) != (int)face + 4 || LLVMGetOperand(call, face + 3) != f || readsWritable(call) || kernelOnly(module, callerOf(call)) ||
                 LLVMTypeOf(LLVMGetOperand(call, coordinates)) != LLVMVectorType(i32, 2) || LLVMGetMetadata(call, mark))
                 continue;
             LLVMPositionBuilderBefore(b, call);
@@ -4377,7 +4382,8 @@ static unsigned cubeArrayReads(LLVMModuleRef module) {
         for (LLVMUseRef u = LLVMGetFirstUse(read); u; u = LLVMGetNextUse(u)) calls.push_back(LLVMGetUser(u));
         for (LLVMValueRef call : calls) {  // texture, [i32,] texel, face, layer, level, i32
             const unsigned texel = isDepth ? 2 : 1;
-            if (!LLVMIsACallInst(call) || LLVMGetNumOperands(call) != (int)texel + 6 || LLVMGetOperand(call, texel + 5) != read || kernelOnly(module, callerOf(call)))
+            if (!LLVMIsACallInst(call) || LLVMGetNumOperands(call) != (int)texel + 6 || LLVMGetOperand(call, texel + 5) != read || readsWritable(call) ||
+                kernelOnly(module, callerOf(call)))
                 continue;
             LLVMPositionBuilderBefore(b, call);
             LLVMValueRef texture = LLVMGetOperand(call, 0), side = LLVMGetOperand(call, texel + 1), layer = LLVMGetOperand(call, texel + 2);
