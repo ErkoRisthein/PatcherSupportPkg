@@ -1,5 +1,5 @@
-// n82-kepler-metalfx-temporal: a temporal scaler MetalFX says is supported must encode; on Haswell / Ivy Bridge it
-// crashed the app. Fix: MetalOldCompat item 44 MTLSHIM_METALFX_TEMPORAL.
+// n82-kepler-metalfx-temporal: a temporal scaler MetalFX says is supported must encode; on Kepler it crashed the app, since the compiler
+// plugin lacks the quad-group functions it uses. Fix: GeForceAIRCompat has them (n81), and LegacyMetalCompat/Kepler.m, item 44.
 // Checks: if supported, a 256 -> 512 scaler encodes a frame; if not, none is created. Argument: GPU name.
 #import "repro.h"
 #import <MetalFX/MetalFX.h>
