@@ -69,10 +69,20 @@ static void *beginRenderPass(void *encoder, PassDescriptor *pass) {
     return made;
 }
 
-// wgpuTextureIsValid starts with a look at the flag: cmpb $0, <offset>(%rdi). 0 if it doesn't.
+// The flag's offset in a texture, from wgpuTextureIsValid, which answers "destroyed, or has a Metal texture". 0 if its code looks different.
 static uint8_t findDestroyedFlag(const uint8_t *isValid) {
-    for (int at = 0; isValid && at < 48; at++)
-        if (isValid[at] == 0x80 && isValid[at + 1] == 0x7f && isValid[at + 3] == 0) return isValid[at + 2];
+    enum { Any = -1, OffsetAt = 2, SearchedBytes = 48 };
+    static const short kCheck[] = {0x80, 0x7f, Any, 0,        // cmpb $0, <offset>(%rdi)
+                                   0x75, Any,                 // jne
+                                   0x31, Any,                 // xorl
+                                   0x48, 0x83, 0x7f, Any, 0,  // cmpq $0, <the Metal texture>(%rdi)
+                                   0x0f, 0x95};               // setne
+    enum { Length = sizeof kCheck / sizeof *kCheck };
+    for (int start = 0; isValid && start < SearchedBytes; start++) {
+        int same = 0;
+        while (same < Length && (kCheck[same] == Any || kCheck[same] == isValid[start + same])) same++;
+        if (same == Length) return isValid[start + OffsetAt];
+    }
     return 0;
 }
 
