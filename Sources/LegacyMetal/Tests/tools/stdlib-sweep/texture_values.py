@@ -7,6 +7,7 @@
 # - reads, sizes, and samples and gathers of all but cubes with what the CPU gives (filtered ones have room for 8-bit weights);
 # - writes with what compile.m then copies out of the texture.
 # - atomics with the texel after all calls, whose operand depends on the texel alone; their return values depend on the order.
+# LEAVE_OUT=c: not the filtered samples through the shader's own sampler (AMD's compiler gives it a steeper blend between levels).
 # Not run: arrays of multisampled textures. Not checked: bias() outside fragment functions, which Metal leaves undefined.
 # Known on Kepler: sample_compare at a level above 0 compares with level 0 (FIXES.md, limits).
 import collections, glob, math, os, random, re, struct, sys
@@ -22,11 +23,16 @@ def inputs():
         w = i & 1  # the level: at level 1 the coordinates stay below 4
         u.append([random.randrange(-100, 400) / 256 + 1 / 1024 for _ in range(3)] + [random.randrange(0, 160) / 64])
         n.append([random.randrange(0, SIDE >> w) for _ in range(3)] + [w])
+    def halfway(a, b):  # whether two pixels side by side select a level between two others, for 1 to 3 coordinates: there GPUs and samplers choose differently
+        levels = [math.log2(math.hypot(*(SIDE * (x - y) for x, y in zip(a[:k], b[:k]))) or 1) for k in (1, 2, 3)]
+        return any(0 < level < LEVELS - 1 and abs(level % 1 - 0.5) < 0.05 for level in levels)
+    for i in range(0, ITEMS, 2):
+        while halfway(u[i], u[i + 1]): u[i + 1][0] += 1 / 32
     return [[struct.unpack('f', struct.pack('f', v))[0] for v in row] for row in u], n
 
+def packed(u, n): return b''.join(struct.pack('4f', *row) for row in u + n + [[3, -2, 1, 0]]).ljust(SPAN, b'\0')
 def make(folder):
-    u, n = inputs()
-    block = b''.join(struct.pack('4f', *row) for row in u + n + [[3, -2, 1, 0]]).ljust(SPAN, b'\0')
+    block = packed(*inputs())
     for path in glob.glob(folder + '/[0-3].tsv'):
         count = sum(1 for _ in open(path))
         open(path[:-3] + 'in', 'wb').write(block * count)
@@ -114,13 +120,14 @@ def check(folder):
     u, n = inputs()
     groups, wrong, checked = collections.defaultdict(list), [], 0
     here = folder.rstrip('/').rsplit('-', 1)[-1]
-    others = [f for f in sorted(glob.glob(folder.rstrip('/').rsplit('-', 1)[0] + '-*')) if os.path.exists(f + '/0.out')]
+    others = [f for f in sorted(glob.glob(folder.rstrip('/').rsplit('-', 1)[0] + '-*')) if os.path.exists(f + '/0.out')
+              and open(f + '/0.in', 'rb').read(SPAN) == packed(u, n)]  # not one that ran with other inputs, of an older version
     for f in others:
         for call, got in results(f): groups[call.key].append((call, got))
     for members in groups.values():
         first, base = min(members, key=lambda m: (m[0].access == 'read_write', m[0].texel not in ('float', 'uint'), 'ushort' in m[0].text, 'o.x' in m[0].text, '(c' in m[0].text))
         for call, got in members:
-            if call.kind != here: continue
+            if call.kind != here or (os.environ.get('LEAVE_OUT') == 'c' and not call.isInteger and re.search(r'> sample(_compare)?\(c\b', call.text)): continue
             lanes = 1 if call.isRed and call.name in ('read', 'sample', 'write') or call.name.startswith('atomic') else 4
             checked += 1
             isFiltered = not call.isInteger and call.name in ('sample', 'sample_compare')
