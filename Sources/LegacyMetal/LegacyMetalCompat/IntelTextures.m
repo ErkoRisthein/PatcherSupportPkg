@@ -58,6 +58,7 @@ BOOL losesHiZ(id<MTLTexture> texture, NSUInteger level) {
 static void (*originalCommit)(id, SEL);
 static dispatch_group_t notScheduled;
 static void commitAfterHiZ(id self, SEL _cmd) {
+    resolveMultisampledDepth(self, nil);
     if (dispatch_group_wait(notScheduled, DISPATCH_TIME_NOW))
         dispatch_group_wait(notScheduled, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC));  // a limit, so that it can never hang an app
     originalCommit(self, _cmd);

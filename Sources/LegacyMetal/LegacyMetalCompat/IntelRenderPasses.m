@@ -107,6 +107,7 @@ static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) 
     MTLRenderPassColorAttachmentDescriptorArray *colors = descriptor.colorAttachments;
     for (NSUInteger i = 0; i < kColorAttachments; i++)
         if (colors[i].texture) pass.colors |= 1 << i;
+    resolveMultisampledDepth(self, descriptor.depthAttachment.texture);
     clearThroughTemporaries(&pass);
     resolveThroughTemporaries(&pass);
     render3DLevelsThroughTemporaries(&pass);
@@ -121,7 +122,7 @@ static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) 
     if (depthAdded) keepDepthOutOfStencilPass(encoder);
     if (pass.hasDepth) clearDepthWithDraw(&pass, encoder);
     setDefaultViewport(encoder, &pass);
-    if (pass.hasDepth) resolveClearedDepth(&pass);
+    if (pass.hasDepth) multisampledDepthStored(self, descriptor.depthAttachment);
     texturesWrittenByPass(&pass);  // last: after the copies out of temporaries
     if (pass.afterwards) {
         anyAfterwards = YES;
@@ -161,6 +162,13 @@ static void storeAndLoadBetween(MTLRenderPassAttachmentDescriptor *first, MTLRen
     first.storeAction = app.storeAction = MTLStoreActionStore;
     app.loadAction = last.loadAction = MTLLoadActionLoad;
 }
+static id (*originalParallelEncoder)(id, SEL, MTLRenderPassDescriptor *);
+static id parallelEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+    resolveMultisampledDepth(self, descriptor.depthAttachment.texture);
+    id<MTLParallelRenderCommandEncoder> encoder = originalParallelEncoder(self, _cmd, descriptor);
+    multisampledDepthStored(self, descriptor.depthAttachment);
+    return encoder;
+}
 static void (*originalMakeParts)(id, SEL, MTLRenderPassDescriptor *);
 static void makeParts(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
     originalMakeParts(self, _cmd, descriptor);
@@ -178,5 +186,6 @@ void installIntelRenderPasses(void) {
     originalEncoder = (void *)replaceMethod(kCommandBuffer, "renderCommandEncoderWithDescriptor:", (IMP)renderEncoder);
     originalEndEncoding = (void *)replaceMethod(kEncoder, "endEncoding", (IMP)endEncoding);
     originalSetColorStoreAction = (void *)replaceMethod(kEncoder, "setColorStoreAction:atIndex:", (IMP)setColorStoreAction);
+    originalParallelEncoder = (void *)replaceMethod(kCommandBuffer, "parallelRenderCommandEncoderWithDescriptor:", (IMP)parallelEncoder);
     originalMakeParts = (void *)replaceMethod(kParallelEncoder, "generateRenderPassDescriptors:", (IMP)makeParts);
 }

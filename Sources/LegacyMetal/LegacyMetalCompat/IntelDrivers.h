@@ -80,4 +80,5 @@ void installIntelStencilTargets(void);
 // IntelDepthTargets.m
 void clearDepthWithDraw(IntelPass *pass, id<MTLRenderCommandEncoder> encoder);
 void attachOwnersOfViews(IntelPass *pass);
-void resolveClearedDepth(IntelPass *pass);
+void multisampledDepthStored(id<MTLCommandBuffer> commandBuffer, MTLRenderPassDepthAttachmentDescriptor *depth);
+void resolveMultisampledDepth(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> drawnNext);  // drawnNext: needn't be yet
