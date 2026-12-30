@@ -528,8 +528,14 @@ static unsigned widenThreadgroupBools(LLVMModuleRef module, Gen &g) {
 // ---- texture-array layers below 0 -----------------------------------------------------------------------------------
 // Kepler takes an array sample's or gather's i32 layer as unsigned, so a negative layer read the last layer or cube,
 // where WebGPU clamps to 0 (Safari passes WGSL's layer unclamped): the layer argument of
-// llvm.nvvm.{sample,gather}*.array* becomes select(layer < 0, 0, layer). NVAIR_ARRAY_LAYER_CLAMP. (n52, a09)
+// llvm.nvvm.{sample,gather}*.array* becomes select(layer < 0, 0, layer). Only in Safari's WebGPU shaders, known by their
+// argument buffers' names: Metal's own layers are unsigned, and one of 2^31 or more is the last. NVAIR_ARRAY_LAYER_CLAMP. (n52, a09)
 static unsigned clampArrayLayers(LLVMModuleRef module, Gen &g) {
+    bool webGPU = false;
+    for (const char *list : {"air.kernel", "air.fragment", "air.vertex"})
+        for (EntryPoint &entry : entryPoints(module, list))
+            for (LLVMValueRef arg : entry.args) webGPU = webGPU || argumentNamed(metadataOperands(arg), "__ArgumentBuffer_");
+    if (!webGPU) return 0;
     enum { kLayerArg = 3 };  // (texture, sampler, coordinate, layer, ...)
     unsigned fixed = 0;
     LLVMBuilderRef b = nullptr;
