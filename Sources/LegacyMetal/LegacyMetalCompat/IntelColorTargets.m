@@ -2,8 +2,9 @@
 #import "IntelDrivers.h"
 
 // Clears that miss texels: of targets at most 2 texels wide below row 16 (with the fast clear, whose channels are 0 or 1), of R8Unorm
-// and RG8Unorm at level 1+, and of BGRA8Unorm at levels 2+ whose column in the mip layout (after level 1's width rounded up to 4) isn't
-// a multiple of 16. They are cleared in a temporary texture and copied. (s24)
+// and RG8Unorm at level 1+, and of BGRA8Unorm at level 1+: the columns past the last multiple of 4, and at levels 2+ more than those
+// where the level's column in the mip layout (after level 1's width rounded up to 4) isn't a multiple of 16. They are cleared in a
+// temporary texture and copied. (s24)
 static BOOL isFastClear(MTLClearColor color) {
     const double channels[] = {color.red, color.green, color.blue, color.alpha};
     for (int i = 0; i < 4; i++)
@@ -15,8 +16,10 @@ static BOOL missesFormatAtLevel(id<MTLTexture> texture, NSUInteger level) {
     MTLPixelFormat format = texture.pixelFormat;
     if (format == MTLPixelFormatR8Unorm || format == MTLPixelFormatRG8Unorm) return level > 0;
     if (format != MTLPixelFormatBGRA8Unorm && format != MTLPixelFormatBGRA8Unorm_sRGB) return NO;
+    if (level == 0 || texture.textureType == MTLTextureType3D) return NO;
     NSUInteger column = (widthAt(texture, 1) + 3) & ~3ul;
-    return level >= 2 && texture.textureType != MTLTextureType3D && column % 16 != 0;
+    BOOL hasPartialBlock = widthAt(texture, level) % 4 != 0, isOffColumn = level >= 2 && column % 16 != 0;
+    return hasPartialBlock || isOffColumn;
 }
 
 void clearThroughTemporaries(IntelPass *pass) {

@@ -371,7 +371,7 @@ The rest of `LegacyMetalCompat/`, on OCLP 3.0.0's slimmed 3802 sets: one file pe
 
 | Tests | GPUs | Problem | Fix |
 |---|---|---|---|
-| s24 | both | Some clears miss texels: targets at most 2 wide below row 16, R8 and RG8 at level 1+, BGRA8 at some levels 2+. | Cleared in a temporary texture and copied. |
+| s24 | both | Some clears miss texels: targets at most 2 wide below row 16, R8 and RG8 at level 1+, BGRA8 at level 1+ (the columns past the last multiple of 4, and more at some levels 2+). | Cleared in a temporary texture and copied. |
 | s15a, n61 | both | An MSAA resolve always lands in level 0, slice 0, and one into a level above 0 crashes the app. | Resolved into a temporary texture that is copied to its place. |
 | s23, s106 | both | Drawing into a plane of a 3D texture's level 1+ writes other planes. | Drawn into a temporary 2D texture. |
 | s47, s106, s114, s115 | both | Passes and copies disagree on stencil textures with several levels or slices, or cube faces. | Such passes go through a temporary texture. |
