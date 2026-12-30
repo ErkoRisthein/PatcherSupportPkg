@@ -195,9 +195,23 @@ static id newRangeView(id self, SEL _cmd, MTLPixelFormat format, MTLTextureType 
 // view's surface state is built again with start + count as the array length. (s16)
 enum { kRelativeLevel = 0xf8, kRelativeSlice = 0xfc };  // in m_Info; checked against the parent's before use
 static uint16_t infoField(const void *texture, ptrdiff_t field) { return *(const uint16_t *)((const char *)texture + infoOffset + field); }
+// Ivy Bridge's kernel driver finds what a pass has left to write out for shaders by the id of a texture from a heap. A view gets an id of
+// its own, by which there was nothing to find: it shares the texture's. (Ids are only counted up, so no other texture gets it.) (s112, s115)
+enum { kTopLevelResourceID = 0xf0, kResourceID = 0x108, kIsFromHeap = 1 << 20 };  // in m_Info
+static uint64_t *resourceID(void *texture, ptrdiff_t field) { return (uint64_t *)((char *)texture + infoOffset + field); }
+static BOOL hasIDInHeap(void *texture) {
+    const uint64_t resource = *resourceID(texture, kResourceID);
+    return (*infoBits((__bridge id)texture, kFlags) & kIsFromHeap) && resource && resource == *resourceID(texture, kTopLevelResourceID);
+}
+static void shareIDInHeap(void *view, void *parent) {
+    if (!isIvyBridgeDriver() || !hasIDInHeap(view) || !hasIDInHeap(parent) || !holdsDepthOrStencil(((__bridge id<MTLTexture>)parent).pixelFormat)) return;
+    *resourceID(view, kTopLevelResourceID) = *resourceID(view, kResourceID) = *resourceID(parent, kResourceID);
+    report("view of a depth or stencil texture in a heap shares its id");
+}
 static void *(*originalInitView)(void *, SEL, void *, MTLPixelFormat, MTLTextureType, NSRange, NSRange);  // an init: no ARC
 static void *initView(void *self, SEL _cmd, void *parent, MTLPixelFormat format, MTLTextureType type, NSRange levels, NSRange slices) {
     void *view = originalInitView(self, _cmd, parent, format, type, levels, slices);
+    if (view && parent) shareIDInHeap(view, parent);
     if (!view || !parent || type != MTLTextureType2DArray) return view;
     uint16_t slice = infoField(view, kRelativeSlice);
     NSUInteger *arrayLength = (NSUInteger *)((char *)view + arrayLengthOffset), count = *arrayLength;
