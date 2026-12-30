@@ -77,7 +77,8 @@ int main(int argc, char **argv) {
                             : [from newTextureViewWithPixelFormat:kFormats[f].view textureType:MTLTextureType2DArray levels:NSMakeRange(0, levels.length)
                                                            slices:NSMakeRange(0, slices.length)];
                         if (!view) return FAIL(bug, "%s: no view of %s", name, kFormats[f].name);
-                        if (view.pixelFormat != kFormats[f].view)
+                        BOOL amdStandIn = kFormats[f].format == MTLPixelFormatStencil8 && view.pixelFormat == MTLPixelFormatX32_Stencil8;  // its driver has no Stencil8 of its own
+                        if (view.pixelFormat != kFormats[f].view && !amdStandIn)
                             return FAIL(bug, "%s: %s, %s: it says pixel format %lu, want %lu", name, kFormats[f].name, kWays[way],
                                         (unsigned long)view.pixelFormat, (unsigned long)kFormats[f].view);
                         if (view.mipmapLevelCount != levels.length || view.arrayLength != slices.length || view.width != MAX(kSize >> levels.location, 1))
