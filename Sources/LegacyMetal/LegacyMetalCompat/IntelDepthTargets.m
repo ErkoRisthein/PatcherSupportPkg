@@ -102,6 +102,25 @@ void repairDepthLevels(IntelPass *pass) {
     });
 }
 
+// Ivy Bridge's driver takes a view's first level and slice for the texture's, and clears it the fast way that works only there: the clear
+// is lost. The texture itself is attached instead. (s105)
+static void attachOwner(MTLRenderPassAttachmentDescriptor *attachment) {
+    NSUInteger level = attachment.level, slice = attachment.slice;
+    id<MTLTexture> owner = rootTexture(attachment.texture, &level, &slice);
+    if (owner == attachment.texture) return;
+    attachment.texture = owner;
+    attachment.level = level;
+    attachment.slice = slice;
+}
+void attachOwnersOfViews(IntelPass *pass) {
+    MTLRenderPassDescriptor *current = currentPass(pass);
+    if (!current.depthAttachment.texture.parentTexture || current.renderTargetArrayLength > 1 || !isIvyBridgeDriver()) return;
+    MTLRenderPassDescriptor *changed = changePass(pass);
+    attachOwner(changed.depthAttachment);
+    if (pass->hasStencil) attachOwner(changed.stencilAttachment);
+    report("depth attached as the texture that a view shows");
+}
+
 // On Ivy Bridge a later pass sees a clear of multisampled depth only in the texture's first quarter. A compute read makes the driver
 // write all of it. (s66)
 void resolveClearedDepth(IntelPass *pass) {

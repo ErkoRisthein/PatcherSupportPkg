@@ -363,6 +363,7 @@ The rest of `LegacyMetalCompat/`, on OCLP 3.0.0's slimmed 3802 sets: one file pe
 | s56 | both | Only viewport 0 has a default, so primitives sent to another one are dropped. | All 16 get it. |
 | s71 | both | Depth32Float clears keep only about 16 bits; on Ivy Bridge some clears above level or slice 0 are lost. | The pass starts with a full-screen draw of the clear depth. |
 | s66, s72 | Ivy Bridge | Later reads see a clear of multisampled depth only in part, and wrong texels in other slices of a mipmapped depth array. | A compute read, or an empty pass on level 0, repairs it. |
+| s105 | Ivy Bridge | Depth cleared through a view of a slice or face above the first is lost. | The texture itself is attached in place of the view. |
 | s67 | Ivy Bridge | A fragment function that writes the sample mask writes no stencil in a pass without depth. | A combined texture is attached as depth too. |
 | s21, i85 | both | A pipeline without a fragment function leaves depth that later Equal passes can't match. | It gets an empty fragment function. Off: `LEGACY_METAL_DEPTH_ONLY=0`. |
 | s30 | both | A pipeline sample mask of 0 (WebGPU) counts as no mask. | A bit past the last sample covers none. Off: `LEGACY_METAL_SAMPLE_MASK=0`. |

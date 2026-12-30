@@ -75,5 +75,6 @@ void keepDepthOutOfStencilPass(id<MTLRenderCommandEncoder> encoder);
 void installIntelStencilTargets(void);
 // IntelDepthTargets.m
 void clearDepthWithDraw(IntelPass *pass, id<MTLRenderCommandEncoder> encoder);
+void attachOwnersOfViews(IntelPass *pass);
 void repairDepthLevels(IntelPass *pass);
 void resolveClearedDepth(IntelPass *pass);
