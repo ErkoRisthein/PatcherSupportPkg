@@ -324,7 +324,7 @@ Weak-loaded by GeForceAIRPlugin_real.dylib (`12.0 Beta 6-3802` and `-24`) and by
 | Item | Tests | Problem | Fix | Off switch |
 |---|---|---|---|---|
 | 44 | s58 | MetalFX's temporal scaler claims support on Kepler but needs quad-group functions it lacks, so the first encode crashes. | It's reported unsupported there; the spatial scaler works. | `LEGACY_METAL_METALFX_TEMPORAL=0` |
-| 53 | s62 | Kepler: a small stencil upload (up to 16 KB) isn't ordered before the blit encoder's next command, so a copy out right after can read the old contents. | A 4-byte scratch fill after each such upload orders it. | `LEGACY_METAL_KEPLER_STENCIL_ORDER=0` |
+| 53 | s62, n68 | Kepler: a small upload into a stencil texture, or into either part of a combined depth and stencil texture (up to 128x128), isn't ordered before the blit encoder's next command, so a copy out right after can read the old contents. | A 4-byte scratch fill after each such upload orders it. | `LEGACY_METAL_KEPLER_STENCIL_ORDER=0` |
 | 54 | s36, s42 | Kepler lacks swizzled texture views, so Dawn's depth/stencil views crash ("unrecognized selector"). | A swizzle that changes nothing visible gives a plain view; others return nil (on Kepler, item 88 makes them). | `LEGACY_METAL_KEPLER_METHODS=0` |
 | 54 | s54 | Kepler lacks `newIndirectCommandBufferWithDescriptor:maxCount:options:`. | It returns nil, as for other GPUs without ICBs. | `LEGACY_METAL_KEPLER_METHODS=0` |
 | 55 | s25, n61, n62 | Kepler: an MSAA resolve into mip level 1+ takes one sample instead of the average after a pass that draws. | It resolves into a temporary texture, copied to the level when the encoder ends. | `LEGACY_METAL_KEPLER_RESOLVE_LEVEL=0` |
