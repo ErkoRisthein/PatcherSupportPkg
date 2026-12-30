@@ -7,13 +7,18 @@ static ptrdiff_t stateOffset;  // of MTLIGSampler's samplerState, a Gen7 SAMPLER
 static uint32_t *samplerState(void *sampler) { return (uint32_t *)((char *)sampler + stateOffset); }
 
 // Cube textures with 1x1 or 2x2 faces of an integer format sample as 0: the sampler can't do seamless addressing on faces that small.
-// Nearest samplers, where it changes nothing, get clamped addressing. (s34, s52)
+// Nearest samplers, where it changes nothing, get clamped addressing, but not those with a border: it would show along the faces' edges.
+// (s34, s52, s122)
+static BOOL usesBorder(const uint32_t *state) {
+    enum { kBorder = 4 };
+    return (state[3] & 7) == kBorder || (state[3] >> 3 & 7) == kBorder || (state[3] >> 6 & 7) == kBorder;  // the r, t and s address modes
+}
 static void (*originalInitState)(id, SEL, id);
 static void initState(id self, SEL _cmd, id descriptor) {
     originalInitState(self, _cmd, descriptor);
     uint32_t *state = samplerState((__bridge void *)self);
     BOOL nearest = !(state[0] >> 14 & 7) && !(state[0] >> 17 & 7);  // MinModeFilter, MagModeFilter
-    if (nearest) state[1] &= ~1u;                                    // CubeSurfaceControlMode: programmed
+    if (nearest && !usesBorder(state)) state[1] &= ~1u;              // CubeSurfaceControlMode: programmed
 }
 
 // The encoders' LOD clamps are packed into 4.8 fixed point without a limit, so they wrap at 16: ANGLE's default of 1000 became 8. (s35)

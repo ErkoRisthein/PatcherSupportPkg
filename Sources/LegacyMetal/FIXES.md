@@ -427,7 +427,7 @@ The rest of `LegacyMetalCompat/`: one file per subject, weak-loaded by the GPU's
 | s45, s49 | both | Size queries on writable array views return level 0's size and the texture's layer count. | The surface state's level and depth are set. |
 | s43 | both | Stencil views use the wrong mip alignment. | It is set to 8. |
 | s36, s91, s93, s96 | both | There are no swizzled views (Dawn, MoltenVK). | Haswell: the sampler's channel selects. Ivy Bridge: a copy with the texels swizzled, kept up to date (2D, 8-bit channels). |
-| s34, s52 | both | Integer cube textures with 1x1 or 2x2 faces sample as 0. | Nearest samplers get clamped addressing. |
+| s34, s52, s122 | both | Integer cube textures with 1x1 or 2x2 faces sample as 0, and so does the last texel of larger faces. | Nearest samplers get clamped addressing, but not those with `clamp_to_zero` or `clamp_to_border_color`: the border would show along the faces' edges. |
 | s35 | both | The encoders' LOD clamps wrap at 16. | They are limited. |
 | s50, s51 | both | Compute kernels ignore a sampler argument's compare function and minimum LOD. | Copied after the driver's own function, whose one call goes through a pointer (`tools/redirect_calls.py`, in the driver file). |
 
