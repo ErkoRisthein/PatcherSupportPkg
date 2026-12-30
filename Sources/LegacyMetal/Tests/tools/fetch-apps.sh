@@ -32,7 +32,11 @@ github_asset() {  # <owner/repo> <regex for the asset name>: URL of the latest r
     get "https://api.github.com/repos/$1/releases/latest" .dl/gh.json &&
         python3 -I -c 'import json,re,sys; a=[x["browser_download_url"] for x in json.load(open(".dl/gh.json"))["assets"] if re.search(sys.argv[1], x["name"])]; print(a[0] if a else "")' "$2"
 }
-report() { if [ -d "$1" ]; then echo "got $1"; else echo "FAILED $1"; fi; }
+report() {  # an app without Intel code can't run on these Macs
+    [ -d "$1" ] || { echo "FAILED $1"; return; }
+    local exe; exe=$1/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$1/Contents/Info.plist" 2>/dev/null)
+    case " $(lipo -archs "$exe" 2>/dev/null) " in *" x86_64 "*) echo "got $1" ;; *) echo "FAILED $1: no Intel version" ;; esac
+}
 
 electron() {
     get https://releases.electronjs.org/releases.json .dl/electron.json || { echo "FAILED Electron index"; return; }
@@ -87,7 +91,7 @@ single() {
                 [ -n "$url" ] && break
             done
             [ -n "$url" ] && get "https://download.blender.org/release/$rel$url" .dl/a.dmg && dmg_app .dl/a.dmg Blender "$app" ;;
-        godot) app="Godot.app"; url=$(github_asset godotengine/godot 'stable_macos\.universal\.zip$') && [ -n "$url" ] && get "$url" .dl/a.zip && unzip_app .dl/a.zip Godot "$app" ;;
+        godot) app="Godot.app"; url=$(github_asset godotengine/godot 'stable_macos\.(universal|x86_64)\.zip$') && [ -n "$url" ] && get "$url" .dl/a.zip && unzip_app .dl/a.zip Godot "$app" ;;
         obsidian) app="Obsidian.app"; url=$(github_asset obsidianmd/obsidian-releases '\.dmg$') && [ -n "$url" ] && get "$url" .dl/a.dmg && dmg_app .dl/a.dmg Obsidian "$app" ;;
         discord) app="Discord.app"; get "https://discord.com/api/download?platform=osx" .dl/a.dmg && dmg_app .dl/a.dmg Discord "$app" ;;
         slack) app="Slack.app"; get "https://slack.com/ssb/download-osx" .dl/a.dmg && dmg_app .dl/a.dmg Slack "$app" ;;
@@ -98,7 +102,7 @@ single() {
         anki) app="Anki.app"; url=$(github_asset ankitects/anki 'mac-intel.*\.dmg$') && [ -n "$url" ] && get "$url" .dl/a.dmg && dmg_app .dl/a.dmg Anki "$app" ;;
         ppsspp) app="PPSSPP.app"
             url=$(curl -fsSL -A "$ua" https://www.ppsspp.org/download | grep -o '/files/[0-9_]*/PPSSPP_macOS\.dmg' | sort -t/ -k3 -V | tail -1)
-            [ -n "$url" ] && get "https://www.ppsspp.org$url" .dl/a.dmg && dmg_app .dl/a.dmg PPSSPP "$app" ;;
+            [ -n "$url" ] && get "https://www.ppsspp.org$url" .dl/a.dmg && dmg_app .dl/a.dmg "PPSSPP*" "$app" ;;
         retroarch) app="RetroArch.app"
             url=$(curl -fsSL -A "$ua" https://buildbot.libretro.com/stable/ | grep -o '/stable/[0-9.]*/' | sort -t/ -k3 -V | tail -1)
             [ -n "$url" ] && get "https://buildbot.libretro.com${url}apple/osx/universal/RetroArch_Metal.dmg" .dl/a.dmg && dmg_app .dl/a.dmg RetroArch "$app" ;;
