@@ -1779,6 +1779,70 @@ static void keplerDepthLevels(void) {
     report("Kepler depth textures with levels or layers: passes start with an empty ZCULL region");
 }
 
+// 91. Kepler's driver clears a pass's attachments only in the pass's first part, which it knows by the number of sub-encoders
+// made before it. But that counts all parallel encoders of the command buffer, so after a parallel pass with a sub-encoder
+// every later pass, parallel or not, keeps what its attachments held where it should clear them. While an encoder is made, the
+// driver's object gets the number within the encoder's own pass. The driver's code that picks the number, counts and marks the
+// counted ones must be found first. LEGACY_METAL_KEPLER_PARALLEL_CLEARS=0 leaves the driver's. Test: n64.
+enum { kNVParts = 0xa50, kNVPartsJoined = 0xa58, kNVPartNumber = 0xa5c, kNVIsPart = 0xa61 };  // in the driver's command buffer object
+typedef void *(*NVPassInitIMP)(void *, SEL, void *, void *);  // no ARC: an init takes over self and returns it retained
+typedef id (*NVPartIMP)(id, SEL);
+static NVPassInitIMP origNVPassInit;
+static NVPartIMP origNVPart;
+static EndEncodingIMP origNVParallelEnd;
+static ptrdiff_t nvBufferObjectOffset = -1, nvParallelBufferOffset = -1;
+static __thread uint32_t nvPartsBefore, nvPartsInPass;  // of the parallel pass whose part or end this thread is encoding
+static uint32_t nvParallelCount(__unsafe_unretained id encoder, int field) {
+    const char *buffer = *(const char *const *)((const char *)(__bridge const void *)encoder + nvParallelBufferOffset);
+    const char *object = buffer ? *(const char *const *)(buffer + nvBufferObjectOffset) : NULL;
+    return object ? *(const uint32_t *)(object + field) : 0;
+}
+static void *nvPassInit(void *self, SEL _cmd, void *buffer, void *pass) {
+    const NVPassInitIMP orig = NVOR(origNVPassInit, (__bridge id)self);
+    char *object = buffer ? *(char **)((char *)buffer + nvBufferObjectOffset) : NULL;
+    if (!object) return orig(self, _cmd, buffer, pass);
+    const BOOL part = object[kNVIsPart];
+    uint32_t *number = (uint32_t *)(object + (part ? kNVPartNumber : kNVParts)), all = *number;
+    *number = part ? all - nvPartsBefore : nvPartsInPass;
+    void *encoder = orig(self, _cmd, buffer, pass);
+    *number = all;
+    return encoder;
+}
+static id nvPart(id self, SEL _cmd) {
+    nvPartsBefore = nvParallelCount(self, kNVPartsJoined);
+    id part = NVO(origNVPart)(self, _cmd);
+    nvPartsBefore = 0;
+    return part;
+}
+static void nvParallelEnd(id self, SEL _cmd) {  // makes one more encoder, on the command buffer itself, that ends the pass
+    nvPartsInPass = nvParallelCount(self, kNVParts) - nvParallelCount(self, kNVPartsJoined);
+    NVO(origNVParallelEnd)(self, _cmd);
+    nvPartsInPass = 0;
+}
+static void keplerParallelClears(void) {
+    static const char *const kRender = "NVMTLRenderCommandEncoder_KEPLER_A", *const kParallel = "NVMTLParallelRenderCommandEncoder_KEPLER_A",
+                      *const kInit = "initWithCommandBuffer:descriptor:", *const kPart = "renderCommandEncoder";
+    static const unsigned char kPick[] = {0x80, 0xb8, 0x61, 0x0a, 0, 0, 0, 0xb9, 0x50, 0x0a, 0, 0, 0xba, 0x5c, 0x0a, 0, 0, 0x48, 0x0f, 0x44, 0xd1},
+                               kCount[] = {0x8b, 0x83, 0x50, 0x0a, 0, 0, 0x89, 0x81, 0x5c, 0x0a, 0, 0},
+                               kJoin[] = {0x41, 0x8b, 0x85, 0x50, 0x0a, 0, 0, 0x41, 0x89, 0x85, 0x58, 0x0a, 0, 0};
+    Dl_info driver;
+    Ivar object = class_getInstanceVariable(objc_getClass("NVMTLCommandBuffer"), "_cmdbuf"),
+         buffer = class_getInstanceVariable(objc_getClass(kParallel), "_commandBuffer");
+    if (origNVPassInit || !object || !buffer || switchedOff("LEGACY_METAL_KEPLER_PARALLEL_CLEARS") || !definesMethod(kRender, kInit) ||
+        !definesMethod(kParallel, kPart) || !definesMethod(kParallel, "endEncoding") ||
+        !dladdr((__bridge const void *)objc_getClass(kParallel), &driver))
+        return;
+    unsigned long size = 0;
+    const unsigned char *text = getsectiondata((const struct mach_header_64 *)driver.dli_fbase, "__TEXT", "__text", &size);
+    if (!text || !memmem(text, size, kPick, sizeof kPick) || !memmem(text, size, kCount, sizeof kCount) || !memmem(text, size, kJoin, sizeof kJoin)) return;
+    nvBufferObjectOffset = ivar_getOffset(object);
+    nvParallelBufferOffset = ivar_getOffset(buffer);
+    origNVPart = (NVPartIMP)keplerSwizzle(kParallel, kPart, (IMP)nvPart);
+    origNVParallelEnd = (EndEncodingIMP)keplerSwizzle(kParallel, "endEncoding", (IMP)nvParallelEnd);
+    origNVPassInit = (NVPassInitIMP)keplerSwizzle(kRender, kInit, (IMP)nvPassInit);
+    report("Kepler passes after a parallel one clear their attachments");
+}
+
 // 89. Kepler binds a buffer in the constant address space at offsets in 256-byte steps (the driver rounds an offset
 // down), as Metal's macOS rule allows, but its argument encoder reported 8-byte alignment. MoltenVK 1.4 packs its
 // descriptor sets (Metal argument buffers, its default) at that alignment in one buffer and binds each at its offset, so
@@ -1915,6 +1979,7 @@ void installKeplerFixes(void) {
         keplerTextureAtomics();
         keplerVisibilitySums();
         keplerDepthLevels();
+        keplerParallelClears();
         keplerZeroBuffers();
         keplerModifiedRetain();
         keplerArgumentAlignment();
