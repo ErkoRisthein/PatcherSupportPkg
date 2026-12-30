@@ -1223,7 +1223,7 @@ static void keplerTextureAtomics(void) {
 // ends with the last draw's count instead of the pass's sum, and slots set without a draw keep old values. Such passes
 // get a private buffer of the library's with a slot per draw, and when the encoder ends a compute pass writes each app
 // slot the sum of its draws (0 for none, as Apple's GPUs). Test: n08 on the GTX 770.
-enum { kVisSlots = 16384 };
+enum { kVisSlots = 16384, kVisLateSlots = 32768 };  // Metal takes offsets below 256 KB
 static id (*visDriverNewBuffer)(id, SEL, NSUInteger, MTLResourceOptions) RETURNS_RETAINED;  // set by item 60
 NAMED_FOR_DRIVER("KeplerVisibilityState")
 @interface KeplerVisibilityState : NSObject {
@@ -1233,7 +1233,7 @@ NAMED_FOR_DRIVER("KeplerVisibilityState")
     MTLVisibilityResultMode mode;
     NSUInteger appOffset, used;
     NSMutableData *records;  // uint32_t pairs: app slot index, draw slot index (~0: no draw, the app slot just gets 0)
-    NSMutableIndexSet *touched, *drawn;  // app slots a mode was set on / that got a draw
+    NSMutableIndexSet *touched, *drawn, *late;  // app slots a mode was set on / that got a draw / one after the draw slots ran out
 }
 @end
 @implementation KeplerVisibilityState
@@ -1247,8 +1247,9 @@ static id visRenderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descripto
     id<MTLBuffer> app = descriptor.visibilityResultBuffer;
     if (!app) return visOrigEncoder(self, _cmd, descriptor);
     id<MTLDevice> device = ((id<MTLCommandBuffer>)self).device;  // the driver's own method: every slot gets written, no zero fill (item 60)
-    id<MTLBuffer> slots = visDriverNewBuffer ? visDriverNewBuffer(device, @selector(newBufferWithLength:options:), kVisSlots * 8, MTLResourceStorageModePrivate)
-                                             : [device newBufferWithLength:kVisSlots * 8 options:MTLResourceStorageModePrivate];
+    NSUInteger length = (kVisSlots + MIN((app.length + 7) / 8, kVisLateSlots)) * 8;  // the draws' slots, then one for each of the app's (visBeforeDraw)
+    id<MTLBuffer> slots = visDriverNewBuffer ? visDriverNewBuffer(device, @selector(newBufferWithLength:options:), length, MTLResourceStorageModePrivate)
+                                             : [device newBufferWithLength:length options:MTLResourceStorageModePrivate];
     if (!slots) return visOrigEncoder(self, _cmd, descriptor);
     MTLRenderPassDescriptor *redirected = [descriptor copy];
     redirected.visibilityResultBuffer = slots;
@@ -1279,11 +1280,16 @@ static void visSetMode(__unsafe_unretained id self, SEL _cmd, MTLVisibilityResul
 static inline void visBeforeDraw(__unsafe_unretained id self) {
     __unsafe_unretained KeplerVisibilityState *state = visTracking ? nvState(self)->visibility : nil;
     if (!state || state->mode == MTLVisibilityResultModeDisabled) return;
-    NSUInteger slot = state->used < kVisSlots ? state->used++ : kVisSlots - 1;
+    NSUInteger appSlot = state->appOffset / 8, slot = state->used < kVisSlots ? state->used++ : kVisSlots + MIN(appSlot, kVisLateSlots - 1);
     NVO(visOrigMode)(self, @selector(setVisibilityResultMode:offset:), state->mode, slot * 8);
-    uint32_t record[2] = {(uint32_t)(state->appOffset / 8), (uint32_t)slot};
+    if (slot >= kVisSlots) {  // no slots left: of the draws from here on each app slot gets the last one's count, as the driver has it (n79)
+        if (!state->late) state->late = [NSMutableIndexSet indexSet];
+        if ([state->late containsIndex:appSlot]) return;
+        [state->late addIndex:appSlot];
+    }
+    uint32_t record[2] = {(uint32_t)appSlot, (uint32_t)slot};
     [state->records appendBytes:record length:sizeof record];
-    [state->drawn addIndex:state->appOffset / 8];
+    [state->drawn addIndex:appSlot];
 }
 #define VIS_DRAW(name, params, args)                                                                                    \
     typedef void (*VisDraw##name##IMP) params;                                                                           \
