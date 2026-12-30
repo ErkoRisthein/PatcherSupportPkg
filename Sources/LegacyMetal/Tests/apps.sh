@@ -50,7 +50,8 @@ fi
 # APPS_IGPU=1: the shim gives Chromium the integrated GPU on a dual-GPU Mac (MTLSHIM_TEST_IGPU_ONLY), to run once per GPU
 [ -n "${APPS_IGPU:-}" ] && inject+=(MTLSHIM_TEST_IGPU_ONLY=1)
 pass=0 fail=0 skip=0
-gpu_resets_since() { find "${GPU_REPORTS:-/Library/Logs/DiagnosticReports}" -name '*.gpuRestart' -newer "$1" 2>/dev/null; }
+# By creation time: macOS touches old reports again when it sends them.
+gpu_resets_since() { find "${GPU_REPORTS:-/Library/Logs/DiagnosticReports}" -name '*.gpuRestart' -newerBm "$1" 2>/dev/null; }
 # Not "device lost": Dawn also logs that when an app simply quits
 lost_gpu_work() { grep -cE 'Metal command buffer failed|(GPU (Timeout|Hang) Error)|kIOAccelCommandBufferCallbackError(Timeout|Hang|SubmissionsIgnored)' "$1"; }
 # the logs of apps that fail are kept here
