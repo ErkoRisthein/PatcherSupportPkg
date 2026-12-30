@@ -1790,6 +1790,57 @@ static uint64_t fnv1a(const unsigned char *p, size_t n) {
     return h;
 }
 
+// ---- IGILEndifBlockRecovery (libIGIL-Metal) ----------------------------------------------------------------------------
+// Where both sides of an `if` end a round of a loop, this pass has them meet in a new block that goes back to the loop's start. It takes
+// each side's first successor for the start. A side that ends in `if (done) break;` has the start second: the pass cut off the way out
+// instead, and the compiler crashed, or filled the memory until the Mac restarted (i113; the stock compiler too). So such sides are
+// turned round before the pass sees them.
+static bool (*originalRecoverEndifBlock)(void *pass, void *loop, void *manager);
+enum { kLoopBlocks = 0x20, kDeletePass = 1, kRunOnLoop = 17 };  // the loop's list of blocks, its start first; the pass's virtual functions
+static LLVMValueRef onlyBranchTo(LLVMBasicBlockRef block) {
+    LLVMUseRef use = LLVMGetFirstUse(LLVMBasicBlockAsValue(block));
+    return use && !LLVMGetNextUse(use) ? LLVMIsABranchInst(LLVMGetUser(use)) : nullptr;
+}
+static bool endsRoundOf(LLVMBasicBlockRef start, LLVMBasicBlockRef side) {
+    LLVMValueRef end = LLVMGetBasicBlockTerminator(side);
+    for (unsigned k = 0; k < LLVMGetNumSuccessors(end); k++) if (LLVMGetSuccessor(end, k) == start) return onlyBranchTo(side);
+    return false;
+}
+static unsigned putStartFirst(LLVMBasicBlockRef start) {
+    std::vector<LLVMValueRef> ends;
+    for (LLVMUseRef use = LLVMGetFirstUse(LLVMBasicBlockAsValue(start)); use; use = LLVMGetNextUse(use)) {
+        LLVMValueRef end = LLVMIsABranchInst(LLVMGetUser(use));
+        if (!end || !LLVMIsConditional(end) || LLVMGetSuccessor(end, 0) == start) continue;
+        LLVMValueRef fork = onlyBranchTo(LLVMGetInstructionParent(end));
+        if (fork && LLVMIsConditional(fork) && endsRoundOf(start, LLVMGetSuccessor(fork, 0)) && endsRoundOf(start, LLVMGetSuccessor(fork, 1))) ends.push_back(end);
+    }
+    for (LLVMValueRef end : ends) {
+        LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetTypeContext(LLVMTypeOf(LLVMGetCondition(end))));
+        LLVMPositionBuilderBefore(b, end);
+        LLVMSetCondition(end, LLVMBuildNot(b, LLVMGetCondition(end), ""));
+        LLVMSetSuccessor(end, 1, LLVMGetSuccessor(end, 0));
+        LLVMSetSuccessor(end, 0, start);
+        LLVMDisposeBuilder(b);
+    }
+    return (unsigned)ends.size();
+}
+static bool recoverEndifBlock(void *pass, void *loop, void *manager) {
+    LLVMBasicBlockRef *blocks;
+    memcpy(&blocks, (const char *)loop + kLoopBlocks, sizeof blocks);
+    const unsigned turned = putStartFirst(blocks[0]);
+    if (turned && logging()) fprintf(stderr, "[inteltex] %u way(s) out of a loop kept from IGILEndifBlockRecovery\n", turned);
+    return originalRecoverEndifBlock(pass, loop, manager);
+}
+static void hookRecoverEndifBlock(void *igil) {  // the function has no exported name, but the one that makes the pass does
+    void *(*makePass)() = (void *(*)())dlsym(igil, "_Z32createIGILEndifBlockRecoveryPassv");
+    if (makePass && !disabled("INTEL_LOOP_EXIT_FIX")) {
+        void *pass = makePass(), **functions = *(void ***)pass;
+        originalRecoverEndifBlock = (decltype(originalRecoverEndifBlock))hookFunction((unsigned char *)functions[kRunOnLoop], (void *)recoverEndifBlock);
+        ((void (*)(void *))functions[kDeletePass])(pass);
+    }
+    if (logging()) fprintf(stderr, "[inteltex] libIGIL-Metal: IGILEndifBlockRecovery %s\n", originalRecoverEndifBlock ? "hooked" : "NOT hooked");
+}
+
 // The back-end hooks, once libIGIL-Metal is loaded (the plugin loads it on demand).
 static bool installIntoBackEnd(void *igil) {
     unsigned char *valueUsed = (unsigned char *)dlsym(igil, "_ZN19IGILHelperFunctions11isValueUsedERNSt3__13setIPN4llvm5ValueENS0_4lessIS4_EENS0_9allocatorIS4_EEEEPKS3_SC_NS3_17use_iterator_implIKNS2_3UseEEESG_");
@@ -1802,6 +1853,7 @@ static bool installIntoBackEnd(void *igil) {
         originalGetDependency = (unsigned (*)(void *, const void *))hookFunction(dependency, (void *)hookedGetDependency,
                                                                                  kGetDependencyPrologue, sizeof kGetDependencyPrologue);
     if (logging()) fprintf(stderr, "[inteltex] libIGIL-Metal: getDependency %s\n", originalGetDependency ? "hooked" : "NOT hooked");
+    hookRecoverEndifBlock(igil);
     unsigned char *lower = (unsigned char *)dlsym(igil, "_ZNK4llvm18IGILTargetLowering16LowerImageAtomicEjNS_7SDValueERNS_12SelectionDAGE");
     unsigned char *print = (unsigned char *)dlsym(igil, "_ZN4llvm14IGILUAVSurface12PrintOperandERNS_11raw_ostreamEjPNS_16IGILRegisterInfoE");
     constantValue = (uint64_t(*)(const void *, const SDValue &, void *, bool &))dlsym(
@@ -2866,10 +2918,16 @@ static LLVMValueRef clampedLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMVal
     rounded = LLVMBuildSelect(b, LLVMBuildFCmp(b, 4 /* OLT */, rounded, top, ""), rounded, top, "");
     return LLVMBuildFPToSI(b, rounded, i32, "");
 }
-// The level gradients dPdx and dPdy (normalized coordinates) select with a nearest mip filter, plus bias (or null):
-// 0.5 * log2(max(|dPdx * size|^2, |dPdy * size|^2)) + bias, the size level 0's, rounded and clamped; an i32
-static LLVMValueRef selectedLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef texture, const char *type, unsigned dims,
-                                  LLVMValueRef dPdx, LLVMValueRef dPdy, LLVMValueRef bias) {
+// The level of the longer of two gradients, whose squared lengths in texels of level 0 are given: 0.5 * log2(the larger one), a float
+static LLVMValueRef levelOfLonger(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef rho[2]) {
+    LLVMTypeRef f32 = LLVMFloatTypeInContext(LLVMGetModuleContext(module));
+    LLVMValueRef longer = LLVMBuildSelect(b, LLVMBuildFCmp(b, 2 /* OGT */, rho[0], rho[1], ""), rho[0], rho[1], "");
+    LLVMValueRef log = LLVMBuildCall(b, declared(module, "air.fast_log2.f32", f32, f32), &longer, 1, "");
+    return LLVMBuildFMul(b, log, LLVMConstReal(f32, 0.5), "");
+}
+// The level between two mip levels that gradients dPdx and dPdy (normalized coordinates) select: 0.5 * log2(max(|dPdx * size|^2,
+// |dPdy * size|^2)), the size level 0's; a float
+static LLVMValueRef exactLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef texture, const char *type, unsigned dims, LLVMValueRef dPdx, LLVMValueRef dPdy) {
     LLVMContextRef context = LLVMGetModuleContext(module);
     LLVMTypeRef i32 = LLVMInt32TypeInContext(context), f32 = LLVMFloatTypeInContext(context);
     LLVMValueRef rho[2] = {LLVMConstReal(f32, 0.0), LLVMConstReal(f32, 0.0)};
@@ -2880,14 +2938,20 @@ static LLVMValueRef selectedLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMVa
             rho[k] = LLVMBuildFAdd(b, rho[k], LLVMBuildFMul(b, texels, texels, ""), "");
         }
     }
-    LLVMValueRef longer = LLVMBuildSelect(b, LLVMBuildFCmp(b, 2 /* OGT */, rho[0], rho[1], ""), rho[0], rho[1], "");
-    LLVMValueRef log = LLVMBuildCall(b, declared(module, "air.fast_log2.f32", f32, f32), &longer, 1, "");
-    LLVMValueRef rounded = LLVMBuildFAdd(b, LLVMBuildFMul(b, log, LLVMConstReal(f32, 0.5), ""), LLVMConstReal(f32, 0.5), "");
+    return levelOfLonger(b, module, rho);
+}
+// The level they select with a nearest mip filter, plus bias (or null), clamped; an i32
+static LLVMValueRef selectedLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef texture, const char *type, unsigned dims,
+                                  LLVMValueRef dPdx, LLVMValueRef dPdy, LLVMValueRef bias) {
+    LLVMValueRef half = LLVMConstReal(LLVMFloatTypeInContext(LLVMGetModuleContext(module)), 0.5);
+    LLVMValueRef rounded = LLVMBuildFAdd(b, exactLevel(b, module, texture, type, dims, dPdx, dPdy), half, "");
     if (bias) rounded = LLVMBuildFAdd(b, rounded, bias, "");
     return clampedLevel(b, module, texture, type, rounded);
 }
 static bool integerResult(const char *name, size_t length) {
-    return length >= 8 && (!strcmp(name + length - 8, ".s.v4i32") || !strcmp(name + length - 8, ".u.v4i32"));
+    for (const char *result : {".s.v4i32", ".u.v4i32", ".s.v4i16", ".u.v4i16"})
+        if (length >= 8 && !strcmp(name + length - 8, result)) return true;
+    return false;
 }
 
 // Gradient samples from integer textures in compute kernels, and those with an offset anywhere: explicit-level samples
@@ -2923,7 +2987,7 @@ static unsigned lowerIntegerGradients(LLVMModuleRef module) {
                 LLVMValueRef texture = LLVMGetOperand(call, 0), dPdx = LLVMGetOperand(call, kind.gradient), dPdy = LLVMGetOperand(call, kind.gradient + 1);
                 bool offset = !LLVMIsAConstantAggregateZero(LLVMGetOperand(call, kind.gradient + 3));
                 if (lanes(LLVMTypeOf(dPdx)) != kind.dims || lanes(LLVMTypeOf(dPdy)) != kind.dims ||
-                    !((kernels && isEntry(module, "air.kernel", callerOf(call))) || (offsets && offset)))
+                    !((kernels && kernelOnly(module, callerOf(call))) || (offsets && offset)))
                     continue;
                 if (!b) b = LLVMCreateBuilderInContext(context);
                 LLVMPositionBuilderBefore(b, call);
@@ -2938,7 +3002,7 @@ static unsigned lowerIntegerGradients(LLVMModuleRef module) {
                 std::vector<LLVMTypeRef> params;
                 for (LLVMValueRef arg : args) params.push_back(LLVMTypeOf(arg));
                 char plain[96];
-                snprintf(plain, sizeof plain, "%s%s", kind.plain, name + length - 7);  // s.v4i32 / u.v4i32
+                snprintf(plain, sizeof plain, "%s%s", kind.plain, name + length - 7);  // s.v4i32, u.v4i16...
                 LLVMValueRef target = LLVMGetNamedFunction(module, plain);
                 if (!target) target = LLVMAddFunction(module, plain, LLVMFunctionType(LLVMTypeOf(call), params.data(), (unsigned)params.size(), 0));
                 LLVMValueRef replacement = LLVMBuildCall(b, target, args.data(), (unsigned)args.size(), "");
@@ -3182,7 +3246,7 @@ static unsigned foldIntegerSampleOffsets(LLVMModuleRef module) {
                 LLVMValueRef texture = LLVMGetOperand(call, 0), lod = LLVMConstInt(i32, 0, false);
                 if (sample && LLVMConstIntGetZExtValue(hasLevel)) {
                     lod = clampedLevel(b, module, texture, kind.size, LLVMBuildFAdd(b, level, LLVMConstReal(f32, 0.5), ""));
-                } else if (sample && !bound && isEntry(module, "air.fragment", callerOf(call))) {  // made explicit
+                } else if (sample && !bound && onlyIn(module, "air.fragment", callerOf(call))) {  // made explicit
                     char name[32];
                     snprintf(name, sizeof name, "air.dfdx.v%uf32", kind.dims);
                     LLVMValueRef dPdx = LLVMBuildCall(b, declared(module, name, LLVMTypeOf(coord), LLVMTypeOf(coord)), &coord, 1, "");
@@ -3232,6 +3296,21 @@ static LLVMValueRef buildMulHi(LLVMBuilderRef b, LLVMTypeRef i32, LLVMValueRef x
     return LLVMBuildSub(b, LLVMBuildSub(b, hi, fromX, ""), fromY, "");
 }
 
+// Signed x * y + addend limited to the word's range, from the product's two words
+static LLVMValueRef signedMadSat(LLVMBuilderRef b, LLVMValueRef low, LLVMValueRef high, LLVMValueRef addend) {
+    enum { kIntEQ = 32, kIntULT = 36, kIntSLT = 40 };
+    LLVMTypeRef word = LLVMTypeOf(low);
+    const unsigned bits = LLVMGetIntTypeWidth(word);
+    const unsigned long long least = 1ull << (bits - 1);
+    LLVMValueRef signBit = LLVMConstInt(word, bits - 1, false), sum = LLVMBuildAdd(b, low, addend, "");
+    LLVMValueRef carry = LLVMBuildZExt(b, LLVMBuildICmp(b, kIntULT, sum, low, ""), word, "");
+    LLVMValueRef top = LLVMBuildAdd(b, LLVMBuildAdd(b, high, LLVMBuildAShr(b, addend, signBit, ""), ""), carry, "");
+    LLVMValueRef fits = LLVMBuildICmp(b, kIntEQ, top, LLVMBuildAShr(b, sum, signBit, ""), "");
+    LLVMValueRef isNegative = LLVMBuildICmp(b, kIntSLT, top, LLVMConstInt(word, 0, false), "");
+    LLVMValueRef limit = LLVMBuildSelect(b, isNegative, LLVMConstInt(word, least, false), LLVMConstInt(word, least - 1, false), "");
+    return LLVMBuildSelect(b, fits, sum, limit, "");
+}
+
 static unsigned exactMadSat(LLVMModuleRef module) {
     if (disabled("INTEL_MAD_SAT_FIX") || runtimeNamesBound(module)) return 0;
     LLVMContextRef context = LLVMGetModuleContext(module);
@@ -3271,20 +3350,13 @@ static unsigned exactMadSat(LLVMModuleRef module) {
                     continue;
                 }
                 LLVMValueRef lo = LLVMBuildMul(b, v[0], v[1], "");
-                LLVMValueRef sum = LLVMBuildAdd(b, lo, v[2], "");
-                LLVMValueRef carry = LLVMBuildICmp(b, 36 /* ULT */, sum, lo, "");
                 LLVMValueRef r;
-                if (!sign) {
+                if (sign) {
+                    r = signedMadSat(b, lo, hi, v[2]);
+                } else {
+                    LLVMValueRef sum = LLVMBuildAdd(b, lo, v[2], ""), carry = LLVMBuildICmp(b, 36 /* ULT */, sum, lo, "");
                     LLVMValueRef saturate = LLVMBuildOr(b, LLVMBuildICmp(b, 33 /* NE */, hi, zero, ""), carry, "");
                     r = LLVMBuildSelect(b, saturate, all, sum, "");
-                } else {
-                    LLVMValueRef thirtyOne = LLVMConstInt(i32, 31, false);
-                    LLVMValueRef high = LLVMBuildAdd(b, LLVMBuildAdd(b, hi, LLVMBuildAShr(b, v[2], thirtyOne, ""), ""),
-                                                     LLVMBuildZExt(b, carry, i32, ""), "");
-                    LLVMValueRef fits = LLVMBuildICmp(b, 32 /* EQ */, high, LLVMBuildAShr(b, sum, thirtyOne, ""), "");
-                    LLVMValueRef bound = LLVMBuildSelect(b, LLVMBuildICmp(b, 40 /* SLT */, high, zero, ""), LLVMConstInt(i32, 0x80000000u, false),
-                                                         LLVMConstInt(i32, 0x7fffffffu, false), "");
-                    r = LLVMBuildSelect(b, fits, sum, bound, "");
                 }
                 result = n ? LLVMBuildInsertElement(b, result, r, LLVMConstInt(i32, lane, false), "") : r;
             }
@@ -4137,10 +4209,13 @@ static unsigned expandSaturation(LLVMModuleRef module) {
     return fixed;
 }
 
-// ---- functions the plugin's library lacks -----------------------------------------------------------------------------
+// ---- functions the plugin's library lacks or has wrong ------------------------------------------------------------------
 // It has no reverse_bits, extract_bits or insert_bits of 64-bit values, nor rotate in vertex and fragment functions: the compiler service
 // ended on the undefined reference. Nor does it have addsat and subsat of 8- and 16-bit values there: they came out as plain sums and
-// differences, or didn't compile. (i108)
+// differences, or didn't compile. (i108) Its signed 64-bit madsat takes a sum's low word for its sign, and its rhadd of the largest ulong
+// with itself loses the carry. In vertex and fragment functions
+// madsat of 8- and 16-bit values doesn't saturate either, their clz, ctz and popcount count 32 bits, hadd and rhadd of an int lose the
+// sign, and subsat of a uint isn't saturated. (i110)
 namespace missing {
 struct Word64 {  // on scalar 64-bit values
     LLVMBuilderRef b;
@@ -4170,33 +4245,98 @@ struct Word64 {  // on scalar 64-bit values
         LLVMValueRef kept = LLVMBuildAnd(b, base, LLVMBuildNot(b, LLVMBuildShl(b, mask, by, ""), ""), "");
         return LLVMBuildOr(b, kept, LLVMBuildShl(b, LLVMBuildAnd(b, field, mask, ""), by, ""), "");
     }
+    LLVMValueRef mulAddSaturated(LLVMValueRef x, LLVMValueRef y, LLVMValueRef addend) const {  // signed
+        LLVMTypeRef both[2] = {i64, i64};
+        LLVMValueRef mulHi = LLVMGetNamedFunction(module, "air.mul_hi.s.i64"), args[2] = {x, y};
+        if (!mulHi) mulHi = LLVMAddFunction(module, "air.mul_hi.s.i64", LLVMFunctionType(i64, both, 2, 0));
+        return signedMadSat(b, LLVMBuildMul(b, x, y, ""), LLVMBuildCall(b, mulHi, args, 2, ""), addend);
+    }
+    LLVMValueRef roundedHalfSum(LLVMValueRef x, LLVMValueRef y) const {  // unsigned
+        LLVMValueRef one = constant(1), halves = LLVMBuildAdd(b, LLVMBuildLShr(b, x, one, ""), LLVMBuildLShr(b, y, one, ""), "");
+        return LLVMBuildAdd(b, halves, LLVMBuildAnd(b, LLVMBuildOr(b, x, y, ""), one, ""), "");
+    }
     LLVMValueRef rotate(LLVMValueRef x, LLVMValueRef by) const {
         return LLVMBuildOr(b, LLVMBuildShl(b, x, shiftCount(by), ""), LLVMBuildLShr(b, x, from64(shiftCount(by)), ""), "");
     }
 };
-enum Function { kNone, kReverse, kExtract, kInsert, kRotate, kAddSaturated, kSubtractSaturated };
+struct Word32 {  // on scalar 8-, 16- and 32-bit values
+    LLVMBuilderRef b;
+    LLVMModuleRef module;
+    LLVMTypeRef i32;
+    bool isSigned;
+
+    LLVMValueRef constant(long long value) const { return LLVMConstInt(i32, (unsigned long long)value, true); }
+    LLVMValueRef widened(LLVMValueRef v) const { return isSigned ? LLVMBuildSExt(b, v, i32, "") : LLVMBuildZExt(b, v, i32, ""); }
+    LLVMValueRef limited(LLVMValueRef sum, LLVMTypeRef type) const {  // a sum of narrow values to their type's range
+        enum { kIntSGT = 38, kIntSLT = 40 };
+        const int values = 1 << LLVMGetIntTypeWidth(type), least = isSigned ? -values / 2 : 0, most = least + values - 1;
+        LLVMValueRef raised = LLVMBuildSelect(b, LLVMBuildICmp(b, kIntSLT, sum, constant(least), ""), constant(least), sum, "");
+        return LLVMBuildTrunc(b, LLVMBuildSelect(b, LLVMBuildICmp(b, kIntSGT, raised, constant(most), ""), constant(most), raised, ""), type, "");
+    }
+    LLVMValueRef addSaturated(LLVMValueRef x, LLVMValueRef y) const { return limited(LLVMBuildAdd(b, widened(x), widened(y), ""), LLVMTypeOf(x)); }
+    LLVMValueRef subtractSaturated(LLVMValueRef x, LLVMValueRef y) const {
+        enum { kIntUGT = 34 };
+        if (LLVMTypeOf(x) != i32) return limited(LLVMBuildSub(b, widened(x), widened(y), ""), LLVMTypeOf(x));
+        return LLVMBuildSelect(b, LLVMBuildICmp(b, kIntUGT, x, y, ""), LLVMBuildSub(b, x, y, ""), constant(0), "");  // unsigned
+    }
+    LLVMValueRef mulAddSaturated(LLVMValueRef x, LLVMValueRef y, LLVMValueRef addend) const {
+        enum { kIntUGT = 34 };
+        LLVMTypeRef type = LLVMTypeOf(x);
+        LLVMValueRef sum = LLVMBuildAdd(b, LLVMBuildMul(b, widened(x), widened(y), ""), widened(addend), "");
+        if (isSigned) return limited(sum, type);
+        LLVMValueRef most = constant((1 << LLVMGetIntTypeWidth(type)) - 1);  // the sum needs all 32 bits
+        return LLVMBuildTrunc(b, LLVMBuildSelect(b, LLVMBuildICmp(b, kIntUGT, sum, most, ""), most, sum, ""), type, "");
+    }
+    LLVMValueRef halfSum(LLVMValueRef x, LLVMValueRef y, bool roundsUp) const {
+        LLVMValueRef one = constant(1), halves = LLVMBuildAdd(b, LLVMBuildAShr(b, x, one, ""), LLVMBuildAShr(b, y, one, ""), "");
+        LLVMValueRef lastBits = roundsUp ? LLVMBuildOr(b, x, y, "") : LLVMBuildAnd(b, x, y, "");
+        return LLVMBuildAdd(b, halves, LLVMBuildAnd(b, lastBits, one, ""), "");
+    }
+    LLVMValueRef unsignedWord(LLVMValueRef x) const { return LLVMBuildZExt(b, x, i32, ""); }
+    LLVMValueRef zeros(const char *name, LLVMValueRef word) const {  // air.clz.i32 or air.ctz.i32
+        LLVMTypeRef i1 = LLVMInt1TypeInContext(LLVMGetModuleContext(module)), params[2] = {i32, i1};
+        LLVMValueRef f = LLVMGetNamedFunction(module, name), args[2] = {word, LLVMConstInt(i1, 0, false)};
+        if (!f) f = LLVMAddFunction(module, name, LLVMFunctionType(i32, params, 2, 0));
+        return LLVMBuildCall(b, f, args, 2, "");
+    }
+    LLVMValueRef leadingZeros(LLVMValueRef x) const {
+        const unsigned unused = 32 - LLVMGetIntTypeWidth(LLVMTypeOf(x));
+        return LLVMBuildTrunc(b, LLVMBuildSub(b, zeros("air.clz.i32", unsignedWord(x)), constant(unused), ""), LLVMTypeOf(x), "");
+    }
+    LLVMValueRef trailingZeros(LLVMValueRef x) const {  // of 0: up to the bit above
+        LLVMValueRef above = constant(1ll << LLVMGetIntTypeWidth(LLVMTypeOf(x)));
+        return LLVMBuildTrunc(b, zeros("air.ctz.i32", LLVMBuildOr(b, unsignedWord(x), above, "")), LLVMTypeOf(x), "");
+    }
+    LLVMValueRef ones(LLVMValueRef x) const {
+        LLVMValueRef word = unsignedWord(x);
+        return LLVMBuildTrunc(b, LLVMBuildCall(b, declared(module, "air.popcount.i32", i32, i32), &word, 1, ""), LLVMTypeOf(x), "");
+    }
+};
+enum Function { kNone, kReverse, kExtract, kInsert, kRotate, kAddSaturated, kSubtractSaturated, kMulAddSaturated, kHalfSum, kRoundedHalfSum, kLeadingZeros, kTrailingZeros, kOnes };
 static Function function(const char *name) {
-    return !strncmp(name, "air.reverse_bits.", 17) ? kReverse : !strncmp(name, "air.extract_bits.", 17) ? kExtract :
-           !strncmp(name, "air.insert_bits.", 16) ? kInsert : !strncmp(name, "air.rotate.", 11) ? kRotate :
-           !strncmp(name, "air.add_sat.", 12) ? kAddSaturated : !strncmp(name, "air.sub_sat.", 12) ? kSubtractSaturated : kNone;
+    static const struct { const char *prefix; Function function; } kFunctions[] = {
+        {"air.reverse_bits.", kReverse}, {"air.extract_bits.", kExtract}, {"air.insert_bits.", kInsert}, {"air.rotate.", kRotate},
+        {"air.add_sat.", kAddSaturated}, {"air.sub_sat.", kSubtractSaturated}, {"air.mad_sat.", kMulAddSaturated}, {"air.hadd.", kHalfSum},
+        {"air.rhadd.", kRoundedHalfSum}, {"air.clz.", kLeadingZeros}, {"air.ctz.", kTrailingZeros}, {"air.popcount.", kOnes}};
+    for (const auto &known : kFunctions)
+        if (!strncmp(name, known.prefix, strlen(known.prefix))) return known.function;
+    return kNone;
 }
+static bool isSigned(LLVMValueRef call) { return strstr(LLVMGetValueName(LLVMGetOperand(call, LLVMGetNumOperands(call) - 1)), ".s."); }
 static bool isMissing(LLVMModuleRef module, Function function, LLVMValueRef call) {
-    LLVMTypeRef scalar = scalarOf(LLVMTypeOf(call));
+    LLVMTypeRef type = LLVMTypeOf(call), scalar = scalarOf(type);
     const unsigned bits = LLVMGetTypeKind(scalar) == kTypeKindInteger ? LLVMGetIntTypeWidth(scalar) : 0;
-    const bool saturates = function == kAddSaturated || function == kSubtractSaturated;
-    if ((saturates || function == kRotate) && kernelOnly(module, callerOf(call))) return false;
-    return saturates ? bits == 8 || bits == 16 : bits == 64;
-}
-static LLVMValueRef saturated(LLVMBuilderRef b, LLVMTypeRef i32, Function function, LLVMValueRef x, LLVMValueRef y, bool isSigned) {
-    enum { kIntSLT = 40, kIntSGT = 38 };
-    LLVMTypeRef type = LLVMTypeOf(x);
-    const int values = 1 << LLVMGetIntTypeWidth(type), least = isSigned ? -values / 2 : 0;
-    auto word = [&](LLVMValueRef v) { return isSigned ? LLVMBuildSExt(b, v, i32, "") : LLVMBuildZExt(b, v, i32, ""); };
-    auto constant = [&](int value) { return LLVMConstInt(i32, (unsigned long long)value, true); };
-    LLVMValueRef r = function == kAddSaturated ? LLVMBuildAdd(b, word(x), word(y), "") : LLVMBuildSub(b, word(x), word(y), "");
-    r = LLVMBuildSelect(b, LLVMBuildICmp(b, kIntSLT, r, constant(least), ""), constant(least), r, "");
-    r = LLVMBuildSelect(b, LLVMBuildICmp(b, kIntSGT, r, constant(least + values - 1), ""), constant(least + values - 1), r, "");
-    return LLVMBuildTrunc(b, r, type, "");
+    const bool isNarrow = bits == 8 || bits == 16;
+    if (function == kReverse || function == kExtract || function == kInsert) return bits == 64;
+    if (function == kMulAddSaturated && bits == 64) return isSigned(call);
+    if (function == kRoundedHalfSum && bits == 64) return !isSigned(call);
+    if (kernelOnly(module, callerOf(call))) return false;
+    switch (function) {
+        case kRotate: return bits == 64;
+        case kSubtractSaturated: return isNarrow || (bits == 32 && !isSigned(call));
+        case kHalfSum: case kRoundedHalfSum: return bits == 32 && isSigned(call) && !lanes(type);  // those of vectors are right
+        default: return isNarrow;
+    }
 }
 }  // namespace missing
 
@@ -4221,7 +4361,7 @@ static unsigned addMissingFunctions(LLVMModuleRef module) {
         LLVMValueRef call = entry.first;
         const missing::Function function = entry.second;
         LLVMPositionBuilderBefore(b, call);
-        const bool isSigned = strstr(LLVMGetValueName(LLVMGetOperand(call, LLVMGetNumOperands(call) - 1)), ".s.");
+        const missing::Word32 word = {b, module, i32, missing::isSigned(call)};
         LLVMTypeRef type = LLVMTypeOf(call);
         const unsigned n = lanes(type);
         LLVMValueRef result = n ? LLVMGetUndef(type) : nullptr;
@@ -4231,15 +4371,66 @@ static unsigned addMissingFunctions(LLVMModuleRef module) {
                 LLVMValueRef v = LLVMGetOperand(call, k);
                 return lanes(LLVMTypeOf(v)) ? LLVMBuildExtractElement(b, v, index, "") : v;
             };
-            LLVMValueRef x = operand(0);
-            LLVMValueRef r = function == missing::kReverse ? wide.reverse(x)
-                           : function == missing::kExtract ? wide.extract(x, wide.widened(operand(1)), wide.widened(operand(2)), isSigned)
-                           : function == missing::kInsert  ? wide.insert(x, operand(1), wide.widened(operand(2)), wide.widened(operand(3)))
-                           : function == missing::kRotate  ? wide.rotate(x, operand(1))
-                                                           : missing::saturated(b, i32, function, x, operand(1), isSigned);
+            LLVMValueRef x = operand(0), r = nullptr;
+            switch (function) {
+                case missing::kReverse: r = wide.reverse(x); break;
+                case missing::kExtract: r = wide.extract(x, wide.widened(operand(1)), wide.widened(operand(2)), word.isSigned); break;
+                case missing::kInsert: r = wide.insert(x, operand(1), wide.widened(operand(2)), wide.widened(operand(3))); break;
+                case missing::kRotate: r = wide.rotate(x, operand(1)); break;
+                case missing::kAddSaturated: r = word.addSaturated(x, operand(1)); break;
+                case missing::kSubtractSaturated: r = word.subtractSaturated(x, operand(1)); break;
+                case missing::kMulAddSaturated:
+                    r = LLVMTypeOf(x) == wide.i64 ? wide.mulAddSaturated(x, operand(1), operand(2)) : word.mulAddSaturated(x, operand(1), operand(2));
+                    break;
+                case missing::kHalfSum: r = word.halfSum(x, operand(1), false); break;
+                case missing::kRoundedHalfSum: r = LLVMTypeOf(x) == wide.i64 ? wide.roundedHalfSum(x, operand(1)) : word.halfSum(x, operand(1), true); break;
+                case missing::kLeadingZeros: r = word.leadingZeros(x); break;
+                case missing::kTrailingZeros: r = word.trailingZeros(x); break;
+                case missing::kOnes: r = word.ones(x); break;
+                case missing::kNone: break;
+            }
             result = n ? LLVMBuildInsertElement(b, result, r, index, "") : r;
         }
         LLVMReplaceAllUsesWith(call, result);
+        LLVMInstructionEraseFromParent(call);
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)calls.size();
+}
+
+// The library's pack_float_to_snorm10a2 and its half version put a negative value's sign bits over the fields above it, and pack a
+// negative alpha as 0. Each field is packed on its own, and only its bits are kept; the negative alphas come from -alpha. (i111)
+// Haswell's modules reach the pass manager twice, so the calls that pack one field are marked.
+static unsigned packSignedFields(LLVMModuleRef module) {
+    if (disabled("INTEL_SNORM_PACK_FIX")) return 0;
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(context);
+    static const char kMark[] = "legacymetal.packed_field";
+    const unsigned mark = LLVMGetMDKindIDInContext(context, kMark, sizeof kMark - 1);
+    LLVMValueRef marker = LLVMMDNodeInContext(context, nullptr, 0);
+    std::vector<LLVMValueRef> calls;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        if (strncmp(LLVMGetValueName(f), "air.pack.snorm.rgb10a2.", 23)) continue;
+        for (LLVMUseRef u = LLVMGetFirstUse(f); u; u = LLVMGetNextUse(u))
+            if (LLVMValueRef user = LLVMGetUser(u); LLVMIsACallInst(user) && !LLVMGetMetadata(user, mark)) calls.push_back(user);
+    }
+    if (calls.empty()) return 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    for (LLVMValueRef call : calls) {
+        LLVMPositionBuilderBefore(b, call);
+        LLVMValueRef colour = LLVMGetOperand(call, 0), pack = LLVMGetOperand(call, 1);
+        auto channel = [&](unsigned k) { return LLVMBuildExtractElement(b, colour, LLVMConstInt(i32, k, false), ""); };
+        auto packedAlone = [&](LLVMValueRef value, unsigned k) {
+            static const unsigned kFields[4] = {0x3ff, 0x3ffu << 10, 0x3ffu << 20, 3u << 30};
+            LLVMValueRef alone = LLVMBuildInsertElement(b, LLVMConstNull(LLVMTypeOf(colour)), value, LLVMConstInt(i32, k, false), "");
+            LLVMValueRef field = LLVMBuildCall(b, pack, &alone, 1, "");
+            LLVMSetMetadata(field, mark, marker);
+            return LLVMBuildAnd(b, field, LLVMConstInt(i32, kFields[k], false), "");
+        };
+        LLVMValueRef alpha = channel(3), minusAlpha = LLVMBuildFSub(b, LLVMConstNull(LLVMTypeOf(alpha)), alpha, "");
+        LLVMValueRef packed = LLVMBuildSub(b, packedAlone(alpha, 3), packedAlone(minusAlpha, 3), "");
+        for (unsigned k = 0; k < 3; k++) packed = LLVMBuildOr(b, packed, packedAlone(channel(k), k), "");
+        LLVMReplaceAllUsesWith(call, packed);
         LLVMInstructionEraseFromParent(call);
     }
     LLVMDisposeBuilder(b);
@@ -4297,7 +4488,12 @@ static unsigned linearCubeGathers(LLVMModuleRef module) {
 // The driver describes a cube that a kernel only reads to the hardware as a 2D array, but not one that a vertex or fragment function
 // reads (i99). Gen7's plain read (ld) of a cube takes its three coordinates for a direction to choose the face, as floats, and then the two
 // that aren't on the face's axis for the texel, as integers. So the axis gets 1.0 or -1.0, larger than any texel's bits are as a float.
-// Haswell's modules reach the pass manager twice, so rewritten reads are marked.
+// Haswell's modules reach the pass manager twice, so rewritten reads are marked. Textures with access::read_write are read another way,
+// which takes the texel and the face as they are.
+static bool readsWritable(LLVMValueRef read) {  // the last argument: access::sample 0, read 1, read_write 3
+    LLVMValueRef access = LLVMGetOperand(read, LLVMGetNumArgOperands(read) - 1);
+    return LLVMIsAConstantInt(access) && LLVMConstIntGetZExtValue(access) == 3;
+}
 static unsigned cubeReads(LLVMModuleRef module) {
     if (disabled("INTEL_CUBE_READ_FIX") || runtimeNamesBound(module)) return 0;
     enum { kIntEQ = 32 };
@@ -4317,7 +4513,7 @@ static unsigned cubeReads(LLVMModuleRef module) {
         for (LLVMUseRef u = LLVMGetFirstUse(f); u; u = LLVMGetNextUse(u)) calls.push_back(LLVMGetUser(u));
         for (LLVMValueRef call : calls) {  // texture, [i32,] coordinates, face, level, i32
             const unsigned coordinates = isDepth ? 2 : 1, face = coordinates + 1;
-            if (!LLVMIsACallInst(call) || LLVMGetNumOperands(call) != (int)face + 4 || LLVMGetOperand(call, face + 3) != f || kernelOnly(module, callerOf(call)) ||
+            if (!LLVMIsACallInst(call) || LLVMGetNumOperands(call) != (int)face + 4 || LLVMGetOperand(call, face + 3) != f || readsWritable(call) || kernelOnly(module, callerOf(call)) ||
                 LLVMTypeOf(LLVMGetOperand(call, coordinates)) != LLVMVectorType(i32, 2) || LLVMGetMetadata(call, mark))
                 continue;
             LLVMPositionBuilderBefore(b, call);
@@ -4365,7 +4561,8 @@ static unsigned cubeArrayReads(LLVMModuleRef module) {
         for (LLVMUseRef u = LLVMGetFirstUse(read); u; u = LLVMGetNextUse(u)) calls.push_back(LLVMGetUser(u));
         for (LLVMValueRef call : calls) {  // texture, [i32,] texel, face, layer, level, i32
             const unsigned texel = isDepth ? 2 : 1;
-            if (!LLVMIsACallInst(call) || LLVMGetNumOperands(call) != (int)texel + 6 || LLVMGetOperand(call, texel + 5) != read || kernelOnly(module, callerOf(call)))
+            if (!LLVMIsACallInst(call) || LLVMGetNumOperands(call) != (int)texel + 6 || LLVMGetOperand(call, texel + 5) != read || readsWritable(call) ||
+                kernelOnly(module, callerOf(call)))
                 continue;
             LLVMPositionBuilderBefore(b, call);
             LLVMValueRef texture = LLVMGetOperand(call, 0), side = LLVMGetOperand(call, texel + 1), layer = LLVMGetOperand(call, texel + 2);
@@ -6859,6 +7056,77 @@ static unsigned chooseBufferOffsets(LLVMModuleRef module) {
     return fixed;
 }
 
+// In vertex and fragment functions the plugin reads a buffer of only float4s or only half2s through a typed view, whose index it takes
+// from the last step to the element. Steps below it were lost if they are in elements of another type, as in
+// `((device const float4 *)(bytes + offset))[i]`, or in a loop: with `p++` there, every *p read the first element. Such a load gets the
+// buffer's start plus one offset in bytes. (i109)
+static bool losesStep(LLVMValueRef pointer) {
+    struct Place { LLVMValueRef v; bool stepped, castBelowStep; };
+    std::vector<Place> open = {{pointer, false, false}};
+    std::set<LLVMValueRef> seen;
+    while (!open.empty()) {
+        Place at = open.back();
+        open.pop_back();
+        if (LLVMIsAPHINode(at.v)) return true;
+        if (!seen.insert(at.v).second || (!choices::isStep(at.v) && !choices::isChoice(at.v))) continue;
+        if (LLVMIsAGetElementPtrInst(at.v)) {
+            if (at.castBelowStep) return true;
+            at.stepped = true;
+        } else if (LLVMIsABitCastInst(at.v)) {
+            at.castBelowStep = at.stepped;
+        }
+        choices::eachSource(at.v, [&](LLVMValueRef source) { open.push_back({source, at.stepped, at.castBelowStep}); });
+    }
+    return false;
+}
+// The one buffer the pointer points into, if it is known wherever the pointer is
+static LLVMValueRef onlyBuffer(LLVMValueRef function, LLVMValueRef pointer) {
+    std::vector<LLVMValueRef> open = {pointer};
+    std::set<LLVMValueRef> seen;
+    LLVMValueRef buffer = nullptr;
+    bool isChosen = false;
+    while (!open.empty()) {
+        LLVMValueRef v = open.back();
+        open.pop_back();
+        if (!seen.insert(v).second || choices::pointsNowhere(v)) continue;
+        isChosen |= choices::isChoice(v);
+        if (choices::isChoice(v) || choices::isStep(v)) choices::eachSource(v, [&](LLVMValueRef source) { open.push_back(source); });
+        else if (buffer) return nullptr;
+        else buffer = v;
+    }
+    if (!buffer || !isChosen || !LLVMIsAInstruction(buffer)) return buffer;
+    return LLVMGetInstructionParent(buffer) == LLVMGetFirstBasicBlock(function) ? buffer : nullptr;
+}
+static bool readThroughTypedView(LLVMValueRef load) {
+    LLVMTypeRef type = LLVMTypeOf(load);
+    const unsigned n = lanes(type);
+    if (LLVMGetPointerAddressSpace(LLVMTypeOf(LLVMGetOperand(load, 0))) != 1) return false;
+    const int kind = LLVMGetTypeKind(scalarOf(type));
+    return (n == 4 && kind == kTypeKindFloat) || (n == 2 && kind == kTypeKindHalf);
+}
+static unsigned keepBufferSteps(LLVMModuleRef module) {
+    const char *dataLayout = LLVMGetDataLayoutStr(module);
+    if (disabled("INTEL_BUFFER_STEP_FIX") || !dataLayout) return 0;
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
+    unsigned fixed = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        if (!LLVMGetFirstBasicBlock(f) || kernelOnly(module, f)) continue;
+        std::vector<LLVMValueRef> loads;
+        choices::eachAccess(f, [&](LLVMValueRef inst, unsigned, LLVMValueRef pointer) {
+            if (LLVMIsALoadInst(inst) && readThroughTypedView(inst) && losesStep(pointer)) loads.push_back(inst);
+        });
+        choices::Offsets offsets(b, layout, context);
+        for (LLVMValueRef load : loads) {
+            if (LLVMValueRef buffer = onlyBuffer(f, LLVMGetOperand(load, 0))) offsets.useFor(load, 0, buffer), fixed++;
+        }
+    }
+    LLVMDisposeTargetData(layout);
+    LLVMDisposeBuilder(b);
+    return fixed;
+}
+
 // The plugin inlines every function and then makes one load of two that a phi joins. So functions that are passed different
 // buffers are inlined and simplified the same way here: then the choices are there to be split, and the plugin makes no new
 // ones. Before flattenBranchChains, for the branches this brings together.
@@ -7244,9 +7512,9 @@ static unsigned foldHalfVectorBitcasts(LLVMModuleRef module) {
 // Each becomes the level form of the same comparison, which the plugin compiles (i24), at the level the gradients
 // select with a nearest mip filter: 2D levels as for integer textures (selectedLevel), cube levels from the derivatives
 // of the major axis's face coordinates, as GeForceAIRCompat's gradient samples. The 3802 runtime compiler's forms only.
-// The level a cube gradient selects (nearest mip filter), an i32: 0.5 * log2(max over dPdx, dPdy of |d(face s, t)|^2 *
-// size^2) + 0.5, clamped; a zero major axis gives NaN, which clampedLevel makes 0.
-static LLVMValueRef cubeSelectedLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef texture, const char *type, LLVMValueRef coord,
+// The level between two mip levels that a cube gradient selects, a float: 0.5 * log2(max over dPdx, dPdy of |d(face s, t)|^2 * size^2);
+// a zero major axis gives NaN.
+static LLVMValueRef exactCubeLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef texture, const char *type, LLVMValueRef coord,
                                       LLVMValueRef dPdx, LLVMValueRef dPdy) {
     LLVMContextRef context = LLVMGetModuleContext(module);
     LLVMTypeRef i32 = LLVMInt32TypeInContext(context), f32 = LLVMFloatTypeInContext(context);
@@ -7271,9 +7539,13 @@ static LLVMValueRef cubeSelectedLevel(LLVMBuilderRef b, LLVMModuleRef module, LL
         LLVMValueRef ss = LLVMBuildFMul(b, ds, size, ""), tt = LLVMBuildFMul(b, dt, size, "");
         rho[k] = LLVMBuildFAdd(b, LLVMBuildFMul(b, ss, ss, ""), LLVMBuildFMul(b, tt, tt, ""), "");
     }
-    LLVMValueRef longer = LLVMBuildSelect(b, LLVMBuildFCmp(b, 2 /* OGT */, rho[0], rho[1], ""), rho[0], rho[1], "");
-    LLVMValueRef log = LLVMBuildCall(b, declared(module, "air.fast_log2.f32", f32, f32), &longer, 1, "");
-    return clampedLevel(b, module, texture, type, LLVMBuildFAdd(b, LLVMBuildFMul(b, log, LLVMConstReal(f32, 0.5), ""), LLVMConstReal(f32, 0.5), ""));
+    return levelOfLonger(b, module, rho);
+}
+// The level it selects with a nearest mip filter, clamped (NaN: 0); an i32
+static LLVMValueRef cubeSelectedLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef texture, const char *type, LLVMValueRef coord,
+                                      LLVMValueRef dPdx, LLVMValueRef dPdy) {
+    LLVMValueRef half = LLVMConstReal(LLVMFloatTypeInContext(LLVMGetModuleContext(module)), 0.5);
+    return clampedLevel(b, module, texture, type, LLVMBuildFAdd(b, exactCubeLevel(b, module, texture, type, coord, dPdx, dPdy), half, ""));
 }
 static unsigned fixGradientCompares(LLVMModuleRef module) {
     if (disabled("INTEL_COMPARE_GRADIENT_FIX")) return 0;
@@ -7334,6 +7606,68 @@ static unsigned fixGradientCompares(LLVMModuleRef module) {
     }
     if (b) LLVMDisposeBuilder(b);
     return fixed;
+}
+
+// In compute kernels the back end rounds the level of a gradient sample to a whole one, so textures lost the blend of two mip levels, and it
+// crashes on cubes of integers (i117). These samples are taken at the level the gradients select, which the shader computes: the exact one,
+// or the nearest for integers. lowerIntegerGradients has done the other integer textures.
+struct GradientSample {
+    std::string type, plainName;  // "texture_2d_array", and the name of the form that takes a level
+    unsigned coord, dPdx, dimensions;
+    bool isCube, isInteger;
+};
+static bool parseGradientSample(const std::string &name, GradientSample &sample) {  // "air.sample_<type>_grad.<result>"
+    static const std::string kSample = "air.sample_", kGradient = "_grad.";
+    const size_t end = name.find(kGradient);
+    if (name.compare(0, kSample.size(), kSample) || end == std::string::npos) return false;
+    sample.type = name.substr(kSample.size(), end - kSample.size());
+    const bool isDepth = !sample.type.compare(0, 6, "depth_");
+    if (!isDepth && sample.type.compare(0, 8, "texture_")) return false;  // sample_compare_depth_*: fixGradientCompares
+    sample.plainName = kSample + sample.type + "." + name.substr(end + kGradient.size());
+    sample.isCube = sample.type.find("_cube") != std::string::npos;
+    sample.isInteger = integerResult(name.c_str(), name.size());
+    sample.dimensions = sample.isCube || sample.type.find("_3d") != std::string::npos ? 3 : 2;
+    sample.coord = isDepth ? 3 : 2;  // texture, sampler, [i32,] coordinates, [i32 layer,] dPdx, dPdy, [i1, offset,] i32
+    sample.dPdx = sample.coord + (sample.type.find("_array") != std::string::npos ? 2 : 1);
+    return true;
+}
+static LLVMValueRef sampledLevel(LLVMBuilderRef b, LLVMModuleRef module, const GradientSample &sample, const std::vector<LLVMValueRef> &arguments) {
+    LLVMTypeRef f32 = LLVMFloatTypeInContext(LLVMGetModuleContext(module));
+    LLVMValueRef texture = arguments[0], coord = arguments[sample.coord], dPdx = arguments[sample.dPdx], dPdy = arguments[sample.dPdx + 1];
+    const char *type = sample.type.c_str();
+    if (sample.isInteger) return LLVMBuildSIToFP(b, cubeSelectedLevel(b, module, texture, type, coord, dPdx, dPdy), f32, "");
+    LLVMValueRef level = sample.isCube ? exactCubeLevel(b, module, texture, type, coord, dPdx, dPdy)
+                                       : exactLevel(b, module, texture, type, sample.dimensions, dPdx, dPdy);
+    LLVMValueRef zero = LLVMConstReal(f32, 0.0);
+    return LLVMBuildSelect(b, LLVMBuildFCmp(b, 2 /* OGT */, level, zero, ""), level, zero, "");  // no gradient: log2(0); NaN: 0
+}
+static unsigned kernelGradientSamples(LLVMModuleRef module) {
+    if (disabled("INTEL_KERNEL_GRADIENT_FIX") || runtimeNamesBound(module)) return 0;
+    LLVMValueRef isExplicit = LLVMConstInt(LLVMInt1TypeInContext(LLVMGetModuleContext(module)), 1, false);
+    std::vector<std::pair<LLVMValueRef, GradientSample>> samples;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        GradientSample sample;
+        if (!parseGradientSample(LLVMGetValueName(f), sample) || (sample.isInteger && !sample.isCube)) continue;
+        for (LLVMUseRef use = LLVMGetFirstUse(f); use; use = LLVMGetNextUse(use)) {
+            LLVMValueRef call = LLVMGetUser(use);
+            const unsigned count = sample.dPdx + (sample.isCube ? 3 : 5);  // with the gradients and what follows them
+            if (LLVMIsACallInst(call) && LLVMGetCalledValue(call) == f && LLVMGetNumArgOperands(call) == count && kernelOnly(module, callerOf(call)))
+                samples.push_back({call, sample});
+        }
+    }
+    if (samples.empty()) return 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
+    for (const auto &[call, sample] : samples) {
+        LLVMPositionBuilderBefore(b, call);
+        const std::vector<LLVMValueRef> arguments = argumentsOf(call);
+        std::vector<LLVMValueRef> atLevel(arguments.begin(), arguments.begin() + sample.dPdx);
+        atLevel.insert(atLevel.end(), arguments.begin() + sample.dPdx + 2, arguments.end() - 1);  // the offset, if any
+        atLevel.insert(atLevel.end(), {isExplicit, sampledLevel(b, module, sample, arguments), arguments.back()});
+        LLVMReplaceAllUsesWith(call, callNamed(b, module, sample.plainName, LLVMTypeOf(call), atLevel));
+        LLVMInstructionEraseFromParent(call);
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)samples.size();
 }
 
 // Struct copies (llvm.memcpy of a constant length): the back end moves a copy's loads above an earlier store that may
@@ -7495,6 +7829,86 @@ static unsigned lowerCoherentAccesses(LLVMModuleRef module) {
     return disabled("INTEL_COHERENT_FIX") ? 0 : coherent::lowerAccesses(module, emitSimdgroupBarrier);
 }
 
+// ---- loops whose rounds fork ------------------------------------------------------------------------------------------
+// The IGIL emitter goes through the code after an `if` once for each side, unless the sides meet before they can go elsewhere. A round of
+// "if (a) { ...; if (b) break; } else { ...; if (c) break; }" goes on from both sides, so in a loop that the plugin unrolls each round
+// doubled the code: 8 rounds made 762 calls, 12 rounds 12282, and with 16 the compiler filled the memory until the Mac restarted (i114;
+// the stock compiler too). Such loops are marked to stay loops.
+namespace rolled {
+struct Loop {
+    int start;
+    std::vector<char> has;       // by block
+    std::vector<int> lastBlocks;  // those that go back to the start
+};
+static std::vector<Loop> loopsOf(const escapes::Graph &g, const escapes::DominatorTree &idom) {
+    std::map<int, Loop> loops;
+    for (int block = 0; block < g.exit; block++)
+        for (int start : g.successors[block]) {
+            if (start == g.exit || !idom.dominates(start, block)) continue;
+            Loop &loop = loops.insert({start, {start, std::vector<char>(g.exit + 1), {}}}).first->second;
+            loop.lastBlocks.push_back(block);
+            loop.has[start] = 1;
+            for (std::vector<int> open{block}; !open.empty();) {
+                const int inside = open.back();
+                open.pop_back();
+                if (loop.has[inside]) continue;
+                loop.has[inside] = 1;
+                open.insert(open.end(), g.predecessors[inside].begin(), g.predecessors[inside].end());
+            }
+        }
+    std::vector<Loop> found;
+    for (auto &entry : loops) found.push_back(std::move(entry.second));
+    return found;
+}
+// A round goes on from both sides of a branch that only meet again outside the loop.
+static bool roundsFork(const escapes::Graph &g, const escapes::DominatorTree &ipdom, const Loop &loop) {
+    for (int block = 0; block < g.exit; block++) {
+        if (!loop.has[block] || g.successors[block].size() < 2 || ipdom[block] < 0 || loop.has[ipdom[block]]) continue;
+        int sidesInLoop = 0;
+        for (int side : g.successors[block]) sidesInLoop += loop.has[side];
+        if (sidesInLoop > 1) return true;
+    }
+    return false;
+}
+// Loop metadata is a node whose first operand is the node itself; the last blocks of a loop have to share it.
+static bool keepRolled(LLVMContextRef context, const escapes::Graph &g, const Loop &loop) {
+    static const char kUnroll[] = "llvm.loop.unroll.";
+    const unsigned kind = LLVMGetMDKindIDInContext(context, "llvm.loop", 9);
+    LLVMValueRef nothing = LLVMMDNodeInContext(context, nullptr, 0), disable = LLVMMDStringInContext(context, "llvm.loop.unroll.disable", 24);
+    std::vector<LLVMValueRef> operands{nothing};
+    if (LLVMValueRef known = LLVMGetMetadata(LLVMGetBasicBlockTerminator(g.blocks[loop.lastBlocks[0]]), kind)) {
+        const std::vector<LLVMValueRef> old = metadataOperands(known);
+        for (size_t k = 1; k < old.size(); k++) {
+            const std::vector<LLVMValueRef> hint = metadataOperands(old[k]);
+            unsigned length = 0;
+            const char *name = hint.empty() || !hint[0] ? nullptr : LLVMGetMDString(hint[0], &length);
+            if (name && length >= sizeof kUnroll - 1 && !memcmp(name, kUnroll, sizeof kUnroll - 1)) {
+                if (isString(hint[0], "llvm.loop.unroll.disable")) return false;
+                continue;  // [[unroll]] would win
+            }
+            operands.push_back(old[k]);
+        }
+    }
+    operands.push_back(LLVMMDNodeInContext(context, &disable, 1));
+    LLVMValueRef node = LLVMMDNodeInContext(context, operands.data(), (unsigned)operands.size());
+    mdNodeReplaceOperand(metadataOf(node), 0, metadataOf(node));
+    for (int block : loop.lastBlocks) LLVMSetMetadata(LLVMGetBasicBlockTerminator(g.blocks[block]), kind, node);
+    return true;
+}
+}  // namespace rolled
+static unsigned keepForkingLoopsRolled(LLVMModuleRef module) {
+    if (disabled("INTEL_FORKING_LOOP_FIX")) return 0;
+    unsigned kept = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        if (!LLVMGetFirstBasicBlock(f)) continue;
+        const escapes::Graph g = escapes::graphOf(f);
+        const escapes::DominatorTree idom(g.successors, g.predecessors, 0), ipdom(g.predecessors, g.successors, g.exit);
+        for (const rolled::Loop &loop : rolled::loopsOf(g, idom))
+            if (rolled::roundsFork(g, ipdom, loop)) kept += rolled::keepRolled(LLVMGetModuleContext(module), g, loop);
+    }
+    return kept;
+}
+
 // ---- SIMD groups of one ----------------------------------------------------------------------------------------------
 // The plugin builds five SIMD-group functions, the broadcast and shuffles by index, and crashes on the rest. MoltenVK 1.4.0 and
 // 1.4.1 offer Vulkan's subgroups even so, and Godot's Forward+ renderer takes them. In a module that uses one of the others, every
@@ -7633,6 +8047,7 @@ static const ModuleFix kModuleFixes[] = {
     {dropSampleCompareBias, "%u depth comparison(s) with an LOD bias: bias dropped"},
     {clampSampleBias, "%u sample bias(es) clamped to [-16, 15.99]"},  // after dropSampleCompareBias, whose biases are gone
     {lowerIntegerGradients, "%u integer gradient sample(s) done at the level the gradients select"},
+    {kernelGradientSamples, "%u gradient sample(s) in kernels done at the level the gradients select"},
     {widenNarrowDivisions, "%u 8/16-bit division(s) done on 32-bit lanes"},  // before signedDivisionNegations, which then sees the 32-bit divides
     {signedDivisionNegations, "%u signed division(s) of a negated value done on the value"},
     {selectWideDivisionLanes, "%u vector lane(s) picked by a 64-bit quotient done with selects"},
@@ -7642,7 +8057,8 @@ static const ModuleFix kModuleFixes[] = {
     {widenNarrowMinMax, "%u 8/16-bit min / max / clamp call(s) done on 32-bit lanes"},
     {foldConstantSaturation, "%u addsat / subsat of constants folded"},
     {expandSaturation, "%u 32-bit addsat / signed subsat written out as add, compares and selects"},  // after the fold: what's left may still become constant in the plugin's passes
-    {addMissingFunctions, "%u call(s) of functions that the plugin's library lacks written out"},
+    {addMissingFunctions, "%u call(s) of functions that the plugin's library lacks or has wrong written out"},
+    {packSignedFields, "%u snorm10a2 pack(s) done field by field"},
     {exactMadSat, "%u madsat / mulhi / madhi call(s) done with 32-bit operations"},
     {exact64BitMultiplies, "%u 64-bit multiply / mulhi / madhi call(s) built from 32-bit limbs"},
     {cubeReads, "%u cube read(s) in vertex/fragment functions given the hardware's coordinates"},
@@ -7673,8 +8089,10 @@ static const ModuleFix kModuleFixes[] = {
     {selectBufferIndices, "%u select(s) of pointers into one buffer turned into a selected index or loads of both fields"},  // after flattenBranchChains, whose selects can pick pointers
     {splitBufferChoices, "%u access(es) through a pointer chosen between buffers done per buffer"},  // after the two rewrites above, which make and remove such selects
     {chooseBufferOffsets, "%u access(es) in a kernel through a pointer selected within a buffer done at a selected offset"},  // after the split, which leaves such pointers
+    {keepBufferSteps, "%u load(s) in a vertex/fragment function done at an offset in bytes from the buffer's start"},
     {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
     {structurizeNestedEscapes, "%u function(s) with nested early exits structurized"},  // after the rewrites that change the control flow
+    {keepForkingLoopsRolled, "%u loop(s) whose rounds fork kept from unrolling"},
     {bitTestCompares, "%u compare(s) of a 0/1 value with 1 in a vertex/fragment module done as a compare with 0"},
     {splitRenderVectors, "%u vector load(s)/store(s) in a vertex/fragment function done lane by lane"},
     {expandRenderInt64, "%u 64-bit division(s) / variable shift(s) in a vertex/fragment function done on 32-bit halves"},
