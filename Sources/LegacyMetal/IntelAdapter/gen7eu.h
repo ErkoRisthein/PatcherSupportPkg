@@ -224,4 +224,32 @@ static inline int findCompareClobber(const uint8_t *kernel, size_t size, Clobber
     return -1;
 }
 
+// Whether a kernel reads a slot (a register's room in scratch memory) that nothing in it writes: a value was lost there. False if it
+// couldn't be followed. A scratch block message goes to the data cache and has bit 18 of its descriptor set; bit 17: it writes; bits
+// 13:12: how many registers, less one; bits 11:0: the first slot.
+static inline bool readsUnwrittenSlot(const uint8_t *kernel, size_t size) {
+    enum { kDataCache = 10, kSlots = 4096 };
+    std::vector<bool> read(kSlots + 4, false), written(kSlots + 4, false);
+    for (size_t off = 0; off + 8 <= size;) {
+        Bits n;
+        memcpy(&n.w[0], kernel + off, 8);
+        const bool compact = (n.w[0] >> 29) & 1;
+        if (!compact && off + 16 > size) return false;
+        if (!compact) memcpy(&n.w[1], kernel + off + 8, 8);
+        off += compact ? 8 : 16;
+        const unsigned op = (unsigned)n.get(6, 0);  // a send is never compact
+        if (compact || (op != kSend && op != kSendc)) continue;
+        const bool inRegister = n.get(43, 42) != 3;  // the descriptor
+        if (inRegister) continue;
+        const uint32_t descriptor = (uint32_t)n.get(127, 96);
+        if (n.get(27, 24) == kDataCache && (descriptor >> 18 & 1))
+            for (unsigned i = 0; i <= (descriptor >> 12 & 3); i++) (descriptor >> 17 & 1 ? written : read)[(descriptor & 0xfff) + i] = true;
+        const bool endOfThread = descriptor >> 31;
+        if (endOfThread) break;
+    }
+    for (size_t slot = 0; slot < read.size(); slot++)
+        if (read[slot] && !written[slot]) return true;
+    return false;
+}
+
 }  // namespace gen7eu

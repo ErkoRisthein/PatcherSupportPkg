@@ -5894,12 +5894,54 @@ static void dumpPixelKernels(void *output, const char *tag) {
         if (FILE *f = fopen(path, "w")) { fputs(lastIGILForDump.c_str(), f); fclose(f); }
 }
 
+// The older allocator that i93's fix leaves to do the work keeps a pair of registers, the pixel's barycentric coordinates, in scratch
+// memory wrongly: it saves the first register and gets both back, so varyings were wrong (i100). The finished kernel shows it. Then the
+// shader is compiled again with the first allocator moving values after all, as many times as the shaders it does right need.
+static thread_local bool mayDisplace, outOfRegisters;
+static thread_local unsigned displaced;
+enum { kMostDisplaced = 20000 };
+struct PixelKernels { size_t pointers, sizes; };  // where the SIMD8 and SIMD16 kernels are in an iCBE's output block
+static const PixelKernels kKernelsHaswell = {0x47fb, 0x4813}, kKernelsIvyBridge = {0x3dbb, 0x3dd3};
+static bool losesRegister(const uint8_t *block, PixelKernels at) {
+    for (int k = 0; block && k < 2; k++) {
+        const uint8_t *kernel;
+        uint32_t size;
+        memcpy(&kernel, block + at.pointers + k * sizeof kernel, sizeof kernel);
+        memcpy(&size, block + at.sizes + k * sizeof size, sizeof size);
+        if (kernel && size && size <= (1u << 20) && gen7eu::readsUnwrittenSlot(kernel, size)) return true;
+    }
+    return false;
+}
+// Ivy Bridge's iCBE makes a new block, and only where there is none yet; Haswell's fills the caller's.
+typedef void (*ReleaseOutput)(uint8_t **);
+static ReleaseOutput releasePixelOutput;  // Ivy Bridge
+template <typename Compile> static long compileKeepingRegisters(Compile compile, void *output, PixelKernels at) {
+    outOfRegisters = false;
+    const long result = compile();
+    if (!result || !outOfRegisters || !output || disabled("INTEL_LOST_REGISTER_FIX")) return result;
+    uint8_t *&block = *(uint8_t **)output, *first = block;
+    if (!losesRegister(block, at)) return result;
+    if (releasePixelOutput) block = nullptr;
+    mayDisplace = true, displaced = 0;
+    const long again = compile();
+    mayDisplace = false;
+    const bool isRight = again && displaced < kMostDisplaced && !losesRegister(block, at);
+    if (logging()) fprintf(stderr, "[inteltex] a register lost in scratch memory: compiled again, %u value(s) moved, %s\n", displaced, isRight ? "right" : "no better");
+    if (isRight && releasePixelOutput) releasePixelOutput(&first);
+    if (isRight) return again;
+    if (!releasePixelOutput) return compile();  // as before
+    releasePixelOutput(&block);
+    block = first;
+    return result;
+}
+
 static long hookedCompilePixelShader(void *compiler, int platform, void *a3, int optimizer, int simd, void *input, void *a7,
                                      void *output, void *platformInfo) {
     if (getenv("INTEL_SIMD8_PIXEL") && !disabled("INTEL_SIMD8_PIXEL")) simd = 1;
     if (pixelDivideInBranch) simd = 1;  // set by intelatomicsFixIGIL for the IGIL text this compiles
     pixelDivideInBranch = false;
-    long result = originalCompilePixelShader(compiler, platform, a3, optimizer, simd, input, a7, output, platformInfo);
+    auto compile = [&] { return originalCompilePixelShader(compiler, platform, a3, optimizer, simd, input, a7, output, platformInfo); };
+    const long result = compileKeepingRegisters(compile, output, kKernelsHaswell);
     if (!result || simd == 1 || !output || disabled("INTEL_SIMD16_CLOBBER_FIX")) return dumpPixelKernels(output, ""), result;
     const uint8_t *block = *(uint8_t **)output, *kernel16 = nullptr;
     uint32_t size16 = 0;
@@ -5917,20 +5959,23 @@ static long hookedCompilePixelShader(void *compiler, int platform, void *a3, int
     if (logging()) fprintf(stderr, "[inteltex] SIMD16 pixel kernel: #%d overwrites #%d's value, which #%d reads: SIMD8 only\n",
                            c.clobber, c.writer, c.reader);
     dumpPixelKernels(output, "-clobbered");
-    long again = originalCompilePixelShader(compiler, platform, a3, optimizer, 1, input, a7, output, platformInfo);
+    const int asked = simd;
+    simd = 1;
+    const long again = compileKeepingRegisters(compile, output, kKernelsHaswell);
     if (again) return dumpPixelKernels(output, ""), again;
-    return originalCompilePixelShader(compiler, platform, a3, optimizer, simd, input, a7, output, platformInfo);  // as before
+    simd = asked;
+    return compile();  // as before
 }
-// Ivy Bridge's iCBE (the HD 4000 GL driver's) exports the same CompilePixelShaderOpenGL, its fourth and fifth arguments
-// the OPTIMIZER_LEVEL and SIMD_LEVEL it hands to USC::CompilePixelShaderOpenGL. Only the SIMD level is changed there: the
-// output block isn't read, its layout is unverified on that build.
+// Ivy Bridge's iCBE (the HD 4000 GL driver's) exports the same CompilePixelShaderOpenGL with one argument less, its fourth and fifth
+// arguments the OPTIMIZER_LEVEL and SIMD_LEVEL it hands to USC::CompilePixelShaderOpenGL, its seventh the output block.
 static CompilePixelShaderFn originalCompilePixelShaderIVB;
-static long hookedCompilePixelShaderIVB(void *compiler, int platform, void *a3, int optimizer, int simd, void *input, void *a7,
-                                        void *output, void *platformInfo) {
+static long hookedCompilePixelShaderIVB(void *compiler, int platform, void *a3, int optimizer, int simd, void *input, void *output,
+                                        void *a8, void *a9) {
     if (getenv("INTEL_SIMD8_PIXEL") && !disabled("INTEL_SIMD8_PIXEL")) simd = 1;
     if (pixelDivideInBranch) simd = 1;  // set by intelatomicsFixIGIL for the IGIL text this compiles
     pixelDivideInBranch = false;
-    return originalCompilePixelShaderIVB(compiler, platform, a3, optimizer, simd, input, a7, output, platformInfo);
+    auto compile = [&] { return originalCompilePixelShaderIVB(compiler, platform, a3, optimizer, simd, input, output, a8, a9); };
+    return compileKeepingRegisters(compile, output, kKernelsIvyBridge);
 }
 // Out of registers, iCBE's allocator displaces values: it moves one to another register and goes on with it there (USC::CTreeScanColorPool::
 // Displace). With values that live on through nested branches that goes wrong (i93): the shader computes wrong results, is refused
@@ -5941,7 +5986,11 @@ static long hookedCompilePixelShaderIVB(void *compiler, int platform, void *a3, 
 static const uint64_t kDisplaceHashIvyBridge = 0xa8c5e65905bd32aULL, kDisplaceHashHaswell = 0xa8580b4155b7d70aULL;
 static const size_t kDisplaceSize = 780;
 enum { kNothingToDisplace = 2 };
-static int giveUpInsteadOfDisplacing(char *pool, void *, void *, void *, void *, bool, char *, bool, bool, void **fresh) {
+typedef int (*Displace)(char *, void *, void *, void *, void *, bool, char *, bool, bool, void **);
+static Displace originalDisplace;
+static int giveUpInsteadOfDisplacing(char *pool, void *a, void *b, void *c, void *d, bool e, char *f, bool g, bool h, void **fresh) {
+    if (mayDisplace && displaced < kMostDisplaced) return displaced++, originalDisplace(pool, a, b, c, d, e, f, g, h, fresh);
+    outOfRegisters = true;
     if (logging()) fprintf(stderr, "[inteltex] register allocator: out of registers, the older allocator takes over\n");
     pool[0x198] = true;
     *fresh = nullptr;
@@ -5952,8 +6001,8 @@ static void hookDisplace(void *iCBE) {
                                                            "CAllocatorEE9CIteratorEPNS_18CGen4LIRBasicBlockENS_9TimeStampESB_bPNS_16LifetimeIntervalEbbRSD_");
     const uint64_t hash = displace ? fnv1a(displace, kDisplaceSize) : 0;
     const bool known = hash == kDisplaceHashIvyBridge || hash == kDisplaceHashHaswell;
-    const bool hooked = known && !disabled("INTEL_DISPLACE_FIX") && hookFunction(displace, (void *)giveUpInsteadOfDisplacing);
-    if (logging()) fprintf(stderr, "[inteltex] iCBE Displace %s\n", hooked ? "hooked" : "NOT hooked");
+    if (known && !disabled("INTEL_DISPLACE_FIX")) originalDisplace = (Displace)hookFunction(displace, (void *)giveUpInsteadOfDisplacing);
+    if (logging()) fprintf(stderr, "[inteltex] iCBE Displace %s\n", originalDisplace ? "hooked" : "NOT hooked");
 }
 static void installICBEHook() {
     static bool done;
@@ -5965,7 +6014,8 @@ static void installICBEHook() {
         if (!h) h = dlopen(path, RTLD_LAZY);
         unsigned char *entry = h ? (unsigned char *)dlsym(h, "CompilePixelShaderOpenGL") : nullptr;
         if (h) hookDisplace(h);
-        if (entry) originalCompilePixelShaderIVB = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShaderIVB);
+        if (h) releasePixelOutput = (ReleaseOutput)dlsym(h, "DeleteCompilerOutputPixelShaderOpenGL");
+        if (entry && releasePixelOutput) originalCompilePixelShaderIVB = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShaderIVB);
         if (logging()) fprintf(stderr, "[inteltex] Ivy Bridge iCBE CompilePixelShaderOpenGL %s\n", originalCompilePixelShaderIVB ? "hooked" : "NOT hooked");
         return;
     }
