@@ -6,7 +6,7 @@ enum { kColorAttachments = 8 };
 
 // WithoutAttachments.m
 MTLRenderPipelineDescriptor *pipelineWithAttachment(id<MTLDevice> device, MTLRenderPipelineDescriptor *descriptor);
-MTLRenderPassDescriptor *passWithAttachment(id<MTLDevice> device, MTLRenderPassDescriptor *descriptor);
+MTLRenderPassDescriptor *passWithAttachment(id<MTLCommandBuffer> commandBuffer, MTLRenderPassDescriptor *descriptor);
 // TwoSamples.m
 MTLRenderPipelineDescriptor *pipelineWithFourSamples(id<MTLDevice> device, MTLRenderPipelineDescriptor *descriptor);
 MTLRenderPassDescriptor *passWithFourSamples(id<MTLDevice> device, MTLRenderPassDescriptor *descriptor);

@@ -35,6 +35,7 @@
 #include <mach/mach.h>
 #include <os/lock.h>
 #include "RedirectedCall.h"
+#import "../LegacyMetalCompat/KeepUntilCompleted.h"
 #include <sys/mman.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -263,6 +264,10 @@ static id<MTLRenderPipelineState> srgbPipeline(id<MTLDevice> device, MTLPixelFor
     return pipeline;
 }
 
+static id<MTLCommandBuffer> commandBufferOf(id encoder) {
+    return [encoder respondsToSelector:@selector(commandBuffer)] ? ((id (*)(id, SEL))objc_msgSend)(encoder, @selector(commandBuffer)) : nil;
+}
+
 static void redoMips(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture) {
     id<MTLRenderPipelineState> pipeline = srgbPipeline(texture.device, texture.pixelFormat, @"srgbMipFragment");
     if (!pipeline) return;
@@ -270,6 +275,8 @@ static void redoMips(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture)
     NSUInteger slices = texture.arrayLength * (cube ? 6 : 1), levels = texture.mipmapLevelCount;
     MTLTextureUsage needed = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     id<MTLTexture> work = texture;
+    NSMutableArray *temporaries = [NSMutableArray array];
+    keepUntilCompleted(commandBuffer, temporaries);
     if ((texture.usage & needed) != needed) {  // work in a temporary copy, then copy levels 1..n back
         MTLTextureDescriptor *descriptor = [MTLTextureDescriptor new];
         descriptor.textureType = texture.textureType;
@@ -282,6 +289,7 @@ static void redoMips(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture)
         descriptor.storageMode = MTLStorageModePrivate;
         work = [texture.device newTextureWithDescriptor:descriptor];
         if (!work) return;
+        [temporaries addObject:work];
         id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
         [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 toTexture:work destinationSlice:0 destinationLevel:0
                    sliceCount:slices levelCount:1];
@@ -291,6 +299,7 @@ static void redoMips(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture)
         for (NSUInteger slice = 0; slice < slices; slice++) {
             id<MTLTexture> source = [work newTextureViewWithPixelFormat:work.pixelFormat textureType:MTLTextureType2D
                                                                   levels:NSMakeRange(level - 1, 1) slices:NSMakeRange(slice, 1)];
+            if (source) [temporaries addObject:source];
             MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
             pass.colorAttachments[0].texture = work;
             pass.colorAttachments[0].level = level;
@@ -323,8 +332,7 @@ static void generateMipmaps(id self, SEL _cmd, id<MTLTexture> texture) {
 
 static void blitEndEncoding(id self, SEL _cmd) {
     NSArray *pending = objc_getAssociatedObject(self, kPendingMips);
-    id<MTLCommandBuffer> commandBuffer = pending.count && [self respondsToSelector:@selector(commandBuffer)]
-        ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(commandBuffer)) : nil;
+    id<MTLCommandBuffer> commandBuffer = pending.count ? commandBufferOf(self) : nil;
     origEndEncoding(self, _cmd);
     if (!pending.count) return;
     objc_setAssociatedObject(self, kPendingMips, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -784,6 +792,7 @@ static void stencilThroughBuffer(id<MTLBlitCommandEncoder> blit, id<MTLTexture> 
                                  MTLSize size, id<MTLTexture> to, NSUInteger toSlice, NSUInteger toLevel, MTLOrigin toOrigin) {
     NSUInteger rowBytes = size.width, imageBytes = rowBytes * size.height;
     id<MTLBuffer> bounce = [from.device newBufferWithLength:MAX(imageBytes * size.depth, 1) options:MTLResourceStorageModePrivate];
+    keepUntilCompleted(commandBufferOf(blit), bounce);
     [blit copyFromTexture:from sourceSlice:fromSlice sourceLevel:fromLevel sourceOrigin:fromOrigin sourceSize:size toBuffer:bounce destinationOffset:0
         destinationBytesPerRow:rowBytes destinationBytesPerImage:imageBytes
                   options:isStencil8StandIn(from) ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionNone];
@@ -995,6 +1004,8 @@ static void copyDepthStencil(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> 
     NSUInteger pixels = size.width * size.height;
     id<MTLBuffer> depth = [from.device newBufferWithLength:pixels * 4 options:MTLResourceStorageModePrivate];
     id<MTLBuffer> stencil = [from.device newBufferWithLength:pixels options:MTLResourceStorageModePrivate];
+    keepUntilCompleted(commandBuffer, depth);
+    keepUntilCompleted(commandBuffer, stencil);
     MTLOrigin zero = MTLOriginMake(0, 0, 0);
     id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
     [blit copyFromTexture:from sourceSlice:fromSlice sourceLevel:fromLevel sourceOrigin:zero sourceSize:size toBuffer:depth destinationOffset:0
@@ -1035,6 +1046,7 @@ static MTLRenderPassDescriptor *routeDepthMipStencil(id<MTLCommandBuffer> comman
     td.usage = MTLTextureUsageRenderTarget;
     id<MTLTexture> temporary = [texture.device newTextureWithDescriptor:td];
     if (!temporary) return descriptor;
+    keepUntilCompleted(commandBuffer, temporary);
     BOOL load = stencil.loadAction == MTLLoadActionLoad || (depthTexture && depth.loadAction == MTLLoadActionLoad);
     BOOL store = stencil.storeAction != MTLStoreActionDontCare || (depthTexture && depth.storeAction != MTLStoreActionDontCare);
     if (load) copyDepthStencil(commandBuffer, texture, level, slice, temporary, 0, 0, size);

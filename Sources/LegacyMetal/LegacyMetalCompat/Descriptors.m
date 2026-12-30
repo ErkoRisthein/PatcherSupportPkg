@@ -9,10 +9,10 @@ static MTLRenderPipelineDescriptor *changedPipeline(id<MTLDevice> device, MTLRen
     descriptor = pipelineWithSampleMask(device, descriptor);
     return pipelineWritingCoverage(device, descriptor);
 }
-static MTLRenderPassDescriptor *changedPass(id<MTLDevice> device, MTLRenderPassDescriptor *descriptor) {
+static MTLRenderPassDescriptor *changedPass(id<MTLCommandBuffer> commandBuffer, MTLRenderPassDescriptor *descriptor) {
     if (!descriptor) return nil;
-    descriptor = passWithFourSamples(device, descriptor);
-    descriptor = passWithAttachment(device, descriptor);
+    descriptor = passWithFourSamples(commandBuffer.device, descriptor);
+    descriptor = passWithAttachment(commandBuffer, descriptor);
     return passWithStencilClearIn8Bits(descriptor);
 }
 static MTLTextureDescriptor *changedTexture(id<MTLDevice> device, MTLTextureDescriptor *descriptor) {
@@ -61,7 +61,7 @@ static void changePasses(const char *commandBuffer, const char *selector) {
     SEL _cmd = method_getName(method);
     id (*original)(id, SEL, id) = (void *)method_getImplementation(method);
     method_setImplementation(method, imp_implementationWithBlock(^id(id<MTLCommandBuffer> self, MTLRenderPassDescriptor *descriptor) {
-        return original(self, _cmd, changedPass(self.device, descriptor));
+        return original(self, _cmd, changedPass(self, descriptor));
     }));
 }
 static void changeHeapSizes(const char *device) {

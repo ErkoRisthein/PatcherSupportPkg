@@ -23,6 +23,7 @@
 //  82. managed buffers / textures freed before the commit that uploads them crashed it: kept until then
 //  88. swizzled texture views were nil (MoltenVK: Godot's L8 / LA8 and font textures): swizzled in the header
 //  89. argument encoders said 8-byte alignment, constant buffers bind in 256-byte steps (Godot's glow): 256
+#import "KeepUntilCompleted.h"
 #import "LegacyMetalCompat.h"
 #import <IOKit/IOKitLib.h>
 #import <objc/message.h>
@@ -206,11 +207,6 @@ static id<MTLTexture> viewedTexture(id<MTLTexture> texture, NSUInteger *level, N
     return texture;
 }
 
-// Keeps the library's own objects until the GPU is done with them, in a command buffer that doesn't retain what it uses (MoltenVK's).
-// (n62)
-static void nvKeepUntilDone(id<MTLCommandBuffer> commandBuffer, id objects) {
-    if (!commandBuffer.retainedReferences) [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)objects; }];
-}
 
 // Copies each {temporary, destination, level, slice, depth plane, attachment, view it resolves into} of an encoder's pending list to its destination, but for
 // the attachments in its third part, which don't resolve (item 55).
@@ -274,7 +270,7 @@ static id nvEncoderWithResolves(id<MTLCommandBuffer> commandBuffer, MTLRenderPas
     id encoder = encode(redirected ?: descriptor);
     if (encoder && copies.count) {
         objc_setAssociatedObject(encoder, kPendingResolveCopies, @[commandBuffer, copies, unresolved], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        nvKeepUntilDone(commandBuffer, copies);
+        keepUntilCompleted(commandBuffer, copies);
     }
     return encoder;
 }
@@ -1261,7 +1257,7 @@ static id visRenderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descripto
         state->drawn = [NSMutableIndexSet indexSet];
         visTracking = YES;
         nvState(encoder)->visibility = state;
-        nvKeepUntilDone(self, slots);
+        keepUntilCompleted(self, slots);
     }
     return encoder;
 }
@@ -1347,7 +1343,7 @@ static void visEndEncoding(id self, SEL _cmd) {
     id<MTLComputePipelineState> pipeline = visSumPipeline(commandBuffer.device);
     if (!pipeline) return;
     id<MTLBuffer> records = [commandBuffer.device newBufferWithBytes:state->records.bytes length:state->records.length options:MTLResourceStorageModeShared];
-    nvKeepUntilDone(commandBuffer, records);
+    keepUntilCompleted(commandBuffer, records);
     id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
     [encoder setComputePipelineState:pipeline];
     [encoder setBuffer:state->slots offset:0 atIndex:0];
