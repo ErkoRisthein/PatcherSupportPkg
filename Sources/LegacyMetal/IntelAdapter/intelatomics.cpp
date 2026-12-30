@@ -728,6 +728,24 @@ static unsigned readsAtLevels(std::string &s) {
     return changed;
 }
 
+// ---- writes to buffer textures in vertex functions -----------------------------------------------------------------------
+// The plugin writes with STORE_UAV_TYPED there, which iCBE refuses for a texture declared as BUFFER (i124). As 1D the same texel gets written:
+// the GPU takes the kind of texture from the one that is bound. Kernels and fragment functions write with STORE_UAV_TYPED_L, which takes both.
+static unsigned vertexBufferWrites(std::string &s) {
+    static const std::string kWrite = "\tSTORE_UAV_TYPED ";
+    if (disabled("INTEL_VERTEX_BUFFER_WRITE_FIX")) return 0;
+    unsigned changed = 0;
+    for (size_t at = 0; (at = s.find(kWrite, at)) != std::string::npos; at++) {
+        const size_t name = at + kWrite.size();
+        const std::string start = "\tDCL_UAVTYPED " + s.substr(name, s.find(',', name) - name) + ", ";
+        const size_t shape = s.find(start + "BUFFER,");
+        if (shape == std::string::npos) continue;
+        s.replace(shape + start.size(), strlen("BUFFER"), "1D");
+        changed++;
+    }
+    return changed;
+}
+
 // ---- immediates assembled into vectors with per-pixel values ---------------------------------------------------------
 // In a long fragment function iCBE gets the immediate lanes of a MOV_SWZ that mixes immediates and per-pixel values
 // right in only one pixel of eight (i11). FMAX(FMIN(p, -inf), c) is c for any per-pixel p, so those lanes are computed
@@ -1595,6 +1613,7 @@ static const IGILTextFix kIGILTextFixes[] = {
     {numberPartialGroups, "%u axis(es) of the group number corrected for partial groups"},
     {keepPixelCoordinates, "%u sample(s) in a kernel given their pixel coordinates as they are"},
     {readsAtLevels, "%u read(s) of read_write textures done at their level"},
+    {vertexBufferWrites, "%u buffer texture(s) written in a vertex function declared as 1D"},
 };
 
 extern "C" void intelatomicsFixIGIL(std::string *text) {
