@@ -27,7 +27,7 @@ exports:
                    _LLVMIsDeclaration, _LLVMGetAttribute, _LLVMGetArrayLength, _LLVMGetStructName, _LLVMBuildInBoundsGEP,
                    _LLVMBuildSelect, _LLVMBuildShl, _LLVMBuildAShr, _LLVMBuildSExt, _LLVMBuildTrunc, _LLVMBuildSIToFP,
                    _LLVMBuildFDiv, _LLVMBuildFCmp, _LLVMGetBasicBlockTerminator, _LLVMGetNumSuccessors, _LLVMGetSuccessor,
-                   _LLVMIsConditional, _LLVMGetCondition, _LLVMIsABranchInst, _LLVMIsAPHINode, _LLVMInstructionRemoveFromParent,
+                   _LLVMIsConditional, _LLVMGetCondition, _LLVMSetSuccessor, _LLVMSetCondition, _LLVMBasicBlockAsValue, _LLVMIsABranchInst, _LLVMIsAPHINode, _LLVMInstructionRemoveFromParent,
                    _LLVMInsertIntoBuilder, _LLVMBuildCondBr, _LLVMBuildBr, _LLVMBuildPhi, _LLVMAddIncoming, _LLVMCountIncoming,
                    _LLVMGetIncomingValue, _LLVMGetIncomingBlock, _LLVMDeleteBasicBlock, _LLVMPositionBuilderAtEnd,
                    _LLVMGetEnumAttributeKindForName, _LLVMGetEnumAttributeAtIndex, _LLVMGetCallSiteEnumAttribute,

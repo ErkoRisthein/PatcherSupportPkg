@@ -1790,6 +1790,57 @@ static uint64_t fnv1a(const unsigned char *p, size_t n) {
     return h;
 }
 
+// ---- IGILEndifBlockRecovery (libIGIL-Metal) ----------------------------------------------------------------------------
+// Where both sides of an `if` end a round of a loop, this pass has them meet in a new block that goes back to the loop's start. It takes
+// each side's first successor for the start. A side that ends in `if (done) break;` has the start second: the pass cut off the way out
+// instead, and the compiler crashed, or filled the memory until the Mac restarted (i113; the stock compiler too). So such sides are
+// turned round before the pass sees them.
+static bool (*originalRecoverEndifBlock)(void *pass, void *loop, void *manager);
+enum { kLoopBlocks = 0x20, kDeletePass = 1, kRunOnLoop = 17 };  // the loop's list of blocks, its start first; the pass's virtual functions
+static LLVMValueRef onlyBranchTo(LLVMBasicBlockRef block) {
+    LLVMUseRef use = LLVMGetFirstUse(LLVMBasicBlockAsValue(block));
+    return use && !LLVMGetNextUse(use) ? LLVMIsABranchInst(LLVMGetUser(use)) : nullptr;
+}
+static bool endsRoundOf(LLVMBasicBlockRef start, LLVMBasicBlockRef side) {
+    LLVMValueRef end = LLVMGetBasicBlockTerminator(side);
+    for (unsigned k = 0; k < LLVMGetNumSuccessors(end); k++) if (LLVMGetSuccessor(end, k) == start) return onlyBranchTo(side);
+    return false;
+}
+static unsigned putStartFirst(LLVMBasicBlockRef start) {
+    std::vector<LLVMValueRef> ends;
+    for (LLVMUseRef use = LLVMGetFirstUse(LLVMBasicBlockAsValue(start)); use; use = LLVMGetNextUse(use)) {
+        LLVMValueRef end = LLVMIsABranchInst(LLVMGetUser(use));
+        if (!end || !LLVMIsConditional(end) || LLVMGetSuccessor(end, 0) == start) continue;
+        LLVMValueRef fork = onlyBranchTo(LLVMGetInstructionParent(end));
+        if (fork && LLVMIsConditional(fork) && endsRoundOf(start, LLVMGetSuccessor(fork, 0)) && endsRoundOf(start, LLVMGetSuccessor(fork, 1))) ends.push_back(end);
+    }
+    for (LLVMValueRef end : ends) {
+        LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetTypeContext(LLVMTypeOf(LLVMGetCondition(end))));
+        LLVMPositionBuilderBefore(b, end);
+        LLVMSetCondition(end, LLVMBuildNot(b, LLVMGetCondition(end), ""));
+        LLVMSetSuccessor(end, 1, LLVMGetSuccessor(end, 0));
+        LLVMSetSuccessor(end, 0, start);
+        LLVMDisposeBuilder(b);
+    }
+    return (unsigned)ends.size();
+}
+static bool recoverEndifBlock(void *pass, void *loop, void *manager) {
+    LLVMBasicBlockRef *blocks;
+    memcpy(&blocks, (const char *)loop + kLoopBlocks, sizeof blocks);
+    const unsigned turned = putStartFirst(blocks[0]);
+    if (turned && logging()) fprintf(stderr, "[inteltex] %u way(s) out of a loop kept from IGILEndifBlockRecovery\n", turned);
+    return originalRecoverEndifBlock(pass, loop, manager);
+}
+static void hookRecoverEndifBlock(void *igil) {  // the function has no exported name, but the one that makes the pass does
+    void *(*makePass)() = (void *(*)())dlsym(igil, "_Z32createIGILEndifBlockRecoveryPassv");
+    if (makePass && !disabled("INTEL_LOOP_EXIT_FIX")) {
+        void *pass = makePass(), **functions = *(void ***)pass;
+        originalRecoverEndifBlock = (decltype(originalRecoverEndifBlock))hookFunction((unsigned char *)functions[kRunOnLoop], (void *)recoverEndifBlock);
+        ((void (*)(void *))functions[kDeletePass])(pass);
+    }
+    if (logging()) fprintf(stderr, "[inteltex] libIGIL-Metal: IGILEndifBlockRecovery %s\n", originalRecoverEndifBlock ? "hooked" : "NOT hooked");
+}
+
 // The back-end hooks, once libIGIL-Metal is loaded (the plugin loads it on demand).
 static bool installIntoBackEnd(void *igil) {
     unsigned char *valueUsed = (unsigned char *)dlsym(igil, "_ZN19IGILHelperFunctions11isValueUsedERNSt3__13setIPN4llvm5ValueENS0_4lessIS4_EENS0_9allocatorIS4_EEEEPKS3_SC_NS3_17use_iterator_implIKNS2_3UseEEESG_");
@@ -1802,6 +1853,7 @@ static bool installIntoBackEnd(void *igil) {
         originalGetDependency = (unsigned (*)(void *, const void *))hookFunction(dependency, (void *)hookedGetDependency,
                                                                                  kGetDependencyPrologue, sizeof kGetDependencyPrologue);
     if (logging()) fprintf(stderr, "[inteltex] libIGIL-Metal: getDependency %s\n", originalGetDependency ? "hooked" : "NOT hooked");
+    hookRecoverEndifBlock(igil);
     unsigned char *lower = (unsigned char *)dlsym(igil, "_ZNK4llvm18IGILTargetLowering16LowerImageAtomicEjNS_7SDValueERNS_12SelectionDAGE");
     unsigned char *print = (unsigned char *)dlsym(igil, "_ZN4llvm14IGILUAVSurface12PrintOperandERNS_11raw_ostreamEjPNS_16IGILRegisterInfoE");
     constantValue = (uint64_t(*)(const void *, const SDValue &, void *, bool &))dlsym(
