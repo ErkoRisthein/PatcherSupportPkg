@@ -5932,6 +5932,38 @@ static long hookedCompilePixelShaderIVB(void *compiler, int platform, void *a3, 
     pixelDivideInBranch = false;
     return originalCompilePixelShaderIVB(compiler, platform, a3, optimizer, simd, input, a7, output, platformInfo);
 }
+// A merge point (phi) that finds no free register makes iCBE's allocator displace a value: the value gives back its register and its
+// lifetime interval is set aside. CTreeScanColorPool::ColorPhiDestinationInterval asks for that once for each block that leads to the
+// merge point, so from the second one on the interval is aside already. It enters the list of those again, follows itself, and the
+// compile never ends (i93). A second time now counts as finding nothing to displace: the pool gives up, iCBE takes back what this
+// allocator did, and its older one, which colors a graph, allocates the registers. Only the Ivy Bridge build (checked by hash): it links
+// the intervals set aside at 0x88 and 0x90, the pool starts their list at 0x160 and gives up with 0x198.
+static const uint64_t kDisplaceHashIVB = 0xa8c5e65905bd32aULL;
+static const size_t kDisplaceSizeIVB = 780;
+enum { kNothingToDisplace = 2 };
+typedef int (*DisplaceFn)(char *pool, void *instruction, void *block, void *from, void *to, bool setAside, char *interval, bool a8, bool a9, void **fresh);
+static DisplaceFn originalDisplace;
+static bool isSetAside(const char *pool, const char *interval) {
+    void *previous, *next, *first;
+    memcpy(&previous, interval + 0x88, sizeof previous);
+    memcpy(&next, interval + 0x90, sizeof next);
+    memcpy(&first, pool + 0x160, sizeof first);
+    return previous || next || first == interval;
+}
+static int hookedDisplace(char *pool, void *instruction, void *block, void *from, void *to, bool setAside, char *interval, bool a8, bool a9, void **fresh) {
+    if (!setAside || !isSetAside(pool, interval)) return originalDisplace(pool, instruction, block, from, to, setAside, interval, a8, a9, fresh);
+    if (logging()) fprintf(stderr, "[inteltex] register allocator: a merge point displaced a value twice, the older allocator takes over\n");
+    pool[0x198] = true;
+    *fresh = nullptr;
+    return kNothingToDisplace;
+}
+static void hookDisplace(void *iCBE) {
+    unsigned char *displace = (unsigned char *)dlsym(iCBE, "_ZN3USC18CTreeScanColorPool8DisplaceERN4iSTD11CLinkedListIPNS_19CGen4LIRInstructionENS_10"
+                                                           "CAllocatorEE9CIteratorEPNS_18CGen4LIRBasicBlockENS_9TimeStampESB_bPNS_16LifetimeIntervalEbbRSD_");
+    if (displace && fnv1a(displace, kDisplaceSizeIVB) == kDisplaceHashIVB && !disabled("INTEL_DISPLACED_TWICE_FIX"))
+        originalDisplace = (DisplaceFn)hookFunction(displace, (void *)hookedDisplace);
+    if (logging()) fprintf(stderr, "[inteltex] Ivy Bridge iCBE Displace %s\n", originalDisplace ? "hooked" : "NOT hooked");
+}
 static void installICBEHook() {
     static bool done;
     if (done) return;
@@ -5941,6 +5973,7 @@ static void installICBEHook() {
         void *h = dlopen(path, RTLD_NOLOAD | RTLD_LAZY);
         if (!h) h = dlopen(path, RTLD_LAZY);
         unsigned char *entry = h ? (unsigned char *)dlsym(h, "CompilePixelShaderOpenGL") : nullptr;
+        if (h) hookDisplace(h);
         if (entry) originalCompilePixelShaderIVB = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShaderIVB);
         if (logging()) fprintf(stderr, "[inteltex] Ivy Bridge iCBE CompilePixelShaderOpenGL %s\n", originalCompilePixelShaderIVB ? "hooked" : "NOT hooked");
         return;
