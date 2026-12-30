@@ -362,6 +362,7 @@ The rest of `LegacyMetalCompat/`, on OCLP 3.0.0's slimmed 3802 sets: one file pe
 | s15a, n61 | both | An MSAA resolve always lands in level 0, slice 0, and one into a level above 0 crashes the app. | Resolved into a temporary texture that is copied to its place. |
 | s23, s106 | both | Drawing into a plane of a 3D texture's level 1+ writes other planes. | Drawn into a temporary 2D texture. |
 | s47, s106 | both | Passes and copies disagree on stencil textures with several levels or slices. | Such passes go through a temporary texture. |
+| s108, n64 | both | The driver splits a parallel pass into parts that neither store nor load in between. Depth clears are lost, and so is all that the fixes in this table keep in temporary textures. | Every part stores and loads. |
 | s56 | both | Only viewport 0 has a default, so primitives sent to another one are dropped. | All 16 get it. |
 | s71 | both | Depth32Float clears keep only about 16 bits; on Ivy Bridge some clears of slices above 0 are lost. | The pass starts with a full-screen draw of the clear depth. |
 | s66 | Ivy Bridge | Later reads see a clear of multisampled depth only in part. | A compute read repairs it. |
@@ -426,6 +427,7 @@ The rest of `LegacyMetalCompat/`, on OCLP 3.0.0's slimmed 3802 sets: one file pe
 | Ivy Bridge and Kepler on macOS 12 | Only the shader compiler fixes are added (`11.7.10-3802-21`, `12.0 Beta 6`), none of the driver fixes, and they haven't run on macOS 12. | Untested |
 | Ivy Bridge | Drawing several levels of a depth texture is slower than on plain OCLP 3.0.0, which draws them wrong: up to 4 times for a 2048x2048 texture with 8 levels. | s105; a texture of which only level 0 is drawn keeps its speed |
 | Ivy Bridge | A kernel that reads face 1 to 5 of a depth cube, drawn alone without the first face, sees the face as it was before. The first slice of a depth texture can lose a drawing that was encoded after the first use of a deeper level but runs before it. | s104 and s105 cover copies, and passes in order; no worse than OCLP 3.0.0 without these files |
+| Ivy Bridge | Shaders don't see what a pass draws over loaded multisampled depth. | No worse than OCLP 3.0.0 without these files |
 | Ivy Bridge | A shader that reads a depth texture from a heap can see old memory instead of what was drawn into it. | No worse than OCLP 3.0.0 without these files, which gets it wrong more often |
 | Ivy Bridge (Chrome) | In the WebGPU CTS file `web_platform,copyToTexture,ImageBitmap:from_canvas`, copying a flipped ImageBitmap of a 1x1 or 1x2 canvas reads zeros, but only after the file's unflipped `colorSpaceConversion: "default"` cases ran. | Cause not found; not reproduced outside the CTS; the R9 and the Iris Pro pass |
 | Ivy Bridge, Haswell | A `component::y` gather from a cube or cube-array texture in a 64-bit RG format (RG32Float, RG32Uint) returns the first component: a Gen7 bug Mesa works around per format, which a shader can't know. | CTS `textureGather` `sampled_3d_coords` and `sampled_array_3d_coords`, `rg32float` |
