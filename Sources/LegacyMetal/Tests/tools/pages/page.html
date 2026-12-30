@@ -1,0 +1,23 @@
+<!doctype html><meta charset=utf-8><title>raster</title><style>
+*{animation:none!important;transition:none!important}body{margin:0;background:#fff;font:14px Helvetica;width:1200px}
+section{display:inline-block;width:280px;height:200px;margin:8px;overflow:hidden;position:relative;vertical-align:top;border:1px solid #888}
+</style><body><script>
+const S=(html,css='')=>{const s=document.createElement('section');s.style.cssText=css;s.innerHTML=html;document.body.append(s);return s};
+const lorem='The quick brown fox jumps over the lazy dog. Ääkköset, õäöü, 漢字かな, Ελληνικά, Кириллица, 0123456789 ';
+S(`<p>${lorem.repeat(3)}</p>`);S(`<p style="font:9px Times">${lorem.repeat(8)}</p>`);S(`<h1 style="font:700 64px Georgia;margin:0;color:#c33">Ag&amp;ß</h1><h1 style="font:italic 48px Didot;margin:0;transform:rotate(8deg)">Kepler</h1>`);
+S('<div style="font-size:52px">😀🚀🎨🌍<br>🧪🐙🍕🎹</div>');
+S('','background:linear-gradient(37deg,#f00,#ff0 20%,#0f0 40%,#0ff 60%,#00f 80%,#f0f)');S('','background:radial-gradient(circle at 30% 40%,#fff,#38c 30%,#013 80%)');S('','background:conic-gradient(from 20deg,red,yellow,lime,aqua,blue,magenta,red)');
+S('','background:repeating-linear-gradient(45deg,#000 0 3px,#fff 3px 7px)');S('','background:repeating-radial-gradient(circle,#234 0 5px,#fc5 5px 11px)');
+S('<div style="margin:30px;height:120px;border-radius:40px 10px 60px 5px;background:#4af;box-shadow:0 12px 30px #0009,inset 0 0 25px #fff"></div>');
+S('<div style="margin:20px;height:130px;border:14px dashed #c50;border-radius:30px;outline:3px dotted #06c"></div>');S('<div style="margin:20px;height:120px;border:18px double #252;border-left-color:#e33;border-radius:50%"></div>');
+S('<div style="margin:30px;height:120px;background:linear-gradient(red,blue);filter:blur(9px)"></div>');S('<div style="margin:20px;height:140px;background:conic-gradient(red,lime,blue,red);filter:hue-rotate(80deg) saturate(.6) contrast(1.4)"></div>');
+S('<div style="position:absolute;inset:0;background:conic-gradient(#f40,#fd0,#0af,#f40)"></div><div style="position:absolute;inset:50px 40px;background:#fff5;backdrop-filter:blur(14px);border-radius:20px">glass</div>');
+for(const m of['multiply','screen','overlay','difference','color-dodge','luminosity'])S(`<div style="position:absolute;inset:0;background:linear-gradient(90deg,#e22,#2c4,#24e)"></div><div style="position:absolute;inset:30px;border-radius:50%;background:linear-gradient(#fb0,#08f);mix-blend-mode:${m}">${m}</div>`);
+S('<div style="height:200px;background:linear-gradient(45deg,#06c,#fc0);clip-path:polygon(50% 0,63% 38%,100% 38%,69% 59%,82% 100%,50% 75%,18% 100%,31% 59%,0 38%,37% 38%)"></div>');
+S('<div style="height:200px;background:#274;-webkit-mask:radial-gradient(circle,#000 30%,#0000 70%)"></div>');
+S('<svg width=280 height=200><defs><pattern id=p width=14 height=14 patternUnits=userSpaceOnUse><circle cx=7 cy=7 r=5 fill="#c06"/></pattern></defs><path d="M10 180C60-60 130 260 270 20" fill=none stroke="#06c" stroke-width=9 stroke-linecap=round stroke-dasharray="22 14"/><ellipse cx=90 cy=120 rx=70 ry=45 fill="url(#p)" stroke=black /><path d="M150 40h90v60h-30v50h-60z" fill="#fa0a" fill-rule=evenodd /></svg>');
+S('<div style="perspective:400px"><div style="margin:30px;height:130px;background:repeating-conic-gradient(#333 0 25%,#eee 0 50%) 0 0/40px 40px;transform:rotateY(40deg) rotateX(20deg)">3D</div></div>');
+{const c=document.createElement('canvas');c.width=c.height=64;const x=c.getContext('2d'),d=x.createImageData(64,64);for(let i=0;i<4096;i++){d.data[4*i]=i*7;d.data[4*i+1]=i>>4;d.data[4*i+2]=i*13;d.data[4*i+3]=255}x.putImageData(d,0,0);const u=c.toDataURL();S(`<img src="${u}" width=250 height=180>`);S(`<img src="${u}" width=250 height=180 style="image-rendering:pixelated">`);S(`<img src="${u}" width=33 height=33>`,`background:url(${u}) 0 0/50px`);}
+S(`<p style="text-shadow:3px 3px 5px #06c;font-size:30px;opacity:.7">${lorem}</p>`);S(`<p style="font-size:26px;background:linear-gradient(90deg,red,blue);-webkit-background-clip:text;color:transparent">${lorem}</p>`);S(`<p style="writing-mode:vertical-rl;height:180px">${lorem.repeat(2)}</p>`);S(`<div style="transform:scale(.37) rotate(3deg);transform-origin:0 0;width:700px">${lorem.repeat(12)}</div>`);
+S('<input type=checkbox checked><input type=radio checked><input type=range><progress value=.6></progress><button>Button</button><select><option>Select</select><input value=text><textarea>area</textarea><meter value=.7></meter>');
+</script>

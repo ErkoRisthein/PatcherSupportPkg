@@ -1,0 +1,11 @@
+<!doctype html><meta charset=utf-8><title>speed</title><style>body{margin:0;font:15px Helvetica}article{padding:14px;margin:10px;border-radius:14px;box-shadow:0 3px 12px #0006;background:linear-gradient(#fff,#eef)}canvas{display:block}</style><body><script>
+const wait=()=>new Promise(requestAnimationFrame),mode=location.hash.slice(1),lorem='The quick brown fox jumps over the lazy dog, again and again. ';
+const stats=t=>{const d=t.slice(1).map((x,i)=>x-t[i]).sort((a,b)=>a-b);return `${(1000*d.length/(t.at(-1)-t[0])).toFixed(1)} fps, slowest 5%: ${d[Math.floor(d.length*.95)].toFixed(1)} ms, longest ${d.at(-1).toFixed(0)} ms`};
+async function run(){
+ if(mode=='scroll'){for(let i=0;i<600;i++){const a=document.createElement('article');a.innerHTML=`<h2>Article ${i}</h2><p>${lorem.repeat(8+i%9)}</p><div style="height:60px;border-radius:9px;background:conic-gradient(from ${i*20}deg,red,gold,lime,cyan,blue,red)"></div>`;document.body.append(a)}
+  for(let i=0;i<20;i++)await wait();const t=[];let y=0;const e=performance.now()+8000;while(performance.now()<e){scrollTo(0,y+=70);t.push(await wait())}return stats(t)}
+ const c=document.createElement('canvas');c.width=1200;c.height=800;document.body.append(c);const x=c.getContext('2d'),n=mode=='canvas'?3000:400;for(let i=0;i<20;i++)await wait();const t=[],e=performance.now()+8000;let f=0;
+ while(performance.now()<e){f++;x.fillStyle='#fff';x.fillRect(0,0,1200,800);for(let i=0;i<n;i++){const a=i*.7+f*.03;x.save();x.translate(600+Math.cos(a)*(i%550),400+Math.sin(a*1.3)*(i%380));x.rotate(a);x.fillStyle=`hsla(${i%360},80%,50%,.6)`;if(mode=='canvas'){x.beginPath();x.arc(0,0,9,0,5);x.fill();x.strokeRect(-6,-6,12,12)}else{x.font='24px Georgia';x.shadowBlur=6;x.shadowColor='#0008';x.fillText('Kepler '+i,0,0)}x.restore()}t.push(await wait())}
+ return stats(t)}
+run().then(r=>{document.title='done '+r});
+</script>
