@@ -2119,6 +2119,181 @@ static unsigned loopLargeCopies(LLVMModuleRef module, Gen &g) {
     return (unsigned)copies.size();
 }
 
+// ---- chains of calls to one large function ---------------------------------------------------------------------------
+// The plugin inlines every call, noinline or not. QuartzCore's shader for all cases (fixed_frag_* with fc_generic, "Xgc"), which it
+// builds at the start of every renderer, calls a function of about 1,100 blocks (with what that calls) twelve times, each time on the
+// last call's result: the compiler service took 3 minutes and 12.6 GB after the first login. Such a chain becomes one call of a helper
+// (nvair.chain.*) with the large function in a loop, so that it's inlined once. The trip count is behind the opaque min, or
+// the loop would be unrolled. NVAIR_CALL_CHAIN_LOOP. (n67)
+enum { kShortestChain = 4, kLargeFunctionBlocks = 64 };
+enum { kVoidKind = 0, kStructKind = 10, kOpGetElementPtr = 29 };  // LLVMTypeKind, LLVMOpcode
+
+static size_t blocksWithCallees(LLVMValueRef f, int depth = 0) {
+    if (!f || LLVMIsDeclaration(f) || depth > 8) return 0;
+    size_t blocks = 0;
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb)) {
+        blocks++;
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst && blocks < kLargeFunctionBlocks; inst = LLVMGetNextInstruction(inst))
+            if (LLVMIsACallInst(inst) && calledFunction(inst) != f) blocks += blocksWithCallees(calledFunction(inst), depth + 1);
+        if (blocks >= kLargeFunctionBlocks) break;
+    }
+    return blocks;
+}
+
+// What lies between two calls of a chain ends up before all of them: only instructions no call can change the result of
+enum { kConstantSpace = 2 };
+static bool sameBeforeCalls(LLVMValueRef inst) {
+    if (LLVMIsALoadInst(inst)) return !LLVMGetVolatile(inst) && LLVMGetPointerAddressSpace(LLVMTypeOf(LLVMGetOperand(inst, 0))) == kConstantSpace;
+    return LLVMIsAExtractElementInst(inst) || LLVMIsAInsertElementInst(inst) || LLVMIsAShuffleVectorInst(inst) || LLVMIsAGetElementPtrInst(inst) || LLVMIsACastInst(inst) ||
+           LLVMIsABinaryOperator(inst) || LLVMIsACmpInst(inst) || LLVMIsASelectInst(inst) || LLVMIsAExtractValueInst(inst);
+}
+static bool isOnlyUse(LLVMValueRef value, LLVMValueRef user) {
+    LLVMUseRef use = LLVMGetFirstUse(value);
+    return use && LLVMGetUser(use) == user && !LLVMGetNextUse(use);
+}
+// The distance in bytes of an address from the pointer its constant indices start at
+static LLVMValueRef baseAndDistance(LLVMTargetDataRef layout, LLVMValueRef address, long long &distance) {
+    distance = 0;
+    while (LLVMIsAGetElementPtrInst(address) || (LLVMIsAConstantExpr(address) && LLVMGetConstOpcode(address) == kOpGetElementPtr)) {
+        LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(LLVMGetOperand(address, 0)));
+        for (int i = 1, n = LLVMGetNumOperands(address); i < n; i++) {
+            LLVMValueRef index = LLVMGetOperand(address, i);
+            if (!LLVMIsAConstantInt(index)) return address;  // from here on a base of its own
+            const long long at = LLVMConstIntGetSExtValue(index);
+            if (i > 1 && LLVMGetTypeKind(type) == kStructKind) distance += (long long)LLVMOffsetOfElement(layout, type, (unsigned)at), type = LLVMStructGetTypeAtIndex(type, (unsigned)at);
+            else {
+                if (i > 1) type = LLVMGetElementType(type);
+                distance += at * (long long)LLVMABISizeOfType(layout, type);
+            }
+        }
+        address = LLVMGetOperand(address, 0);
+    }
+    return address;
+}
+
+struct CallChain {
+    std::vector<LLVMValueRef> calls;
+    unsigned carried;           // the argument that is the last call's result
+    std::vector<int> changing;  // integer arguments that differ from call to call
+    std::vector<std::pair<int, long long>> stepping;  // pointers that move on by the same distance (in elements) each time
+};
+
+// The calls after `first` in its block that form a chain with it; empty if there are too few, or an argument changes in another way
+static CallChain chainFrom(LLVMTargetDataRef layout, LLVMValueRef first) {
+    CallChain chain;
+    LLVMValueRef callee = calledFunction(first);
+    chain.calls.push_back(first);
+    chain.carried = ~0u;
+    const unsigned arguments = LLVMGetNumArgOperands(first);
+    for (LLVMValueRef inst = LLVMGetNextInstruction(first); inst; inst = LLVMGetNextInstruction(inst)) {
+        if (LLVMIsACallInst(inst) && calledFunction(inst) == callee) {
+            LLVMValueRef last = chain.calls.back();
+            unsigned carried = ~0u;
+            for (unsigned a = 0; a < arguments; a++) if (LLVMGetOperand(inst, a) == last) carried = a;
+            if (carried == ~0u || !isOnlyUse(last, inst) || (chain.carried != ~0u && carried != chain.carried)) break;
+            chain.carried = carried;
+            chain.calls.push_back(inst);
+        } else if (!sameBeforeCalls(inst)) break;
+    }
+    if (chain.calls.size() < kShortestChain) return CallChain();
+    for (unsigned a = 0; a < arguments; a++) {
+        if (a == chain.carried) continue;
+        bool same = true;
+        for (LLVMValueRef call : chain.calls) same &= LLVMGetOperand(call, a) == LLVMGetOperand(first, a);
+        if (same) continue;
+        LLVMTypeRef type = LLVMTypeOf(LLVMGetOperand(first, a));
+        if (LLVMGetTypeKind(type) == LLVMIntegerTypeKind && LLVMGetIntTypeWidth(type) <= 32) { chain.changing.push_back(a); continue; }
+        if (LLVMGetTypeKind(type) != kPointerKind) return CallChain();
+        long long start, step = 0;
+        LLVMValueRef base = baseAndDistance(layout, LLVMGetOperand(first, a), start);
+        for (size_t i = 1; i < chain.calls.size(); i++) {
+            long long distance;
+            if (baseAndDistance(layout, LLVMGetOperand(chain.calls[i], a), distance) != base) return CallChain();
+            if (i == 1) step = distance - start;
+            if (distance != start + (long long)i * step) return CallChain();
+        }
+        const long long size = (long long)LLVMABISizeOfType(layout, LLVMGetElementType(type));
+        if (!size || step % size) return CallChain();
+        chain.stepping.push_back({(int)a, step / size});
+    }
+    return chain;
+}
+
+static void rollChain(Gen &g, LLVMBuilderRef b, const CallChain &chain, unsigned serial) {
+    LLVMValueRef first = chain.calls.front(), last = chain.calls.back(), callee = calledFunction(first);
+    const unsigned arguments = LLVMGetNumArgOperands(first), count = (unsigned)chain.calls.size();
+    // the helper's parameters: the first call's arguments, then the changing ones of the calls after it
+    std::vector<LLVMValueRef> values;
+    for (unsigned a = 0; a < arguments; a++) values.push_back(LLVMGetOperand(first, a));
+    for (int a : chain.changing) for (unsigned i = 1; i < count; i++) values.push_back(LLVMGetOperand(chain.calls[i], a));
+    std::vector<LLVMTypeRef> types;
+    for (LLVMValueRef v : values) types.push_back(LLVMTypeOf(v));
+    char name[64];
+    snprintf(name, sizeof name, "nvair.chain.%u", serial);
+    LLVMValueRef helper = LLVMAddFunction(g.module, name, LLVMFunctionType(LLVMTypeOf(first), types.data(), (unsigned)types.size(), 0));
+    markInline(g.context, helper);
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(g.context, helper, ""), loop = LLVMAppendBasicBlockInContext(g.context, helper, ""),
+                      done = LLVMAppendBasicBlockInContext(g.context, helper, "");
+    LLVMPositionBuilderAtEnd(b, entry);
+    LLVMValueRef rounds = g.opaqueMin(b, g.c32(count), g.c32(~0u));
+    LLVMBuildBr(b, loop);
+    LLVMPositionBuilderAtEnd(b, loop);
+    LLVMValueRef round = LLVMBuildPhi(b, g.i32, ""), carried = LLVMBuildPhi(b, LLVMTypeOf(first), "");
+    std::vector<LLVMValueRef> args;
+    for (unsigned a = 0; a < arguments; a++) args.push_back(a == chain.carried ? carried : LLVMGetParam(helper, a));
+    unsigned next = arguments;
+    for (int a : chain.changing) {
+        LLVMValueRef value = LLVMBuildZExt(b, args[a], g.i32, "");
+        for (unsigned i = 1; i < count; i++)
+            value = LLVMBuildSelect(b, LLVMBuildICmp(b, LLVMIntEQ, round, g.c32(i), ""), LLVMBuildZExt(b, LLVMGetParam(helper, next++), g.i32, ""), value, "");
+        args[a] = LLVMBuildTrunc(b, value, LLVMTypeOf(args[a]), "");
+    }
+    for (auto [a, step] : chain.stepping) {
+        LLVMValueRef elements = LLVMBuildMul(b, round, g.c32((unsigned)step), "");
+        args[a] = LLVMBuildGEP(b, args[a], &elements, 1, "");
+    }
+    LLVMValueRef call = LLVMBuildCall(b, callee, args.data(), arguments, "");
+    LLVMSetInstructionCallConv(call, LLVMGetInstructionCallConv(first));
+    LLVMValueRef following = LLVMBuildAdd(b, round, g.c32(1), ""), zero = g.c32(0), start = LLVMGetParam(helper, chain.carried);
+    LLVMAddIncoming(round, &zero, &entry, 1);
+    LLVMAddIncoming(round, &following, &loop, 1);
+    LLVMAddIncoming(carried, &start, &entry, 1);
+    LLVMAddIncoming(carried, &call, &loop, 1);
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntULT, following, rounds, ""), loop, done);
+    LLVMPositionBuilderAtEnd(b, done);
+    LLVMBuildRet(b, call);
+
+    LLVMPositionBuilderBefore(b, last);  // what the calls are given is computed by then
+    LLVMReplaceAllUsesWith(last, LLVMBuildCall(b, helper, values.data(), (unsigned)values.size(), ""));
+    for (size_t i = count; i-- > 0;) LLVMInstructionEraseFromParent(chain.calls[i]);
+}
+
+static unsigned rollCallChains(LLVMModuleRef module, Gen &g) {
+    LLVMTargetDataRef layout = LLVMCreateTargetData(LLVMGetDataLayoutStr(module));
+    std::vector<CallChain> chains;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        if (LLVMIsDeclaration(f) || startsWith(LLVMGetValueName(f), "nvair.")) continue;
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                if (!LLVMIsACallInst(inst)) continue;
+                LLVMValueRef callee = calledFunction(inst);
+                if (!callee || callee == f || LLVMIsDeclaration(callee) || LLVMGetLinkage(callee) != LLVMInternalLinkage ||
+                    LLVMGetTypeKind(LLVMTypeOf(inst)) == kVoidKind || blocksWithCallees(callee) < kLargeFunctionBlocks) continue;
+                CallChain chain = chainFrom(layout, inst);
+                if (chain.calls.empty()) continue;
+                inst = chain.calls.back();
+                chains.push_back(chain);
+            }
+    }
+    LLVMDisposeTargetData(layout);
+    if (chains.empty()) return 0;
+    static unsigned serial;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    for (const CallChain &chain : chains) rollChain(g, b, chain, serial++);
+    LLVMDisposeBuilder(b);
+    return (unsigned)chains.size();
+}
+
 // ---- half vectors spelled as bitcasts in constants ------------------------------------------------------------------
 // A constant half2x2 array arrives with each column as a bitcast constant expression, which crashes the plugin's
 // constant lowering: such bitcasts in global initializers become plain half vectors. NVAIR_HALF_CONSTANT_FIX. (n13)
@@ -2883,6 +3058,7 @@ struct ModuleFix {
     bool needsInlining;
 };
 static const ModuleFix kModuleFixes[] = {
+    {"NVAIR_CALL_CHAIN_LOOP", rollCallChains, "[nvair] %u chain(s) of calls to a large function made loops\n", true},
     {"NVAIR_INLINE_ASM_FIX", [](LLVMModuleRef m, Gen &) { return dropUnusedInlineAsmCalls(m); }, "[nvair] %u inline asm call(s) dropped\n", false},
     {"NVAIR_ARRAY_STRUCT_FIX", unwrapArrayStructs, "[nvair] %u private array(s) in a struct (metal::array) made plain arrays\n", false},  // before the private-array fixes
     {"NVAIR_LARGE_CONSTANT_FIX", moveLargeConstants, "[nvair] %u constant pointer(s) made device pointers\n", false},  // before the hidden arguments
