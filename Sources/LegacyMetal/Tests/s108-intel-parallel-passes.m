@@ -6,7 +6,7 @@
 // of them: hence the pools. Argument: GPU name.
 #import "repro.h"
 
-enum { kSize = 32, kStrip = 8, kSamples = 4, kLayers = 3 };
+enum { kSize = 64, kStrip = 16, kSamples = 4, kLayers = 3 };  // the AMD driver only compresses depth from 33 texels on, unless changed
 static NSString *const kSource =
     @"#include <metal_stdlib>\nusing namespace metal;\n"
     "struct Corner { float4 position [[position]]; uint layer [[render_target_array_index]]; };\n"

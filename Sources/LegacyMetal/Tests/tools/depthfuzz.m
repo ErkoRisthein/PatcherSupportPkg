@@ -110,6 +110,7 @@ static Texture *newTexture(void) {
     if (inHeap) {
         MTLHeapDescriptor *h = [MTLHeapDescriptor new];
         h.storageMode = MTLStorageModePrivate;
+        h.hazardTrackingMode = MTLHazardTrackingModeTracked;  // untracked by default: then the app has to keep passes and shaders in order
         h.size = [device heapTextureSizeAndAlignWithDescriptor:d].size + 65536;
         t->heap = orDie([device newHeapWithDescriptor:h], nil);
     }
