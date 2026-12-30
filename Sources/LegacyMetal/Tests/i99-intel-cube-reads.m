@@ -1,8 +1,8 @@
 // i99-intel-cube-reads: read() of a cube texture must return the texel it asks for. The hardware's plain read takes a cube's coordinates for a
 // direction; the driver works around it in kernels that only read the cube, not in vertex and fragment functions, which got other texels.
 // Checks: cubes of float, half, uint, short and depth formats, three sizes, two levels, every texel of every face; read by a vertex, a
-// fragment and a compute function that only reads the texture, and by ones that sample it too. Cube arrays only in the compute function:
-// in the others the hardware can't read past the first cube (a known limit; ARRAYS=1 checks them). Argument: GPU name.
+// fragment and a compute function that only reads the texture, and by ones that sample it too; cube arrays the same way, of which vertex and
+// fragment functions read the first cube only (i107). Argument: GPU name.
 #import "repro.h"
 
 typedef struct { const char *name, *type; MTLPixelFormat format; int channels, channelBytes; BOOL isFloat, isDepth; } Kind;
@@ -144,7 +144,7 @@ int main(int argc, char **argv) {
             NSError *error = nil;
             id<MTLLibrary> library = [dev newLibraryWithSource:[reproUniqueComment() stringByAppendingString:source(k, isArray, samples)] options:nil error:&error];
             if (!library) return FAIL(bug, "%s: %s", dev.name.UTF8String, error.localizedDescription.UTF8String);
-            for (Stage stage = isArray && !getenv("ARRAYS") ? kCompute : 0; stage < kStages; stage++) {
+            for (Stage stage = 0; stage < kStages; stage++) {
                 id pipeline = newPipeline(library, stage, &error);
                 for (int size = 0; size < 3; size++) {
                     int all = 0, wrong = pipeline ? wrongTexels(k, isArray, pipeline, stage, kSizes[size], &all) : -1;
