@@ -1424,13 +1424,15 @@ static bool worthDemoting(LLVMValueRef f, const std::vector<LLVMValueRef> &disca
     return helpers;
 }
 // nvair.guard(i1 demoted, operands...): the store or call when demoted is false (undef / nothing otherwise)
-static void guardInstruction(Gen &g, LLVMBuilderRef b, LLVMValueRef inst, LLVMValueRef flag) {
+static void guardInstruction(Gen &g, LLVMBuilderRef b, LLVMValueRef inst, LLVMValueRef flag, bool hidden) {
     bool store = LLVMIsAStoreInst(inst);
     unsigned n = store ? 2 : LLVMGetNumArgOperands(inst);
     std::vector<LLVMTypeRef> types(1, g.i1);
     std::vector<LLVMValueRef> args;
     LLVMPositionBuilderBefore(b, inst);
-    args.push_back(LLVMBuildLoad(b, flag, ""));
+    LLVMValueRef demoted = LLVMBuildLoad(b, flag, "");
+    if (hidden) demoted = LLVMBuildICmp(b, LLVMIntNE, g.opaqueMin(b, LLVMBuildZExt(b, demoted, g.i32, ""), g.c32(~0u)), g.c32(0), "");
+    args.push_back(demoted);
     for (unsigned i = 0; i < n; i++) types.push_back(LLVMTypeOf(LLVMGetOperand(inst, i))), args.push_back(LLVMGetOperand(inst, i));
     LLVMTypeRef ret = store ? LLVMVoidTypeInContext(g.context) : LLVMTypeOf(inst);
     LLVMValueRef f = LLVMAddFunction(g.module, "nvair.guard", LLVMFunctionType(ret, types.data(), (unsigned)types.size(), 0));
@@ -1515,7 +1517,8 @@ static unsigned demoteDiscards(LLVMModuleRef module, Gen &g) {
             LLVMBuildStore(b, LLVMConstInt(g.i1, 1, 0), flag);
             LLVMInstructionEraseFromParent(d);
         }
-        for (LLVMValueRef e : effects) guardInstruction(g, b, e, flag);
+        // The flag is an or of all discards so far, which GVN takes apart at each guard: with many of them its time grows with their cube
+        for (LLVMValueRef e : effects) guardInstruction(g, b, e, flag, effects.size() > 32);
         for (LLVMValueRef r : returns) {
             LLVMPositionBuilderBefore(b, r);
             LLVMValueRef args[1] = {LLVMBuildLoad(b, flag, "")};
