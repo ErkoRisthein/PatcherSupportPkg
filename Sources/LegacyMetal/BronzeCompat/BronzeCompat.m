@@ -136,6 +136,20 @@ static void *viewInit(void *self, SEL _cmd, void *parent, MTLPixelFormat format,
     return view;
 }
 
+// -newTextureViewWithPixelFormat: has an init of its own, which gets the stencil plane of a texture wrong that is a view itself
+// (ANGLE's stencil view of one level: WebGL's blitFramebuffer copied the wrong stencil). Such a view is made with its whole range
+// spelled out, by the init above. Test: n59.
+static BOOL needsWholeRangeView(id<MTLTexture> texture, MTLPixelFormat format) {
+    return origViewInit && texture.parentTexture && (format == MTLPixelFormatX32_Stencil8 || format == MTLPixelFormatX24_Stencil8) &&
+           !disabled("AMD_BRONZE_STENCIL_VIEW");
+}
+static void *wholeRangeView(id<MTLTexture> texture, MTLPixelFormat format) {
+    BOOL cube = texture.textureType == MTLTextureTypeCube || texture.textureType == MTLTextureTypeCubeArray;
+    return (__bridge_retained void *)[texture newTextureViewWithPixelFormat:format textureType:texture.textureType
+                                                                     levels:NSMakeRange(0, texture.mipmapLevelCount)
+                                                                     slices:NSMakeRange(0, texture.arrayLength * (cube ? 6 : 1))];
+}
+
 static BOOL isStencil8StandIn(id texture);  // item 11
 static MTLRenderPassDescriptor *stencilViewToParent(MTLRenderPassDescriptor *descriptor) {
     id<MTLTexture> view = descriptor.stencilAttachment.texture;
@@ -811,7 +825,10 @@ static MTLPixelFormat standInViewFormat(id texture, MTLPixelFormat format) {
     return format == MTLPixelFormatStencil8 && isStencil8StandIn(texture) ? MTLPixelFormatX32_Stencil8 : format;
 }
 static void *view(id self, SEL _cmd, MTLPixelFormat format);
-static void *view(id self, SEL _cmd, MTLPixelFormat format) { return origView(self, _cmd, standInViewFormat(self, format)); }
+static void *view(id self, SEL _cmd, MTLPixelFormat format) {
+    format = standInViewFormat(self, format);
+    return needsWholeRangeView(self, format) ? wholeRangeView(self, format) : origView(self, _cmd, format);
+}
 static void *viewRange(id self, SEL _cmd, MTLPixelFormat format, MTLTextureType type, NSRange levels, NSRange slices);
 static void *viewRange(id self, SEL _cmd, MTLPixelFormat format, MTLTextureType type, NSRange levels, NSRange slices) {
     return origViewRange(self, _cmd, standInViewFormat(self, format), type, levels, slices);
