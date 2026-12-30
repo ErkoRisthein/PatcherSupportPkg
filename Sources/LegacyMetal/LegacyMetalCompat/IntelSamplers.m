@@ -16,11 +16,31 @@ static BOOL usesBorder(const uint32_t *state) {
     return (state[3] & 7) == kBorder || (state[3] >> 3 & 7) == kBorder || (state[3] >> 6 & 7) == kBorder;  // the r, t and s address modes
 }
 
+static void keepNearestOnFace(uint32_t *state) {
+    if (isNearest(state) && !usesBorder(state)) stayOnFace(state);
+}
+
 static void (*originalInitState)(id, SEL, id);
 static void initState(id self, SEL _cmd, id descriptor) {
     originalInitState(self, _cmd, descriptor);
-    uint32_t *state = samplerState((__bridge void *)self);
-    if (isNearest(state) && !usesBorder(state)) stayOnFace(state);
+    keepNearestOnFace(samplerState((__bridge void *)self));
+}
+
+// Haswell's driver sets up the samplers written in vertex and fragment functions in a function that it calls through a pointer. (i99)
+typedef uint32_t *(*SetUpInlineSampler)(void *stage, uint8_t sampler, uintptr_t constant, const bool *isEmulated);
+static SetUpInlineSampler originalSetUpInline;
+static uint32_t *setUpInline(void *stage, uint8_t sampler, uintptr_t constant, const bool *isEmulated) {
+    uint32_t *state = originalSetUpInline(stage, sampler, constant, isEmulated);
+    keepNearestOnFace(state);
+    return state;
+}
+static BOOL fixInlineSamplers(void) {
+    void *function = dlsym(RTLD_DEFAULT, "_ZN12SamplerStage23setupInlineSamplerStateEh19sInlineSamplerStateRKb");
+    void **pointer = function ? redirectedCallPointer(function) : NULL;
+    if (!pointer) return NO;
+    originalSetUpInline = (SetUpInlineSampler)function;
+    __atomic_store_n(pointer, (void *)setUpInline, __ATOMIC_RELEASE);
+    return YES;
 }
 
 // Ivy Bridge's driver sets up each sampler of a draw for the texture it goes with, also those written in the shader. So only the samplers of
@@ -151,6 +171,6 @@ void installIntelSamplers(void) {
         return report("the Intel driver's sampler layout isn't the known one");
     stateOffset = ivar_getOffset(state);
     if (!isIvyBridgeDriver()) originalInitState = (void *)replaceMethod("MTLIGSampler", "initializeSamplerState:", (IMP)initState);
-    else if (!fixIntegerCubes()) report("the driver's functions that set up samplers aren't the known ones, or their calls aren't redirected");
+    if (!(isIvyBridgeDriver() ? fixIntegerCubes() : fixInlineSamplers())) report("the driver's functions that set up samplers aren't the known ones, or their calls aren't redirected");
     fixComputeSamplers();
 }
