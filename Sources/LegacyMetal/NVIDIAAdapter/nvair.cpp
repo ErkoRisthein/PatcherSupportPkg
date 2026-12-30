@@ -1006,7 +1006,8 @@ static unsigned fixDepthCompareLevels(LLVMModuleRef module, Gen &g) {
 
 // ---- depth comparisons with gradients (no body in the plugin) -------------------------------------------------------
 // Depth comparisons with gradients have no body in the plugin (instruction selection fails): done at level 0 through
-// the library's own level intrinsic, keeping a constant texel offset. NVAIR_COMPARE_GRADIENT_FIX. (i78, n05)
+// the library's own level intrinsic, keeping the texel offset (a computed one too: NVAIR_COMPARE_COMPUTED_OFFSET_FIX,
+// n74). NVAIR_COMPARE_GRADIENT_FIX. (i78, n05)
 // Parameters: (texture, sampler, i32, coord, [i32 layer,] float reference, dPdx, dPdy, [float min LOD clamp,]
 // [i1 offset?, int2 offset,] i32); the 3802 runtime compiler's forms have no clamp, the newer front ends' have.
 struct GradientCompareForm { const char *air, *shape; bool cube, array; };
@@ -1053,7 +1054,7 @@ static bool gradientCompareLayout(Gen &g, LLVMTypeRef type, const GradientCompar
     out.samplerSpace = LLVMGetPointerAddressSpace(params[1]);
     return true;
 }
-// Whether the call has a constant texel offset (in *offset); false for a computed one, which is left as it is.
+// Whether the call has a constant texel offset (in *offset); false for a computed one.
 static bool constantTexelOffset(LLVMValueRef call, int offsetFlag, bool *offset) {
     *offset = false;
     if (offsetFlag < 0) return true;
@@ -1095,7 +1096,8 @@ static LLVMValueRef levelZeroCompare(Gen &g, LLVMBuilderRef b, LLVMValueRef call
     args[a++] = coord;
     if (form.array) args[a++] = LLVMGetOperand(call, kCompareLayerParam);
     args[a++] = LLVMGetOperand(call, layout.reference);
-    if (offset) args[a++] = LLVMGetOperand(call, layout.offsetFlag + 1);
+    if (offset)  // none where the flag, which may be computed too, is off
+        args[a++] = LLVMBuildSelect(b, LLVMGetOperand(call, layout.offsetFlag), LLVMGetOperand(call, layout.offsetFlag + 1), LLVMConstNull(v2i), "");
     args[a++] = LLVMConstReal(f32, 0.0);
     LLVMValueRef value = LLVMBuildExtractElement(b, LLVMBuildCall(b, lod, args, a, ""), g.c32(0), "");
     if (!layout.pair) return value;
@@ -1114,7 +1116,10 @@ static unsigned fixGradientCompares(LLVMModuleRef module, Gen &g) {
         if (!gradientCompareLayout(g, LLVMGetElementType(LLVMTypeOf(f)), form, layout)) continue;
         for (LLVMValueRef call : callsTo(f)) {
             bool offset;
-            if (!constantTexelOffset(call, layout.offsetFlag, &offset)) continue;
+            if (!constantTexelOffset(call, layout.offsetFlag, &offset)) {  // the level form's instruction takes a computed offset too
+                if (disabled("NVAIR_COMPARE_COMPUTED_OFFSET_FIX")) continue;
+                offset = true;
+            }
             if (!b) b = LLVMCreateBuilderInContext(g.context);
             LLVMValueRef value = levelZeroCompare(g, b, call, form, layout, offset);
             LLVMReplaceAllUsesWith(call, value);
