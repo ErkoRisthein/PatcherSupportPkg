@@ -3090,14 +3090,38 @@ static unsigned signedPowerOfTwoDivisions(LLVMModuleRef module) {
 
 // ---- 64-bit multiplies ----------------------------------------------------------------------------------------------
 // The back end's 64-bit multiply gets the high word of its 32-bit partial products wrong when a factor is constant (see
-// buildMulHi), so a * b and mulhi of 64-bit values came out wrong (i27). Multiplies of two widened 32-bit values (every
-// buffer index) stay; the others are built from 32-bit limbs with exact high words, mulhi / madhi .i64 then corrected
-// for signed factors.
+// buildMulHi), so a * b and mulhi of 64-bit values came out wrong (i27). They are built from 32-bit limbs with exact high
+// words, mulhi / madhi .i64 then corrected for signed factors. Of two widened 32-bit values only a constant below 65536
+// is a problem: iCBE takes the high word for 0 (i102). Those stay too where only the low word is used, as in a buffer index.
 static bool widened32(LLVMValueRef v) {  // a 64-bit value that is a 32-bit one zero- or sign-extended
     if (LLVMIsAConstantInt(v)) return LLVMConstIntGetZExtValue(v) < (1ull << 32);
     if (!LLVMIsAInstruction(v)) return false;
     int opcode = LLVMGetInstructionOpcode(v);
     return (opcode == 31 /* ZExt */ || opcode == 32 /* SExt */) && LLVMGetIntTypeWidth(LLVMTypeOf(LLVMGetOperand(v, 0))) <= 32;
+}
+
+static bool smallFactor(LLVMValueRef v) {
+    return LLVMIsAConstantInt(v) && LLVMConstIntGetZExtValue(v) > 1 && LLVMConstIntGetZExtValue(v) < 0x10000;
+}
+static bool usesHighWord(LLVMValueRef v, std::set<LLVMValueRef> &seen) {
+    enum { kOpcodeAdd = 8, kOpcodeSub = 10, kOpcodeMul = 12, kOpcodeShl = 20, kOpcodeAnd = 23, kOpcodeOr = 24, kOpcodeXor = 25, kOpcodeTrunc = 30 };
+    if (!seen.insert(v).second) return false;
+    for (LLVMUseRef use = LLVMGetFirstUse(v); use; use = LLVMGetNextUse(use)) {
+        LLVMValueRef user = LLVMGetUser(use);
+        if (LLVMIsAGetElementPtrInst(user)) continue;  // buffers are addressed with 32 bits
+        int opcode = LLVMGetInstructionOpcode(user);
+        if (opcode == kOpcodeTrunc && LLVMGetIntTypeWidth(LLVMTypeOf(user)) <= 32) continue;
+        bool lowFromLow = opcode == kOpcodeAdd || opcode == kOpcodeSub || opcode == kOpcodeMul || opcode == kOpcodeShl || opcode == kOpcodeAnd ||
+                          opcode == kOpcodeOr || opcode == kOpcodeXor || LLVMIsAPHINode(user) || LLVMIsASelectInst(user);
+        if (!lowFromLow || usesHighWord(user, seen)) return true;
+    }
+    return false;
+}
+static bool wrongHighWord(LLVMValueRef product) {
+    LLVMValueRef x = LLVMGetOperand(product, 0), y = LLVMGetOperand(product, 1);
+    if (lanes(LLVMTypeOf(product)) || !widened32(x) || !widened32(y)) return true;
+    std::set<LLVMValueRef> seen;
+    return (smallFactor(x) || smallFactor(y)) && usesHighWord(product, seen);
 }
 
 static unsigned exact64BitMultiplies(LLVMModuleRef module) {
@@ -3156,9 +3180,7 @@ static unsigned exact64BitMultiplies(LLVMModuleRef module) {
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
             for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst))
-                if (LLVMGetInstructionOpcode(inst) == kOpcodeMul && is64(LLVMTypeOf(inst)) &&
-                    (lanes(LLVMTypeOf(inst)) || !widened32(LLVMGetOperand(inst, 0)) || !widened32(LLVMGetOperand(inst, 1))))
-                    muls.push_back(inst);
+                if (LLVMGetInstructionOpcode(inst) == kOpcodeMul && is64(LLVMTypeOf(inst)) && wrongHighWord(inst)) muls.push_back(inst);
     for (LLVMValueRef mul : muls) {
         if (!b) b = LLVMCreateBuilderInContext(context);
         LLVMPositionBuilderBefore(b, mul);

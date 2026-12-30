@@ -122,6 +122,7 @@ Weak-loaded by libMTLIntelCompilerPlugin_real.dylib (`12.7.6-3802` and `-24` for
 | i60 | i26's bug when the negation reaches the divide through copies or merges. | Rewritten too. | `INTEL_SIGNED_DIV_NEG_FIX=0` |
 | i61 | i26's bug when the negation reaches the divide through operations iCBE folds into copies. | Every negation in a shader with an `IDIV` is done as XOR -1 and add 1. | `INTEL_SIGNED_DIV_NEG_FIX=0` |
 | i27 | 64-bit multiplies split into 32-bit ones hit i21's constant-operand `mulhi` bug. | 64-bit multiplies (except 32-bit values widened) and 64-bit `mulhi` / `madhi` are built from 32-bit limbs. | `INTEL_MUL64_FIX=0` |
+| i102 | `long(x) * 3 + n` of a 32-bit `x` was wrong from 2^32 on: of a 32 x 32-bit product with a constant below 65536 iCBE takes the high half for 0, and i27 left widened 32-bit values alone. | i27 builds those products too, unless only their low half is used, as in a buffer index. | `INTEL_MUL64_FIX=0` |
 | i28 | Signed division by a constant power of two becomes an arithmetic shift, which rounds toward minus infinity (`-7 / 4` = -2). | Such divides get the rounding correction. | `INTEL_SDIV_POW2_FIX=0` |
 | i29 | iCBE takes `AND 0xFFFF` right after `AND 255` for a zero-extension and drops the 255. | The second AND becomes a `MOV` in the IGIL text. | `INTEL_NARROW_MASK_FIX=0` |
 | i30 | On Haswell, narrow unsigned divides (`UBDIV`, `USDIV`) drop the mask on their operands and read the whole register. | Done as a 32-bit divide of masked copies in the IGIL text. | `INTEL_NARROW_UDIV_FIX=0` |
