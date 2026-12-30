@@ -1821,6 +1821,10 @@ static unsigned hideNarrowProducts(LLVMModuleRef module, Gen &g) {
 // ---- entry points and hidden buffer arguments (texture atomics, depth channels) -------------------------------------
 extern "C" void functionCopyAttributesFrom(void *function, const void *source) asm("__ZN4llvm8Function18copyAttributesFromEPKNS_11GlobalValueE");
 extern "C" void basicBlockInsertInto(void *block, void *function, void *before) asm("__ZN4llvm10BasicBlock10insertIntoEPNS_8FunctionEPS0_");
+extern "C" LLVMBasicBlockRef LLVMInsertBasicBlockInContext(LLVMContextRef, LLVMBasicBlockRef, const char *);
+extern "C" int LLVMValueIsBasicBlock(LLVMValueRef);
+extern "C" LLVMValueRef LLVMBasicBlockAsValue(LLVMBasicBlockRef);
+extern "C" LLVMBasicBlockRef LLVMValueAsBasicBlock(LLVMValueRef);
 
 // Hidden buffer indices are taken from 30 down over the indices an entry point leaves free; vertex functions keep 0-16
 // for vertex buffers. LegacyMetalCompat/Kepler.m counts them the same way from the pipeline's reflection.
@@ -2326,7 +2330,11 @@ static unsigned fixDepthChannels(LLVMModuleRef module, Gen &g) {
 // 16 words per texture argument, {levels, handle index of level 1, 2, ...}. A level the texture doesn't have is outside of it:
 // not written, read as 0. The code has a store to the table that never runs: with it the driver lists the buffer as written,
 // which tells item 101 that this pipeline needs the table. NVAIR_TEXTURE_LEVELS. (n89)
-enum { kLevelTextures = 64, kLevelWords = 16 };
+// A read of a read_write texture loads the texel's first 32 bits as they are, right for R32Float, R32Uint and R32Sint only. The
+// library's read functions go through the texture unit, which knows the format, when bit 33 of the handle is clear, so it's
+// cleared for textures of other formats: item 101 sets the last word of their records. Those reads don't see what the same
+// dispatch wrote before them, as the raw ones do. NVAIR_READ_WRITE_FORMATS. (n91)
+enum { kLevelTextures = 64, kLevelWords = 16, kTextureUnitWord = kLevelWords - 1, kLargestCopied = 4000 };  // the last: instructions
 // i64 (record, handle, level): the handle of the level, or a negative number when there is no such level
 static LLVMValueRef levelHandleHelper(Gen &g, LLVMTypeRef record) {
     if (LLVMValueRef f = LLVMGetNamedFunction(g.module, "nvair.level.handle")) return f;
@@ -2359,10 +2367,109 @@ static LLVMValueRef levelHandleHelper(Gen &g, LLVMTypeRef record) {
     LLVMDisposeBuilder(b);
     return f;
 }
-// The calls of a function with a level that isn't a constant 0, on a texture argument in `textures` (binding, parameter)
-static std::vector<std::pair<LLVMValueRef, long>> callsWithLevels(LLVMValueRef function, const std::vector<std::pair<long, long>> &textures) {
+// i1 (record): whether a read_write texture's reads go through the texture unit
+static LLVMValueRef textureUnitHelper(Gen &g, LLVMTypeRef record) {
+    if (LLVMValueRef f = LLVMGetNamedFunction(g.module, "nvair.texture.unit")) return f;
+    LLVMValueRef f = LLVMAddFunction(g.module, "nvair.texture.unit", LLVMFunctionType(LLVMInt1TypeInContext(g.context), &record, 1, 0));
+    markInline(g.context, f);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(g.context, f, "entry"), never = LLVMAppendBasicBlockInContext(g.context, f, "never"),
+                      done = LLVMAppendBasicBlockInContext(g.context, f, "done");
+    LLVMValueRef index = g.c32(kTextureUnitWord);
+    LLVMPositionBuilderAtEnd(b, entry);
+    LLVMValueRef at = LLVMBuildGEP(b, LLVMGetParam(f, 0), &index, 1, ""), word = LLVMBuildLoad(b, at, "");
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, word, g.c32(0xffffffffu), ""), never, done);
+    LLVMPositionBuilderAtEnd(b, never);
+    LLVMBuildStore(b, g.c32(0), at);
+    LLVMBuildBr(b, done);
+    LLVMPositionBuilderAtEnd(b, done);
+    LLVMBuildRet(b, LLVMBuildICmp(b, LLVMIntEQ, word, g.c32(1), ""));  // "!= 0" swaps the two ways, and then only the copy's loops are unrolled
+    LLVMDisposeBuilder(b);
+    return f;
+}
+static LLVMValueRef withoutRawBit(Gen &g, LLVMBuilderRef b, LLVMValueRef handle) { return LLVMBuildAnd(b, handle, g.c64(~(1ull << 33)), ""); }
+// `read` with a leading i1: through the texture unit or not
+static LLVMValueRef readEitherWay(Gen &g, LLVMValueRef read) {
+    const std::string name = std::string("nvair.either.") + LLVMGetValueName(read);
+    if (LLVMValueRef f = LLVMGetNamedFunction(g.module, name.c_str())) return f;
+    const unsigned count = LLVMCountParams(read);
+    std::vector<LLVMTypeRef> types(count + 1);
+    LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(read));
+    types[0] = LLVMInt1TypeInContext(g.context);
+    LLVMGetParamTypes(type, types.data() + 1);
+    LLVMValueRef f = LLVMAddFunction(g.module, name.c_str(), LLVMFunctionType(LLVMGetReturnType(type), types.data(), count + 1, 0));
+    markInline(g.context, f);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(g.context, f, "entry"), ways[2] = {LLVMAppendBasicBlockInContext(g.context, f, "unit"), LLVMAppendBasicBlockInContext(g.context, f, "raw")},
+                      done = LLVMAppendBasicBlockInContext(g.context, f, "done");
+    LLVMPositionBuilderAtEnd(b, entry);
+    LLVMBuildCondBr(b, LLVMGetParam(f, 0), ways[0], ways[1]);
+    LLVMValueRef results[2];
+    for (int way = 0; way < 2; way++) {
+        std::vector<LLVMValueRef> args(count);
+        for (unsigned i = 0; i < count; i++) args[i] = LLVMGetParam(f, i + 1);
+        LLVMPositionBuilderAtEnd(b, ways[way]);
+        if (!way) args[0] = LLVMBuildIntToPtr(b, withoutRawBit(g, b, LLVMBuildPtrToInt(b, args[0], g.i64, "")), types[1], "");
+        results[way] = LLVMBuildCall(b, read, args.data(), count, "");
+        LLVMBuildBr(b, done);
+    }
+    LLVMPositionBuilderAtEnd(b, done);
+    LLVMValueRef result = LLVMBuildPhi(b, LLVMGetReturnType(type), "");
+    LLVMAddIncoming(result, results, ways, 2);
+    LLVMBuildRet(b, result);
+    LLVMDisposeBuilder(b);
+    return f;
+}
+// Copies `blocks` of a function to its end; `copies` gets every instruction's copy. Allocas must be in other blocks.
+static LLVMBasicBlockRef copyBlocks(Gen &g, LLVMBuilderRef b, LLVMValueRef function, const std::vector<LLVMBasicBlockRef> &blocks, std::map<LLVMValueRef, LLVMValueRef> &copies) {
+    std::map<LLVMBasicBlockRef, LLVMBasicBlockRef> to;
+    for (LLVMBasicBlockRef bb : blocks) to[bb] = LLVMAppendBasicBlockInContext(g.context, function, "copy");
+    std::vector<std::pair<LLVMValueRef, LLVMValueRef>> made;
+    for (LLVMBasicBlockRef bb : blocks) {
+        LLVMPositionBuilderAtEnd(b, to[bb]);
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+            LLVMValueRef callee = LLVMIsACallInst(inst) ? calledFunction(inst) : nullptr, copy;
+            if (callee && startsWith(LLVMGetValueName(callee), "llvm.dbg.")) continue;
+            if (LLVMIsAPHINode(inst)) copy = LLVMBuildPhi(b, LLVMTypeOf(inst), "");
+            else LLVMInsertIntoBuilder(b, copy = LLVMInstructionClone(inst));
+            copies[inst] = copy;
+            made.push_back({inst, copy});
+        }
+    }
+    auto copyOf = [&](LLVMValueRef v) {
+        if (LLVMValueIsBasicBlock(v)) {
+            auto block = to.find(LLVMValueAsBasicBlock(v));
+            return block == to.end() ? v : LLVMBasicBlockAsValue(block->second);
+        }
+        auto value = copies.find(v);
+        return value == copies.end() ? v : value->second;
+    };
+    for (auto &m : made) {
+        if (LLVMIsAPHINode(m.first)) {
+            for (unsigned i = 0; i < LLVMCountIncoming(m.first); i++) {
+                LLVMValueRef value = copyOf(LLVMGetIncomingValue(m.first, i));
+                LLVMBasicBlockRef from = to[LLVMGetIncomingBlock(m.first, i)];
+                LLVMAddIncoming(m.second, &value, &from, 1);
+            }
+            continue;
+        }
+        for (int i = 0; i < LLVMGetNumOperands(m.first); i++) {
+            LLVMValueRef operand = LLVMGetOperand(m.first, (unsigned)i), copy = operand ? copyOf(operand) : nullptr;
+            if (copy != operand) LLVMSetOperand(m.second, (unsigned)i, copy);
+        }
+    }
+    return to[blocks[0]];
+}
+// The calls of a function on a texture argument in `textures` (binding, parameter) with a level that isn't a constant 0,
+// and, with `reads`, every read of a read_write one
+struct TextureCall {
+    LLVMValueRef call;
+    long binding;
+    bool atLevel, isRead;
+};
+static std::vector<TextureCall> callsWithLevels(LLVMValueRef function, const std::vector<std::pair<long, long>> &textures, bool levels, bool reads) {
     static const char *const kKinds[] = {"2d.", "2d_array.", "3d.", "cube.", "cube_array."};
-    std::vector<std::pair<LLVMValueRef, long>> calls;
+    std::vector<TextureCall> calls;
     for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(function); bb; bb = LLVMGetNextBasicBlock(bb))
         for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
             if (!LLVMIsACallInst(inst)) continue;
@@ -2371,23 +2478,25 @@ static std::vector<std::pair<LLVMValueRef, long>> callsWithLevels(LLVMValueRef f
             const bool isWrite = startsWith(name, "air.write_texture_");
             if (!isWrite && !startsWith(name, "air.read_texture_")) continue;
             const char *kind = name + strlen(isWrite ? "air.write_texture_" : "air.read_texture_");
-            if (std::none_of(std::begin(kKinds), std::end(kKinds), [&](const char *k) { return startsWith(kind, k); })) continue;
             const unsigned count = LLVMGetNumArgOperands(inst);
-            if (count < 4) continue;
+            if (count < 3) continue;
             LLVMValueRef level = LLVMGetOperand(inst, count - 2), access = LLVMGetOperand(inst, count - 1);
-            if (!isInt(LLVMTypeOf(level), 32) && !isInt(LLVMTypeOf(level), 16)) continue;
-            if (LLVMIsAConstantInt(level) && !LLVMConstIntGetZExtValue(level)) continue;
             if (!isWrite && !(LLVMIsAConstantInt(access) && LLVMConstIntGetZExtValue(access) == 3)) continue;  // 3: read_write
+            const bool hasLevel = count >= 4 && std::any_of(std::begin(kKinds), std::end(kKinds), [&](const char *k) { return startsWith(kind, k); }) &&
+                                  (isInt(LLVMTypeOf(level), 32) || isInt(LLVMTypeOf(level), 16));
+            const bool atLevel = levels && hasLevel && !(LLVMIsAConstantInt(level) && !LLVMConstIntGetZExtValue(level)), isRead = reads && !isWrite;
+            if (!atLevel && !isRead) continue;
             for (auto &t : textures)
-                if (LLVMGetOperand(inst, 0) == LLVMGetParam(function, (unsigned)t.second)) calls.push_back({inst, t.first});
+                if (LLVMGetOperand(inst, 0) == LLVMGetParam(function, (unsigned)t.second)) calls.push_back({inst, t.first, atLevel, isRead});
         }
     return calls;
 }
-static void useLevelHandle(Gen &g, LLVMBuilderRef b, LLVMValueRef call, LLVMValueRef table, long binding) {
+// `base`: the texture's handle as an i64, for a read perhaps without the raw bit
+static void useLevelHandle(Gen &g, LLVMBuilderRef b, LLVMValueRef call, LLVMValueRef table, long binding, LLVMValueRef base) {
     LLVMPositionBuilderBefore(b, call);
     const unsigned at = LLVMGetNumArgOperands(call) - 2;
     LLVMValueRef texture = LLVMGetOperand(call, 0), level = LLVMGetOperand(call, at), first = g.c32((unsigned)binding * kLevelWords);
-    LLVMValueRef args[3] = {LLVMBuildGEP(b, table, &first, 1, ""), LLVMBuildPtrToInt(b, texture, g.i64, ""), isInt(LLVMTypeOf(level), 32) ? level : LLVMBuildZExt(b, level, g.i32, "")};
+    LLVMValueRef args[3] = {LLVMBuildGEP(b, table, &first, 1, ""), base, isInt(LLVMTypeOf(level), 32) ? level : LLVMBuildZExt(b, level, g.i32, "")};
     LLVMValueRef handle = LLVMBuildCall(b, levelHandleHelper(g, LLVMTypeOf(table)), args, 3, "");
     LLVMValueRef isOutside = LLVMBuildICmp(b, LLVMIntSLT, handle, g.c64(0), "");
     LLVMValueRef coordinates = LLVMGetOperand(call, 1), x = LLVMBuildExtractElement(b, coordinates, g.c32(0), "");
@@ -2398,6 +2507,8 @@ static void useLevelHandle(Gen &g, LLVMBuilderRef b, LLVMValueRef call, LLVMValu
     LLVMSetOperand(call, at, LLVMConstNull(LLVMTypeOf(level)));
 }
 static unsigned fixTextureLevels(LLVMModuleRef module, Gen &g) {
+    const bool levels = !disabled("NVAIR_TEXTURE_LEVELS"), reads = !disabled("NVAIR_READ_WRITE_FORMATS");
+    if (!levels && !reads) return 0;
     unsigned fixed = 0;
     LLVMBuilderRef b = nullptr;
     for (const char *list : {"air.kernel", "air.fragment", "air.vertex"})
@@ -2425,7 +2536,7 @@ static unsigned fixTextureLevels(LLVMModuleRef module, Gen &g) {
                 }
             }
             if (done || textures.empty()) continue;
-            std::vector<std::pair<LLVMValueRef, long>> calls = callsWithLevels(entry.function, textures);
+            std::vector<TextureCall> calls = callsWithLevels(entry.function, textures, levels, reads);
             if (calls.empty() || !atomicTextureBuffers(own, lowestHiddenBuffer(list), atomicTextures, taken)) continue;
             int hidden = freeBufferIndex(used, taken.empty() ? kHighestHiddenBuffer : taken.back() - 1, lowestHiddenBuffer(list));
             if (hidden >= 0 && angle && hasColorTexture && strcmp(list, "air.kernel")) hidden = freeBufferIndex(used, hidden - 1, lowestHiddenBuffer(list));  // item 62's
@@ -2441,12 +2552,67 @@ static unsigned fixTextureLevels(LLVMModuleRef module, Gen &g) {
             args.push_back(hiddenBufferArgument(g, params, hidden, "air.read_write", "__nvlv"));
             if (!updateEntryPoint(g, entry.node, rebuilt, args)) continue;
             if (!b) b = LLVMCreateBuilderInContext(g.context);
-            for (auto &c : calls) {
-                useLevelHandle(g, b, c.first, table, c.second);
+            // A new first block looks up, once, which of the textures read go through the texture unit. When none does, the code
+            // goes on as it was. Otherwise it goes to a copy whose reads do: a branch at each read keeps the compiler from
+            // unrolling loops (R32Float took 2.4 times as long). Very large functions get those branches.
+            std::map<long, LLVMValueRef> throughUnit;  // by binding
+            std::vector<TextureCall> copied;
+            unsigned atLevels = 0;
+            for (TextureCall &c : calls) if (c.isRead) throughUnit[c.binding] = nullptr;
+            if (!throughUnit.empty()) {
+                std::vector<LLVMBasicBlockRef> blocks;
+                size_t size = 0;
+                for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(rebuilt); bb; bb = LLVMGetNextBasicBlock(bb)) {
+                    blocks.push_back(bb);
+                    for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) size++;
+                }
+                LLVMBasicBlockRef start = LLVMInsertBasicBlockInContext(g.context, blocks[0], "start");
+                LLVMPositionBuilderAtEnd(b, start);
+                for (LLVMValueRef inst = LLVMGetFirstInstruction(blocks[0]), next; inst; inst = next) {
+                    next = LLVMGetNextInstruction(inst);
+                    if (!LLVMIsAAllocaInst(inst)) continue;
+                    LLVMInstructionRemoveFromParent(inst);
+                    LLVMInsertIntoBuilder(b, inst);
+                }
+                LLVMValueRef any = nullptr;
+                for (auto &t : throughUnit) {
+                    LLVMValueRef index = g.c32((unsigned)t.first * kLevelWords), record = LLVMBuildGEP(b, table, &index, 1, "");
+                    t.second = LLVMBuildCall(b, textureUnitHelper(g, LLVMTypeOf(table)), &record, 1, "");
+                    any = any ? LLVMBuildOr(b, any, t.second, "") : t.second;
+                }
+                if (size <= kLargestCopied) {
+                    std::map<LLVMValueRef, LLVMValueRef> copies;
+                    LLVMBasicBlockRef copy = copyBlocks(g, b, rebuilt, blocks, copies);
+                    LLVMPositionBuilderAtEnd(b, start);
+                    LLVMBuildCondBr(b, any, copy, blocks[0]);
+                    for (TextureCall &c : calls) copied.push_back({copies[c.call], c.binding, c.atLevel, c.isRead});
+                    for (TextureCall &c : calls) c.isRead = false;
+                } else LLVMBuildBr(b, blocks[0]);
+            }
+            const bool one = !copied.empty() && throughUnit.size() == 1;  // then the copy is only for textures that do
+            calls.insert(calls.end(), copied.begin(), copied.end());
+            for (TextureCall &c : calls) {
+                if (!c.atLevel && !c.isRead) continue;
+                LLVMPositionBuilderBefore(b, c.call);
+                LLVMValueRef texture = LLVMGetOperand(c.call, 0), handle = LLVMBuildPtrToInt(b, texture, g.i64, "");
+                if (c.isRead && one) handle = withoutRawBit(g, b, handle);
+                else if (c.isRead && c.atLevel) handle = LLVMBuildSelect(b, throughUnit[c.binding], withoutRawBit(g, b, handle), handle, "");
+                if (c.atLevel) {
+                    useLevelHandle(g, b, c.call, table, c.binding, handle);
+                    atLevels++;
+                } else if (one) {
+                    LLVMSetOperand(c.call, 0, LLVMBuildIntToPtr(b, handle, LLVMTypeOf(texture), ""));
+                } else {
+                    std::vector<LLVMValueRef> args = {throughUnit[c.binding]};
+                    for (unsigned i = 0; i < LLVMGetNumArgOperands(c.call); i++) args.push_back(LLVMGetOperand(c.call, i));
+                    LLVMReplaceAllUsesWith(c.call, LLVMBuildCall(b, readEitherWay(g, calledFunction(c.call)), args.data(), (unsigned)args.size(), ""));
+                    LLVMInstructionEraseFromParent(c.call);
+                }
                 fixed++;
             }
             if (logging())
-                fprintf(stderr, "[nvair] %s: %zu texture access(es) at a level, table at buffer %d\n", LLVMGetValueName(rebuilt), calls.size(), hidden);
+                fprintf(stderr, "[nvair] %s: %u texture access(es) at a level, %zu read_write texture(s) read by format%s, table at buffer %d\n", LLVMGetValueName(rebuilt), atLevels,
+                        throughUnit.size(), copied.empty() ? "" : " in a copy", hidden);
         }
     if (b) LLVMDisposeBuilder(b);
     return fixed;
@@ -2775,6 +2941,29 @@ static void logBareIntrinsics(LLVMModuleRef module) {
         if (strncmp(name, "air.", 4) || !LLVMIsDeclaration(f) || !LLVMGetFirstUse(f)) continue;
         if (!strncmp(name, "air.simd_shuffle", 16) || !strncmp(name, "air.simd_broadcast", 18)) continue;  // selected by name
         fprintf(stderr, "[nvair] no body for %s\n", name);
+    }
+}
+
+// ---- functions there is no code for -----------------------------------------------------------------------------------
+// A texture function that is still called after the last passes crashes the plugin, and with it the compiler service, which
+// macOS then starts again only after 10 seconds: each such shader kept an app waiting for 20 (atomics on 3D, 1D and array
+// textures and texture buffers, which Godot's global illumination uses; reads of a multisampled array). The calls are taken
+// out there, and hookedBuildRequest gives the function's name as the reason instead of the result. Not earlier: in code that
+// is never reached the passes remove them, and the shader is fine. Only texture functions: 64-bit atomics without code don't
+// crash the plugin, they do nothing, and a shader may never get to them. NVAIR_REFUSE_MISSING. (n90)
+static bool canRefuse;  // hookedBuildRequest is in place
+static thread_local std::string missingFunction;
+static thread_local unsigned lateRuns;  // of the pass managers that run on the plugin's own form of the shader: two for each
+static void takeOutMissingFunctions(LLVMModuleRef module) {
+    if (!canRefuse || !LLVMGetNamedMetadataNumOperands(module, "nvvm.entry") || ++lateRuns < 2 || disabled("NVAIR_REFUSE_MISSING")) return;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        const char *name = LLVMGetValueName(f);
+        if (!startsWith(name, "air.") || !strstr(name, "_texture_") || !LLVMIsDeclaration(f)) continue;
+        for (LLVMValueRef call : callsTo(f)) {
+            if (missingFunction.empty()) missingFunction = name;
+            if (LLVMGetTypeKind(LLVMTypeOf(call)) != 0 /* LLVMVoidTypeKind */) LLVMReplaceAllUsesWith(call, LLVMGetUndef(LLVMTypeOf(call)));
+            LLVMInstructionEraseFromParent(call);
+        }
     }
 }
 
@@ -4057,8 +4246,14 @@ typedef int (*BuildRequest)(void *, void *, void *, unsigned, void *, uint8_t **
 static BuildRequest buildRequest;
 static int hookedBuildRequest(void *compiler, void *request, void *module, unsigned options, void *p, uint8_t **reply, size_t *size, void *o2, void *o3, void *o4, void *o5,
                               char **message) {
-    votesMade = helperReads = 0;
+    votesMade = helperReads = lateRuns = 0;
+    missingFunction.clear();
     int error = buildRequest(compiler, request, module, options, p, reply, size, o2, o3, o4, o5, message);
+    if (!error && !missingFunction.empty()) {
+        if (logging()) fprintf(stderr, "[nvair] refused: no code for %s\n", missingFunction.c_str());
+        if (message) asprintf(message, "The Kepler backend does not support %s", missingFunction.c_str());  // as OCLP's wrapper says it
+        return 1;
+    }
     if (!error && reply && *reply && size) {
         unsigned votes = votesMade ? swapInstructions(*reply, *size, kVoteSwaps) : 0, reads = helperReads ? swapInstructions(*reply, *size, kHelperSwaps) : 0;
         if (logging() && (votesMade || helperReads)) fprintf(stderr, "[nvair] %u of %u vote(s) and %u of %u helper register read(s) put into the finished code\n", votes, votesMade, reads, helperReads);
@@ -4070,7 +4265,7 @@ static void *hookedSymbol(void *handle, const char *name) {
     void *symbol = dlsym(handle, name);
     if (!symbol || strcmp(name, "MTLCompilerBuildRequestWithOptions")) return symbol;
     buildRequest = (BuildRequest)symbol;
-    votesCanBeSwapped = true;
+    votesCanBeSwapped = canRefuse = true;
     return (void *)hookedBuildRequest;
 }
 
@@ -4093,7 +4288,7 @@ static const ModuleFix kModuleFixes[] = {
     {"NVAIR_LARGE_CONSTANT_FIX", moveLargeConstants, "[nvair] %u constant pointer(s) made device pointers\n", false},  // before the hidden arguments
     {"NVAIR_TEXTURE_ATOMICS", lowerTextureAtomics, "[nvair] %u texture atomic(s) made global atomics on linear texture buffers\n", false},
     {"NVAIR_DEPTH_CHANNELS", fixDepthChannels, nullptr, false},
-    {"NVAIR_TEXTURE_LEVELS", fixTextureLevels, nullptr, false},
+    {nullptr, fixTextureLevels, nullptr, false},  // NVAIR_TEXTURE_LEVELS, NVAIR_READ_WRITE_FORMATS
     {"NVAIR_CUBE_READ_LEVEL", fixCubeReadLevels, "[nvair] %u cube read body(ies) given the level's size and a mip-filtered sampler\n", false},
     {"NVAIR_CUBE_READ_FACE", fixCubeReadFaces, "[nvair] %u read(s) of a read_write cube given the face as the layer\n", false},
     {"NVAIR_ARRAY_LAYER_CLAMP", clampArrayLayers, "[nvair] %u texture-array layer(s) clamped at 0\n", false},
@@ -4158,7 +4353,9 @@ static int hookedRun(void *self, LLVMModuleRef module) {
         if (inliningNeeded) inlineBodies(module);
         if (logging()) logBareIntrinsics(module);
     }
-    return passManagerRun(self, module);
+    int changed = passManagerRun(self, module);
+    if (module) takeOutMissingFunctions(module);
+    return changed;
 }
 
 static void *hookedClone(void *result, LLVMModuleRef module) {
