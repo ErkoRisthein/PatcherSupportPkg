@@ -3787,6 +3787,47 @@ static unsigned linearCubeGathers(LLVMModuleRef module) {
     return fixed;
 }
 
+// ---- cube reads in vertex and fragment functions --------------------------------------------------------------------
+// The driver describes a cube that a kernel only reads to the hardware as a 2D array, but not one that a vertex or fragment function
+// reads (i99). Gen7's plain read (ld) of a cube takes its three coordinates for a direction to choose the face, as floats, and then the two
+// that aren't on the face's axis for the texel, as integers. So the axis gets 1.0 or -1.0, larger than any texel's bits are as a float.
+static unsigned cubeReads(LLVMModuleRef module) {
+    if (disabled("INTEL_CUBE_READ_FIX") || runtimeNamesBound(module)) return 0;
+    enum { kIntEQ = 32 };
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(context), i1 = LLVMInt1TypeInContext(context);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    auto constant = [&](unsigned value) { return LLVMConstInt(i32, value, false); };
+    unsigned fixed = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        const char *name = LLVMGetValueName(f);
+        const bool isDepth = !strncmp(name, "air.read_depth_cube.", 20);
+        if (!isDepth && strncmp(name, "air.read_texture_cube.", 22)) continue;
+        std::vector<LLVMValueRef> calls;
+        for (LLVMUseRef u = LLVMGetFirstUse(f); u; u = LLVMGetNextUse(u)) calls.push_back(LLVMGetUser(u));
+        for (LLVMValueRef call : calls) {  // texture, [i32,] coordinates, face, level, i32
+            const unsigned coordinates = isDepth ? 2 : 1, face = coordinates + 1;
+            if (!LLVMIsACallInst(call) || LLVMGetNumOperands(call) != (int)face + 4 || LLVMGetOperand(call, face + 3) != f || kernelOnly(module, callerOf(call)) ||
+                LLVMTypeOf(LLVMGetOperand(call, coordinates)) != LLVMVectorType(i32, 2))
+                continue;
+            LLVMPositionBuilderBefore(b, call);
+            LLVMValueRef texel = LLVMGetOperand(call, coordinates), side = LLVMGetOperand(call, face);
+            LLVMValueRef x = LLVMBuildExtractElement(b, texel, constant(0), ""), y = LLVMBuildExtractElement(b, texel, constant(1), "");
+            LLVMValueRef axis = LLVMBuildLShr(b, side, constant(1), ""), isNegative = LLVMBuildTrunc(b, side, i1, "");
+            LLVMValueRef onX = LLVMBuildICmp(b, kIntEQ, axis, constant(0), ""), onY = LLVMBuildICmp(b, kIntEQ, axis, constant(1), "");
+            LLVMValueRef one = LLVMBuildSelect(b, isNegative, constant(0xbf800000), constant(0x3f800000), "");
+            LLVMValueRef first = LLVMBuildSelect(b, onX, one, x, ""), second = LLVMBuildSelect(b, onY, one, y, "");
+            LLVMValueRef third = LLVMBuildSelect(b, onX, x, LLVMBuildSelect(b, onY, y, one, ""), "");
+            LLVMValueRef direction = LLVMBuildInsertElement(b, LLVMGetUndef(LLVMTypeOf(texel)), first, constant(0), "");
+            LLVMSetOperand(call, coordinates, LLVMBuildInsertElement(b, direction, second, constant(1), ""));
+            LLVMSetOperand(call, face, third);
+            fixed++;
+        }
+    }
+    LLVMDisposeBuilder(b);
+    return fixed;
+}
+
 // ---- constexpr samplers from newer front ends ----------------------------------------------------------------------
 // Xcode 26's front end (metalfe-32023.850) writes a constexpr sampler as a [2 x i64] constant (the second word 0, bit
 // 63 of the first clear); the runtime compiler that goes with the 3802 back end writes one i64, the same word with bit
@@ -6486,6 +6527,7 @@ static const ModuleFix kModuleFixes[] = {
     {expandSaturation, "%u 32-bit addsat / signed subsat written out as add, compares and selects"},  // after the fold: what's left may still become constant in the plugin's passes
     {exactMadSat, "%u madsat / mulhi / madhi call(s) done with 32-bit operations"},
     {exact64BitMultiplies, "%u 64-bit multiply / mulhi / madhi call(s) built from 32-bit limbs"},
+    {cubeReads, "%u cube read(s) in vertex/fragment functions given the hardware's coordinates"},
     {linearCubeGathers, "%u cube gather(s) given a linear constexpr sampler (seamless at face edges)"},
     {greenGathers, "%u green gather(s) checked against a red one, sampled where the two agree"},  // before foldIntegerSampleOffsets, which then fixes the offsets of both gathers
     {foldIntegerSampleOffsets, "%u integer texture sample(s): texel offset moved into the coordinates"},
