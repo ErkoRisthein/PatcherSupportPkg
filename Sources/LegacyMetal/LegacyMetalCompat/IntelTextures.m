@@ -117,6 +117,41 @@ static id heapNewTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
     return makingWithoutHiZ([(id<MTLHeap>)self device], descriptor, ^{ return originalHeapNewTexture(self, _cmd, descriptor); });
 }
 
+// On Ivy Bridge all work on faces 1 to 5 of a depth or stencil cube from a heap ends in a GPU error, but none on the slices of an array,
+// which takes the same memory. So such a cube is a view of an array, which makeAliasable is for. (s111)
+static Class cubeInHeap;  // a view, until its dealloc: that calls makeAliasable, but others may still use the array
+static void makeAliasable(id self, SEL _cmd) { [((id<MTLTexture>)self).parentTexture makeAliasable]; }
+static BOOL isAliasable(id self, SEL _cmd) { return ((id<MTLTexture>)self).parentTexture.isAliasable; }
+static void deallocCube(void *self, SEL _cmd) {
+    object_setClass((__bridge id)self, class_getSuperclass(cubeInHeap));
+    ((void (*)(void *, SEL))objc_msgSend)(self, _cmd);
+}
+static Class makeCubeInHeap(void) {
+    Class cube = objc_allocateClassPair(objc_getClass(kTexture), "LegacyDepthCubeInHeap", 0);
+    if (!cube) return Nil;
+    class_addMethod(cube, @selector(makeAliasable), (IMP)makeAliasable, "v@:");
+    class_addMethod(cube, @selector(isAliasable), (IMP)isAliasable, "B@:");
+    class_addMethod(cube, sel_registerName("dealloc"), (IMP)deallocCube, "v@:");
+    objc_registerClassPair(cube);
+    return cube;
+}
+static id newCubeInHeap(id self, SEL _cmd, MTLTextureDescriptor *descriptor) NS_RETURNS_RETAINED;
+static id newCubeInHeap(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
+    const BOOL cube = descriptor.textureType == MTLTextureTypeCube || descriptor.textureType == MTLTextureTypeCubeArray;
+    if (!cube || !holdsDepthOrStencil(descriptor.pixelFormat)) return originalHeapNewTexture(self, _cmd, descriptor);
+    MTLTextureDescriptor *faces = [descriptor copy];
+    faces.textureType = MTLTextureType2DArray;
+    faces.arrayLength = 6 * MAX(descriptor.arrayLength, (NSUInteger)1);
+    id<MTLTexture> array = originalHeapNewTexture(self, _cmd, faces);
+    id<MTLTexture> view = [array newTextureViewWithPixelFormat:descriptor.pixelFormat
+                                                   textureType:descriptor.textureType
+                                                        levels:NSMakeRange(0, descriptor.mipmapLevelCount)
+                                                        slices:NSMakeRange(0, faces.arrayLength)];
+    if (view) object_setClass(view, cubeInHeap);
+    report("depth or stencil cube in a heap made as an array");
+    return view;
+}
+
 // Shaders read multisampled Stencil8 wrong past the largest power of two below the width, but Depth32Float_Stencil8's stencil right:
 // such textures are made as that, and their Stencil8 views as X32_Stencil8. Shaders given the texture itself would read its depth, so it
 // says that it is such a view, and has no valid depth: the kernel driver brings only that up to date where there is any. Not in heaps, which
@@ -231,7 +266,10 @@ void installIntelTextures(void) {
     arrayLengthOffset = ivar_getOffset(arrayLength);
     originalInitView = (void *)replaceMethod(kTexture, "initWithTexture:pixelFormat:textureType:levels:slices:", (IMP)initView);
     originalSurfaceState = (void *)replaceMethod(kTexture, "initializeHWSurfaceState", (IMP)surfaceState);
-    if (!isIvyBridgeDriver() || switchedOff("LEGACY_METAL_INTEL_DEPTH_LEVELS")) return;
+    if (!isIvyBridgeDriver()) return;
+    cubeInHeap = makeCubeInHeap();
+    if (cubeInHeap) originalHeapNewTexture = (void *)replaceMethod("MTLIGAccelHeap", "newTextureWithDescriptor:", (IMP)newCubeInHeap);
+    if (switchedOff("LEGACY_METAL_INTEL_DEPTH_LEVELS")) return;
     oursNotScheduled = dispatch_group_create();
     appsNotScheduled = dispatch_group_create();
     originalCommit = (void *)replaceMethod("MTLIGAccelCommandBuffer", "commit", (IMP)commitAfterHiZ);
