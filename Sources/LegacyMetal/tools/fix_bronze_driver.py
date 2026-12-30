@@ -1,4 +1,4 @@
-"""fix_bronze_driver.py <AMDMTLBronzeDriver>: two fixes to the 12.5 Bronze driver's viewport state, in place.
+"""fix_bronze_driver.py <AMDMTLBronzeDriver>: three fixes to the 12.5 Bronze driver, in place.
 
 1. Reversed viewport depth ranges (n21). amdMtlBronzeSetViewports (BronzeRenderCmdEncoderMembersRec *, const MTLViewport *,
 unsigned) sets the depth scale to zfar - znear and the offset to znear, which also works for a reversed range (znear >
@@ -38,6 +38,20 @@ and amdMtlBronzeSetViewports, which stores the new guard band (v, h in xmm0, h i
     movl     0x624(%rbx), %ecx                     movd     %xmm0, %ecx
     movl     0x62c(%rbx), %edx                     movd     %xmm1, %edx; nopw (10 bytes)
 
+3. Memory outside small Stencil8 textures (s116). amdBronzeMtlAddrLibGetBaseArrayMode picks 1D tiling (2) for private and managed
+textures up to 32 texels wide or 16 high, and linear (1) for some one texel high, but the driver always tells the GPU that a Stencil8
+texture is 2D tiled (4). So passes, copies and shaders used up to 16 KB of a texture that has 1 to 4 KB. The branch for shared textures
+gives every depth and stencil format, format info bits 0xc0, 2D tiling whatever its size; now depth and stencil of every storage
+mode take it. Shifting 32 bits instead of 64 makes room for the test:
+
+    movq     %rax, %rcx; shrq $14, %rcx            testb    $0xc0, %al; jne <shared textures>
+    andb     $7, %cl                               movl     %eax, %ecx; shrl $14, %ecx; andb $7, %cl
+    movq     0x10(%rsi), %r8                       movq     0x10(%rsi), %r8
+    movq     0x18(%rsi), %r9                       movq     0x18(%rsi), %r9
+    shrq     %cl, %r8                              shrq     %cl, %r8
+    movq     %rax, %rcx; shrq $17, %rcx            movl     %eax, %ecx; shrl $17, %ecx
+    andb     $7, %cl; shrq %cl, %r9                andb     $7, %cl; shrq %cl, %r9
+
 Each function is found through the symbol table and its old bytes must appear exactly once inside it; a file that already
 has the new bytes is refused. Run before signing (build.sh signs the driver afterwards).
 """
@@ -46,6 +60,7 @@ import sys
 
 SET_VIEWPORTS = b"__ZL24amdMtlBronzeSetViewportsP32BronzeRenderCmdEncoderMembersRecPK11MTLViewportj"
 INIT_HW_CTX = b"__Z38amdMtlBronzeInitRenderEncoderHwCtxRegsP31BronzeRenderEncoderHwCtxRegsRecjjPK21Bronze_DeviceSettingsPK15BronzeHwInfoRec"
+BASE_ARRAY_MODE = b"__ZL35amdBronzeMtlAddrLibGetBaseArrayModePK18ati_si_format_infoPK27MTLTextureDescriptorPrivatePK15BronzeHwInfoRec"
 FIXES = [  # function, old bytes, new bytes, what
     (SET_VIEWPORTS,
      "0f57e4 f20f5a640620 f3420f11a4e3f0030000 0f57c9 f20f5a4c0628 f3420f118ce3f4030000",
@@ -59,6 +74,10 @@ FIXES = [  # function, old bytes, new bytes, what
      "0f284d90 f30f118b28060000 0f2845b0 f30f118320060000 8b8b24060000 8b932c060000",
      "0f284d90 0f2845b0 0f14c0 0f118320060000 660f7ec1 660f7eca 662e0f1f840000000000",
      "viewports' discard band = guard band"),
+    (BASE_ARRAY_MODE,
+     "4889c1 48c1e90e 80e107 4c8b4610 4c8b4e18 49d3e8 4889c1 48c1e911 80e107 49d3e9",
+     "a8c0 756e 89c1 c1e90e 80e107 4c8b4610 4c8b4e18 49d3e8 89c1 c1e911 80e107 49d3e9",
+     "depth and stencil 2D tiled at every size"),
 ]
 LC_SEGMENT_64, LC_SYMTAB, MH_MAGIC_64, CPU_TYPE_X86_64 = 0x19, 0x2, 0xFEEDFACF, 0x01000007
 

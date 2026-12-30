@@ -567,12 +567,33 @@ static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) 
     return encoder;
 }
 
+// The driver keeps depth compressed. When a parallel pass clears the depth of an array's slice, it leaves the slice's compression table as
+// it is, so of a new texture only the cleared depth was read back, not what the parts drew. Ordinary passes set the table up: one of them
+// does the clear, and the parallel pass loads the result. Test: s108.
+static BOOL belongsToArray(id<MTLTexture> texture) {
+    while (texture.parentTexture) texture = texture.parentTexture;
+    return texture.arrayLength > 1;
+}
+static MTLRenderPassDescriptor *withDepthArrayCleared(id commandBuffer, MTLRenderPassDescriptor *descriptor) {
+    if (descriptor.depthAttachment.loadAction != MTLLoadActionClear || !belongsToArray(descriptor.depthAttachment.texture)) return descriptor;
+    MTLRenderPassDescriptor *clearing = [MTLRenderPassDescriptor renderPassDescriptor];
+    clearing.depthAttachment = descriptor.depthAttachment;
+    clearing.depthAttachment.resolveTexture = nil;
+    clearing.depthAttachment.storeAction = MTLStoreActionStore;
+    clearing.renderTargetArrayLength = descriptor.renderTargetArrayLength;
+    [origRenderEncoder(commandBuffer, @selector(renderCommandEncoderWithDescriptor:), clearing) endEncoding];
+    MTLRenderPassDescriptor *loading = [descriptor copy];
+    loading.depthAttachment.loadAction = MTLLoadActionLoad;
+    return loading;
+}
+
 static RenderEncoderIMP origParallelEncoder;
 static id parallelEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
     NSMutableArray *resolves = nil;
     NSArray *route = nil;
     BOOL depthAdded = NO;
-    id encoder = origParallelEncoder(self, _cmd, changedPass(self, descriptor, &depthAdded, &resolves, &route));
+    MTLRenderPassDescriptor *changed = changedPass(self, descriptor, &depthAdded, &resolves, &route);
+    id encoder = origParallelEncoder(self, _cmd, withDepthArrayCleared(self, changed));
     rememberChanges(encoder, self, depthAdded, resolves, route);
     return encoder;
 }
@@ -725,7 +746,7 @@ static void withChangedLayout(MTLTextureDescriptor *requested, void *(^make)(voi
     if (standIn) requested = stencil8StandInDescriptor(requested);
     BOOL outer = creatingDepthMips;
     uint32_t outerLevels = changedDepthLevels;
-    creatingDepthMips = needsDepthMipLayout(requested);
+    creatingDepthMips = !standIn && needsDepthMipLayout(requested);  // a stand-in's depth is never read, and its stencil keeps the driver's layout
     changedDepthLevels = 0;
     void *texture = make((__bridge void *)requested);
     if (texture && creatingDepthMips && changedDepthLevels) markDepthMipTexture(texture, changedDepthLevels);
