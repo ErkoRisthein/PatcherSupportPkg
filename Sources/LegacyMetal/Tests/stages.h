@@ -1,0 +1,58 @@
+// stages.h: runs the same shader code in a kernel, a vertex and a fragment function. The code is `static void work(uint i, IN in, device ulong *out)`,
+// called for i = 0 to kItems - 1, where IN is the type of the input buffer.
+#pragma once
+#import "repro.h"
+
+enum { kItems = 256, kSide = 16 };
+typedef enum { kKernel, kVertex, kFragment, kStages } Stage;
+static const char *const kStageNames[] = {"kernel", "vertex function", "fragment function"};
+
+static NSString *inEveryStage(NSString *work) {
+    return [NSString stringWithFormat:@"%@#include <metal_stdlib>\nusing namespace metal;\n%@"
+        "kernel void inKernel(uint i [[thread_position_in_grid]], IN in [[buffer(0)]], device ulong *out [[buffer(1)]]) { work(i, in, out); }\n"
+        "vertex void inVertex(uint i [[vertex_id]], IN in [[buffer(0)]], device ulong *out [[buffer(1)]]) { work(i, in, out); }\n"
+        "vertex float4 corner(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }\n"
+        "fragment void inFragment(float4 at [[position]], IN in [[buffer(0)]], device ulong *out [[buffer(1)]]) {\n"
+        "    work(uint(at.y) * %d + uint(at.x), in, out);\n}\n", reproUniqueComment(), work, kSide];
+}
+
+static BOOL runInStage(id<MTLCommandQueue> queue, id<MTLLibrary> library, Stage stage, id<MTLBuffer> in, id<MTLBuffer> out, NSError **error) {
+    id<MTLDevice> dev = queue.device;
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    if (stage == kKernel) {
+        id<MTLComputePipelineState> pipeline = [dev newComputePipelineStateWithFunction:[library newFunctionWithName:@"inKernel"] error:error];
+        if (!pipeline) return NO;
+        id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
+        [e setComputePipelineState:pipeline];
+        [e setBuffer:in offset:0 atIndex:0];
+        [e setBuffer:out offset:0 atIndex:1];
+        [e dispatchThreadgroups:MTLSizeMake(kItems / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+        [e endEncoding];
+        return reproRun(commands);
+    }
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [library newFunctionWithName:stage == kVertex ? @"inVertex" : @"corner"];
+    if (stage == kFragment) d.fragmentFunction = [library newFunctionWithName:@"inFragment"];
+    d.rasterizationEnabled = stage == kFragment;
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatR8Unorm;
+    id<MTLRenderPipelineState> pipeline = [dev newRenderPipelineStateWithDescriptor:d error:error];
+    if (!pipeline) return NO;
+    MTLTextureDescriptor *target = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:kSide height:kSide mipmapped:NO];
+    target.usage = MTLTextureUsageRenderTarget;
+    target.storageMode = MTLStorageModePrivate;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = [dev newTextureWithDescriptor:target];
+    id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
+    [e setRenderPipelineState:pipeline];
+    if (stage == kVertex) {
+        [e setVertexBuffer:in offset:0 atIndex:0];
+        [e setVertexBuffer:out offset:0 atIndex:1];
+        [e drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:kItems];
+    } else {
+        [e setFragmentBuffer:in offset:0 atIndex:0];
+        [e setFragmentBuffer:out offset:0 atIndex:1];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+    [e endEncoding];
+    return reproRun(commands);
+}
