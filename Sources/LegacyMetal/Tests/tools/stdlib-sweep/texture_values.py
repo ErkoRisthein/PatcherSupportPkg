@@ -6,7 +6,8 @@
 #   (textures-kernel, -vertex, -fragment) unless the call takes its level from the neighbors;
 # - reads, sizes, and samples and gathers of all but cubes with what the CPU gives (filtered ones have room for 8-bit weights);
 # - writes with what compile.m then copies out of the texture.
-# Not run: multisampled textures. Not checked: atomics, and bias() outside fragment functions, which Metal leaves undefined.
+# - atomics with the texel after all calls, whose operand depends on the texel alone; their return values depend on the order.
+# Not run: multisampled textures. Not checked: bias() outside fragment functions, which Metal leaves undefined.
 # Known on Kepler, with and without the libraries: sample_compare at a level above 0 compares with level 0, and a read_write texture is read
 # and written at level 0 whatever level the call names (FIXES.md, limits).
 import collections, glob, math, os, random, re, struct, sys
@@ -43,7 +44,10 @@ class Call:
         self.takesLevelFromNeighbors = kind == 'fragment' and self.name in ('sample', 'sample_compare') and 'level(' not in given and 'gradient' not in given
         # a GPU may approximate the level of a 3D gradient, another way in each kind of function (OpenGL allows the sum of the axes for the length)
         self.key = (self.texture, self.isInteger, self.name, tuple(self.arguments), self.takesLevelFromNeighbors, kind if 'gradient3d' in given else '')
-    def expected(self, u, n):  # 4 lanes, or None: no reference
+    def place(self, n):  # the texel of a read, write or atomic
+        cube, one, deep = 'cube' in self.texture, '1d' in self.texture or 'buffer' in self.texture, '3d' in self.texture or 'array' in self.texture
+        return n[0], 0 if one else n[1], (n[2] * deep * 6 + (n[0] + n[1]) % 6) if cube else n[2] * deep
+    def expected(self, u, n, calls):  # up to 4 lanes, or None: no reference; calls: how many had this texel
         size = lambda level: 64 if self.texture == 'texture_buffer' else SIDE >> level
         flat, cube, one, volume, array = self.texture.replace('depth', 'texture'), 'cube' in self.texture, '1d' in self.texture or 'buffer' in self.texture, '3d' in self.texture, 'array' in self.texture
         a = self.arguments
@@ -56,11 +60,14 @@ class Call:
             if self.isRed: v = texel(x, y, z, level, 0) / scale; return [v] * 4 if scale > 1 else [v, 0, 0, 1]
             return [texel(x, y, z, level, c) for c in range(4)]
         layer = n[2] if array else 0
-        if self.name == 'write': return [c + n[0] + (0 if one else n[1] * 8) if c == 1 or not self.isRed else 0 for c in (1, 2, 3, 4)]
+        color = [c + n[0] + (0 if one else n[1] * 8) for c in (1, 2, 3, 4)]
+        if self.name == 'write': return [c if i == 0 or not self.isRed else 0 for i, c in enumerate(color)]
+        if self.name.startswith('atomic'):
+            old, c = int(fetch(*self.place(n), 0)[0]), color[0]
+            return [{'load': old, 'store': c, 'exchange': c, 'compare_exchange_weak': old if n[0] & 1 else c, 'fetch_add': old + calls * c, 'fetch_sub': old - calls * c, 'fetch_and': old & c,
+                     'fetch_or': old | c, 'fetch_xor': old ^ c if calls & 1 else old, 'fetch_min': min(old, c), 'fetch_max': max(old, c)}[self.name[len('atomic_'):]]]
         if self.name == 'read':
-            z = n[2] if volume else layer
-            if cube: z = layer * 6 + (n[0] + n[1]) % 6
-            return fetch(n[0], 0 if one else n[1], z, n[3] if 'n.w' in a else 0)
+            return fetch(*self.place(n), n[3] if 'n.w' in a else 0)
         if self.name not in ('sample', 'gather', 'sample_compare', 'gather_compare') or cube or self.takesLevelFromNeighbors or any(re.match('gradient|min_lod|bias', v) for v in a): return None
         dimensions = 1 if one else 3 if volume else 2
         offset = next(([int(v) for v in re.findall(r'-?\d+', re.sub(r'int\d', '', v))] for v in a if re.match(r'int[23]\(|3$', v)), [0] * 3)
@@ -100,7 +107,7 @@ def results(folder):
             out.seek(number * SPAN)
             data = out.read(ITEMS * 16)
             if 'bias(' in text and kind != 'fragment': continue  # only fragment functions have one
-            if name in ran and (result != 'void' or '> write(' in text) and '> atomic' not in text: yield Call(text, kind), [struct.unpack_from('4f', data, i * 16) for i in range(ITEMS)]
+            if name in ran and (result != 'void' or '> write(' in text or '> atomic' in text): yield Call(text, kind), [struct.unpack_from('4f', data, i * 16) for i in range(ITEMS)]
 
 def check(folder):
     u, n = inputs()
@@ -113,13 +120,14 @@ def check(folder):
         first, base = min(members, key=lambda m: (m[0].access == 'read_write', m[0].texel not in ('float', 'uint'), 'ushort' in m[0].text, 'o.x' in m[0].text, '(c' in m[0].text))
         for call, got in members:
             if call.kind != here: continue
-            lanes = 1 if call.isRed and call.name in ('read', 'sample', 'write') else 4
+            lanes = 1 if call.isRed and call.name in ('read', 'sample', 'write') or call.name.startswith('atomic') else 4
             checked += 1
             room = lambda v: 0 if call.texel == first.texel or call.isInteger else abs(v) / 512 + 0.01
             for i in range(ITEMS):
                 if any(not abs(x - y) <= room(y) for x, y in zip(got[i][:lanes], base[i][:lanes])):
                     wrong.append(f'{call.text}: item {i} gives {got[i][:lanes]}, but {first.kind} {first.text} {base[i][:lanes]}'); break
-            want = [call.expected(u[i], n[i]) for i in range(ITEMS)]
+            places = collections.Counter(call.place(v) for v in n)
+            want = [call.expected(u[i], n[i], places[call.place(n[i])]) for i in range(ITEMS)]
             if want[0] is None: continue
             isFiltered = not call.isInteger and call.name in ('sample', 'sample_compare')
             for i in range(ITEMS):

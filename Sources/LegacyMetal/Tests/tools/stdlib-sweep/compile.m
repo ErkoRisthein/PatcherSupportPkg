@@ -35,11 +35,13 @@ static float load(const uint8_t *at, MTLPixelFormat format, NSUInteger lane) {  
     }
 }
 // "texture2d_array<half, access::sample>"; the same one again unless the shader writes it
-static id<MTLTexture> textureFor(id<MTLCommandQueue> queue, NSString *type, bool isWritten) {
+static bool isAtomic(NSString *call) { return [call containsString:@" atomic_"]; }
+static id<MTLTexture> textureFor(id<MTLCommandQueue> queue, NSString *type, bool isWritten, bool isAtomic) {
     static NSMutableDictionary<NSString *, id<MTLTexture>> *made;
     if (!made) made = [NSMutableDictionary new];
-    if (isWritten) [made removeObjectForKey:type];
-    if (made[type]) return made[type];
+    NSString *key = isAtomic ? [type stringByAppendingString:@" for atomics"] : type;
+    if (isWritten) [made removeObjectForKey:key];
+    if (made[key]) return made[key];
     NSArray<NSString *> *parts = [[type stringByReplacingOccurrencesOfString:@">" withString:@""] componentsSeparatedByString:@"<"];
     NSString *kind = [parts[0] stringByReplacingOccurrencesOfString:@"depth" withString:@"texture"], *component = [parts[1] componentsSeparatedByString:@","][0];
     if ([kind containsString:@"_ms"]) return nil;
@@ -56,14 +58,15 @@ static id<MTLTexture> textureFor(id<MTLCommandQueue> queue, NSString *type, bool
                                   : (isFloat ? MTLPixelFormatRGBA32Float : isUnsigned ? MTLPixelFormatRGBA32Uint : MTLPixelFormatRGBA32Sint);
     const NSUInteger lanes = isDepth || isWritable ? 1 : 4, bytes = lanes * (isShort && !isWritable && !isDepth ? 2 : 4);
     td.width = isBuffer ? 64 : 8, td.height = isOne || isBuffer ? 1 : 8, td.depth = isVolume ? 8 : 1, td.arrayLength = isArray ? 8 : 1;
-    td.mipmapLevelCount = isOne || isBuffer ? 1 : 4;
+    td.mipmapLevelCount = isOne || isBuffer || isAtomic ? 1 : 4;  // Kepler has atomics on textures of one level only (FIXES.md, limits)
     td.usage = MTLTextureUsageShaderRead | ([type hasSuffix:@"write>"] ? MTLTextureUsageShaderWrite : 0);
+    if (@available(macOS 14, *)) if (isAtomic) td.usage |= MTLTextureUsageShaderAtomic;
     td.storageMode = isBuffer ? MTLStorageModeShared : MTLStorageModePrivate;
     const NSUInteger slices = td.arrayLength * (isCube ? 6 : 1);
     id<MTLBuffer> data = [queue.device newBufferWithLength:td.width * td.height * bytes * (isBuffer ? 1 : 8 * slices * 8) options:MTLResourceStorageModeShared];
     if (isBuffer) {
         for (NSUInteger x = 0; x < 64; x++) for (NSUInteger c = 0; c < lanes; c++) store((uint8_t *)data.contents + x * bytes, texel(x, 0, 0, 0, c), td.pixelFormat, c);
-        return made[type] = [data newTextureWithDescriptor:td offset:0 bytesPerRow:64 * bytes];
+        return made[key] = [data newTextureWithDescriptor:td offset:0 bytesPerRow:64 * bytes];
     }
     id<MTLTexture> texture = [queue.device newTextureWithDescriptor:td];
     id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -79,7 +82,7 @@ static id<MTLTexture> textureFor(id<MTLCommandQueue> queue, NSString *type, bool
         }
     [blit endEncoding];
     [cb commit];
-    return made[type] = texture;
+    return made[key] = texture;
 }
 // The texels at the integer coordinates n of the arguments, as float4s: what a write should have changed
 static void readBack(id<MTLCommandQueue> queue, id<MTLTexture> t, NSString *call, const float (*n)[4], float (*out)[4]) {
@@ -110,7 +113,7 @@ static id<MTLSamplerState> samplerFor(id<MTLDevice> dev, NSString *call) {  // w
 }
 // call: for a texture function its texture's type and the call, else nil
 static bool run(id<MTLCommandQueue> queue, id state, MTLFunctionType type, NSString *call, const void *in, void *out) {
-    id<MTLTexture> texture = call ? textureFor(queue, [call substringToIndex:[call rangeOfString:@">"].location + 1], [call containsString:@" write("]) : nil;
+    id<MTLTexture> texture = call ? textureFor(queue, [call substringToIndex:[call rangeOfString:@">"].location + 1], [call containsString:@" write("] || isAtomic(call), isAtomic(call)) : nil;
     id<MTLSamplerState> sampler = call ? samplerFor(queue.device, call) : nil;
     if (call && !texture) return false;
     id<MTLBuffer> arguments = [queue.device newBufferWithBytes:in length:kSpan options:MTLResourceStorageModeShared];
@@ -149,7 +152,7 @@ static bool run(id<MTLCommandQueue> queue, id state, MTLFunctionType type, NSStr
     [cb commit];
     [cb waitUntilCompleted];
     memcpy(out, results.contents, kSpan);
-    if ([call containsString:@" write("]) readBack(queue, texture, call, (const float (*)[4])in + kItems, (float (*)[4])out);
+    if ([call containsString:@" write("] || (isAtomic(call) && ![call containsString:@" atomic_load("])) readBack(queue, texture, call, (const float (*)[4])in + kItems, (float (*)[4])out);
     return !cb.error;
 }
 int main(int argc, char **argv) { @autoreleasepool {

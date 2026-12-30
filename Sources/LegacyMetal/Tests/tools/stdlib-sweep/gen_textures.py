@@ -59,6 +59,8 @@ if skip: rows = [r for r in rows if not re.search(skip, f'{r[0]} {r[3]}')]
 for number, (texture, result, texel, call) in enumerate(rows):
     body = ('uint i = uint(at.x); ' if kind == 'fragment' else '') + (f'typedef {texel} T; float4 u = in[i]; uint4 n = uint4(in[i + 64]); int4 o = int4(in[128]); '
         f'vec<T, 4> color = vec<T, 4>(uint4(1, 2, 3, 4) + n.x{"" if "1d" in texture or "buffer" in texture else " + n.y * 8"}), expected = color; ')
+    # swaps at even x only; every call for one texel has the same color, so the order of the calls makes no difference
+    if 'compare_exchange' in call: body += f'expected = t.atomic_load({call.split("(", 1)[1].split(", &")[0]}); expected.x += n.x & 1; '
     filters = 'linear' if texel in ('float', 'half') else 'nearest'  # integer textures can't be filtered; the sampler s is made like c
     if ', c' in call or '(c' in call:
         body += f'constexpr sampler c(filter::{filters}, mip_filter::{filters}, address::repeat{", compare_func::less" if "_compare(" in call else ""}); '
