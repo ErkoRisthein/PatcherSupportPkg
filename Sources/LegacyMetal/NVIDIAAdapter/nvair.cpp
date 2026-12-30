@@ -2783,8 +2783,9 @@ static void logBareIntrinsics(LLVMModuleRef module) {
 // triangle's edge a derivative, a texture sample's mip level or a shuffle of such a value came out wrong. Where a
 // fragment function has one of these, a small array (of vectors or structs, in a struct, a matrix, of arrays) becomes
 // one variable for each value in it: a load picks among those its index can mean, a store changes the one it is for.
-// NVAIR_HELPER_ARRAYS_FIX. (n73)
-enum { kMostValues = 64, kMostPerAccess = 16, kMostPicks = 512 };
+// Measured to kMostPicks, a shader with a small array then takes 0.07 to 0.72 of its time; 64 float4 are more than the registers
+// hold, and slower than the array from about 600 picks. NVAIR_HELPER_ARRAYS_FIX. (n73)
+enum { kMostValues = 64, kMostPerAccess = 16, kSmallArray = 256 /* bytes */, kMostPicks = 2048, kMostPicksLarge = 512 };
 static bool readsNeighbors(LLVMValueRef function) {
     const char *name = LLVMGetValueName(function);
     for (const char *kind : {"air.dfdx", "air.dfdy", "air.fwidth", "air.sample_", "air.calculate_", "air.quad_", "air.simd_"})
@@ -2975,7 +2976,7 @@ static unsigned keepArraysInRegisters(LLVMModuleRef module, Gen &g) {
             size_t picks = 0;
             bool fits = true;
             for (size_t n = 0; fits && n < meant.size(); n++) fits = meantValues(uses.accesses[n], values, meant[n]), picks += meant[n].size();
-            if (!fits || picks > kMostPicks || !reachesNeighbors(f, uses)) continue;
+            if (!fits || picks > (bytes <= kSmallArray ? kMostPicks : kMostPicksLarge) || !reachesNeighbors(f, uses)) continue;
             LLVMPositionBuilderBefore(b, array);
             for (ArrayValue &v : values) v.variable = LLVMBuildAlloca(b, v.type, "");
             for (LLVMValueRef clear : uses.clears) {
