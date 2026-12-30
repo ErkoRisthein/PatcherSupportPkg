@@ -44,23 +44,38 @@ void clearThroughTemporaries(IntelPass *pass) {
 }
 
 // The driver always resolves into level 0, slice 0, and crashes when the level isn't 0: such resolves go into a temporary texture that
-// is copied to its place after the pass. Not for store actions unknown when the pass starts. (s15a)
+// is copied to its place after the pass. With a store action that comes later, only if that one resolves. (s15a, n61)
+static BOOL resolves(MTLStoreAction action) {
+    return action == MTLStoreActionMultisampleResolve || action == MTLStoreActionStoreAndMultisampleResolve;
+}
+static id<MTLTexture> temporaryResolveTarget(id<MTLDevice> device, id<MTLTexture> target, NSUInteger level) {
+    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target.pixelFormat width:widthAt(target, level)
+                                                                                         height:heightAt(target, level) mipmapped:NO];
+    descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+    descriptor.storageMode = MTLStorageModePrivate;
+    return [device newTextureWithDescriptor:descriptor];
+}
 void resolveThroughTemporaries(IntelPass *pass) {
     for EACH_COLOR(i, pass) {
         MTLRenderPassColorAttachmentDescriptor *a = pass->asked.colorAttachments[i];
-        BOOL resolves = a.storeAction == MTLStoreActionMultisampleResolve || a.storeAction == MTLStoreActionStoreAndMultisampleResolve;
-        if (!a.resolveTexture || !resolves) continue;
+        BOOL decidedLater = a.storeAction == MTLStoreActionUnknown;
+        if (!a.resolveTexture || (!resolves(a.storeAction) && !decidedLater)) continue;
         NSUInteger level = a.resolveLevel, slice = a.resolveSlice, plane = a.resolveDepthPlane;
-        id<MTLTexture> target = rootTexture(a.resolveTexture, &level, &slice);
+        id<MTLTexture> target = viewedTexture(a.resolveTexture, &level, &slice);
         if (!level && !slice && !plane) continue;
         id<MTLCommandBuffer> commandBuffer = pass->commandBuffer;
-        id<MTLTexture> temporary =
-            temporaryTarget(commandBuffer.device, a.resolveTexture.pixelFormat, widthAt(target, level), heightAt(target, level), 1);
-        if (!temporary) continue;
+        MTLPixelFormat format = a.resolveTexture.pixelFormat;
+        id<MTLTexture> temporary = temporaryResolveTarget(commandBuffer.device, target, level);
+        id<MTLTexture> resolved = format == target.pixelFormat ? temporary : [temporary newTextureViewWithPixelFormat:format];
+        if (!resolved) continue;
         MTLRenderPassColorAttachmentDescriptor *changed = changePass(pass).colorAttachments[i];
-        changed.resolveTexture = temporary;
+        changed.resolveTexture = resolved;
         changed.resolveLevel = changed.resolveSlice = changed.resolveDepthPlane = 0;
-        afterPass(pass, ^{ copyOutOfTemporary(commandBuffer, temporary, target, (Subresource){level, slice, plane}); });
+        NSDictionary *later = decidedLater ? laterStoreActions(pass) : nil;
+        afterPass(pass, ^{
+            if (!decidedLater || resolves([later[@(i)] unsignedIntegerValue]))
+                copyOutOfTemporary(commandBuffer, temporary, target, (Subresource){level, slice, plane});
+        });
         report("resolve into level %lu, slice %lu through a temporary texture", (unsigned long)level, (unsigned long)slice);
     }
 }
@@ -77,7 +92,7 @@ void render3DLevelsThroughTemporaries(IntelPass *pass) {
         if (!temporary) continue;
         Subresource place = {level, 0, plane};
         if (a.loadAction == MTLLoadActionLoad) copyIntoTemporary(commandBuffer, target, place, temporary);
-        if (a.storeAction == MTLStoreActionStore) afterPass(pass, ^{ copyOutOfTemporary(commandBuffer, temporary, target, place); });
+        if (a.storeAction != MTLStoreActionDontCare) afterPass(pass, ^{ copyOutOfTemporary(commandBuffer, temporary, target, place); });
         MTLRenderPassColorAttachmentDescriptor *changed = changePass(pass).colorAttachments[i];
         changed.texture = temporary;
         changed.level = changed.slice = changed.depthPlane = 0;

@@ -26,7 +26,7 @@ void renderStencilThroughTemporary(IntelPass *pass) {
     BOOL loads = NO, stores = NO;
     for (MTLRenderPassAttachmentDescriptor *a in @[stencil, depth]) {
         loads |= a.texture && a.loadAction == MTLLoadActionLoad;
-        stores |= a.texture && a.storeAction == MTLStoreActionStore;
+        stores |= a.texture && a.storeAction != MTLStoreActionDontCare && a.storeAction != MTLStoreActionMultisampleResolve;  // or may, later
     }
     if (loads) copyIntoTemporary(commandBuffer, target, place, temporary);
     if (stores) afterPass(pass, ^{ copyOutOfTemporary(commandBuffer, temporary, target, place); });

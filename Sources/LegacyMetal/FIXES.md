@@ -357,8 +357,9 @@ The rest of `LegacyMetalCompat/`, on OCLP 3.0.0's slimmed 3802 sets: one file pe
 | Tests | GPUs | Problem | Fix |
 |---|---|---|---|
 | s24 | both | Some clears miss texels: targets at most 2 wide below row 16, R8 and RG8 at level 1+, BGRA8 at some levels 2+. | Cleared in a temporary texture and copied. |
-| s23 | both | Drawing into a plane of a 3D texture's level 1+ writes other planes. | Drawn into a temporary 2D texture. |
-| s47 | both | Passes and copies disagree on stencil textures with several levels or slices. | Such passes go through a temporary texture. |
+| s15a, n61 | both | An MSAA resolve always lands in level 0, slice 0, and one into a level above 0 crashes the app. | Resolved into a temporary texture that is copied to its place. |
+| s23, s106 | both | Drawing into a plane of a 3D texture's level 1+ writes other planes. | Drawn into a temporary 2D texture. |
+| s47, s106 | both | Passes and copies disagree on stencil textures with several levels or slices. | Such passes go through a temporary texture. |
 | s56 | both | Only viewport 0 has a default, so primitives sent to another one are dropped. | All 16 get it. |
 | s71 | both | Depth32Float clears keep only about 16 bits; on Ivy Bridge some clears above level or slice 0 are lost. | The pass starts with a full-screen draw of the clear depth. |
 | s66, s72 | Ivy Bridge | Later reads see a clear of multisampled depth only in part, and wrong texels in other slices of a mipmapped depth array. | A compute read, or an empty pass on level 0, repairs it. |
@@ -414,6 +415,7 @@ The rest of `LegacyMetalCompat/`, on OCLP 3.0.0's slimmed 3802 sets: one file pe
 |---|---|---|
 | AMD GCN 1-3 on Macs with AVX2 | OCLP 3.0.0 leaves macOS's own AMD driver in place there, so none of the AMD fixes are loaded. | For example the 2015 MacBook Pro with an R9 M370X |
 | AMD Polaris and Vega on Macs without AVX2 | Nobody has run these files on a Polaris or Vega card. Their sets get the compiler fixes (`12.5`, `12.5-GCN-25`) and, for Polaris, the driver fixes (`12.5`, `12.5-24`, `12.5-25`, `12.5-GCN-SKL-22` to `-25`): the same sources as the tested set, on a driver with the same code. An earlier version of the `12.5` files ran on an R9 M370X; against those files the new ones differ in the ten layout calls that now go through a pointer, in the second weak load command, and in nothing else. Vega's Metal driver gets no fixes, and on Tahoe Vega's compiler (`12.5-25`, another build of libAMDIL902) gets none either. | Untested |
+| AMD | A Stencil8 texture with several levels or slices says `Depth32Float_Stencil8` when it's asked for its `pixelFormat`, and its stencil views say `X32_Stencil8`, since it's made as one. | s48, n59. WebGL and WebGPU go by their own formats |
 | AMD Polaris on macOS 15 without a Skylake CPU | No full blending speed: the `12.5-24` driver keeps reading a texture's usage and storage mode at Monterey's offsets, and its `impostor.dylib` doesn't move them. The offsets of macOS 15 would fit, but the FMASK fix (a11) was tested on that driver as it is. | — |
 | AMD on macOS 13 and 14 | `12.5` and `12.7.6-GCN-Extended-22` and `-23` keep the driver's texture descriptor reads too: macOS 13 has the fields where Monterey has them as far as the type encoding shows, and macOS 14's offsets aren't confirmed. | — |
 | Ivy Bridge and Kepler on macOS 12 | Only the shader compiler fixes are added (`11.7.10-3802-21`, `12.0 Beta 6`), none of the driver fixes, and they haven't run on macOS 12. | Untested |

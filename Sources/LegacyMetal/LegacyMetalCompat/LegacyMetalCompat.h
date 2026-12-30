@@ -39,6 +39,9 @@ const char *fileName(const char *path);
 // The file name of the image a return address is in, "" if in none.
 const char *callerImage(const void *returnAddress);
 
+// The texture behind a view (whose format can be another), with the view's levels and slices added
+id<MTLTexture> viewedTexture(id<MTLTexture> texture, NSUInteger *level, NSUInteger *slice);
+
 BOOL definesMethod(const char *className, const char *selector);  // itself, not a class it inherits from
 // Returns the implementation it replaces, NULL if there is no such method.
 IMP replaceMethod(const char *className, const char *selector, IMP replacement);

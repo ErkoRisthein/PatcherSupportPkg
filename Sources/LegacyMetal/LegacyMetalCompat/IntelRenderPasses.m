@@ -35,6 +35,10 @@ void afterPass(IntelPass *pass, dispatch_block_t work) {
     if (!pass->afterwards) pass->afterwards = [NSMutableArray array];
     [pass->afterwards addObject:work];
 }
+NSDictionary<NSNumber *, NSNumber *> *laterStoreActions(IntelPass *pass) {
+    if (!pass->laterStoreActions) pass->laterStoreActions = [NSMutableDictionary dictionary];
+    return pass->laterStoreActions;
+}
 
 id madeOnce(NSString *key, id (^make)(void)) {
     static NSMutableDictionary *made;
@@ -93,7 +97,8 @@ static void setDefaultViewport(id<MTLRenderCommandEncoder> encoder, IntelPass *p
 }
 
 static const void *kAfterwardsKey = &kAfterwardsKey;
-static _Atomic BOOL anyAfterwards;  // most apps never have any: their encoders aren't asked
+static const void *kLaterStoreActionsKey = &kLaterStoreActionsKey;
+static _Atomic BOOL anyAfterwards, anyLaterStoreActions;  // most apps never have any: their encoders aren't asked
 static id (*originalEncoder)(id, SEL, MTLRenderPassDescriptor *);
 static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
     if (!descriptor) return originalEncoder(self, _cmd, descriptor);
@@ -119,7 +124,17 @@ static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) 
         anyAfterwards = YES;
         objc_setAssociatedObject(encoder, kAfterwardsKey, pass.afterwards, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    if (pass.laterStoreActions) {
+        anyLaterStoreActions = YES;
+        objc_setAssociatedObject(encoder, kLaterStoreActionsKey, pass.laterStoreActions, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     return encoder;
+}
+
+static void (*originalSetColorStoreAction)(id, SEL, MTLStoreAction, NSUInteger);
+static void setColorStoreAction(id self, SEL _cmd, MTLStoreAction action, NSUInteger index) {
+    originalSetColorStoreAction(self, _cmd, action, index);
+    if (anyLaterStoreActions) ((NSMutableDictionary *)objc_getAssociatedObject(self, kLaterStoreActionsKey))[@(index)] = @(action);
 }
 
 static void (*originalEndEncoding)(id, SEL);
@@ -136,4 +151,5 @@ void installIntelRenderPasses(void) {
     installIntelStencilTargets();
     originalEncoder = (void *)replaceMethod(kCommandBuffer, "renderCommandEncoderWithDescriptor:", (IMP)renderEncoder);
     originalEndEncoding = (void *)replaceMethod(kEncoder, "endEncoding", (IMP)endEncoding);
+    originalSetColorStoreAction = (void *)replaceMethod(kEncoder, "setColorStoreAction:atIndex:", (IMP)setColorStoreAction);
 }

@@ -9,6 +9,14 @@
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 
+id<MTLTexture> viewedTexture(id<MTLTexture> texture, NSUInteger *level, NSUInteger *slice) {
+    for (; texture.parentTexture; texture = texture.parentTexture) {
+        *level += texture.parentRelativeLevel;
+        *slice += texture.parentRelativeSlice;
+    }
+    return texture;
+}
+
 BOOL definesMethod(const char *className, const char *selector) {
     unsigned count = 0;
     Method *methods = class_copyMethodList(objc_getClass(className), &count);

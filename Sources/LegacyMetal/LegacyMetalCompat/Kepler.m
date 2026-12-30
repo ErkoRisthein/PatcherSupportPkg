@@ -198,16 +198,6 @@ static const void *kPendingResolveCopies = &kPendingResolveCopies;
 
 typedef id (*RenderEncoderIMP)(id, SEL, MTLRenderPassDescriptor *);
 
-// The texture behind a view (whose format can be another), with the view's levels and slices added
-static id<MTLTexture> viewedTexture(id<MTLTexture> texture, NSUInteger *level, NSUInteger *slice) {
-    for (; texture.parentTexture; texture = texture.parentTexture) {
-        *level += texture.parentRelativeLevel;
-        *slice += texture.parentRelativeSlice;
-    }
-    return texture;
-}
-
-
 // Copies each {temporary, destination, level, slice, depth plane, attachment, view it resolves into} of an encoder's pending list to its destination, but for
 // the attachments in its third part, which don't resolve (item 55).
 static void copyOutOfTemporaries(NSArray *pending) {

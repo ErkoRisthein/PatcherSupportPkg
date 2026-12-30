@@ -14,6 +14,7 @@ typedef struct {
     id<MTLCommandBuffer> commandBuffer;
     MTLRenderPassDescriptor *asked, *changed;  // the app's; a copy, once something has to change
     NSMutableArray<dispatch_block_t> *afterwards;
+    NSMutableDictionary<NSNumber *, NSNumber *> *laterStoreActions;  // by color attachment: those that the app sets on the encoder
     // Which attachments have a texture, asked once: each question to a pass descriptor takes 0.1 us, the driver's whole pass 5
     uint8_t colors;  // a bit for each
     BOOL hasDepth, hasStencil;
@@ -22,6 +23,7 @@ typedef struct {
 static inline MTLRenderPassDescriptor *currentPass(IntelPass *pass) { return pass->changed ?: pass->asked; }
 MTLRenderPassDescriptor *changePass(IntelPass *pass);
 void afterPass(IntelPass *pass, dispatch_block_t work);  // once its encoder has ended
+NSDictionary<NSNumber *, NSNumber *> *laterStoreActions(IntelPass *pass);  // complete once its encoder has ended
 
 // A private 2D render target, and copies of its whole area out of and into one plane of another texture.
 id<MTLTexture> temporaryTarget(id<MTLDevice> device, MTLPixelFormat format, NSUInteger width, NSUInteger height, NSUInteger samples);
