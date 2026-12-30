@@ -18,6 +18,7 @@ void installIntelRenderPasses(void);         // IntelRenderPasses.m
 void installIntelResolves(void);             // IntelResolves.m
 void installIntelTextures(void);             // IntelTextures.m
 void installIntelSamplers(void);             // IntelSamplers.m
+void installIntelReadWriteTextures(void);    // IntelReadWriteTextures.m
 void installIntelCopies(void);               // IntelCopies.m
 void installIntelSwizzledViews(void);        // IntelSwizzledViews.m
 void installIntelCommandBuffers(void);       // IntelCommandBuffers.m

@@ -627,53 +627,153 @@ static unsigned keepPixelCoordinates(std::string &s) {
     return kept;
 }
 
-// ---- reads of read_write textures at a level ---------------------------------------------------------------------------
-// The plugin reads a read_write texture with LD_UAV_TYPED and drops the level, which that instruction has no place for (i118). The level comes
-// in the upper half of the texel's x (passLevelsToWritableReads).
-//  - LD_UAV_TYPED_SAMPLER takes it in w. It goes through the sampler's caches, which don't see what the same shader has just written, so level
-//    0 is still read the other way.
-//  - In fragment functions iCBE sends level 0 with that one, whatever w says. There the texture gets a second declaration, as one that is only
-//    read, and LOAD takes the level. That way a cube is a cube, not an array: its face is chosen by a direction, as in cubeReads.
+static bool ivyBridgePlugin;  // OCLP's 11.7.10 AppleIntelHD4000GraphicsMTLDriver plugin
+
+// ---- reads of read_write textures --------------------------------------------------------------------------------------
+// The plugin reads a read_write texture with LD_UAV_TYPED, through the GPU's data port. That has two faults:
+//  - It drops the level, which that instruction has no place for (i118). The level comes in the upper half of the texel's x
+//    (describeWritableReads).
+//  - The port knows only a few formats, those that Metal has such reads for on these GPUs (R32Float, R32Uint, R32Sint) and on Haswell some
+//    unsigned ones. Of all others Haswell reads 0 0 0 1, and Ivy Bridge hangs (n91). Apps use them: Godot's depth of field, FSR 2.
+// So the texture gets a second declaration, as one that is only read, and LOAD reads that through the sampler. But only the port sees what the
+// same dispatch or draw wrote before. So a shader that writes to the texture too asks for the way: LegacyMetalCompat binds a marker, a
+// texture of a size of its own, kMarkerDistance further on if the port knows the format (IntelReadWriteTextures.m). Without a marker, the
+// sampler reads: that is never wrong but for the shader's own writes.
+// In vertex and fragment functions a cube is a cube, not an array: its face is chosen by a direction, as in cubeReads.
 // Writes in vertex functions stay at level 0: iCBE sends no other one with STORE_UAV_TYPED, and refuses STORE_UAV_TYPED_L there.
-struct ReadLevels {  // of the module whose IGIL text comes next on this thread
-    bool carried;
+enum { kMarkerDistance = 64, kMarkerWidth = 13, kMarkerHeight = 7 };  // as in IntelReadWriteTextures.m
+struct WritableReads {  // of the module whose IGIL text comes next on this thread
+    bool carryLevels;
     std::set<int> cubes, cubeArrays;  // by [[texture(n)]]
 };
-static thread_local ReadLevels readLevels;
+static thread_local WritableReads writableReads;
 
-class ReadableTwins {  // of a fragment function's read_write textures: the same texture as u0, declared as t0
-    const std::string &text;
-    unsigned long next = 0;
+class ReadableTwins {  // of the shader's read_write textures: the same texture as u0, declared as t0
 public:
-    struct Twin { std::string name, shape; bool isCube; };
-    std::string declarations;
-    std::map<std::string, Twin> twins;  // by the writable one's name; without a name if there can't be one
-    explicit ReadableTwins(const std::string &igil) : text(igil) {
-        static const char kStart[] = "DCL_RESOURCE t";
-        for (size_t at = 0; (at = text.find(kStart, at)) != std::string::npos; at++) next = std::max(next, strtoul(text.c_str() + at + strlen(kStart), nullptr, 10) + 1);
+    struct Twin {
+        std::string name, shape;  // without a name if there can't be one
+        bool takesDirection, isPortNeeded;
+        std::string marker;  // only with isPortNeeded; without a name if nothing tells whether the port knows the format
+        long firstOfArray;   // of an array "u[index]": what to add to the index for its twin; -1 for a single texture
+    };
+private:
+    static constexpr const char *kArgument = "KERNEL_ARGUMENT, ", *kLocation = "LOCATION_INDEX, ";
+    const std::string &text;
+    const bool isKernel;
+    unsigned long nextResource = 0, nextArgument = 0;
+    unsigned long firstFree(const std::string &before) const {
+        unsigned long next = 0;
+        for (size_t at = 0; (at = text.find(before, at)) != std::string::npos; at++) next = std::max(next, strtoul(text.c_str() + at + before.size(), nullptr, 10) + 1);
+        return next;
     }
+    static std::string withNumber(std::string block, const std::string &before, unsigned long number) {
+        const size_t at = block.find(before) + before.size();
+        return block.replace(at, block.find(',', at) - at, std::to_string(number));
+    }
+    std::string declare(const std::string &shape, const std::string &format, const std::string &block) {
+        const std::string name = "t" + std::to_string(nextResource++);
+        declarations += "\tDCL_RESOURCE " + name + ", " + shape + ", " + format + " =\n\t" + withNumber(block, kArgument, nextArgument++) + ",\n\t  SAMPLER_NUM, [4294967295]\n\t};\n\n";
+        return name;
+    }
+    // Instructions on buffers name u0 for all of them, whatever u0 is declared as.
+    static bool isOnlyReading(const std::string &opcode) {
+        for (const char *start : {"DCL_", "LD_UAV_TYPED", "RESINFO", "ADDRESS_OF"})
+            if (!opcode.compare(0, strlen(start), start)) return true;
+        return opcode.find("_RAW_PTR") != std::string::npos;
+    }
+    bool isWritten(const std::string &writable) const {  // "u0", or "u[" for any texture by its index
+        if (text.find("resolved_image") != std::string::npos) return true;  // an atomic, whose texture isn't in the text yet
+        for (const std::string &line : splitLines(text)) {
+            std::string opcode;
+            const std::vector<std::string> operands = instructionOperands(line, &opcode);
+            if (isOnlyReading(opcode)) continue;
+            for (const std::string &operand : operands) {
+                const size_t start = operand.find_first_not_of(' ');
+                if (start != std::string::npos && !operand.compare(start, writable.size(), writable) && !isdigit(operand.c_str()[start + writable.size()])) return true;
+            }
+        }
+        return false;
+    }
+    // An array of textures is read as u[r1.x]: any of the writable ones, which then all need a twin in the same order. That's done if they are
+    // alike and none is written, which needs no marker.
+    void addTwinsOfArray(Twin &twin) {
+        static const std::string kStart = "\tDCL_UAVTYPED u";
+        std::vector<std::pair<std::string, std::string>> blocks;  // by number: the shape and format, and the block
+        std::string alike;
+        if (isWritten("u[")) return;
+        for (size_t at = 0; (at = text.find(kStart, at)) != std::string::npos; at++) {
+            char *end = nullptr;
+            const unsigned long number = strtoul(text.c_str() + at + kStart.size(), &end, 10);
+            const size_t kindAt = end - text.c_str(), open = text.find('{', at), close = text.find('}', at);
+            const std::string kind = text.substr(kindAt, text.find(',', text.find(',', kindAt + 1) + 1) - kindAt);  // ", 2D, FLOAT"
+            if (close == std::string::npos || number != blocks.size() || (!alike.empty() && kind != alike) || isWritten("u" + std::to_string(number))) return;
+            alike = kind;
+            blocks.push_back({kind, text.substr(open, text.find_last_not_of("\n\t ", close - 1) + 1 - open)});
+        }
+        const std::string shape = alike.substr(2, alike.find(',', 2) - 2), format = alike.substr(alike.rfind(' ') + 1);
+        if (blocks.empty() || !writableReads.cubes.empty() || !writableReads.cubeArrays.empty()) return;
+        twin.firstOfArray = nextResource;
+        for (const auto &block : blocks) declare(shape, format, block.second);
+        twin.name = "t[]", twin.shape = shape;
+    }
+    bool isTextureDeclaredAt(int binding) const {
+        for (const char *kind : {"\tDCL_RESOURCE ", "\tDCL_UAVTYPED "})
+            for (size_t at = 0; (at = text.find(kind, at)) != std::string::npos; at++) {
+                int base = 0, element = 0;
+                const size_t location = text.find(kLocation, at);
+                if (location != std::string::npos && sscanf(text.c_str() + location + strlen(kLocation), "%d, %d", &base, &element) == 2 && base + element == binding) return true;
+            }
+        return false;
+    }
+public:
+    std::string declarations;
+    std::map<std::string, Twin> twins;  // by the writable one's name
+    explicit ReadableTwins(const std::string &igil) : text(igil), isKernel(igil.find("\tSHADER ") != std::string::npos),
+                                                      nextResource(firstFree("DCL_RESOURCE t")), nextArgument(firstFree(kArgument)) {}
     const Twin &of(const std::string &operand) {
         const std::string writable = operand.substr(operand.find_first_not_of(' ')), start = "DCL_UAVTYPED " + writable + ", ";
         auto known = twins.find(writable);
         if (known != twins.end()) return known->second;
         Twin &twin = twins[writable];
-        const size_t declaration = text.find(start), open = text.find('{', declaration), close = text.find('}', declaration), index = text.find("LOCATION_INDEX, ", declaration);
-        if (declaration == std::string::npos || close == std::string::npos || index > close) return twin;
-        const int binding = atoi(text.c_str() + index + strlen("LOCATION_INDEX, "));
-        if (readLevels.cubeArrays.count(binding)) return twin;  // only a sampler reads these
-        const size_t shape = declaration + start.size(), format = text.find(", ", shape) + 2;
-        std::string block = text.substr(open, text.find_last_not_of("\n\t ", close - 1) + 1 - open);
-        twin = {"t" + std::to_string(next++), text.substr(shape, format - 2 - shape), readLevels.cubes.count(binding) != 0};
-        declarations += "\tDCL_RESOURCE " + twin.name + ", " + twin.shape + ", " + text.substr(format, text.find(',', format) - format) + " =\n\t" + block + ",\n\t  SAMPLER_NUM, [4294967295]\n\t};\n\n";
-        if (twin.isCube) twin.shape = "CUBE";
+        twin.firstOfArray = -1;
+        if (!writable.compare(0, 2, "u[")) {
+            addTwinsOfArray(twin);
+            return twin;
+        }
+        const size_t declaration = text.find(start), open = text.find('{', declaration), close = text.find('}', declaration), location = text.find(kLocation, declaration);
+        if (declaration == std::string::npos || close == std::string::npos || location > close) return twin;
+        int binding = 0, element = 0;
+        if (sscanf(text.c_str() + location + strlen(kLocation), "%d, %d", &binding, &element) != 2) return twin;
+        const bool isCube = writableReads.cubes.count(binding), isCubeArray = writableReads.cubeArrays.count(binding);
+        if (isCubeArray && !isKernel) return twin;  // only a sampler reads these
+        const size_t shapeAt = declaration + start.size(), formatAt = text.find(", ", shapeAt) + 2;
+        const std::string shape = text.substr(shapeAt, formatAt - 2 - shapeAt), format = text.substr(formatAt, text.find(',', formatAt) - formatAt);
+        const std::string block = text.substr(open, text.find_last_not_of("\n\t ", close - 1) + 1 - open);
+        const bool isInArgumentBuffer = block.find("EMULATION_ARGUMENT, TRUE") != std::string::npos;
+        twin.name = declare(shape, format, block);
+        twin.shape = isCube ? "CUBE" : isCubeArray ? "CUBEARRAY" : shape;
+        twin.takesDirection = isCube && !isKernel;
+        twin.isPortNeeded = isWritten(writable);
+        const bool canHaveMarker = !isInArgumentBuffer && binding + element < kMarkerDistance && !isTextureDeclaredAt(binding + element + kMarkerDistance);
+        if (twin.isPortNeeded && canHaveMarker) twin.marker = declare("2D", "FLOAT", withNumber(block, kLocation, binding + kMarkerDistance));
         return twin;
     }
 };
 
-static unsigned readsAtLevels(std::string &s) {
+static size_t firstInstruction(const std::vector<std::string> &lines) {  // the line after the last declaration, whose block ends in "};"
+    size_t last = 0;
+    for (size_t i = 0; i < lines.size(); i++)
+        if (!lines[i].compare(0, 5, "\tDCL_")) last = i;
+    if (lines[last].find(';') == std::string::npos)
+        while (last + 1 < lines.size() && lines[last].compare(0, 3, "\t};")) last++;
+    return last + 1;
+}
+
+static unsigned readsOfWritableTextures(std::string &s) {
     unsigned long last = 0;
-    if (!readLevels.carried || sscanf(s.c_str() + std::min(s.find("DCL_TEMPS r0..r"), s.size()), "DCL_TEMPS r0..r%lu", &last) != 1) return 0;
-    const bool isFragment = s.find("\tPIXELSHADER") != std::string::npos;
+    if (s.find("\tLD_UAV_TYPED ") == std::string::npos || sscanf(s.c_str() + std::min(s.find("DCL_TEMPS r0..r"), s.size()), "DCL_TEMPS r0..r%lu", &last) != 1) return 0;
+    const bool carryLevels = writableReads.carryLevels, knowsFormats = !disabled("INTEL_READ_FORMAT_FIX");
+    if (!carryLevels && !knowsFormats) return 0;
     ReadableTwins twins(s);
     std::vector<std::string> out;
     unsigned changed = 0;
@@ -698,6 +798,20 @@ static unsigned readsAtLevels(std::string &s) {
             emit("MOV_CND.nz " + texel + of + ", " + axis + ", " + alongYOrZ + of + ", " + alongX + of);
         }
     };
+    std::map<std::string, std::string> unknownFormats;  // by marker: 0 if it is bound, so if the port knows the format
+    std::vector<std::string> questions;                 // for the markers' sizes, asked once at the shader's start
+    auto isFormatUnknownTo = [&](const std::string &marker) {
+        std::string &unknown = unknownFormats[marker];
+        if (!unknown.empty()) return unknown;
+        const std::string size = temporary();
+        unknown = temporary() + ".x";
+        for (const std::string &line : {"MOV " + unknown + ", 0", "RESINFO_UINT " + size + ", " + unknown + ", " + marker + ", 2D",
+                                        "XOR " + size + ".x, " + size + ".x, " + std::to_string(kMarkerWidth),
+                                        "XOR " + size + ".y, " + size + ".y, " + std::to_string(kMarkerHeight),
+                                        "OR " + unknown + ", " + size + ".x, " + size + ".y"})
+            questions.push_back("\t" + line + ";");
+        return unknown;
+    };
     for (const std::string &line : splitLines(s)) {
         std::string opcode;
         const std::vector<std::string> ops = instructionOperands(line, &opcode);
@@ -705,23 +819,51 @@ static unsigned readsAtLevels(std::string &s) {
             out.push_back(line);
             continue;
         }
-        const std::string given = operandRegister(ops[1]), texel = temporary(), level = temporary() + ".x";
-        emit("SHR " + level + ", " + given + ".x, 16");
-        emit("MOV " + texel + ", " + given);
-        emit("AND " + texel + ".x, " + given + ".x, 0xFFFF");
-        const std::string result = operandRegister(ops[0]), &texture = ops[2], atLevel0 = temporary(), atLevel = temporary();
-        const ReadableTwins::Twin twin = isFragment ? twins.of(texture) : ReadableTwins::Twin();
-        emit("LD_UAV_TYPED " + atLevel0 + ", " + texel + "," + texture);
-        if (twin.isCube) emitDirection(texel);
-        emit("MOV " + texel + ".w, " + level);
-        emit(twin.name.empty() ? "LD_UAV_TYPED_SAMPLER " + atLevel + ", " + texel + "," + texture : "LOAD " + atLevel + ", " + texel + ", " + twin.name + ", " + twin.shape);
-        for (const char lane : {'x', 'y', 'z', 'w'}) {
-            const std::string of = std::string(".") + lane;
-            emit("MOV_CND.nz " + result + of + ", " + level + ", " + atLevel + of + ", " + atLevel0 + of);
+        const std::string result = operandRegister(ops[0]), given = operandRegister(ops[1]), &texture = ops[2], texel = temporary(), level = temporary() + ".x";
+        const ReadableTwins::Twin twin = twins.of(texture);
+        if (!carryLevels && twin.name.empty()) {
+            out.push_back(line);
+            continue;
         }
+        emit("MOV " + texel + ", " + given);
+        emit(carryLevels ? "SHR " + level + ", " + given + ".x, 16" : "MOV " + level + ", 0");
+        if (carryLevels) emit("AND " + texel + ".x, " + given + ".x, 0xFFFF");
+        const std::string value = temporary();
+        auto emitPortRead = [&] { emit("LD_UAV_TYPED " + value + ", " + texel + "," + texture); };
+        auto emitSamplerRead = [&] {
+            if (twin.takesDirection) emitDirection(texel);
+            emit("MOV " + texel + ".w, " + level);
+            std::string readable = twin.name;
+            if (twin.firstOfArray >= 0) {
+                const std::string index = temporary() + ".x";
+                emit("IADD " + index + ", " + texture.substr(texture.find('[') + 1, texture.find(']') - texture.find('[') - 1) + ", " + std::to_string(twin.firstOfArray));
+                readable = "t[" + index + "]";
+            }
+            emit(twin.name.empty() ? "LD_UAV_TYPED_SAMPLER " + value + ", " + texel + "," + texture : "LOAD " + value + ", " + texel + ", " + readable + ", " + twin.shape);
+        };
+        const bool canHangPort = twin.marker.empty() && ivyBridgePlugin;
+        if (!twin.name.empty() && (!twin.isPortNeeded || canHangPort)) emitSamplerRead();
+        else {
+            std::string isPortWrong = level;
+            if (!twin.marker.empty()) {
+                isPortWrong = isFormatUnknownTo(twin.marker);
+                if (carryLevels) {
+                    const std::string either = temporary() + ".x";
+                    emit("OR " + either + ", " + level + ", " + isPortWrong);
+                    isPortWrong = either;
+                }
+            }
+            emit("IF_CND.z " + isPortWrong);
+            emitPortRead();
+            out.push_back("\tELSE;");
+            emitSamplerRead();
+            out.push_back("\tENDIF;");
+        }
+        emit("MOV " + result + ", " + value);
         changed++;
     }
     if (!changed) return 0;
+    out.insert(out.begin() + firstInstruction(out), questions.begin(), questions.end());
     s = joinLines(out);
     s.insert(s.find("\tDCL_UAVTYPED "), twins.declarations);
     declareTemporariesUpTo(s, last);
@@ -1612,7 +1754,7 @@ static const IGILTextFix kIGILTextFixes[] = {
     {separateConstantReads, "%u constant read(s) at a device read's address given one of their own"},
     {numberPartialGroups, "%u axis(es) of the group number corrected for partial groups"},
     {keepPixelCoordinates, "%u sample(s) in a kernel given their pixel coordinates as they are"},
-    {readsAtLevels, "%u read(s) of read_write textures done at their level"},
+    {readsOfWritableTextures, "%u read(s) of read_write textures done at their level and in their format"},
     {vertexBufferWrites, "%u buffer texture(s) written in a vertex function declared as 1D"},
 };
 
@@ -1776,7 +1918,6 @@ static bool hookIGILEntry(unsigned char *entry) {
 // Installs into the loaded plugin once: import redirect (unless interposed already) and the IGIL entry hooks.
 static pthread_mutex_t installLock = PTHREAD_MUTEX_INITIALIZER;
 static bool textFixInstalled;
-static bool ivyBridgePlugin;  // OCLP's 11.7.10 AppleIntelHD4000GraphicsMTLDriver plugin
 // OCLP 3.0.0's libMTLIntelCompilerPlugin.dylib re-exports libMTLIntelCompilerPlugin_real.dylib, so dlsym finds the entry points
 // through either: only the image they are in is the plugin.
 static bool defines(uint32_t image, void *handle, const char *symbol) {
@@ -4783,7 +4924,7 @@ static unsigned cubeReads(LLVMModuleRef module) {
     return fixed;
 }
 
-// The level of a read of a read_write texture goes into the upper half of the texel's x, which readsAtLevels takes apart in the IGIL text
+// The level of a read of a read_write texture goes into the upper half of the texel's x, which readsOfWritableTextures takes apart in the IGIL text
 // (i118). Textures are up to 16384 texels wide; a coordinate or level above 65535 becomes 65535, still outside. A module whose reads are all at
 // level 0 stays as it is. Haswell's modules reach the pass manager twice, so the module is marked.
 static bool isLevelZero(LLVMValueRef level) { return LLVMIsAConstantInt(level) && !LLVMConstIntGetZExtValue(level); }
@@ -4794,13 +4935,12 @@ static int bindingOf(LLVMModuleRef module, LLVMValueRef texture) {
     while (LLVMGetParam(function, position) != texture) position++;
     return textureBinding(module, function, position);
 }
-static unsigned passLevelsToWritableReads(LLVMModuleRef module) {
+static unsigned describeWritableReads(LLVMModuleRef module) {
     static const char kMark[] = "legacymetal.read_levels";
     if (LLVMGetNamedMetadataNumOperands(module, kMark)) return 0;
-    readLevels = {};
-    if (disabled("INTEL_READ_LEVEL_FIX") || runtimeNamesBound(module)) return 0;
+    writableReads = {};
+    if (runtimeNamesBound(module)) return 0;
     std::vector<LLVMValueRef> reads;  // texture, texel, [face,] [layer,] level, access
-    std::set<int> cubes, cubeArrays;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
         const std::string name = LLVMGetValueName(f);
         static const std::string kRead = "air.read_texture_";
@@ -4811,12 +4951,12 @@ static unsigned passLevelsToWritableReads(LLVMModuleRef module) {
             LLVMValueRef call = LLVMGetUser(use);
             if (!LLVMIsACallInst(call) || LLVMGetCalledValue(call) != f || LLVMGetNumArgOperands(call) < 4 || !readsWritable(call)) continue;
             reads.push_back(call);
-            if (type == "cube") cubes.insert(bindingOf(module, LLVMGetOperand(call, 0)));
-            if (type == "cube_array") cubeArrays.insert(bindingOf(module, LLVMGetOperand(call, 0)));
+            if (type == "cube") writableReads.cubes.insert(bindingOf(module, LLVMGetOperand(call, 0)));
+            if (type == "cube_array") writableReads.cubeArrays.insert(bindingOf(module, LLVMGetOperand(call, 0)));
         }
     }
     auto levelOf = [](LLVMValueRef call) { return LLVMGetNumArgOperands(call) - 2; };
-    if (std::all_of(reads.begin(), reads.end(), [&](LLVMValueRef call) { return isLevelZero(LLVMGetOperand(call, levelOf(call))); })) return 0;
+    if (disabled("INTEL_READ_LEVEL_FIX") || std::all_of(reads.begin(), reads.end(), [&](LLVMValueRef call) { return isLevelZero(LLVMGetOperand(call, levelOf(call))); })) return 0;
     LLVMContextRef context = LLVMGetModuleContext(module);
     LLVMTypeRef i32 = LLVMInt32TypeInContext(context);
     LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
@@ -4832,7 +4972,7 @@ static unsigned passLevelsToWritableReads(LLVMModuleRef module) {
     }
     LLVMDisposeBuilder(b);
     LLVMAddNamedMetadataOperand(module, kMark, LLVMMDNodeInContext(context, &first, 1));
-    readLevels = {true, cubes, cubeArrays};
+    writableReads.carryLevels = true;
     return (unsigned)reads.size();
 }
 
@@ -9063,7 +9203,7 @@ static const ModuleFix kModuleFixes[] = {
     {exactMadSat, "%u madsat / mulhi / madhi call(s) done with 32-bit operations"},
     {exact64BitMultiplies, "%u 64-bit multiply / mulhi / madhi call(s) built from 32-bit limbs"},
     {cubeReads, "%u cube read(s) in vertex/fragment functions given the hardware's coordinates"},
-    {passLevelsToWritableReads, "%u read(s) of read_write textures given their level in x"},
+    {describeWritableReads, "%u read(s) of read_write textures given their level in x"},
     {cubeArrayReads, "%u cube array read(s) in vertex/fragment functions done as samples"},
     {wideGathers, "%u gather(s) of 16-bit integers done with 32 bits"},
     {wideCoordinates, "%u read(s) and write(s) at 16-bit texture coordinates done at 32-bit ones"},
