@@ -474,7 +474,7 @@ The rest of `LegacyMetalCompat/`: one file per subject, weak-loaded by the GPU's
 | s83 | both | Metal ends an app that makes a 2x MSAA texture, which these GPUs don't have (Tahoe's Sequoia wallpaper). | 2 samples become 4 (`TwoSamples.m`). | `LEGACY_METAL_TWO_SAMPLES=0` |
 | s39 | both | MPS's image statistics come out wrong: their last kernel needs 32 threads and gets 16. | It gets 32 (`IntelFrameworks.m`). | `LEGACY_METAL_INTEL_FRAMEWORKS=0` |
 | s57 | both | MPS and MPSGraph matrix products encode nothing. | They use the kernel MPS has for AMD GPUs (`IntelFrameworks.m`). | `LEGACY_METAL_INTEL_FRAMEWORKS=0` |
-| s58 | both | MetalFX's temporal scaler claims support and crashes. | It says no; the spatial scaler works (`IntelFrameworks.m`). | `LEGACY_METAL_INTEL_FRAMEWORKS=0` |
+| s58, i123 | both | MetalFX's temporal scaler claims support and crashes: it needs quad-group functions. | It works with the compiler adapter's (n81). Not tried on Haswell yet. | `INTEL_SIMD_GROUP_FIX=0` |
 
 ## Known limitations
 
@@ -518,7 +518,7 @@ The rest of `LegacyMetalCompat/`: one file per subject, weak-loaded by the GPU's
 | Intel | The compiler folds float arithmetic on constant subnormals as normal numbers with exponent -127, so a constant table with subnormals can compute slightly wrong (runtime subnormals flush to zero, which is allowed). | CTS `f32_matrix_vector_multiplication` `vector_matrix_compound` |
 | Ivy Bridge, Haswell | There are no indirect command buffers: `newIndirectCommandBufferWithDescriptor:` returns nil (family 1). | Safari's render bundles: see the render-bundle row |
 | Ivy Bridge, Haswell | Godot's default renderer (Forward+) fails: MoltenVK 1.4.0 and 1.4.1 offer Vulkan subgroups, which these compilers can't build. Its Mobile renderer works. | The same as with this project's version for OCLP 3.0.0-rc.5 |
-| Intel | With Metal's validation layer on (`MTL_DEBUG_LAYER=1`, Xcode's API validation), the fixes for memoryless textures, MPS matrix products and MetalFX's temporal scaler don't work, since the layer wraps the device in a class of its own. | s27, s57, s58, s78, as without these files; the other 284 tests that pass on the Iris Pro pass with the layer too |
+| Intel | With Metal's validation layer on (`MTL_DEBUG_LAYER=1`, Xcode's API validation), the fixes for memoryless textures and MPS matrix products don't work, since the layer wraps the device in a class of its own. | s27, s57, s78, as without these files; the other 284 tests that pass on the Iris Pro pass with the layer too |
 | Intel, AMD | A function that calls one very large function many times in a row takes long to compile: 12 calls of one with 140 cases 24 to 39 s on the R9 M370X, where one call takes 2, and over 4 minutes on the HD 4000. | n67's fix is for Kepler's compiler; the same as with OCLP 3.0.0's own files |
 | Intel, AMD | Shaders that index small private arrays with variables hundreds of times take longer to compile: 250 loads and stores of an array of 16 in a fragment function 2.4 s instead of 0.6 on the Iris Pro, 1.6 instead of 0.4 on the R9 M370X. | The price of getting the right elements back (a13, i07, i34): each access becomes one per element. Kernels too |
 | Haswell | Fragment functions with about 600 live vec4s fail to compile, after half a minute; 500 compile. | — |
