@@ -23,6 +23,8 @@
 #include <fcntl.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
+#include <mach-o/dyld.h>
+#include <mach/mach.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -182,7 +184,13 @@ static struct {
     void (*mdReplaceOperandWith)(void *node, unsigned index, void *metadata);
     void (*setMetadataNamed)(void *instruction, const char *kind, size_t length, void *node);
     void (*allocaInit)(void *self, void *type, unsigned addressSpace, const Twine *name, void *insertBefore);
+    void **structurizerVtable;  // the pass that turns branches into IL loops (keepLoopExits)
+    bool (*structurizeLoops)(void *pass, void *machineFunction);
+    const char *instructionDescriptions;
+    void *(*createMachineInstruction)(void *machineFunction, const void *description, void *const *debugLocation, bool noImplicit);
+    void *(*insertMachineInstruction)(void *machineBlock, void *before, void *instruction);
 } api;
+static void hookLoopStructurizer(void);
 
 static void *resolveIn(const char *bytes, size_t length, const struct symtab_command *table, uint64_t textAddress,
                        void *base, const char *name) {
@@ -282,6 +290,11 @@ static bool resolveAPI(void) {
         RESOLVE(setMetadataNamed, "__ZN4llvm11Instruction11setMetadataENS_9StringRefEPNS_6MDNodeE");
         RESOLVE(allocaInit, "__ZN4llvm10AllocaInstC2EPNS_4TypeEjRKNS_5TwineEPNS_11InstructionE");
         RESOLVE(extractValueCreate, "__ZN4llvm16ExtractValueInst6CreateEPNS_5ValueENS_8ArrayRefIjEERKNS_5TwineEPNS_11InstructionE");
+        RESOLVE(structurizerVtable, "__ZTVN4llvm12ILCFGPerformE");
+        RESOLVE(structurizeLoops, "__ZN4llvm12ILCFGPerform20runOnMachineFunctionERNS_15MachineFunctionE");
+        RESOLVE(instructionDescriptions, "__ZN4llvm7ILInstsE");
+        RESOLVE(createMachineInstruction, "__ZN4llvm15MachineFunction18CreateMachineInstrERKNS_11MCInstrDescERKNS_8DebugLocEb");
+        RESOLVE(insertMachineInstruction, "__ZN4llvm17MachineBasicBlock6insertENS_14ilist_iteratorINS_12ilist_detail12node_optionsINS_12MachineInstrELb1ELb1EvEELb0ELb0EEEPS4_");
 #undef RESOLVE
         api.valid = api.getFunction && api.getOrInsertFunction && api.functionTypeGet && api.constantIntGet &&
                     api.getInt32Ty && api.getVoidTy && api.getContext && api.getUser && api.replaceUsesOfWith &&
@@ -291,6 +304,7 @@ static bool resolveAPI(void) {
                     api.castCreate && api.vectorTypeGet && api.getInt16Ty;
     }
     free(bytes);
+    if (api.valid) hookLoopStructurizer();
     state = api.valid ? 1 : -1;
     return api.valid;
 }
@@ -3529,13 +3543,92 @@ static int hookedSCCompileShader(void *sc, void *src, void *out) {
     return r;
 }
 
+static void replacePointer(void **slot, void *replacement) {
+    vm_protect(mach_task_self(), (vm_address_t)slot & ~(vm_address_t)(vm_page_size - 1), vm_page_size, false, VM_PROT_READ | VM_PROT_WRITE);
+    *slot = replacement;
+}
+
+// ---- loops that lost their exit --------------------------------------------------------------------------------------
+// libAMDIL902's loop structurizer ends with a clean-up that takes "a constant other than 0, leave the loop if 0" for the
+// test of a while (true) and removes both, without checking that they use the same register. A loop that sets a flag for
+// its next pass right before its test (naga writes every `for` that way) lost its exit and the flag, and hung the GPU
+// (a40). A KILL between the two, which prints nothing, keeps them apart.
+enum { kMachineKill = 0x5, kMachineBranchIf = 0xa1, kMachineMoveConstant = 0x474 };
+enum { kOperandImmediate = 1 };
+typedef struct {
+    uint32_t kind : 8, subRegister : 12, tiedTo : 4, isDefinition : 1, isImplicit : 1, isLastUse : 1, otherFlags : 5;
+    uint32_t reg;
+    void *parent;
+    int64_t immediate;
+    void *unused;
+} MachineOperand;
+typedef struct MachineInstruction {
+    uintptr_t previousAndFlags;
+    struct MachineInstruction *next;
+    const uint16_t *description;  // starts with the opcode
+    void *block;
+    MachineOperand *operands;
+    uint32_t operandCount;
+} MachineInstruction;
+typedef struct {
+    void *previous, *next, *instructionTraits;
+    struct { uintptr_t lastAndFlags; MachineInstruction *first; } instructions;
+    void *irBlock;
+    uint64_t number;
+    void *function;
+} MachineBlock;
+typedef struct {
+    void *function, *target, *subtarget, *context, *moduleInfo, *registers, *functionInfo, *frame, *constants, *jumps, *exceptions;
+    MachineBlock **blocks, **blocksEnd;
+} MachineFunction;
+
+static bool looksLikeEndlessLoopTest(const MachineInstruction *before, const MachineInstruction *branch) {
+    if (!before) return true;  // alone in its block: a constant can end the one it gets joined to
+    if (*before->description != kMachineMoveConstant || before->operandCount < 2 || branch->operandCount < 2) return false;
+    const MachineOperand *constant = &before->operands[1], *condition = &branch->operands[1];
+    if (constant->kind != kOperandImmediate || !constant->immediate) return false;
+    bool isEndlessLoopTest = before->operands[0].reg == condition->reg && condition->isLastUse;
+    return !isEndlessLoopTest;
+}
+static void insertKillBefore(MachineInstruction *branch, MachineBlock *block, MachineFunction *function) {
+    size_t descriptionSize = ((const char *)branch->description - api.instructionDescriptions) / kMachineBranchIf;
+    const void *kill = api.instructionDescriptions + kMachineKill * descriptionSize;
+    void *noDebugLocation = NULL;
+    api.insertMachineInstruction(block, branch, api.createMachineInstruction(function, kill, &noDebugLocation, false));
+}
+static unsigned keepLoopExits(MachineFunction *function) {
+    unsigned kept = 0;
+    for (MachineBlock **slot = function->blocks; slot < function->blocksEnd; slot++) {
+        MachineBlock *block = *slot;
+        if (!block) continue;
+        if (block->function != function) return kept;  // layout mismatch: leave the function alone
+        MachineInstruction *end = (MachineInstruction *)&block->instructions, *before = NULL;
+        for (MachineInstruction *each = block->instructions.first; each != end; before = each, each = each->next) {
+            if (*each->description != kMachineBranchIf || !looksLikeEndlessLoopTest(before, each)) continue;
+            insertKillBefore(each, block, function);
+            kept++;
+        }
+    }
+    return kept;
+}
+static bool hookedStructurizeLoops(void *pass, void *function) {
+    unsigned kept = keepLoopExits(function);
+    if (kept && logging()) logCount("%u branch(es) kept apart from a constant", kept);
+    return api.structurizeLoops(pass, function);
+}
+static void hookLoopStructurizer(void) {
+    if (disabled("AMD_LOOP_TEST_FIX") || !api.structurizerVtable || !api.structurizeLoops || !api.instructionDescriptions ||
+        !api.createMachineInstruction || !api.insertMachineInstruction)
+        return;
+    enum { kVtableSlots = 24 };
+    for (void **slot = api.structurizerVtable; slot < api.structurizerVtable + kVtableSlots; slot++)
+        if (*slot == (void *)api.structurizeLoops) replacePointer(slot, (void *)hookedStructurizeLoops);
+}
+
 // ---- installation ---------------------------------------------------------------------------------------------------
 // System-wide, this library is a weak dependency of AMDShared (the compiler plugin MTLCompilerService dlopens). dyld has
 // bound AMDShared's imports before our initializer runs, so redirect the imported pointers there (found by value in
 // AMDShared's data segments). In a test process, DYLD_INSERT_LIBRARIES + the __interpose table below do the same.
-#include <mach-o/dyld.h>
-#include <mach/mach.h>
-
 static unsigned redirectImports(const struct mach_header_64 *header, intptr_t slide) {
     struct { void *original, *replacement; } targets[] = {
         {(void *)compileShader, (void *)hookedCompileShader},
@@ -3551,9 +3644,7 @@ static unsigned redirectImports(const struct mach_header_64 *header, intptr_t sl
         for (void **slot = start; slot < end; slot++)
             for (size_t t = 0; t < sizeof targets / sizeof targets[0]; t++) {
                 if (*slot != targets[t].original) continue;
-                vm_protect(mach_task_self(), (vm_address_t)slot & ~(vm_address_t)(vm_page_size - 1), vm_page_size, false,
-                           VM_PROT_READ | VM_PROT_WRITE);
-                *slot = targets[t].replacement;
+                replacePointer(slot, targets[t].replacement);
                 patched++;
             }
     }
