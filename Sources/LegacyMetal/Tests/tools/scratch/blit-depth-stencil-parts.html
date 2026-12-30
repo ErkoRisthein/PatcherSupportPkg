@@ -1,0 +1,85 @@
+<!DOCTYPE html><meta charset="utf-8"><title>blitFramebuffer of depth and stencil from every level, layer and cube side</title>
+<!-- ANGLE of Chrome 160 copies such a part into a temporary texture first on Intel GPUs and AMD's Bronze driver (useTempCopyForDepthStencilBlit) -->
+<canvas width="64" height="64"></canvas>
+<script>
+const report = (success, message) => window.webglTestHarness?.reportResults(location.pathname, success, message) ?? (success || console.log(message));
+const gl = document.querySelector('canvas').getContext('webgl2', { powerPreference: new URLSearchParams(location.search).get('gpu') ?? 'default' });
+const baseSize = 32, levelCount = 3, layerCount = 3;
+const formats = {
+  DEPTH24_STENCIL8: { attachment: gl.DEPTH_STENCIL_ATTACHMENT, mask: gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT, stencil: true, tolerance: 1e-6 },
+  DEPTH32F_STENCIL8: { attachment: gl.DEPTH_STENCIL_ATTACHMENT, mask: gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT, stencil: true, tolerance: 1e-6 },
+  DEPTH_COMPONENT32F: { attachment: gl.DEPTH_ATTACHMENT, mask: gl.DEPTH_BUFFER_BIT, stencil: false, tolerance: 1e-6 },
+  DEPTH_COMPONENT24: { attachment: gl.DEPTH_ATTACHMENT, mask: gl.DEPTH_BUFFER_BIT, stencil: false, tolerance: 1e-6 },
+  DEPTH_COMPONENT16: { attachment: gl.DEPTH_ATTACHMENT, mask: gl.DEPTH_BUFFER_BIT, stencil: false, tolerance: 2e-5 },
+};
+const sides = { '2D': 1, '2D_ARRAY': layerCount, CUBE_MAP: 6 };
+const ways = { plain: { scale: 1, flipped: false }, flipped: { scale: 1, flipped: true }, enlarged: { scale: 2, flipped: false } };
+
+const program = (fragment) => {
+  const made = gl.createProgram();
+  const add = (kind, source) => { const shader = gl.createShader(kind); gl.shaderSource(shader, '#version 300 es\n' + source); gl.compileShader(shader); gl.attachShader(made, shader); };
+  add(gl.VERTEX_SHADER, 'void main() { gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0, 0, 1); }');
+  add(gl.FRAGMENT_SHADER, 'precision highp float;\n' + fragment); gl.linkProgram(made);
+  if (!gl.getProgramParameter(made, gl.LINK_STATUS)) report(false, gl.getProgramInfoLog(made)); return made;
+};
+const depthReader = program('uniform highp sampler2D depth; out vec4 color; void main() { color = vec4(texelFetch(depth, ivec2(gl_FragCoord.xy), 0).r); }');
+const valueWriter = program('uniform float value; out vec4 color; void main() { color = vec4(value); }');
+const newTexture = (target, format, width, levels, layers) => {
+  const texture = gl.createTexture(); gl.bindTexture(target, texture);
+  if (target === gl.TEXTURE_2D_ARRAY) gl.texStorage3D(target, levels, format, width, width, layers); else gl.texStorage2D(target, levels, format, width, width);
+  gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, gl.NEAREST); return texture;
+};
+const attach = (framebufferTarget, attachment, kind, texture, level, side) => {
+  if (kind === '2D_ARRAY') gl.framebufferTextureLayer(framebufferTarget, attachment, texture, level, side);
+  else gl.framebufferTexture2D(framebufferTarget, attachment, kind === '2D' ? gl.TEXTURE_2D : gl.TEXTURE_CUBE_MAP_POSITIVE_X + side, texture, level);
+};
+let framebuffer;
+const valuesOf = (level, side) => { const id = 1 + level * 6 + side; return { outside: { depth: id / 64, stencil: id }, corner: { depth: 0.5 + id / 64, stencil: 100 + id } }; };
+const clearTo = ({ depth, stencil }) => { gl.clearDepth(depth); gl.clearStencil(stencil); gl.clear(gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT); };
+
+function readDepth(texture, size) {
+  const colors = newTexture(gl.TEXTURE_2D, gl.R32F, size, 1); gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer.reading);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.TEXTURE_2D, null, 0);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, colors, 0);
+  gl.bindTexture(gl.TEXTURE_2D, texture); gl.useProgram(depthReader); gl.viewport(0, 0, size, size); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const values = new Float32Array(size * size * 4); gl.readPixels(0, 0, size, size, gl.RGBA, gl.FLOAT, values); gl.deleteTexture(colors); return (x, y) => values[(y * size + x) * 4];
+}
+function readStencil(texture, size, candidates) {
+  const colors = newTexture(gl.TEXTURE_2D, gl.RGBA8, size, 1); gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer.reading);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, colors, 0);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.TEXTURE_2D, texture, 0);
+  gl.viewport(0, 0, size, size); gl.clearColor(1, 1, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT); gl.useProgram(valueWriter); gl.enable(gl.STENCIL_TEST);
+  for (const value of candidates) { gl.stencilFunc(gl.EQUAL, value, 255); gl.uniform1f(gl.getUniformLocation(valueWriter, 'value'), value / 255); gl.drawArrays(gl.TRIANGLES, 0, 3); }
+  gl.disable(gl.STENCIL_TEST);
+  const values = new Uint8Array(size * size * 4); gl.readPixels(0, 0, size, size, gl.RGBA, gl.UNSIGNED_BYTE, values); gl.deleteTexture(colors); return (x, y) => values[(y * size + x) * 4];
+}
+const everyStencil = []; for (let level = 0; level < levelCount; level++) for (let side = 0; side < 6; side++) { const values = valuesOf(level, side); everyStencil.push(values.outside.stencil, values.corner.stencil); }
+
+function check(name, kind) {
+  framebuffer = { source: gl.createFramebuffer(), copy: gl.createFramebuffer(), reading: gl.createFramebuffer() };  // a framebuffer that isn't bound keeps deleted textures
+  const format = formats[name], target = gl['TEXTURE_' + kind], source = newTexture(target, gl[name], baseSize, levelCount, layerCount);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer.source);
+  for (let level = 0; level < levelCount; level++) for (let side = 0; side < sides[kind]; side++) {
+    const size = baseSize >> level, values = valuesOf(level, side); attach(gl.FRAMEBUFFER, format.attachment, kind, source, level, side);
+    clearTo(values.outside); gl.enable(gl.SCISSOR_TEST); gl.scissor(0, 0, size / 2, size / 4); clearTo(values.corner); gl.disable(gl.SCISSOR_TEST);
+  }
+  for (let level = 0; level < levelCount; level++) for (let side = 0; side < sides[kind]; side++) for (const [way, { scale, flipped }] of Object.entries(ways)) {
+    const size = baseSize >> level, copySize = size * scale, copy = newTexture(gl.TEXTURE_2D, gl[name], copySize, 1), values = valuesOf(level, side);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, framebuffer.source); attach(gl.READ_FRAMEBUFFER, format.attachment, kind, source, level, side);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, framebuffer.copy); gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, format.attachment, gl.TEXTURE_2D, copy, 0);
+    gl.blitFramebuffer(0, 0, size, size, 0, flipped ? copySize : 0, copySize, flipped ? 0 : copySize, format.mask, gl.NEAREST);
+    gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, format.attachment, gl.TEXTURE_2D, null, 0);
+    const depthAt = readDepth(copy, copySize), stencilAt = format.stencil ? readStencil(copy, copySize, everyStencil) : null; let wrong = '';
+    for (let y = 0; y < copySize; y++) for (let x = 0; x < copySize; x++) {
+      const sourceY = Math.floor((flipped ? copySize - 1 - y : y) / scale), inCorner = Math.floor(x / scale) < size / 2 && sourceY < size / 4, expected = inCorner ? values.corner : values.outside;
+      if (Math.abs(depthAt(x, y) - expected.depth) > format.tolerance) wrong ||= `depth at ${x},${y} is ${depthAt(x, y)}, not ${expected.depth}`;
+      if (stencilAt && stencilAt(x, y) !== expected.stencil) wrong ||= `stencil at ${x},${y} is ${stencilAt(x, y)}, not ${expected.stencil}`;
+    }
+    report(!wrong, `${name} ${kind} level ${level} side ${side} ${way}: ${wrong || 'right'}`); gl.deleteTexture(copy);
+  }
+  gl.deleteTexture(source); const error = gl.getError(); report(error === gl.NO_ERROR, `${name} ${kind}: GL error ${error}`);
+}
+if (!gl || !gl.getExtension('EXT_color_buffer_float')) report(false, 'no WebGL 2 with float targets');
+else for (const name in formats) for (const kind in sides) check(name, kind);
+window.webglTestHarness?.notifyFinished();
+</script>
