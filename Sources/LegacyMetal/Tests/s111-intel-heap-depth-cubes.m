@@ -63,6 +63,7 @@ static NSString *fault(id<MTLDevice> dev, Format format, NSUInteger levels) {
         if (!holds((char *)copied.contents + at, format, kFaces - 1 - face)) return [NSString stringWithFormat:@"face %lu doesn't hold what was copied in", face];
     }
     cb = nil;
+    for (int tries = 0; freeIn(heap) != empty && tries < 100; tries++) usleep(10000);  // Metal may still be letting go of the commands
     if (freeIn(heap) != empty) return @"its memory doesn't come back with its release";
     @autoreleasepool {
         id<MTLTexture> cube = [heap newTextureWithDescriptor:d];
