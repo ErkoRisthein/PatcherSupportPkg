@@ -6877,6 +6877,77 @@ static unsigned chooseBufferOffsets(LLVMModuleRef module) {
     return fixed;
 }
 
+// In vertex and fragment functions the plugin reads a buffer of only float4s or only half2s through a typed view, whose index it takes
+// from the last step to the element. Steps below it were lost if they are in elements of another type, as in
+// `((device const float4 *)(bytes + offset))[i]`, or in a loop: with `p++` there, every *p read the first element. Such a load gets the
+// buffer's start plus one offset in bytes. (i109)
+static bool losesStep(LLVMValueRef pointer) {
+    struct Place { LLVMValueRef v; bool stepped, castBelowStep; };
+    std::vector<Place> open = {{pointer, false, false}};
+    std::set<LLVMValueRef> seen;
+    while (!open.empty()) {
+        Place at = open.back();
+        open.pop_back();
+        if (LLVMIsAPHINode(at.v)) return true;
+        if (!seen.insert(at.v).second || (!choices::isStep(at.v) && !choices::isChoice(at.v))) continue;
+        if (LLVMIsAGetElementPtrInst(at.v)) {
+            if (at.castBelowStep) return true;
+            at.stepped = true;
+        } else if (LLVMIsABitCastInst(at.v)) {
+            at.castBelowStep = at.stepped;
+        }
+        choices::eachSource(at.v, [&](LLVMValueRef source) { open.push_back({source, at.stepped, at.castBelowStep}); });
+    }
+    return false;
+}
+// The one buffer the pointer points into, if it is known wherever the pointer is
+static LLVMValueRef onlyBuffer(LLVMValueRef function, LLVMValueRef pointer) {
+    std::vector<LLVMValueRef> open = {pointer};
+    std::set<LLVMValueRef> seen;
+    LLVMValueRef buffer = nullptr;
+    bool isChosen = false;
+    while (!open.empty()) {
+        LLVMValueRef v = open.back();
+        open.pop_back();
+        if (!seen.insert(v).second || choices::pointsNowhere(v)) continue;
+        isChosen |= choices::isChoice(v);
+        if (choices::isChoice(v) || choices::isStep(v)) choices::eachSource(v, [&](LLVMValueRef source) { open.push_back(source); });
+        else if (buffer) return nullptr;
+        else buffer = v;
+    }
+    if (!buffer || !isChosen || !LLVMIsAInstruction(buffer)) return buffer;
+    return LLVMGetInstructionParent(buffer) == LLVMGetFirstBasicBlock(function) ? buffer : nullptr;
+}
+static bool readThroughTypedView(LLVMValueRef load) {
+    LLVMTypeRef type = LLVMTypeOf(load);
+    const unsigned n = lanes(type);
+    if (LLVMGetPointerAddressSpace(LLVMTypeOf(LLVMGetOperand(load, 0))) != 1) return false;
+    const int kind = LLVMGetTypeKind(scalarOf(type));
+    return (n == 4 && kind == kTypeKindFloat) || (n == 2 && kind == kTypeKindHalf);
+}
+static unsigned keepBufferSteps(LLVMModuleRef module) {
+    const char *dataLayout = LLVMGetDataLayoutStr(module);
+    if (disabled("INTEL_BUFFER_STEP_FIX") || !dataLayout) return 0;
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
+    unsigned fixed = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        if (!LLVMGetFirstBasicBlock(f) || kernelOnly(module, f)) continue;
+        std::vector<LLVMValueRef> loads;
+        choices::eachAccess(f, [&](LLVMValueRef inst, unsigned, LLVMValueRef pointer) {
+            if (LLVMIsALoadInst(inst) && readThroughTypedView(inst) && losesStep(pointer)) loads.push_back(inst);
+        });
+        choices::Offsets offsets(b, layout, context);
+        for (LLVMValueRef load : loads) {
+            if (LLVMValueRef buffer = onlyBuffer(f, LLVMGetOperand(load, 0))) offsets.useFor(load, 0, buffer), fixed++;
+        }
+    }
+    LLVMDisposeTargetData(layout);
+    LLVMDisposeBuilder(b);
+    return fixed;
+}
+
 // The plugin inlines every function and then makes one load of two that a phi joins. So functions that are passed different
 // buffers are inlined and simplified the same way here: then the choices are there to be split, and the plugin makes no new
 // ones. Before flattenBranchChains, for the branches this brings together.
@@ -7758,6 +7829,7 @@ static const ModuleFix kModuleFixes[] = {
     {selectBufferIndices, "%u select(s) of pointers into one buffer turned into a selected index or loads of both fields"},  // after flattenBranchChains, whose selects can pick pointers
     {splitBufferChoices, "%u access(es) through a pointer chosen between buffers done per buffer"},  // after the two rewrites above, which make and remove such selects
     {chooseBufferOffsets, "%u access(es) in a kernel through a pointer selected within a buffer done at a selected offset"},  // after the split, which leaves such pointers
+    {keepBufferSteps, "%u load(s) in a vertex/fragment function done at an offset in bytes from the buffer's start"},
     {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
     {structurizeNestedEscapes, "%u function(s) with nested early exits structurized"},  // after the rewrites that change the control flow
     {bitTestCompares, "%u compare(s) of a 0/1 value with 1 in a vertex/fragment module done as a compare with 0"},
