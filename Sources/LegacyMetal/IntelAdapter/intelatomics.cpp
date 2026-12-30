@@ -5932,27 +5932,17 @@ static long hookedCompilePixelShaderIVB(void *compiler, int platform, void *a3, 
     pixelDivideInBranch = false;
     return originalCompilePixelShaderIVB(compiler, platform, a3, optimizer, simd, input, a7, output, platformInfo);
 }
-// A merge point (phi) that finds no free register makes iCBE's allocator displace a value: the value gives back its register and its
-// lifetime interval is set aside. CTreeScanColorPool::ColorPhiDestinationInterval asks for that once for each block that leads to the
-// merge point, so from the second one on the interval is aside already. It enters the list of those again, follows itself, and the
-// compile never ends (i93). A second time now counts as finding nothing to displace: the pool gives up, iCBE takes back what this
-// allocator did, and its older one, which colors a graph, allocates the registers. Only the builds checked by hash: they link the
-// intervals set aside at 0x88 and 0x90, the pool starts their list at 0x160 and gives up with 0x198.
+// Out of registers, iCBE's allocator displaces values: it moves one to another register and goes on with it there (USC::CTreeScanColorPool::
+// Displace). With values that live on through nested branches that goes wrong (i93): the shader computes wrong results, is refused
+// because no place is left, or never finishes compiling, because a merge point (phi) displaces the same value once for each block that
+// leads to it, and the value then follows itself in the list of those set aside. iCBE has a way out: a pool that finds nothing to
+// displace gives up, iCBE takes back what this allocator did, and its older one, which colors a graph, allocates the registers. Now the
+// pool gives up as soon as it would have to displace a value. Only the builds checked by hash: their pools give up with the flag at 0x198.
 static const uint64_t kDisplaceHashIvyBridge = 0xa8c5e65905bd32aULL, kDisplaceHashHaswell = 0xa8580b4155b7d70aULL;
 static const size_t kDisplaceSize = 780;
 enum { kNothingToDisplace = 2 };
-typedef int (*DisplaceFn)(char *pool, void *instruction, void *block, void *from, void *to, bool setAside, char *interval, bool a8, bool a9, void **fresh);
-static DisplaceFn originalDisplace;
-static bool isSetAside(const char *pool, const char *interval) {
-    void *previous, *next, *first;
-    memcpy(&previous, interval + 0x88, sizeof previous);
-    memcpy(&next, interval + 0x90, sizeof next);
-    memcpy(&first, pool + 0x160, sizeof first);
-    return previous || next || first == interval;
-}
-static int hookedDisplace(char *pool, void *instruction, void *block, void *from, void *to, bool setAside, char *interval, bool a8, bool a9, void **fresh) {
-    if (!setAside || !isSetAside(pool, interval)) return originalDisplace(pool, instruction, block, from, to, setAside, interval, a8, a9, fresh);
-    if (logging()) fprintf(stderr, "[inteltex] register allocator: a merge point displaced a value twice, the older allocator takes over\n");
+static int giveUpInsteadOfDisplacing(char *pool, void *, void *, void *, void *, bool, char *, bool, bool, void **fresh) {
+    if (logging()) fprintf(stderr, "[inteltex] register allocator: out of registers, the older allocator takes over\n");
     pool[0x198] = true;
     *fresh = nullptr;
     return kNothingToDisplace;
@@ -5961,9 +5951,9 @@ static void hookDisplace(void *iCBE) {
     unsigned char *displace = (unsigned char *)dlsym(iCBE, "_ZN3USC18CTreeScanColorPool8DisplaceERN4iSTD11CLinkedListIPNS_19CGen4LIRInstructionENS_10"
                                                            "CAllocatorEE9CIteratorEPNS_18CGen4LIRBasicBlockENS_9TimeStampESB_bPNS_16LifetimeIntervalEbbRSD_");
     const uint64_t hash = displace ? fnv1a(displace, kDisplaceSize) : 0;
-    if ((hash == kDisplaceHashIvyBridge || hash == kDisplaceHashHaswell) && !disabled("INTEL_DISPLACED_TWICE_FIX"))
-        originalDisplace = (DisplaceFn)hookFunction(displace, (void *)hookedDisplace);
-    if (logging()) fprintf(stderr, "[inteltex] iCBE Displace %s\n", originalDisplace ? "hooked" : "NOT hooked");
+    const bool known = hash == kDisplaceHashIvyBridge || hash == kDisplaceHashHaswell;
+    const bool hooked = known && !disabled("INTEL_DISPLACE_FIX") && hookFunction(displace, (void *)giveUpInsteadOfDisplacing);
+    if (logging()) fprintf(stderr, "[inteltex] iCBE Displace %s\n", hooked ? "hooked" : "NOT hooked");
 }
 static void installICBEHook() {
     static bool done;
