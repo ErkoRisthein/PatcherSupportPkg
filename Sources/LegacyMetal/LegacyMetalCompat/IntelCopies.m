@@ -85,7 +85,7 @@ static void toTexture(id self, SEL _cmd, id buffer, NSUInteger offset, NSUIntege
     id<MTLTexture> temporary = stencilTemporary(to, size, from, options);
     if (temporary) {
         copyBetween(self, to, size, startOf(temporary));
-        driverToTexture(self, from, size, startOf(temporary), options);
+        copyToTexture(self, from, size, startOf(temporary), options);  // not driverToTexture: the copy before may have to wait
         return copyBetween(self, startOf(temporary), size, to);
     }
     if (copiesDepthLevelWrong(to, size, options))
@@ -113,7 +113,7 @@ static void toBuffer(id self, SEL _cmd, id texture, NSUInteger slice, NSUInteger
     id<MTLTexture> temporary = stencilTemporary(from, size, to, options);
     if (temporary) {
         copyBetween(self, from, size, startOf(temporary));
-        return toBufferByRow(self, startOf(temporary), size, to, options);
+        return copyToBuffer(self, startOf(temporary), size, to, options);
     }
     if (copiesDepthLevelWrong(from, size, options))
         return afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) { readDepth(commandBuffer, from, size, to); });
