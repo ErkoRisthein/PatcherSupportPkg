@@ -37,6 +37,8 @@ LLVMValueRef LLVMBuildFAdd(LLVMBuilderRef, LLVMValueRef, LLVMValueRef, const cha
 LLVMValueRef LLVMBuildFCmp(LLVMBuilderRef, int, LLVMValueRef, LLVMValueRef, const char *);
 LLVMValueRef LLVMBuildFDiv(LLVMBuilderRef, LLVMValueRef, LLVMValueRef, const char *);
 LLVMValueRef LLVMBuildFMul(LLVMBuilderRef, LLVMValueRef, LLVMValueRef, const char *);
+LLVMValueRef LLVMBuildFPExt(LLVMBuilderRef, LLVMValueRef, LLVMTypeRef, const char *);
+LLVMValueRef LLVMBuildFPTrunc(LLVMBuilderRef, LLVMValueRef, LLVMTypeRef, const char *);
 LLVMValueRef LLVMBuildFNeg(LLVMBuilderRef, LLVMValueRef, const char *);
 LLVMValueRef LLVMBuildFPToSI(LLVMBuilderRef, LLVMValueRef, LLVMTypeRef, const char *);
 LLVMValueRef LLVMBuildFSub(LLVMBuilderRef, LLVMValueRef, LLVMValueRef, const char *);
@@ -158,6 +160,7 @@ LLVMValueRef LLVMGetIncomingValue(LLVMValueRef, unsigned);
 LLVMValueRef LLVMGetInitializer(LLVMValueRef);
 int LLVMGetInstructionOpcode(LLVMValueRef);
 LLVMBasicBlockRef LLVMGetInstructionParent(LLVMValueRef);
+LLVMBasicBlockRef LLVMGetInsertBlock(LLVMBuilderRef);
 unsigned LLVMGetIntTypeWidth(LLVMTypeRef);
 int LLVMGetLinkage(LLVMValueRef);
 unsigned LLVMGetMDKindIDInContext(LLVMContextRef, const char *, unsigned);

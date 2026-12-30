@@ -32,7 +32,8 @@ enum { LLVMInternalLinkage = 8 };
 enum { LLVMIntegerTypeKind = 8 };
 static const unsigned LLVMAttributeFunctionIndex = ~0u;
 enum { LLVMUDiv = 14, LLVMSDiv = 15, LLVMURem = 17, LLVMSRem = 18, LLVMShl = 20, LLVMLShr = 21, LLVMAShr = 22, LLVMTrunc = 30, LLVMZExt = 31, LLVMSExt = 32 };
-enum { LLVMArrayTypeKind = 11, LLVMVectorTypeKind = 13 };
+enum { LLVMHalfTypeKind = 1, LLVMFloatTypeKind = 2, LLVMArrayTypeKind = 11, LLVMVectorTypeKind = 13 };
+enum { kOrderedGreater = 2, kOrderedLess = 4 };  // LLVMRealPredicate
 extern "C" int passManagerRun(void *self, LLVMModuleRef module) asm("__ZN4llvm6legacy11PassManager3runERNS_6ModuleE");
 // std::unique_ptr<llvm::Module> llvm::CloneModule(const Module *): the result goes to the address in the first argument
 extern "C" void *cloneModule(void *result, LLVMModuleRef module) asm("__ZN4llvm11CloneModuleEPKNS_6ModuleE");
@@ -567,7 +568,6 @@ static unsigned clampArrayLayers(LLVMModuleRef module, Gen &g) {
 // WGSL's bias unclamped: the bias, the last argument of each llvm.nvvm.sample*.bias* call, is clamped first.
 // NVAIR_BIAS_CLAMP. (n53)
 static unsigned clampSampleBias(LLVMModuleRef module, Gen &g) {
-    enum { kOrderedGreater = 2, kOrderedLess = 4 };  // LLVMRealPredicate
     const double kMinBias = -16.0, kMaxBias = 15.99;
     LLVMTypeRef f32 = LLVMFloatTypeInContext(g.context);
     unsigned fixed = 0;
@@ -3151,6 +3151,279 @@ static unsigned scalarizeOddVectors(LLVMModuleRef module, Gen &g) {
     return (unsigned)ops.size();
 }
 
+// ---- simd_shuffle_rotate_up/_down and simd_shuffle_and_fill_up/_down ---------------------------------------------------
+// The plugin makes all four the shuffle's butterfly mode, which is simd_shuffle_xor (with the filling value as the mask): a
+// rotation by 1 gave lanes 1 0 3 2, a fill any lane. Here they are made of simd_shuffle: with a lane's place in its row of
+// `modulo` lanes (a rotation's row is the whole group), the value is from the place `distance` lower (up) or higher (down)
+// in the row, going round; past the row's end a fill takes it from the filling data. NVAIR_ROTATE_FIX. (n72)
+enum { kGroupLanes = 32 };  // the plugin's threads_per_simdgroup
+static const struct { const char *name; bool up, fills; } kLaneMoves[] = {
+    {"air.simd_shuffle_rotate_up.", true, false}, {"air.simd_shuffle_rotate_down.", false, false},
+    {"air.simd_shuffle_and_fill_up.", true, true}, {"air.simd_shuffle_and_fill_down.", false, true},
+};
+static unsigned moveLanes(LLVMModuleRef module, Gen &g) {
+    if (LLVMValueRef size = LLVMGetNamedFunction(module, "air.get_simdgroup_size.i16"))  // the modulo of a fill without one
+        if (isInt(LLVMGetReturnType(LLVMGetElementType(LLVMTypeOf(size))), 16))
+            for (LLVMValueRef call : callsTo(size, 0)) LLVMReplaceAllUsesWith(call, LLVMConstInt(g.i16, kGroupLanes, 0)), LLVMInstructionEraseFromParent(call);
+    unsigned moved = 0;
+    LLVMBuilderRef b = nullptr;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        const char *name = LLVMGetValueName(f);
+        for (const auto &move : kLaneMoves) {
+            if (!startsWith(name, move.name) || !LLVMIsDeclaration(f)) continue;
+            LLVMTypeRef type = LLVMGetReturnType(LLVMGetElementType(LLVMTypeOf(f))), params[2] = {type, g.i16};
+            char shuffleName[128];
+            snprintf(shuffleName, sizeof shuffleName, "air.simd_shuffle.%s", name + strlen(move.name));
+            for (LLVMValueRef call : callsTo(f, move.fills ? 4 : 2)) {
+                LLVMValueRef data = LLVMGetOperand(call, 0), distance = LLVMGetOperand(call, move.fills ? 2 : 1);
+                if (LLVMTypeOf(data) != type || !isInt(LLVMTypeOf(distance), 16)) break;
+                if (!b) b = LLVMCreateBuilderInContext(g.context);
+                LLVMPositionBuilderBefore(b, call);
+                LLVMValueRef shuffle = g.intrinsic(shuffleName, type, params, 2);
+                LLVMValueRef lane = LLVMBuildCall(b, g.intrinsic("llvm.nvvm.read.sreg.lane.id", g.i32, nullptr, 0), nullptr, 0, "");
+                LLVMValueRef row = move.fills ? LLVMBuildZExt(b, LLVMGetOperand(call, 3), g.i32, "") : g.c32(kGroupLanes);
+                LLVMValueRef place = LLVMBuildURem(b, lane, row, ""), way = LLVMBuildURem(b, LLVMBuildZExt(b, distance, g.i32, ""), row, "");
+                LLVMValueRef from = LLVMBuildAdd(b, place, move.up ? LLVMBuildSub(b, row, way, "") : way, "");  // 0 to 2 * row - 1
+                LLVMValueRef roundOnce = LLVMBuildICmp(b, LLVMIntUGE, from, row, "");
+                LLVMValueRef wrapped = LLVMBuildSelect(b, roundOnce, LLVMBuildSub(b, from, row, ""), from, "");
+                LLVMValueRef source = LLVMBuildTrunc(b, LLVMBuildAdd(b, LLVMBuildSub(b, lane, place, ""), wrapped, ""), g.i16, "");
+                LLVMValueRef args[2] = {data, source}, result = LLVMBuildCall(b, shuffle, args, 2, "");
+                if (move.fills) {  // up: not gone round = from the filling; down: gone round
+                    args[0] = LLVMGetOperand(call, 1);
+                    LLVMValueRef filling = LLVMBuildCall(b, shuffle, args, 2, "");
+                    result = LLVMBuildSelect(b, roundOnce, move.up ? result : filling, move.up ? filling : result, "");
+                }
+                LLVMReplaceAllUsesWith(call, result);
+                LLVMInstructionEraseFromParent(call);
+                moved++;
+            }
+        }
+    }
+    if (b) LLVMDisposeBuilder(b);
+    return moved;
+}
+
+// ---- SIMD-group functions from the hardware's vote --------------------------------------------------------------------
+// The plugin has no SIMD-group reduction, ballot, vote or broadcast_first, though GK104 has VOTE: which lanes are here.
+// Its back end can't be asked for one, so a vote is written as a shuffle no shader gets from the plugin (lane kVoteLane,
+// lane mask kVoteMask) and made VOTE.ANY in the finished code (swapVotes). Each has a number of its own: two equal ones
+// in both branches of an if would be merged before it. The rest is built from the mask and shuffles. Without the way
+// into the finished code the functions stay unanswered. simd_is_helper_thread is the register SR_THREAD_KILL, which the
+// plugin can't read either: a fragment function reads ctaid.z in its place, a kernel's register. NVAIR_SIMD_GROUPS. (n71)
+enum : unsigned { kVoteLane = 21, kVoteMask = 0x0a1f, kVoteNumber = 0x51070000 };
+static bool votesCanBeSwapped;
+static thread_local unsigned votesMade, helperReads;
+
+struct SimdGroup {
+    Gen &g;
+    LLVMValueRef f;  // the body being built, at g.b
+    LLVMValueRef lane() { return g.call(g.intrinsic("llvm.nvvm.read.sreg.lane.id", g.i32, nullptr, 0), nullptr, 0); }
+    LLVMValueRef shuffle(LLVMValueRef value, LLVMValueRef from, unsigned mask = 31) {
+        LLVMTypeRef params[4] = {g.i32, g.i32, g.i32, g.i32};
+        LLVMValueRef args[4] = {g.c32(0), value, from, g.c32(mask)};
+        return g.call(g.intrinsic("llvm.nvvm.shfl.i32", g.i32, params, 4), args, 4);
+    }
+    LLVMValueRef vote() { return shuffle(LLVMBuildXor(g.b, lane(), g.c32(kVoteNumber + votesMade++), ""), g.c32(kVoteLane), kVoteMask); }
+    LLVMBasicBlockRef block() { return LLVMAppendBasicBlockInContext(g.context, f, ""); }
+    LLVMValueRef phi(LLVMTypeRef type, LLVMValueRef a, LLVMBasicBlockRef fromA, LLVMValueRef b, LLVMBasicBlockRef fromB) {
+        LLVMValueRef p = LLVMBuildPhi(g.b, type, ""), values[2] = {a, b};
+        LLVMBasicBlockRef blocks[2] = {fromA, fromB};
+        LLVMAddIncoming(p, values, blocks, b ? 2 : 1);
+        return p;
+    }
+    // the lanes of `active` where c is true: those that take the branch, or all but those that don't
+    LLVMValueRef ballot(LLVMValueRef c, LLVMValueRef active) {
+        LLVMBasicBlockRef yes = block(), no = block(), end = block();
+        LLVMBuildCondBr(g.b, c, yes, no);
+        LLVMPositionBuilderAtEnd(g.b, yes);
+        LLVMValueRef with = vote();
+        LLVMBuildBr(g.b, end);
+        LLVMPositionBuilderAtEnd(g.b, no);
+        LLVMValueRef without = LLVMBuildXor(g.b, active, vote(), "");
+        LLVMBuildBr(g.b, end);
+        LLVMPositionBuilderAtEnd(g.b, end);
+        return phi(g.i32, with, yes, without, no);
+    }
+};
+
+enum GroupOp { kGroupSum, kGroupProduct, kGroupMin, kGroupMax, kGroupAnd, kGroupOr, kGroupXor };
+enum GroupLanes { kAllLanes, kLanesUpToThis, kLanesBeforeThis };
+static const struct { const char *name; GroupOp op; GroupLanes lanes; } kReductions[] = {
+    {"air.simd_sum.", kGroupSum, kAllLanes}, {"air.simd_product.", kGroupProduct, kAllLanes}, {"air.simd_min.", kGroupMin, kAllLanes},
+    {"air.simd_max.", kGroupMax, kAllLanes}, {"air.simd_and.", kGroupAnd, kAllLanes}, {"air.simd_or.", kGroupOr, kAllLanes},
+    {"air.simd_xor.", kGroupXor, kAllLanes}, {"air.simd_prefix_inclusive_sum.", kGroupSum, kLanesUpToThis},
+    {"air.simd_prefix_inclusive_product.", kGroupProduct, kLanesUpToThis}, {"air.simd_prefix_exclusive_sum.", kGroupSum, kLanesBeforeThis},
+    {"air.simd_prefix_exclusive_product.", kGroupProduct, kLanesBeforeThis},
+};
+
+// One 8-, 16- or 32-bit value of every lane in `active`, combined in 32 bits: a loop over the mask, the same turns for all lanes
+static LLVMValueRef reduceLanes(SimdGroup &s, LLVMValueRef x, LLVMValueRef active, GroupOp op, GroupLanes lanes, bool isSigned) {
+    Gen &g = s.g;
+    LLVMBuilderRef b = g.b;
+    LLVMTypeRef type = LLVMTypeOf(x), f32 = LLVMFloatTypeInContext(g.context);
+    int kind = LLVMGetTypeKind(type);
+    bool isFloat = kind == LLVMHalfTypeKind || kind == LLVMFloatTypeKind;
+    LLVMTypeRef wide = isFloat ? f32 : g.i32;
+    LLVMValueRef v = type == wide ? x : isFloat ? LLVMBuildFPExt(b, x, f32, "") : isSigned ? LLVMBuildSExt(b, x, g.i32, "") : LLVMBuildZExt(b, x, g.i32, "");
+    LLVMValueRef bits = isFloat ? LLVMBuildBitCast(b, v, g.i32, "") : v, self = s.lane(), start;
+    switch (op) {
+        case kGroupProduct: start = isFloat ? LLVMConstReal(f32, 1) : g.c32(1); break;
+        case kGroupMin: start = isFloat ? LLVMConstReal(f32, INFINITY) : g.c32(isSigned ? 0x7fffffff : ~0u); break;
+        case kGroupMax: start = isFloat ? LLVMConstReal(f32, -INFINITY) : g.c32(isSigned ? 0x80000000 : 0); break;
+        case kGroupAnd: start = g.c32(~0u); break;
+        default: start = LLVMConstNull(wide); break;
+    }
+    LLVMBasicBlockRef before = LLVMGetInsertBlock(b), loop = s.block(), end = s.block();
+    LLVMBuildBr(b, loop);
+    LLVMPositionBuilderAtEnd(b, loop);
+    LLVMValueRef left = s.phi(g.i32, active, before, nullptr, nullptr), sum = s.phi(wide, start, before, nullptr, nullptr);
+    LLVMValueRef k = g.count32("cttz", left), y = s.shuffle(bits, k), next = nullptr;
+    if (isFloat) y = LLVMBuildBitCast(b, y, f32, "");
+    int below = isFloat ? (int)kOrderedLess : isSigned ? LLVMIntSLT : LLVMIntULT, above = isFloat ? (int)kOrderedGreater : isSigned ? LLVMIntSGT : LLVMIntUGT;
+    auto pick = [&](int predicate) {
+        return LLVMBuildSelect(b, isFloat ? LLVMBuildFCmp(b, predicate, y, sum, "") : LLVMBuildICmp(b, predicate, y, sum, ""), y, sum, "");
+    };
+    switch (op) {
+        case kGroupSum: next = isFloat ? LLVMBuildFAdd(b, sum, y, "") : LLVMBuildAdd(b, sum, y, ""); break;
+        case kGroupProduct: next = isFloat ? LLVMBuildFMul(b, sum, y, "") : LLVMBuildMul(b, sum, y, ""); break;
+        case kGroupMin: next = pick(below); break;
+        case kGroupMax: next = pick(above); break;
+        case kGroupAnd: next = LLVMBuildAnd(b, sum, y, ""); break;
+        case kGroupOr: next = LLVMBuildOr(b, sum, y, ""); break;
+        case kGroupXor: next = LLVMBuildXor(b, sum, y, ""); break;
+    }
+    if (lanes != kAllLanes) next = LLVMBuildSelect(b, LLVMBuildICmp(b, lanes == kLanesUpToThis ? LLVMIntULE : LLVMIntULT, k, self, ""), next, sum, "");
+    LLVMValueRef rest = LLVMBuildAnd(b, left, LLVMBuildSub(b, left, g.c32(1), ""), "");
+    LLVMAddIncoming(left, &rest, &loop, 1);
+    LLVMAddIncoming(sum, &next, &loop, 1);
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntNE, rest, g.c32(0), ""), loop, end);
+    LLVMPositionBuilderAtEnd(b, end);
+    return type == wide ? next : isFloat ? LLVMBuildFPTrunc(b, next, type, "") : LLVMBuildTrunc(b, next, type, "");
+}
+
+// The value of the first active lane, in 32 bits
+static LLVMValueRef firstLanes(SimdGroup &s, LLVMValueRef x, LLVMValueRef active) {
+    Gen &g = s.g;
+    LLVMTypeRef type = LLVMTypeOf(x), f32 = LLVMFloatTypeInContext(g.context);
+    int kind = LLVMGetTypeKind(type);
+    LLVMValueRef first = g.count32("cttz", active);
+    if (kind == LLVMFloatTypeKind) return LLVMBuildBitCast(g.b, s.shuffle(LLVMBuildBitCast(g.b, x, g.i32, ""), first), type, "");
+    if (kind == LLVMHalfTypeKind) {
+        LLVMValueRef y = s.shuffle(LLVMBuildBitCast(g.b, LLVMBuildFPExt(g.b, x, f32, ""), g.i32, ""), first);
+        return LLVMBuildFPTrunc(g.b, LLVMBuildBitCast(g.b, y, f32, ""), type, "");
+    }
+    if (type == g.i32) return s.shuffle(x, first);
+    return LLVMBuildTrunc(g.b, s.shuffle(LLVMBuildZExt(g.b, x, g.i32, ""), first), type, "");
+}
+
+static bool groupValue(LLVMTypeRef type) {
+    if (LLVMGetTypeKind(type) == LLVMVectorTypeKind) type = LLVMGetElementType(type);
+    int kind = LLVMGetTypeKind(type);
+    return kind == LLVMFloatTypeKind || kind == LLVMHalfTypeKind || isInt(type, 8) || isInt(type, 16) || isInt(type, 32);
+}
+
+// The result of the call, or null: not one of these. Nothing is built then.
+static LLVMValueRef buildGroupFunction(SimdGroup &s, const char *name, LLVMTypeRef result) {
+    Gen &g = s.g;
+    LLVMBuilderRef b = g.b;
+    unsigned count = LLVMCountParams(s.f);
+    LLVMValueRef x = count == 1 ? LLVMGetParam(s.f, 0) : nullptr;
+    bool truth = x && isInt(LLVMTypeOf(x), 1), mask = x && isInt(LLVMTypeOf(x), 64);
+    if (!strcmp(name, "air.simd_active_threads_mask.i64") && !count && isInt(result, 64)) return g.wide(s.vote());
+    if (!strcmp(name, "air.simd_is_first") && !count && isInt(result, 1)) return LLVMBuildICmp(b, LLVMIntEQ, s.lane(), g.count32("cttz", s.vote()), "");
+    if (!strcmp(name, "air.simd_is_helper_thread") && !count && isInt(result, 1) && !LLVMGetNamedMetadataNumOperands(g.module, "air.kernel")) {
+        helperReads++;
+        return LLVMBuildICmp(b, LLVMIntNE, g.call(g.intrinsic("llvm.nvvm.read.sreg.ctaid.z", g.i32, nullptr, 0), nullptr, 0), g.c32(0), "");
+    }
+    if (!strcmp(name, "air.simd_ballot.i64") && truth && isInt(result, 64)) return g.wide(s.ballot(x, s.vote()));
+    if (!strcmp(name, "air.simd_any") && truth && isInt(result, 1)) return LLVMBuildICmp(b, LLVMIntNE, s.ballot(x, s.vote()), g.c32(0), "");
+    if (!strcmp(name, "air.simd_all") && truth && isInt(result, 1)) {
+        LLVMValueRef active = s.vote();
+        return LLVMBuildICmp(b, LLVMIntEQ, s.ballot(x, active), active, "");
+    }
+    // simd_vote's any() and all() look at the group's 32 bits, not at which threads are active; the higher bits are undefined
+    if (!strcmp(name, "air.simd_vote_any.i64") && mask && isInt(result, 1)) return LLVMBuildICmp(b, LLVMIntNE, g.lo(x), g.c32(0), "");
+    if (!strcmp(name, "air.simd_vote_all.i64") && mask && isInt(result, 1)) return LLVMBuildICmp(b, LLVMIntEQ, g.lo(x), g.c32(~0u), "");
+    if (!x || LLVMTypeOf(x) != result || !groupValue(result)) return nullptr;
+    const char *type = nullptr;
+    int reduction = -1;
+    for (int i = 0; i < (int)(sizeof kReductions / sizeof *kReductions); i++)
+        if (startsWith(name, kReductions[i].name)) reduction = i, type = name + strlen(kReductions[i].name);
+    if (reduction < 0 && !startsWith(name, "air.simd_broadcast_first.")) return nullptr;
+    bool isSigned = type && type[0] == 's';
+    LLVMValueRef active = s.vote();
+    auto one = [&](LLVMValueRef v) {
+        return reduction < 0 ? firstLanes(s, v, active) : reduceLanes(s, v, active, kReductions[reduction].op, kReductions[reduction].lanes, isSigned);
+    };
+    if (LLVMGetTypeKind(result) != LLVMVectorTypeKind) return one(x);
+    LLVMValueRef r = LLVMGetUndef(result);
+    for (unsigned i = 0; i < LLVMGetVectorSize(result); i++) r = LLVMBuildInsertElement(b, r, one(LLVMBuildExtractElement(b, x, g.c32(i), "")), g.c32(i), "");
+    return r;
+}
+
+static unsigned buildGroupFunctions(LLVMModuleRef module, Gen &g) {
+    if (!votesCanBeSwapped) return 0;
+    std::vector<LLVMValueRef> functions;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+        if (startsWith(LLVMGetValueName(f), "air.simd_") && LLVMIsDeclaration(f) && LLVMGetFirstUse(f)) functions.push_back(f);
+    unsigned built = 0;
+    for (LLVMValueRef f : functions)
+        for (LLVMValueRef call : callsTo(f)) {  // a body for each call: its votes have their own numbers
+            LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(f));
+            LLVMValueRef body = LLVMAddFunction(module, "nvair.simd", type);
+            g.b = LLVMCreateBuilderInContext(g.context);
+            SimdGroup s = {g, body};
+            LLVMPositionBuilderAtEnd(g.b, s.block());
+            LLVMValueRef r = buildGroupFunction(s, LLVMGetValueName(f), LLVMGetReturnType(type));
+            if (r) LLVMBuildRet(g.b, r);
+            LLVMDisposeBuilder(g.b), g.b = nullptr;
+            if (!r) { LLVMDeleteFunction(body); break; }
+            markInline(g.context, body);
+            LLVMSetOperand(call, LLVMGetNumOperands(call) - 1, body);  // the callee is the last operand
+            built++;
+        }
+    return built;
+}
+
+// SHFL.IDX $d, $s, kVoteLane, kVoteMask -> VOTE.ANY $d (of the predicate that is always true), and S2R $d, SR_CTAid.Z ->
+// S2R $d, SR_THREAD_KILL: the join flag, the condition and the destination stay where they are, and each writes one 32-bit
+// register. GK104's encodings.
+static const uint64_t kKeptFields = 1ull << 4 | 15ull << 10 | 63ull << 14, kShuffleSource = 63ull << 20;
+static const struct Swap { uint64_t ignored, from, to; } kVoteSwap = {kKeptFields | kShuffleSource, 0x8c287c0054000365, 0x49c0000000700024},
+                                                         kHelperSwap = {kKeptFields, 0x2c0000009c000004, 0x2c0000004c000004};
+static unsigned swapInstructions(uint8_t *code, size_t size, const Swap &swap) {
+    unsigned swapped = 0;
+    for (size_t at = 0; at + 8 <= size; at += 8) {
+        uint64_t word;
+        memcpy(&word, code + at, 8);
+        if ((word & ~swap.ignored) != swap.from) continue;
+        word = swap.to | (word & kKeptFields);
+        memcpy(code + at, &word, 8);
+        swapped++;
+    }
+    return swapped;
+}
+
+typedef int (*BuildRequest)(void *, void *, void *, unsigned, void *, uint8_t **, size_t *, void *, void *, void *, void *);
+static BuildRequest buildRequest;
+static int hookedBuildRequest(void *compiler, void *request, void *module, unsigned options, void *p, uint8_t **reply, size_t *size, void *o2, void *o3, void *o4, void *o5) {
+    votesMade = helperReads = 0;
+    int error = buildRequest(compiler, request, module, options, p, reply, size, o2, o3, o4, o5);
+    if (!error && reply && *reply && size) {
+        unsigned votes = votesMade ? swapInstructions(*reply, *size, kVoteSwap) : 0, reads = helperReads ? swapInstructions(*reply, *size, kHelperSwap) : 0;
+        if (logging() && (votesMade || helperReads)) fprintf(stderr, "[nvair] %u of %u vote(s) and %u of %u helper register read(s) put into the finished code\n", votes, votesMade, reads, helperReads);
+    }
+    return error;
+}
+// OCLP's wrapper looks the plugin's entry points up by name
+static void *hookedSymbol(void *handle, const char *name) {
+    void *symbol = dlsym(handle, name);
+    if (!symbol || strcmp(name, "MTLCompilerBuildRequestWithOptions")) return symbol;
+    buildRequest = (BuildRequest)symbol;
+    votesCanBeSwapped = true;
+    return (void *)hookedBuildRequest;
+}
+
 // The module fixes, in the order they run (each counts what it rewrote; 0 = nothing to do). A null switch name: the
 // fix reads its own switches. needsInlining: the fix calls bodies made internal and always_inline, inlined afterwards.
 struct ModuleFix {
@@ -3160,6 +3433,8 @@ struct ModuleFix {
     bool needsInlining;
 };
 static const ModuleFix kModuleFixes[] = {
+    {"NVAIR_ROTATE_FIX", moveLanes, "[nvair] %u SIMD-group rotation(s) and fill(s) made of shuffles\n", false},
+    {"NVAIR_SIMD_GROUPS", buildGroupFunctions, "[nvair] %u SIMD-group function(s) built from votes\n", true},
     {"NVAIR_CALL_CHAIN_LOOP", rollCallChains, "[nvair] %u chain(s) of calls to a large function made loops\n", true},
     {"NVAIR_INLINE_ASM_FIX", [](LLVMModuleRef m, Gen &) { return dropUnusedInlineAsmCalls(m); }, "[nvair] %u inline asm call(s) dropped\n", false},
     {"NVAIR_ARRAY_STRUCT_FIX", unwrapArrayStructs, "[nvair] %u private array(s) in a struct (metal::array) made plain arrays\n", false},  // before the private-array fixes
@@ -3251,6 +3526,7 @@ static void installIntoPlugin() {
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         const char *name = _dyld_get_image_name(i);
         if (!isPlugin(name)) continue;
+        redirectImportedPointer((const mach_header_64 *)_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i), (void *)dlsym, (void *)hookedSymbol);
         unsigned n = redirectImportedPointer((const mach_header_64 *)_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i),
                                              (void *)passManagerRun, (void *)hookedRun);
         if (n) n += redirectImportedPointer((const mach_header_64 *)_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i),
