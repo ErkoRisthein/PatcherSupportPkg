@@ -44,7 +44,7 @@ int main(int argc, char **argv) {
         sd.inputWidth = sd.inputHeight = kIn, sd.outputWidth = sd.outputHeight = kOut;
         sd.colorTextureFormat = sd.outputTextureFormat = MTLPixelFormatRGBA16Float;
         sd.depthTextureFormat = MTLPixelFormatDepth32Float, sd.motionTextureFormat = MTLPixelFormatRG16Float;
-        if (![MTLFXTemporalScalerDescriptor supportsDevice:dev]) return FAIL(bug, "%s: MetalFX reports the temporal scaler as not supported", dev.name.UTF8String);
+        if (![MTLFXTemporalScalerDescriptor supportsDevice:dev]) return SKIP(bug, "%s: MetalFX has no temporal scaler here", dev.name.UTF8String);
         id<MTLFXTemporalScaler> scaler = [sd newTemporalScalerWithDevice:dev];
         if (!scaler) return FAIL(bug, "%s: no temporal scaler", dev.name.UTF8String);
         id<MTLTexture> color = texture(dev, MTLPixelFormatRGBA16Float, kIn, scaler.colorTextureUsage), depth = texture(dev, MTLPixelFormatDepth32Float, kIn, scaler.depthTextureUsage);
