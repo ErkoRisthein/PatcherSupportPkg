@@ -848,7 +848,23 @@ static BOOL needsStencil8StandIn(MTLTextureDescriptor *descriptor) {
            membersOffset && resOffset >= 0 && setGlobalSRD;
 }
 
+// Metal's validation layer (Xcode turns it on) checks copies, passes and pipelines against the pixel format its own wrapper of the texture
+// reports, so there a stand-in is what the app asked for.
+@interface NSObject (ValidationLayerWrapper)
+- (id)baseObject;
+@end
+static MTLPixelFormat (*origValidatedPixelFormat)(id, SEL);
+static MTLPixelFormat validatedPixelFormat(id wrapper, SEL _cmd) {
+    return isStencil8StandIn([wrapper baseObject]) ? MTLPixelFormatStencil8 : origValidatedPixelFormat(wrapper, _cmd);
+}
+static void showStandInsAsStencil8ToValidation(void) {
+    Class wrapper = objc_getClass("MTLToolsTexture");
+    if (wrapper) origValidatedPixelFormat = (MTLPixelFormat (*)(id, SEL))swizzle(wrapper, @selector(pixelFormat), (IMP)validatedPixelFormat);
+}
+
 static void finishStencil8StandIn(void *texture) {
+    static dispatch_once_t once;  // not earlier: the layer is loaded when the app asks for a device
+    dispatch_once(&once, ^{ showStandInsAsStencil8ToValidation(); });
     id<MTLTexture> t = (__bridge id)texture, view = [t newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
     unsigned slot = (unsigned)*(uint64_t *)((uint8_t *)texture + membersOffset + 0x50);
     if (view && slot) {
