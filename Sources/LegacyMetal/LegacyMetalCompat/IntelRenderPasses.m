@@ -121,7 +121,7 @@ static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) 
     if (depthAdded) keepDepthOutOfStencilPass(encoder);
     if (pass.hasDepth) clearDepthWithDraw(&pass, encoder);
     setDefaultViewport(encoder, &pass);
-    if (pass.hasDepth) resolveClearedDepth(&pass);
+    if (pass.hasDepth) resolveMultisampledDepth(&pass);
     texturesWrittenByPass(&pass);  // last: after the copies out of temporaries
     if (pass.afterwards) {
         anyAfterwards = YES;

@@ -96,13 +96,13 @@ void attachOwnersOfViews(IntelPass *pass) {
     report("depth attached as the texture that a view shows");
 }
 
-// On Ivy Bridge a later pass sees a clear of multisampled depth only in the texture's first quarter. A compute read makes the driver
-// write all of it. (s66)
-void resolveClearedDepth(IntelPass *pass) {
+// On Ivy Bridge a later pass sees a clear of multisampled depth only in the texture's first quarter, and what a pass draws over loaded
+// depth not at all. A compute read makes the driver write all of it. (s66, s108)
+void resolveMultisampledDepth(IntelPass *pass) {
     MTLRenderPassDepthAttachmentDescriptor *depth = pass->asked.depthAttachment;
     id<MTLTexture> texture = depth.texture;
     if (texture.textureType != MTLTextureType2DMultisample || !(texture.usage & MTLTextureUsageShaderRead) ||
-        depth.loadAction != MTLLoadActionClear || !isIvyBridgeDriver())
+        depth.storeAction == MTLStoreActionDontCare || !isIvyBridgeDriver())
         return;
     id<MTLCommandBuffer> commandBuffer = pass->commandBuffer;
     id<MTLDevice> device = commandBuffer.device;
@@ -118,6 +118,6 @@ void resolveClearedDepth(IntelPass *pass) {
         [compute setBuffer:scratch offset:0 atIndex:0];
         [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
         [compute endEncoding];
-        report("cleared multisampled depth resolved by a compute read");
+        report("multisampled depth resolved by a compute read");
     });
 }
