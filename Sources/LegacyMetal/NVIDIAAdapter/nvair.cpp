@@ -2079,10 +2079,13 @@ static unsigned fixDepthChannels(LLVMModuleRef module, Gen &g) {
     for (const char *list : {"air.fragment", "air.vertex"})
         for (EntryPoint &entry : entryPoints(module, list)) {
             bool used[kBufferIndexCount] = {false}, angle = false;
-            std::vector<std::pair<long, long>> textures;  // (binding, parameter)
+            std::vector<std::pair<long, long>> textures, atomicTextures;  // (binding, parameter)
+            std::vector<LLVMValueRef> own;  // without the atomic textures' hidden buffers: those are counted for unused textures too
+            std::vector<int> taken;
             for (LLVMValueRef arg : entry.args) {
                 std::vector<LLVMValueRef> f = metadataOperands(arg);
                 if (f.size() < 2 || !LLVMIsAConstantInt(f[0])) continue;
+                if (!argumentNamed(f, "__nvta_")) own.push_back(arg);
                 if (isBufferArgument(f)) {
                     markBufferIndices(f, used);
                     angle |= argumentNamed(f, "ANGLE_angleUniforms");
@@ -2090,8 +2093,8 @@ static unsigned fixDepthChannels(LLVMModuleRef module, Gen &g) {
                     textures.push_back({metadataFieldAfter(f, "air.location_index"), (long)LLVMConstIntGetZExtValue(f[0])});
                 }
             }
-            if (!angle || textures.empty()) continue;
-            int hidden = freeBufferIndex(used, kHighestHiddenBuffer, lowestHiddenBuffer(list));
+            if (!angle || textures.empty() || !atomicTextureBuffers(own, lowestHiddenBuffer(list), atomicTextures, taken)) continue;
+            int hidden = freeBufferIndex(used, taken.empty() ? kHighestHiddenBuffer : taken.back() - 1, lowestHiddenBuffer(list));
             if (hidden < 0) continue;
             std::vector<std::pair<LLVMValueRef, long>> calls = textureSamplesAndReads(entry.function, textures);
             if (calls.empty()) continue;
