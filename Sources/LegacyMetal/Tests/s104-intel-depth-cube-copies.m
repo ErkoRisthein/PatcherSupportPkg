@@ -1,0 +1,93 @@
+// s104-intel-depth-cube-copies: a copy out of a depth cube's face must hold what was last drawn into it. Ivy Bridge's driver brings a cube
+// up to date for copies only when its first face was drawn as well: a face drawn alone was copied as it was before (Chrome's
+// blitFramebuffer out of a cube map). Fix: LegacyMetalCompat/IntelDepthCopies.m. Checks: every face of cubes and cube arrays, with one and
+// four mip levels, drawn alone after a clear of that face or of all, copied into a texture and a buffer. Argument: GPU name.
+#import "repro.h"
+
+enum { kSize = 16 };
+static const float kDepths[4] = {0.2f, 0.4f, 0.6f, 0.8f};  // one for each quadrant
+static NSString *const kSource =
+    @"#include <metal_stdlib>\nusing namespace metal;\n"
+    "vertex float4 full(uint i [[vertex_id]], constant float &z [[buffer(0)]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, z, 1); }\n";
+
+typedef struct { MTLTextureType type; NSUInteger slices; const char *name; } Shape;
+
+static void pass(id<MTLCommandBuffer> cb, id<MTLTexture> texture, NSUInteger slice, MTLLoadAction load, void (^draw)(id<MTLRenderCommandEncoder>)) {
+    MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+    d.depthAttachment.texture = texture, d.depthAttachment.slice = slice;
+    d.depthAttachment.loadAction = load, d.depthAttachment.clearDepth = 1, d.depthAttachment.storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> encoder = [cb renderCommandEncoderWithDescriptor:d];
+    if (draw) draw(encoder);
+    [encoder endEncoding];
+}
+
+int main(int argc, char **argv) { @autoreleasepool {
+    const char *bug = "s104-intel-depth-cube-copies";
+    id<MTLDevice> dev = reproDevice(argc, argv, "Intel");
+    if (!dev) return SKIP(bug, "no such GPU");
+    const char *name = dev.name.UTF8String;
+    NSError *error = nil;
+    id<MTLLibrary> library = [dev newLibraryWithSource:kSource options:nil error:&error];
+    if (!library) return FAIL(bug, "%s: %s", name, error.localizedDescription.UTF8String);
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    MTLDepthStencilDescriptor *state = [MTLDepthStencilDescriptor new];
+    state.depthCompareFunction = MTLCompareFunctionAlways, state.depthWriteEnabled = YES;
+    id<MTLDepthStencilState> writes = [dev newDepthStencilStateWithDescriptor:state];
+    const MTLPixelFormat formats[] = {MTLPixelFormatDepth32Float, MTLPixelFormatDepth16Unorm};
+    const Shape shapes[] = {{MTLTextureTypeCube, 6, "cube"}, {MTLTextureTypeCubeArray, 12, "cube array"}};
+    int checks = 0;
+    for (int f = 0; f < 2; f++) {
+        MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+        p.vertexFunction = [library newFunctionWithName:@"full"], p.depthAttachmentPixelFormat = formats[f];
+        id<MTLRenderPipelineState> pipeline = [dev newRenderPipelineStateWithDescriptor:p error:&error];
+        if (!pipeline) return FAIL(bug, "%s: %s", name, error.localizedDescription.UTF8String);
+        for (int s = 0; s < 2; s++) for (NSUInteger levels = 1; levels <= 4; levels += 3) for (NSUInteger slice = 0; slice < shapes[s].slices; slice++)
+        for (int clearsAll = 0; clearsAll < 2; clearsAll++) for (int intoTexture = 0; intoTexture < 2; intoTexture++) {
+            MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+            d.textureType = shapes[s].type, d.pixelFormat = formats[f], d.width = d.height = kSize, d.mipmapLevelCount = levels, d.arrayLength = shapes[s].slices / 6;
+            d.storageMode = MTLStorageModePrivate, d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            id<MTLTexture> cube = [dev newTextureWithDescriptor:d];
+            const NSUInteger texel = f ? 2 : 4;
+            id<MTLBuffer> out = [dev newBufferWithLength:kSize * kSize * texel options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            for (NSUInteger i = 0; i < shapes[s].slices; i++) if (clearsAll || i == slice) pass(cb, cube, i, MTLLoadActionClear, nil);
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];  // brings the cube up to date, so that only the drawing below counts
+            [blit copyFromTexture:cube sourceSlice:slice sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(kSize, kSize, 1)
+                         toBuffer:out destinationOffset:0 destinationBytesPerRow:kSize * texel destinationBytesPerImage:kSize * kSize * texel];
+            [blit endEncoding];
+            pass(cb, cube, slice, MTLLoadActionLoad, ^(id<MTLRenderCommandEncoder> encoder) {
+                [encoder setRenderPipelineState:pipeline];
+                [encoder setDepthStencilState:writes];
+                for (NSUInteger q = 0; q < 4; q++) {
+                    [encoder setScissorRect:(MTLScissorRect){(q & 1) * kSize / 2, (q >> 1) * kSize / 2, kSize / 2, kSize / 2}];
+                    [encoder setVertexBytes:&kDepths[q] length:sizeof(float) atIndex:0];
+                    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                }
+            });
+            id<MTLTexture> from = cube;
+            NSUInteger fromSlice = slice;
+            blit = [cb blitCommandEncoder];
+            if (intoTexture) {  // as Chrome 160 does
+                d.textureType = MTLTextureType2D, d.mipmapLevelCount = d.arrayLength = 1;
+                from = [dev newTextureWithDescriptor:d], fromSlice = 0;
+                [blit copyFromTexture:cube sourceSlice:slice sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(kSize, kSize, 1)
+                            toTexture:from destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            }
+            [blit copyFromTexture:from sourceSlice:fromSlice sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(kSize, kSize, 1)
+                         toBuffer:out destinationOffset:0 destinationBytesPerRow:kSize * texel destinationBytesPerImage:kSize * kSize * texel];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.error) return FAIL(bug, "%s: %s", name, cb.error.localizedDescription.UTF8String);
+            for (NSUInteger y = 0; y < kSize; y++) for (NSUInteger x = 0; x < kSize; x++) {
+                const NSUInteger at = y * kSize + x;
+                const float want = kDepths[(y >= kSize / 2) * 2 + (x >= kSize / 2)], got = f ? ((uint16_t *)out.contents)[at] / 65535.f : ((float *)out.contents)[at];
+                if (fabsf(got - want) > 1e-4f)
+                    return FAIL(bug, "%s: %s %s, %lu levels, slice %lu drawn alone after %s, copied into a %s: (%lu,%lu) is %.4f, want %.4f", name, f ? "Depth16Unorm" : "Depth32Float",
+                                shapes[s].name, levels, slice, clearsAll ? "a clear of all" : "its clear", intoTexture ? "texture" : "buffer", x, y, got, want);
+            }
+            checks++;
+        }
+    }
+    return PASS(bug, "%s: %d copies of faces drawn alone hold what was drawn", name, checks);
+}}
