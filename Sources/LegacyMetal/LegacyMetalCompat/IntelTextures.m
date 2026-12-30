@@ -14,7 +14,7 @@ static BOOL knowsLayout(Ivar info, Ivar arrayLength) {
     BOOL sizes = strstr(encoding, "{MTLIGAccelTextureInfo=\"hwSurfaceState\"{SGfxSurfaceState") == encoding &&
                  strstr(encoding, "}\"hwSurfaceStateTarget\"{SGfxSurfaceState") && strstr(encoding, "\"SurfaceHorizontalAlignment\"b1");
     return sizes && strstr(encoding, "\"relativeLevel\"S\"relativeLevelRange\"S\"relativeSlice\"S") && arrayLength &&
-           strstr(encoding, "\"resourceOffset\"Q\"\"{?=\"mcsValid\"b1\"hasHiZ\"b1") &&
+           strstr(encoding, "\"resourceOffset\"Q\"\"{?=\"mcsValid\"b1\"hasHiZ\"b1") && strstr(encoding, "\"isTexView\"b1\"isStencilTexView\"b1") &&
            !strcmp(ivar_getTypeEncoding(arrayLength), "Q");
 }
 
@@ -34,7 +34,7 @@ static BOOL hasMoreThanOnePlane(MTLTextureType type, NSUInteger levels, NSUInteg
 // keeps it, for drawing up to 4 times faster, until a level above 0 is first used. (s70, s71, s72, s105) For slices see IntelDepthCopies.m.
 static BOOL hasHiZFlags;
 enum { kDepthState = 0x44, kClearRequirements = 0x5c, kFlags = 0x118 };                       // in m_Info
-enum { kEnablesHiZ = 1 << 22, kClearsHiZ = 1 << 6, kHasHiZ = 1 << 1, kNeedsHiZInit = 1 << 18 };  // in these
+enum { kEnablesHiZ = 1 << 22, kClearsHiZ = 1 << 6, kHasHiZ = 1 << 1, kNeedsHiZInit = 1 << 18, kIsStencilView = 1 << 14 };  // in these
 static _Atomic uint32_t *infoBits(id<MTLTexture> texture, ptrdiff_t field) {
     return (_Atomic uint32_t *)((char *)(__bridge void *)texture + infoOffset + field);
 }
@@ -106,8 +106,15 @@ static id heapNewTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
 }
 
 // Shaders read multisampled Stencil8 wrong past the largest power of two below the width, but Depth32Float_Stencil8's stencil right:
-// such textures are made as that, and their Stencil8 views as X32_Stencil8. Not in heaps, which were sized for Stencil8. (s40, s67)
+// such textures are made as that, and their Stencil8 views as X32_Stencil8. Shaders given the texture itself would read its depth, so it
+// says that it is such a view. Not in heaps, which were sized for Stencil8. (s40, s67, s113)
 static id (*originalNewTexture)(id, SEL, MTLTextureDescriptor *) NS_RETURNS_RETAINED;
+static void showStencilToShaders(id<MTLTexture> texture) {
+    id<MTLTexture> stencil = infoOffset ? [texture newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8] : nil;
+    if (!stencil) return;
+    memcpy(samplerState((__bridge void *)texture), samplerState((__bridge void *)stencil), kSurfaceDwords * sizeof(uint32_t));
+    *infoBits(texture, kFlags) |= kIsStencilView;
+}
 static id newTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) NS_RETURNS_RETAINED;
 static id newTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
     if (descriptor.pixelFormat != MTLPixelFormatStencil8 || descriptor.sampleCount <= 1)
@@ -116,7 +123,9 @@ static id newTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
     changed.pixelFormat = MTLPixelFormatDepth32Float_Stencil8;
     changed.usage |= MTLTextureUsagePixelFormatView;
     report("multisampled Stencil8 texture made as Depth32Float_Stencil8");
-    return originalNewTexture(self, _cmd, changed);
+    id<MTLTexture> texture = originalNewTexture(self, _cmd, changed);
+    if (texture) showStencilToShaders(texture);
+    return texture;
 }
 static MTLPixelFormat viewFormat(id<MTLTexture> texture, MTLPixelFormat format) {
     BOOL standIn = format == MTLPixelFormatStencil8 && texture.sampleCount > 1 && texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;

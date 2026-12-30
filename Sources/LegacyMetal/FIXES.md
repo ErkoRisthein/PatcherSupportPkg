@@ -396,7 +396,7 @@ The rest of `LegacyMetalCompat/`, on OCLP 3.0.0's slimmed 3802 sets: one file pe
 
 | Tests | GPUs | Problem | Fix |
 |---|---|---|---|
-| s40, s67 | both | Shaders read multisampled Stencil8 wrong. | Made as Depth32Float_Stencil8, viewed as X32_Stencil8. |
+| s40, s67, s113 | both | Shaders read multisampled Stencil8 wrong. | Made as Depth32Float_Stencil8, viewed as X32_Stencil8, also where a shader gets the texture itself (it read the depth, a regression of this fix). |
 | s16 | both | A 2D-array view that starts above slice 0 reaches too few slices. | Its surface state gets the right length. |
 | s45, s49 | both | Size queries on writable array views return level 0's size and the texture's layer count. | The surface state's level and depth are set. |
 | s43 | both | Stencil views use the wrong mip alignment. | It is set to 8. |
