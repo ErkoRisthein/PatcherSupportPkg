@@ -37,6 +37,7 @@
 #include "LLVM38.h"
 #include "PluginFile.h"
 #include "CoherentAccesses.h"
+#include "MemoryLimit.h"
 
 extern "C" int passManagerRun(void *self, LLVMModuleRef module) asm("__ZN4llvm6legacy11PassManager3runERNS_6ModuleE");
 
@@ -9106,6 +9107,7 @@ static int hookedRun(void *self, LLVMModuleRef module) {
 
 __attribute__((constructor)) static void installFromConstructor() {
     if (const char *log = getenv("INTELTEX_LOG"); log && log[0] == '/') freopen(log, "a", stderr);
+    watchMemoryLimit();
     installIntoPlugin(true);
 }
 

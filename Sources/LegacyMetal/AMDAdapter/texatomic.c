@@ -18,6 +18,7 @@
 //   TEXATOMIC_DUMP_MODULE=1, TEXATOMIC_DUMP=1   the module / the IL on stderr
 //   TEXATOMIC_LLVM_ARGS="..."   libAMDIL902's own LLVM options (e.g. -print-after-all)
 #include "sihazard.h"
+#include "../Common/MemoryLimit.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -3927,6 +3928,7 @@ static bool isCompilerPlugin(const char *path) {
 }
 
 __attribute__((constructor)) static void installIntoAMDShared(void) {
+    watchMemoryLimit();
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         const char *name = _dyld_get_image_name(i);
         if (!isCompilerPlugin(name)) continue;
