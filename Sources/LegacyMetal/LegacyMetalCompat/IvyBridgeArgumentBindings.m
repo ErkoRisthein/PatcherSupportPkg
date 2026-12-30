@@ -286,6 +286,7 @@ static void abComputeDescOptAsync(id self, SEL _cmd, MTLComputePipelineDescripto
 }
 
 typedef struct { void *data; NSUInteger length, room; } ABBytes;  // a copy of what setBytes got; length 0: nothing
+static _Atomic uint64_t abEncodersGone;
 
 // What an encoder has bound, per stage (0 vertex, 1 fragment, 2 compute), and its pipeline's hidden bindings.
 NAMED_FOR_DRIVER("IvyBridgeBoundResources")
@@ -303,7 +304,8 @@ NAMED_FOR_DRIVER("IvyBridgeBoundResources")
 }
 @end
 @implementation IvyBridgeBoundResources
-- (void)dealloc {
+- (void)dealloc {  // when its encoder goes, before the encoder's memory is free: a new encoder can get that address, so all threads forget theirs
+    atomic_fetch_add_explicit(&abEncodersGone, 1, memory_order_relaxed);
     for (int stage = 0; stage < 3; stage++)
         for (int index = 0; index < 31; index++) free(bytes[stage][index].data);
 }
@@ -314,8 +316,7 @@ typedef __unsafe_unretained IvyBridgeBoundResources *Bound;
 static const void *kABStateKey = &kABStateKey;
 
 // Every setter and draw asks for its encoder's state, and an associated object takes longer to find than the driver needs for a draw:
-// each thread remembers its last encoder. When an encoder goes away all threads forget theirs, since a new one can get its address.
-static _Atomic uint64_t abEncodersGone;
+// each thread remembers its last encoder.
 static __thread struct { const void *encoder, *state; uint64_t gone; } abLast;
 
 static __attribute__((noinline)) void abFindState(id encoder, uint64_t gone) {
@@ -333,14 +334,6 @@ static inline Bound abState(Encoder encoder) {
     if (abLast.encoder != (__bridge const void *)encoder || abLast.gone != gone) abFindState(encoder, gone);
     return (__bridge Bound)abLast.state;
 }
-
-static void (*abOrigDealloc[2])(__unsafe_unretained id, SEL);
-static void abForgetEncoder(Encoder self, SEL _cmd, int kind) {
-    atomic_fetch_add_explicit(&abEncodersGone, 1, memory_order_relaxed);
-    abOrigDealloc[kind](self, _cmd);
-}
-static void abDeallocRender(Encoder self, SEL _cmd) { abForgetEncoder(self, _cmd, 0); }
-static void abDeallocCompute(Encoder self, SEL _cmd) { abForgetEncoder(self, _cmd, 1); }
 
 typedef void (*ABSetBufferIMP)(id, SEL, id, NSUInteger, NSUInteger);
 typedef void (*ABSetOffsetIMP)(id, SEL, NSUInteger, NSUInteger);
@@ -573,8 +566,6 @@ AB_DRAW(DInd, (Encoder self, SEL _cmd, id indirect, NSUInteger o, MTLSize t), (s
 static const char kRender[] = "MTLIGAccelRenderCommandEncoder", kCompute[] = "MTLIGAccelComputeCommandEncoder";
 
 static void hookEncoders(void) {
-    abOrigDealloc[0] = (void (*)(id, SEL))replaceMethod(kRender, "dealloc", (IMP)abDeallocRender);
-    abOrigDealloc[1] = (void (*)(id, SEL))replaceMethod(kCompute, "dealloc", (IMP)abDeallocCompute);
     AB_STAGE("Vertex", Vertex, 0, kRender)
     AB_STAGE("Fragment", Fragment, 1, kRender)
     AB_STAGE("", Compute, 2, kCompute)
