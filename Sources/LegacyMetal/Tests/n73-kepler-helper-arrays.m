@@ -1,5 +1,5 @@
-// n73-kepler-helper-arrays: a helper thread reads 0 from scratch memory on Kepler, so at a triangle's edge the derivative, the mip level or
-// the neighbor's copy of a value from a private array with a variable index was wrong. Fix: GeForceAIRCompat, NVAIR_HELPER_ARRAYS_FIX
+// n73-kepler-helper-arrays: a helper thread can find another thread's old value in a private array with a variable index on Kepler, so at a
+// triangle's edge the derivative, the mip level or the neighbor's copy of such a value was wrong. Fix: GeForceAIRCompat, NVAIR_HELPER_ARRAYS_FIX
 // (small arrays stay in registers).
 // Checks: in every pixel of a slanted triangle, what comes of a value that went through an array is what comes of the value itself: for
 // arrays of scalars, vectors, structs and arrays, cleared, written in a loop, by lane and indexed with an element of their own, for an array
