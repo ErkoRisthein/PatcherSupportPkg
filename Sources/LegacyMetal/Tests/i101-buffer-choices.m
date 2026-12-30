@@ -2,12 +2,12 @@
 // The front end makes one load through a chosen pointer of it. In vertex and fragment functions Intel's plugin names an access's buffer when it
 // compiles the shader, and always named the first one, so b[j] read a[j]. In kernels it loops over the buffers the threads chose; now and then
 // that loop never ended and the GPU was reset, and pointers swapped in a loop read the wrong buffer (INTEL_BUFFER_CHOICE_FIX).
-// Checks: 19 ways to choose between two or three buffers for loads, stores and atomics, in kernel, vertex and fragment functions, 1024 elements
-// each; the first two in kernels 40 times. Argument: GPU name.
+// Checks: 20 ways to choose between two or three buffers for loads, stores and atomics, in kernel, vertex and fragment functions, 1024 elements
+// each; the first three in kernels 40 times. Argument: GPU name.
 #import "repro.h"
 
 static const char *const bug = "i101-buffer-choices";
-enum { kSide = 32, kCount = kSide * kSide, kElements = 4096, kKernelRuns = 40 };
+enum { kSide = 32, kCount = kSide * kSide, kElements = 4096, kOftenRun = 3, kKernelRuns = 40 };
 enum { kA, kB, kC, kPick, kAt, kAt2, kWrittenA, kWrittenB, kConstantA, kConstantB, kOut };  // buffer indices
 typedef enum { kKernel, kVertex, kFragment, kStages } Stage;
 static const char *const kStageNames[kStages] = {"kernel", "vertex", "fragment"};
@@ -30,12 +30,21 @@ static int inTurns(Element e) {
     return sum;
 }
 
+static int pickedInLoop(Element e) {
+    int sum = 0;
+    for (int k = 0, n = 0; k < e.at % 9; k++) {
+        sum += a(n);
+        n = sum & 1 ? n + 3 : k;
+    }
+    return sum;
+}
+
 typedef struct { const char *name, *body; int (*want)(Element); } Choice;  // no want: at[i] goes to element i of the written buffer that was chosen
 static const Choice kChoices[] = {
     {"?: of two loads", "got = pick[i] == 0 ? a[at[i]] : b[at2[i]];", ownIndex},
+    {"?:, plain indices", "got = pick[i] == 0 ? a[i] : b[i + 1];", plainIndex},
     {"stores through a chosen pointer", "device int *p = pick[i] == 0 ? writtenA : writtenB; p[i] = at[i];", NULL},
     {"if and else", "if (pick[i] == 0) { int k = at[i]; got = a[k]; } else { int k = at2[i]; got = b[k]; }", ownIndex},
-    {"?:, plain indices", "got = pick[i] == 0 ? a[i] : b[i + 1];", plainIndex},
     {"a chosen pointer", "device const int *p = pick[i] == 0 ? a : b; got = p[at[i]];", sameIndex},
     {"two loads through a chosen pointer", "device const int *p = pick[i] == 0 ? a : b; got = p[at[i]] + p[at2[i]];", bothIndices},
     {"three buffers", "if (pick[i] == 0) got = a[at[i]]; else if (pick[i] == 1) got = b[at2[i]]; else got = c[at[i] + 1];", ofThree},
@@ -47,6 +56,7 @@ static const Choice kChoices[] = {
     {"struct fields", "device const Four *sa = (device const Four *)a, *sb = (device const Four *)b; got = pick[i] == 0 ? sa[at[i] >> 2].x : sb[at2[i] >> 2].z;", firstOrThirdOfFour},
     {"a function called for each", "got = pick[i] == 0 ? load(a, at[i]) : load(b, at2[i]);", ownIndex},
     {"a function given a chosen pointer", "got = load(pick[i] == 0 ? a : b, at[i]);", sameIndex},
+    {"a pointer picked again in a loop", "device const int *p = a; for (int k = 0; k < at[i] % 9; k++) { got += *p; p = got & 1 ? p + 3 : a + k; }", pickedInLoop},
     {"one buffer", "got = pick[i] == 0 ? a[at[i]] : a[at2[i] + 1024];", inOneBuffer},
     {"stores", "if (pick[i] == 0) writtenA[i] = at[i]; else writtenB[i] = at[i];", NULL},
     {"atomic adds", "if (pick[i] == 0) atomic_fetch_add_explicit((device atomic_int *)writtenA + i, at[i], memory_order_relaxed);"
@@ -152,7 +162,7 @@ int main(int argc, char **argv) {
         for (const Choice *choice = kChoices; choice < kChoices + kChoiceCount; choice++) {
             for (int stage = 0; stage < kStages; stage++) {
                 if (stage == kVertex && !choice->want) continue;
-                for (int run = 0; run < (stage == kKernel && choice < kChoices + 2 ? kKernelRuns : 1); run++) @autoreleasepool {
+                for (int run = 0; run < (stage == kKernel && choice < kChoices + kOftenRun ? kKernelRuns : 1); run++) @autoreleasepool {
                     NSError *err = nil;
                     id<MTLLibrary> library = makeLibrary(dev, choice, &err);
                     if (!library) return FAIL(bug, "%s: %s", choice->name, err.localizedDescription.UTF8String);
