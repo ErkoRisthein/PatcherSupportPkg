@@ -1,0 +1,16 @@
+config_version=5
+
+[application]
+
+config/name="godot-effects"
+run/main_scene="res://main.tscn"
+
+[display]
+
+window/size/viewport_width=640
+window/size/viewport_height=400
+
+[rendering]
+
+lights_and_shadows/positional_shadow/atlas_size=2048
+environment/defaults/default_clear_color=Color(0.02, 0.02, 0.03, 1)
