@@ -2779,7 +2779,8 @@ static void logBareIntrinsics(LLVMModuleRef module) {
 }
 
 // ---- small private arrays in fragment functions ----------------------------------------------------------------------
-// A helper thread reads 0 from scratch memory, where the back end keeps a private array with a variable index: at a
+// The back end keeps a private array with a variable index in scratch memory, where a helper thread can find another thread's
+// old value instead of what it stored (values the back end saves there itself, at fixed places, were right): at a
 // triangle's edge a derivative, a texture sample's mip level or a shuffle of such a value came out wrong. Where a
 // fragment function has one of these, a small array (of vectors or structs, in a struct, a matrix, of arrays) becomes
 // one variable for each value in it: a load picks among those its index can mean, a store changes the one it is for.
