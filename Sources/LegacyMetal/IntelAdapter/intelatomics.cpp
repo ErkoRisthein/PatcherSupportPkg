@@ -4652,9 +4652,26 @@ static unsigned conditionalBranches(LLVMValueRef f) {
     return n;
 }
 
-// One rewrite in `f`; false when there is nothing left to do.
-static bool step(LLVMBuilderRef b, LLVMValueRef f, LLVMValueRef yes, LLVMValueRef no) {
-    BlockPredecessors preds = blockPredecessors(f);
+// A rewrite changes the branches of a few blocks only, so the predecessors are kept up to date across the steps: collecting
+// them again for each step took most of the time in functions with hundreds of branches.
+static void forgetEdgesFrom(BlockPredecessors &preds, LLVMBasicBlockRef bb) {  // before bb's terminator changes or goes
+    LLVMValueRef term = LLVMGetBasicBlockTerminator(bb);
+    for (unsigned i = 0, n = LLVMGetNumSuccessors(term); i < n; i++) {
+        std::vector<LLVMBasicBlockRef> &from = preds[LLVMGetSuccessor(term, i)];
+        from.erase(std::find(from.begin(), from.end(), bb));
+    }
+}
+static void noteEdgesFrom(BlockPredecessors &preds, LLVMBasicBlockRef bb) {  // once bb has its new terminator
+    LLVMValueRef term = LLVMGetBasicBlockTerminator(bb);
+    for (unsigned i = 0, n = LLVMGetNumSuccessors(term); i < n; i++) preds[LLVMGetSuccessor(term, i)].push_back(bb);
+}
+static void deleteBlock(BlockPredecessors &preds, LLVMBasicBlockRef bb) {  // one whose edges are forgotten already
+    preds.erase(bb);
+    LLVMDeleteBasicBlock(bb);
+}
+
+// One rewrite in `f`; false when there is nothing left to do. `preds` are f's predecessors, kept up to date here.
+static bool step(LLVMBuilderRef b, LLVMValueRef f, BlockPredecessors &preds, LLVMValueRef yes, LLVMValueRef no) {
     auto onlyFrom = [&](LLVMBasicBlockRef bb, LLVMBasicBlockRef p) { return preds[bb].size() == 1 && preds[bb][0] == p; };
     auto hasPhis = [](LLVMBasicBlockRef bb) { LLVMValueRef first = LLVMGetFirstInstruction(bb); return first && LLVMIsAPHINode(first); };
     for (LLVMBasicBlockRef p = LLVMGetFirstBasicBlock(f); p; p = LLVMGetNextBasicBlock(p)) {
@@ -4673,6 +4690,8 @@ static bool step(LLVMBuilderRef b, LLVMValueRef f, LLVMValueRef yes, LLVMValueRe
             }
             for (unsigned i = 0, n = LLVMGetNumSuccessors(sTerm); i < n; i++)
                 retargetPhis(b, LLVMGetSuccessor(sTerm, i), s, p, [](LLVMValueRef, LLVMValueRef t, LLVMValueRef) { return t; });
+            forgetEdgesFrom(preds, p);
+            forgetEdgesFrom(preds, s);
             LLVMInstructionEraseFromParent(term);
             for (LLVMValueRef inst = LLVMGetFirstInstruction(s), next; inst; inst = next) {
                 next = LLVMGetNextInstruction(inst);
@@ -4680,7 +4699,8 @@ static bool step(LLVMBuilderRef b, LLVMValueRef f, LLVMValueRef yes, LLVMValueRe
                 LLVMPositionBuilderAtEnd(b, p);
                 LLVMInsertIntoBuilder(b, inst);
             }
-            LLVMDeleteBasicBlock(s);
+            noteEdgesFrom(preds, p);
+            deleteBlock(preds, s);
             return true;
         }
         LLVMValueRef c = LLVMGetCondition(term);
@@ -4703,10 +4723,13 @@ static bool step(LLVMBuilderRef b, LLVMValueRef f, LLVMValueRef yes, LLVMValueRe
                     if (!selectablePhis(j, p, s)) continue;
                     moveBody(b, s, term);
                     retargetPhis(b, j, s, p, [&](LLVMValueRef, LLVMValueRef pValue, LLVMValueRef sValue) { return viaS(sValue, pValue); });
+                    forgetEdgesFrom(preds, p);
+                    forgetEdgesFrom(preds, s);
                     LLVMPositionBuilderBefore(b, term);
                     LLVMBuildBr(b, j);
                     LLVMInstructionEraseFromParent(term);
-                    LLVMDeleteBasicBlock(s);
+                    noteEdgesFrom(preds, p);
+                    deleteBlock(preds, s);
                     return true;
                 }
                 // diamond: p: br c, t, e; t: br j; e: br j (both arms movable, j not p)
@@ -4722,11 +4745,15 @@ static bool step(LLVMBuilderRef b, LLVMValueRef f, LLVMValueRef yes, LLVMValueRe
                     LLVMPositionBuilderBefore(b, term);
                     return LLVMBuildSelect(b, c, tValue, eValue, "");
                 });
+                forgetEdgesFrom(preds, p);
+                forgetEdgesFrom(preds, t);
+                forgetEdgesFrom(preds, e);
                 LLVMPositionBuilderBefore(b, term);
                 LLVMBuildBr(b, j);
                 LLVMInstructionEraseFromParent(term);
-                LLVMDeleteBasicBlock(t);
-                LLVMDeleteBasicBlock(e);
+                noteEdgesFrom(preds, p);
+                deleteBlock(preds, t);
+                deleteBlock(preds, e);
                 return true;
             }
             // shared destination: p: br c, s, other; s: br d, x, other (either order) -> p: br c', x, other
@@ -4744,12 +4771,15 @@ static bool step(LLVMBuilderRef b, LLVMValueRef f, LLVMValueRef yes, LLVMValueRe
             else toX = otherOnTrue ? LLVMBuildSelect(b, c, yes, d, "") : LLVMBuildSelect(b, c, no, d, "");       // !c && ...
             retargetPhis(b, other, s, p, [&](LLVMValueRef, LLVMValueRef pValue, LLVMValueRef sValue) { return viaS(sValue, pValue); });
             retargetPhis(b, x, s, p, [](LLVMValueRef, LLVMValueRef, LLVMValueRef sValue) { return sValue; });
+            forgetEdgesFrom(preds, p);
+            forgetEdgesFrom(preds, s);
             LLVMPositionBuilderBefore(b, term);
             // toX as computed is "goes to the 'other' side" when otherOnTrue (select(c, d, true) / select(c, true, d))
             if (otherOnTrue) LLVMBuildCondBr(b, toX, other, x);
             else LLVMBuildCondBr(b, toX, x, other);
             LLVMInstructionEraseFromParent(term);
-            LLVMDeleteBasicBlock(s);
+            noteEdgesFrom(preds, p);
+            deleteBlock(preds, s);
             return true;
         }
     }
@@ -5131,7 +5161,8 @@ static unsigned flattenBranchChains(LLVMModuleRef module) {
         if (!b) b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
         LLVMTypeRef i1 = LLVMInt1TypeInContext(LLVMGetModuleContext(module));
         LLVMValueRef yes = LLVMConstInt(i1, 1, false), no = LLVMConstInt(i1, 0, false);
-        for (int i = 0; i < flatten::kMaxSteps && flatten::step(b, f, yes, no); i++) rewrites++;
+        BlockPredecessors preds = blockPredecessors(f);
+        for (int i = 0; i < flatten::kMaxSteps && flatten::step(b, f, preds, yes, no); i++) rewrites++;
     }
     if (b) LLVMDisposeBuilder(b);
     return rewrites;
