@@ -1898,14 +1898,9 @@ static bool passesArgumentBufferToCall(LLVMValueRef function, LLVMValueRef input
     }
     return false;
 }
-static bool inlineArgumentBufferCallees(LLVMModuleRef module) {
+// Inlines everything that the functions in `work` call, and what that calls; the number of functions inlined.
+static size_t inlineCallees(LLVMModuleRef module, std::vector<LLVMValueRef> work) {
     LLVMContextRef context = LLVMGetModuleContext(module);
-    std::vector<LLVMValueRef> work;
-    forEachEntryPoint(module, [&](const EntryPoint &entry) {
-        LLVMValueRef function = entry.function();
-        if (entry.operands.size() < 3 || !function || !LLVMIsAFunction(function) || LLVMIsDeclaration(function)) return;
-        if (passesArgumentBufferToCall(function, entry.operands[2])) work.push_back(function);
-    });
     std::set<LLVMValueRef> marked;
     unsigned alwaysInline = LLVMGetEnumAttributeKindForName("alwaysinline", 12);
     unsigned noInline = LLVMGetEnumAttributeKindForName("noinline", 8);
@@ -1922,13 +1917,23 @@ static bool inlineArgumentBufferCallees(LLVMModuleRef module) {
                 work.push_back(callee);
             }
     }
-    if (marked.empty() || !alwaysInline) return false;
+    if (marked.empty() || !alwaysInline) return 0;
     LLVMPassManagerRef passes = LLVMCreatePassManager();
     LLVMAddAlwaysInlinerPass(passes);
     LLVMRunPassManager(passes, module);
     LLVMDisposePassManager(passes);
-    if (logging()) fprintf(stderr, "[inteltex] %zu function(s) an argument buffer is passed to inlined\n", marked.size());
-    return true;
+    return marked.size();
+}
+static bool inlineArgumentBufferCallees(LLVMModuleRef module) {
+    std::vector<LLVMValueRef> callers;
+    forEachEntryPoint(module, [&](const EntryPoint &entry) {
+        LLVMValueRef function = entry.function();
+        if (entry.operands.size() < 3 || !function || !LLVMIsAFunction(function) || LLVMIsDeclaration(function)) return;
+        if (passesArgumentBufferToCall(function, entry.operands[2])) callers.push_back(function);
+    });
+    size_t inlined = inlineCallees(module, callers);
+    if (inlined && logging()) fprintf(stderr, "[inteltex] %zu function(s) an argument buffer is passed to inlined\n", inlined);
+    return inlined != 0;
 }
 
 static unsigned ivbArgumentBuffers(LLVMModuleRef module) {
@@ -5900,6 +5905,248 @@ static LLVMBasicBlockRef splitAt(LLVMBuilderRef b, LLVMContextRef context, LLVMV
 }
 }  // namespace int64
 
+// ---- pointers chosen between buffers -------------------------------------------------------------------------------
+// The front end makes one load of `c ? a[i] : b[j]`, through a pointer that a phi or select picks. In vertex and fragment
+// functions the plugin names an access's buffer when it compiles the shader, and it named the first one: b[j] read a[j].
+// In kernels it loops over the buffers that the SIMD group's threads picked; now and then that loop never ended, and
+// pointers swapped in a loop read the wrong buffer (i101). So each buffer gets a pointer of its own, which follows the
+// choices that lead to that buffer and stays at its start for the others, and a number tells which buffer was chosen. A
+// load becomes one load per buffer and selects of their values; a store or a call is done for the chosen buffer only.
+namespace choices {
+static bool isChoice(LLVMValueRef v) { return LLVMIsAPHINode(v) || LLVMIsASelectInst(v); }
+static bool pointsNowhere(LLVMValueRef v) { return LLVMIsUndef(v) || LLVMIsNull(v); }
+static bool isStep(LLVMValueRef v) { return LLVMIsAGetElementPtrInst(v) || LLVMIsABitCastInst(v); }  // the same buffer as its operand
+static bool isBufferPointer(LLVMValueRef v) {
+    LLVMTypeRef type = LLVMTypeOf(v);
+    if (LLVMGetTypeKind(type) != kTypeKindPointer) return false;
+    unsigned space = LLVMGetPointerAddressSpace(type);
+    return space == 1 || space == 2;
+}
+template <typename Visit>
+static void eachSource(LLVMValueRef v, Visit visit) {  // the pointers v is made from
+    if (LLVMIsAPHINode(v))
+        for (unsigned i = 0, n = LLVMCountIncoming(v); i < n; i++) visit(LLVMGetIncomingValue(v, i));
+    else if (LLVMIsASelectInst(v)) visit(LLVMGetOperand(v, 1)), visit(LLVMGetOperand(v, 2));
+    else visit(LLVMGetOperand(v, 0));
+}
+
+// The buffers `pointer` can point into, or none if one of them isn't known at the function's start
+static std::vector<LLVMValueRef> buffersOf(LLVMValueRef pointer) {
+    std::vector<LLVMValueRef> buffers, open = {pointer};
+    std::set<LLVMValueRef> seen;
+    while (!open.empty()) {
+        LLVMValueRef v = open.back();
+        open.pop_back();
+        if (!seen.insert(v).second || pointsNowhere(v)) continue;
+        if (isChoice(v) || isStep(v)) eachSource(v, [&](LLVMValueRef source) { open.push_back(source); });
+        else if (LLVMIsAArgument(v) || LLVMIsAConstant(v)) buffers.push_back(v);
+        else return {};
+    }
+    std::sort(buffers.begin(), buffers.end());  // one order for every pointer of the function
+    return buffers;
+}
+
+class Function {
+public:
+    Function(LLVMBuilderRef builder, LLVMValueRef function)
+        : b(builder), f(function), context(LLVMGetTypeContext(LLVMTypeOf(function))), i32(LLVMInt32TypeInContext(context)) {}
+    void split(LLVMValueRef access, unsigned operand, const std::vector<LLVMValueRef> &buffers) {
+        if (LLVMIsALoadInst(access)) splitLoad(access, buffers);
+        else splitAccess(access, operand, buffers);
+    }
+
+private:
+    LLVMBuilderRef b;
+    LLVMValueRef f;
+    LLVMContextRef context;
+    LLVMTypeRef i32;
+    std::map<LLVMValueRef, unsigned> numbers;
+    std::map<LLVMValueRef, LLVMValueRef> chosenOf;
+    std::map<std::pair<LLVMValueRef, LLVMValueRef>, LLVMValueRef> intoOf;
+
+    LLVMValueRef number(LLVMValueRef buffer) { return LLVMConstInt(i32, numbers.emplace(buffer, (unsigned)numbers.size()).first->second, false); }
+    LLVMValueRef phiLike(LLVMValueRef phi, LLVMTypeRef type) {
+        LLVMPositionBuilderBefore(b, phi);
+        return LLVMBuildPhi(b, type, "");
+    }
+    template <typename Value>
+    void fillLike(LLVMValueRef phi, LLVMValueRef made, Value value) {
+        for (unsigned i = 0, n = LLVMCountIncoming(phi); i < n; i++) {
+            LLVMValueRef v = value(LLVMGetIncomingValue(phi, i));
+            LLVMBasicBlockRef from = LLVMGetIncomingBlock(phi, i);
+            LLVMAddIncoming(made, &v, &from, 1);
+        }
+    }
+    LLVMValueRef selectLike(LLVMValueRef select, LLVMValueRef first, LLVMValueRef second) {
+        LLVMPositionBuilderBefore(b, select);
+        return LLVMBuildSelect(b, LLVMGetOperand(select, 0), first, second, "");
+    }
+    // The number of the buffer `pointer` points into
+    LLVMValueRef chosen(LLVMValueRef pointer) {
+        if (pointsNowhere(pointer)) return LLVMGetUndef(i32);
+        if (isStep(pointer)) return chosen(LLVMGetOperand(pointer, 0));
+        if (!isChoice(pointer)) return number(pointer);
+        auto known = chosenOf.find(pointer);
+        if (known != chosenOf.end()) return known->second;
+        if (LLVMIsASelectInst(pointer)) {
+            LLVMValueRef first = chosen(LLVMGetOperand(pointer, 1)), second = chosen(LLVMGetOperand(pointer, 2));
+            return chosenOf[pointer] = selectLike(pointer, first, second);
+        }
+        LLVMValueRef phi = chosenOf[pointer] = phiLike(pointer, i32);  // known before its sources: a loop's lead back here
+        fillLike(pointer, phi, [&](LLVMValueRef source) { return chosen(source); });
+        return phi;
+    }
+    LLVMValueRef startOf(LLVMValueRef buffer, LLVMTypeRef type) {
+        if (LLVMTypeOf(buffer) == type) return buffer;
+        if (LLVMIsAConstant(buffer)) return LLVMConstBitCast(buffer, type);
+        LLVMPositionBuilderBefore(b, LLVMGetFirstInstruction(LLVMGetFirstBasicBlock(f)));
+        return LLVMBuildBitCast(b, buffer, type, "");
+    }
+    // `pointer` where it points into `buffer`; elsewhere somewhere from the buffer's start on: what's read there isn't used
+    LLVMValueRef into(LLVMValueRef buffer, LLVMValueRef pointer) {
+        if (pointer == buffer) return buffer;
+        auto key = std::make_pair(buffer, pointer);
+        auto known = intoOf.find(key);
+        if (known != intoOf.end()) return known->second;
+        LLVMTypeRef type = LLVMTypeOf(pointer);
+        if (LLVMIsAPHINode(pointer)) {
+            LLVMValueRef phi = intoOf[key] = phiLike(pointer, type);
+            fillLike(pointer, phi, [&](LLVMValueRef source) { return into(buffer, source); });
+            return phi;
+        }
+        if (LLVMIsASelectInst(pointer)) {
+            LLVMValueRef first = into(buffer, LLVMGetOperand(pointer, 1)), second = into(buffer, LLVMGetOperand(pointer, 2));
+            return intoOf[key] = selectLike(pointer, first, second);
+        }
+        if (!isStep(pointer)) return intoOf[key] = startOf(buffer, type);
+        LLVMValueRef source = into(buffer, LLVMGetOperand(pointer, 0)), step = LLVMInstructionClone(pointer);
+        LLVMSetOperand(step, 0, source);
+        if (LLVMIsAGetElementPtrInst(step)) LLVMSetIsInBounds(step, false);
+        LLVMPositionBuilderBefore(b, pointer);
+        LLVMInsertIntoBuilder(b, step);
+        return intoOf[key] = step;
+    }
+    LLVMValueRef cloneInto(LLVMValueRef access, unsigned operand, LLVMValueRef pointer) {
+        LLVMValueRef clone = LLVMInstructionClone(access);
+        LLVMSetOperand(clone, operand, pointer);
+        LLVMInsertIntoBuilder(b, clone);
+        return clone;
+    }
+    void splitLoad(LLVMValueRef load, const std::vector<LLVMValueRef> &buffers) {
+        LLVMValueRef pointer = LLVMGetOperand(load, 0), which = chosen(pointer), value = nullptr;
+        for (LLVMValueRef buffer : buffers) {
+            LLVMValueRef from = into(buffer, pointer);
+            LLVMPositionBuilderBefore(b, load);
+            LLVMValueRef loaded = cloneInto(load, 0, from);
+            value = value ? LLVMBuildSelect(b, LLVMBuildICmp(b, kICmpEQ, which, number(buffer), ""), loaded, value, "") : loaded;
+        }
+        LLVMReplaceAllUsesWith(load, value);
+        LLVMInstructionEraseFromParent(load);
+    }
+    void splitAccess(LLVMValueRef access, unsigned operand, const std::vector<LLVMValueRef> &buffers) {
+        LLVMValueRef pointer = LLVMGetOperand(access, operand), which = chosen(pointer);
+        LLVMTypeRef type = LLVMTypeOf(access);
+        bool returns = LLVMGetTypeKind(type) != 0;  // void
+        LLVMValueRef value = returns ? LLVMGetUndef(type) : nullptr;
+        for (LLVMValueRef buffer : buffers) {
+            LLVMValueRef to = into(buffer, pointer);
+            LLVMBasicBlockRef before = LLVMGetInstructionParent(access), after = int64::splitAt(b, context, access);
+            LLVMBasicBlockRef only = LLVMAppendBasicBlockInContext(context, f, "");
+            LLVMMoveBasicBlockAfter(only, before);
+            LLVMPositionBuilderAtEnd(b, before);
+            LLVMBuildCondBr(b, LLVMBuildICmp(b, kICmpEQ, which, number(buffer), ""), only, after);
+            LLVMPositionBuilderAtEnd(b, only);
+            LLVMValueRef done = cloneInto(access, operand, to);
+            LLVMBuildBr(b, after);
+            if (!returns) continue;
+            LLVMPositionBuilderBefore(b, access);
+            LLVMValueRef phi = LLVMBuildPhi(b, type, ""), values[2] = {value, done};
+            LLVMBasicBlockRef from[2] = {before, only};
+            LLVMAddIncoming(phi, values, from, 2);
+            value = phi;
+        }
+        if (returns) LLVMReplaceAllUsesWith(access, value);
+        LLVMInstructionEraseFromParent(access);
+    }
+};
+
+struct Access { LLVMValueRef inst; unsigned operand; std::vector<LLVMValueRef> buffers; };
+// f's accesses through pointers chosen between buffers; of a call with several such pointers only the first
+static std::vector<Access> accessesOf(LLVMValueRef f) {
+    std::vector<Access> accesses;
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+            bool load = LLVMIsALoadInst(inst), store = LLVMIsAStoreInst(inst), call = LLVMIsACallInst(inst);
+            if ((!load && !store && !call) || (load && LLVMGetTypeKind(LLVMTypeOf(inst)) == kTypeKindPointer)) continue;
+            unsigned first = store ? 1 : 0, end = call ? LLVMGetNumOperands(inst) - 1 : first + 1;  // a call's last is the callee
+            for (unsigned k = first; k < end; k++) {
+                LLVMValueRef pointer = LLVMGetOperand(inst, k);
+                if (!isBufferPointer(pointer) || !(isChoice(pointer) || isStep(pointer))) continue;
+                std::vector<LLVMValueRef> buffers = buffersOf(pointer);
+                if (buffers.size() < 2) continue;
+                accesses.push_back({inst, k, buffers});
+                break;
+            }
+        }
+    return accesses;
+}
+static bool choosesPointers(LLVMValueRef f) {
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst))
+            if (isChoice(inst) && isBufferPointer(inst)) return true;
+    return false;
+}
+}  // namespace choices
+static unsigned splitBufferChoices(LLVMModuleRef module) {
+    if (disabled("INTEL_BUFFER_CHOICE_FIX")) return 0;
+    LLVMBuilderRef b = nullptr;
+    unsigned fixed = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        if (!LLVMGetFirstBasicBlock(f) || !choices::choosesPointers(f)) continue;
+        if (!b) b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
+        choices::Function function(b, f);
+        for (auto accesses = choices::accessesOf(f); !accesses.empty(); accesses = choices::accessesOf(f))
+            for (const choices::Access &access : accesses) function.split(access.inst, access.operand, access.buffers), fixed++;
+    }
+    if (b) LLVMDisposeBuilder(b);
+    return fixed;
+}
+
+// The plugin inlines every function and then makes one load of two that a phi joins. So functions that are passed different
+// buffers are inlined and simplified the same way here: then the choices are there to be split, and the plugin makes no new
+// ones. Before flattenBranchChains, for the branches this brings together.
+static unsigned inlineBufferCallees(LLVMModuleRef module) {
+    if (disabled("INTEL_BUFFER_CHOICE_FIX")) return 0;
+    std::map<std::pair<LLVMValueRef, int>, std::set<LLVMValueRef>> buffersPassed;  // by function and parameter
+    std::vector<LLVMValueRef> callers;
+    bool different = false;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        bool passes = false;
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                LLVMValueRef callee = LLVMIsACallInst(inst) ? LLVMGetCalledValue(inst) : nullptr;
+                if (!callee || !LLVMIsAFunction(callee) || LLVMIsDeclaration(callee)) continue;
+                for (int k = 0; k < LLVMGetNumOperands(inst) - 1; k++) {
+                    if (!choices::isBufferPointer(LLVMGetOperand(inst, k))) continue;
+                    std::set<LLVMValueRef> &passed = buffersPassed[{callee, k}];
+                    for (LLVMValueRef buffer : choices::buffersOf(LLVMGetOperand(inst, k))) passed.insert(buffer);
+                    different = different || passed.size() > 1;
+                    passes = true;
+                }
+            }
+        if (passes) callers.push_back(f);
+    }
+    unsigned inlined = different ? (unsigned)inlineCallees(module, callers) : 0;
+    if (!inlined) return 0;
+    LLVMPassManagerRef passes = LLVMCreatePassManager();
+    LLVMAddInstructionCombiningPass(passes);
+    LLVMAddCFGSimplificationPass(passes);
+    LLVMAddInstructionCombiningPass(passes);
+    LLVMRunPassManager(passes, module);
+    LLVMDisposePassManager(passes);
+    return inlined;
+}
+
 static unsigned expandRenderInt64(LLVMModuleRef module) {
     using namespace int64;
     if (disabled("INTEL_RENDER_INT64_FIX")) return 0;
@@ -6621,8 +6868,10 @@ static const ModuleFix kModuleFixes[] = {
     {volatilizePunnedAccesses, "%u access(es) to a buffer viewed as different types made volatile"},
     {expandConstantCopies, "%u constant-length copie(s) done as 32-bit loads and stores"},  // after volatilizePunnedAccesses (see there)
     {widenPrivateThreeHalves, "%u private vector(s) of 3 halves read or written as 4", kEveryPlugin, kOnlyIfPreviousChanged},
+    {inlineBufferCallees, "%u function(s) that are passed different buffers inlined"},  // before the next, for the branches this brings together
     {flattenBranchChains, "%u short branch(es) folded into selects"},
     {selectBufferIndices, "%u select(s) of pointers into one buffer turned into a selected index or loads of both fields"},  // after flattenBranchChains, whose selects can pick pointers
+    {splitBufferChoices, "%u access(es) through a pointer chosen between buffers done per buffer"},  // after the two rewrites above, which make and remove such selects
     {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
     {structurizeNestedEscapes, "%u function(s) with nested early exits structurized"},  // after the rewrites that change the control flow
     {bitTestCompares, "%u compare(s) of a 0/1 value with 1 in a vertex/fragment module done as a compare with 0"},
