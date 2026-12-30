@@ -8,11 +8,11 @@
 # - writes with what compile.m then copies out of the texture.
 # - atomics with the texel after all calls, whose operand depends on the texel alone; their return values depend on the order.
 # Not run: arrays of multisampled textures. Not checked: bias() outside fragment functions, which Metal leaves undefined.
-# Known on Kepler, with and without the libraries: sample_compare at a level above 0 compares with level 0, and a read_write texture is read
-# and written at level 0 whatever level the call names (FIXES.md, limits).
+# Known on Kepler: sample_compare at a level above 0 compares with level 0 (FIXES.md, limits).
 import collections, glob, math, os, random, re, struct, sys
 
 ITEMS, SPAN, SIDE, LEVELS = 64, 4 * 2048, 8, 4
+FILTER_ROOM = {True: 1 / 128, False: 2}  # what two filtered samples of one place may differ by, for depth (0 to 1) and other textures (0 to 250): 8-bit weights
 OFFSET = {'o.x': '3', 'o.xy': 'int2(3, -2)', 'o.xyz': 'int3(3, -2, 1)'}
 def texel(x, y, z, level, lane): return (x * 7 + y * 13 + z * 29 + level * 53 + lane * 71) % 251
 def inputs():
@@ -123,14 +123,14 @@ def check(folder):
             if call.kind != here: continue
             lanes = 1 if call.isRed and call.name in ('read', 'sample', 'write') or call.name.startswith('atomic') else 4
             checked += 1
-            room = lambda v: 0 if call.texel == first.texel or call.isInteger else abs(v) / 512 + 0.01
+            isFiltered = not call.isInteger and call.name in ('sample', 'sample_compare')
+            room = lambda v: 0 if call.isInteger else FILTER_ROOM[scaleless(call)] if isFiltered else 0 if call.texel == first.texel else abs(v) / 512 + 0.01
             for i in range(ITEMS):
                 if any(not abs(x - y) <= room(y) for x, y in zip(got[i][:lanes], base[i][:lanes])):
                     wrong.append(f'{call.text}: item {i} gives {got[i][:lanes]}, but {first.kind} {first.text} {base[i][:lanes]}'); break
             places = collections.Counter(call.place(v) for v in n)
             want = [call.expected(u[i], n[i], places[call.place(n[i])]) for i in range(ITEMS)]
             if want[0] is None: continue
-            isFiltered = not call.isInteger and call.name in ('sample', 'sample_compare')
             for i in range(ITEMS):
                 limit = (0.03 if scaleless(call) else 6) if isFiltered else abs(want[i][0]) / 512 if call.texel == 'half' else 0
                 if any(not abs(x - y) <= limit for x, y in zip(got[i], want[i])):

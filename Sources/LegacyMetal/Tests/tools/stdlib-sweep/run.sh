@@ -3,21 +3,23 @@
 # for a GPU, four parts at a time, and lists those that fail. Results: build/stdlib-<kind>/. With SET=textures the texture functions, in
 # build/textures-<kind>/: there a GPU may also refuse what it says no to (supportsQueryTextureLOD, multisample arrays, atomics on anything but
 # 2D textures); SKIP='calculate|ms_array|(1d|3d|_array|buffer)<.* atomic' leaves these out. With VALUES=1 it also runs them and compares the
-# results with the CPU's, those of texture functions with each other's too (wrong.txt). After a crash of the compiler service macOS can wait
-# 30 seconds before the next compile, so many crashes take long; with the plugin loaded into the process they don't.
+# results with the CPU's, those of texture functions with each other's too (wrong.txt). A function whose compile takes more than LIMIT
+# seconds (60) counts as a crash with "no answer". After a crash of the compiler service macOS can wait 30 seconds before the next compile,
+# so many crashes take long; with the plugin loaded into the process, by the command given last, they don't.
 [ "${2:-all}" != all ] || { gpu=$1; shift; shift; for kind in kernel vertex fragment; do echo "== $kind"; "$0" "${gpu:?GPU name}" $kind "$@"; done; exit; }
-gpu=${1:?GPU name}; kind=$2; shift; shift; cd "$(dirname "$0")" && mkdir -p build || exit 2
+export LIMIT=${LIMIT:-60}; gpu=${1:?GPU name}; kind=$2; shift; shift; cd "$(dirname "$0")" && mkdir -p build || exit 2
 [ build/compile -nt compile.m ] || clang -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -O1 -Wall -Wextra -framework Foundation -framework Metal -framework CoreGraphics -o build/compile compile.m || exit 2
 set=${SET:-stdlib}; o=$PWD/build/$set-$kind; generator=gen.py checker=values.py; [ "$set" = textures ] && generator=gen_textures.py checker=texture_values.py
 python3 $generator "$kind" "$o" 4 || exit 2
 rm -f "$o"/[0-3].in; [ -n "$VALUES" ] && { python3 $checker make "$o" || exit 2; }
 part() {
-    local line=0 begun; : > "$o/$1.log"
+    local line=0 begun status; : > "$o/$1.log"
     while :; do
-        { "${@:2}" "$PWD/build/compile" "$gpu" "$o/$1.metal" $line >> "$o/$1.log" 2>&1; } 2> /dev/null
+        { "${@:2}" "$PWD/build/compile" "$gpu" "$o/$1.metal" $line >> "$o/$1.log" 2>&1; } 2> /dev/null; status=$?
         tail -3 "$o/$1.log" | grep -qaE '^(END|NOLIB)' && return
         begun=$(grep -a '^BEGIN' "$o/$1.log" | tail -1); [ -n "$begun" ] || return
-        echo "CRASH ${begun##* }" >> "$o/$1.log"; begun=${begun#BEGIN }; line=$((${begun%% *} + 1))
+        [ $status = 142 ] && begun+=" no answer in $LIMIT seconds"  # 128 + SIGALRM
+        echo "CRASH ${begun#BEGIN * }" >> "$o/$1.log"; begun=${begun#BEGIN }; line=$((${begun%% *} + 1))
     done
 }
 # a failure can make the next compile in the same process fail as well: each one is tried again alone, and what passes then is OK

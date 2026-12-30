@@ -194,6 +194,7 @@ static bool run(id<MTLCommandQueue> queue, id state, MTLFunctionType type, NSStr
 int main(int argc, char **argv) { @autoreleasepool {
     if (argc < 4) return fprintf(stderr, "usage: %s <GPU name> <file.metal> <first line> [only]\n", argv[0]), 2;
     setvbuf(stdout, NULL, _IONBF, 0);
+    const unsigned limit = getenv("LIMIT") ? (unsigned)atoi(getenv("LIMIT")) : 0;  // seconds for a function, after which SIGALRM ends the process; 0: none
     id<MTLDevice> dev = nil;
     for (id<MTLDevice> d in MTLCopyAllDevices()) if ([d.name rangeOfString:@(argv[1]) options:NSCaseInsensitiveSearch].length) dev = d;
     NSError *err = nil;
@@ -235,6 +236,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         NSString *name = functionName(lines[line]);
         if (!name) continue;
         printf("BEGIN %lu %s\n", (unsigned long)line, name.UTF8String);
+        alarm(limit);
         id<MTLFunction> function = [lib newFunctionWithName:name];
         id state = nil;
         if (function.functionType == MTLFunctionTypeKernel) state = [dev newComputePipelineStateWithFunction:function error:&err];
@@ -257,5 +259,6 @@ int main(int argc, char **argv) { @autoreleasepool {
         if (state) printf("OK %s\n", name.UTF8String);
         else printf("BAD %s %s\n", name.UTF8String, [err.localizedDescription componentsSeparatedByString:@"\n"][0].UTF8String);
     }
+    alarm(0);
     printf("END\n");
 }}
