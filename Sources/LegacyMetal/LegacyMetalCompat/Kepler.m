@@ -333,12 +333,13 @@ typedef void (*TextureToBufferOptionsIMP)(id, SEL, id, NSUInteger, NSUInteger, M
 static BufferToTextureIMP origNVBufferToTexture;
 static BufferToTextureOptionsIMP origNVBufferToTextureOptions;
 static const void *kNVOrderScratch = &kNVOrderScratch;
+static BOOL nvStencilOrderOn;
 static void nvOrderStencilUpload(id encoder, id<MTLTexture> t, MTLBlitOption options) {
     MTLPixelFormat f = t.pixelFormat;
     BOOL onePart = (options & (MTLBlitOptionDepthFromDepthStencil | MTLBlitOptionStencilFromDepthStencil)) &&
                    (f == MTLPixelFormatDepth32Float_Stencil8 || f == MTLPixelFormatDepth24Unorm_Stencil8 ||
                     f == MTLPixelFormatX32_Stencil8 || f == MTLPixelFormatX24_Stencil8);
-    if (f != MTLPixelFormatStencil8 && !onePart) return;
+    if (!nvStencilOrderOn || (f != MTLPixelFormatStencil8 && !onePart)) return;
     id<MTLDevice> device = t.device;
     id<MTLBuffer> scratch = objc_getAssociatedObject(device, kNVOrderScratch);
     if (!scratch) {
@@ -349,21 +350,59 @@ static void nvOrderStencilUpload(id encoder, id<MTLTexture> t, MTLBlitOption opt
     [(id<MTLBlitCommandEncoder>)encoder fillBuffer:scratch range:NSMakeRange(0, 4) value:0];
     report("depth or stencil upload ordered (format %lu)", (unsigned long)f);
 }
+// 94. For a stencil upload of odd height the Kepler driver reads one row more than it was given. Where the buffer ends with
+// its mapped memory that read faults: the upload itself reports success, and the kernel refuses the next command buffer
+// ("Invalid Resource"). The last row then goes through a scratch buffer with room for another one. Test: n69.
+static BOOL nvLastStencilRowOn;
+static BOOL nvReadsPastEnd(id<MTLBuffer> buffer, NSUInteger offset, NSUInteger row, MTLSize size, id<MTLTexture> t, MTLBlitOption options) {
+    BOOL stencil = t.pixelFormat == MTLPixelFormatStencil8 || (options & MTLBlitOptionStencilFromDepthStencil);
+    return nvLastStencilRowOn && stencil && size.height % 2 && size.depth == 1 && offset + row * (size.height + 1) > buffer.length;
+}
+static void *nvUnretainedCommandBuffer(id encoder);
+static id<MTLBuffer> nvLastRowWithRoom(id encoder, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger row, NSUInteger width) {
+    const NSUInteger skipped = offset % 4, bytes = (skipped + width + 3) & ~3ul;  // buffer copies take multiples of 4 bytes
+    id<MTLBuffer> scratch = [buffer.device newBufferWithLength:4 + 2 * MAX(row, bytes) options:MTLResourceStorageModePrivate];
+    if (!scratch) return nil;
+    [(id<MTLBlitCommandEncoder>)encoder copyFromBuffer:buffer sourceOffset:offset - skipped toBuffer:scratch destinationOffset:0 size:bytes];
+    void *commandBuffer = nvUnretainedCommandBuffer(encoder);
+    if (commandBuffer) keepUntilCompleted((__bridge id<MTLCommandBuffer>)commandBuffer, scratch);
+    report("odd stencil upload at a buffer's end: last row through a scratch buffer");
+    return scratch;
+}
 static void nvBufferToTexture(id self, SEL _cmd, id buffer, NSUInteger offset, NSUInteger row, NSUInteger image, MTLSize size, id t,
                               NSUInteger slice, NSUInteger level, MTLOrigin origin) {
+    if (nvReadsPastEnd(buffer, offset, row, size, t, MTLBlitOptionNone)) {
+        const NSUInteger rows = size.height - 1, last = offset + row * rows;
+        id<MTLBuffer> scratch = nvLastRowWithRoom(self, buffer, last, row, size.width);
+        if (scratch) {
+            if (rows) nvBufferToTexture(self, _cmd, buffer, offset, row, image, MTLSizeMake(size.width, rows, 1), t, slice, level, origin);
+            buffer = scratch, offset = last % 4, size.height = 1, origin.y += rows;
+        }
+    }
     NVO(origNVBufferToTexture)(self, _cmd, buffer, offset, row, image, size, t, slice, level, origin);
     nvOrderStencilUpload(self, t, MTLBlitOptionNone);
 }
 static void nvBufferToTextureOptions(id self, SEL _cmd, id buffer, NSUInteger offset, NSUInteger row, NSUInteger image, MTLSize size, id t,
                                      NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLBlitOption options) {
+    if (nvReadsPastEnd(buffer, offset, row, size, t, options)) {
+        const NSUInteger rows = size.height - 1, last = offset + row * rows;
+        id<MTLBuffer> scratch = nvLastRowWithRoom(self, buffer, last, row, size.width);
+        if (scratch) {
+            if (rows) nvBufferToTextureOptions(self, _cmd, buffer, offset, row, image, MTLSizeMake(size.width, rows, 1), t, slice, level, origin, options);
+            buffer = scratch, offset = last % 4, size.height = 1, origin.y += rows;
+        }
+    }
     NVO(origNVBufferToTextureOptions)(self, _cmd, buffer, offset, row, image, size, t, slice, level, origin, options);
     nvOrderStencilUpload(self, t, options);
 }
-static void nvStencilUploadOrder(void) {
+static void nvStencilUploads(void) {
     static const char *const kEncoder = "NVMTLBlitCommandEncoder_KEPLER_A", *const kBufferToTexture =
         "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:";
     char withOptions[256];
-    if (origNVBufferToTexture || switchedOff("LEGACY_METAL_KEPLER_STENCIL_ORDER") || !definesMethod(kEncoder, kBufferToTexture)) return;
+    if (origNVBufferToTexture || !definesMethod(kEncoder, kBufferToTexture)) return;
+    nvStencilOrderOn = !switchedOff("LEGACY_METAL_KEPLER_STENCIL_ORDER");
+    nvLastStencilRowOn = !switchedOff("LEGACY_METAL_KEPLER_LAST_STENCIL_ROW");
+    if (!nvStencilOrderOn && !nvLastStencilRowOn) return;
     origNVBufferToTexture = (BufferToTextureIMP)keplerSwizzle(kEncoder, kBufferToTexture, (IMP)nvBufferToTexture);
     snprintf(withOptions, sizeof withOptions, "%soptions:", kBufferToTexture);
     if (definesMethod(kEncoder, withOptions))
@@ -1884,7 +1923,7 @@ void installKeplerFixes(void) {
         keplerReversedDepth();
         keplerGuardBand();
         keplerSamplePositions();
-        nvStencilUploadOrder();
+        nvStencilUploads();
         nvVolumeCopies();
         installFrameworkFixes(NULL);
         objc_addLoadImageFunc(imageLoaded);
