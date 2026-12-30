@@ -117,6 +117,7 @@ typedef struct {
     MTLViewport viewports[16];
     MTLScissorRect scissors[16];
     NSUInteger viewportCount, scissorCount;  // 0: not set by the app
+    BOOL clampsDepth;                        // MTLDepthClipModeClamp (item 95)
 } NVClipState;
 @class KeplerBindingState, KeplerVisibilityState;
 static _Atomic uint64_t nvEncodersGone;
@@ -1602,11 +1603,13 @@ static void nvClipApply(__unsafe_unretained id self, const NVClipState *st) {
     if (n == 1) NVO(origClipSetScissor)(self, @selector(setScissorRect:), out[0]);
     else if (n > 1) NVO(origClipSetScissors)(self, @selector(setScissorRects:count:), out, n);
 }
+static void nvDepthRange(__unsafe_unretained id self, const NVClipState *st);
 static void clipSetViewport(__unsafe_unretained id self, SEL _cmd, MTLViewport viewport) {
     NVO(origClipSetViewport)(self, _cmd, viewport);
     NVClipState *st = &nvState(self)->clip;
     st->viewports[0] = viewport, st->viewportCount = 1;
     nvClipApply(self, st);
+    if (st->clampsDepth) nvDepthRange(self, st);
 }
 static void clipSetViewports(__unsafe_unretained id self, SEL _cmd, const MTLViewport *viewports, NSUInteger count) {
     NVO(origClipSetViewports)(self, _cmd, viewports, count);
@@ -1615,6 +1618,7 @@ static void clipSetViewports(__unsafe_unretained id self, SEL _cmd, const MTLVie
     st->viewportCount = MIN(count, (NSUInteger)16);
     memcpy(st->viewports, viewports, st->viewportCount * sizeof *viewports);
     nvClipApply(self, st);
+    if (st->clampsDepth) nvDepthRange(self, st);
 }
 static void clipSetScissor(__unsafe_unretained id self, SEL _cmd, MTLScissorRect rect) {
     NVClipState *st = &nvState(self)->clip;
@@ -1636,11 +1640,14 @@ static void clipSetScissors(__unsafe_unretained id self, SEL _cmd, const MTLScis
 // seams run the fragment function once per part with part of the samples, and wide points centered outside are culled whole. The driver
 // file is changed to a guard band 256 times the viewport, as nouveau has it (tools/fix_kepler_driver.py). The driver kept drawing inside
 // the viewport only through the tight one: the scissors above do that now, and go in only with a changed driver. (n20, n23, n24)
-static BOOL hasWideGuardBands(const struct mach_header_64 *driver) {
-    static const unsigned char kViewport[7] = {0xb8, 0x1d, 0x00, 0x00, 0x00, 0x0b, 0x87};  // movl $0x1d, %eax; orl 0xad0(%rdi), %eax
+static const unsigned char *driverCode(const struct mach_header_64 *driver, const char *bytes, size_t length) {  // where it first is, or NULL
     unsigned long size = 0;
     const unsigned char *text = getsectiondata(driver, "__TEXT", "__text", &size);
-    return text && memmem(text, size, kViewport, sizeof kViewport);
+    return text ? memmem(text, size, bytes, length) : NULL;
+}
+static BOOL hasWideGuardBands(const struct mach_header_64 *driver) {
+    // movl $0x1d, %eax; orl 0xad0(%rdi), %eax, or xorl for item 95
+    return driverCode(driver, "\xb8\x1d\x00\x00\x00\x0b\x87", 7) || driverCode(driver, "\xb8\x1d\x00\x00\x00\x33\x87", 7);
 }
 static void keplerGuardBand(void) {
     static BOOL done;
@@ -1724,6 +1731,73 @@ static void keplerReversedDepth(void) {
     origNVSetViewport = (NVSetViewportIMP)keplerSwizzle(kClass, "setViewport:", (IMP)nvSetViewport);
     origNVSetViewports = (NVSetViewportsIMP)keplerSwizzle(kClass, "setViewports:count:", (IMP)nvSetViewports);
     report("Kepler reversed viewport depth ranges: setters wrapped");
+}
+
+// 95. With depth clipping off, depth has to be clamped to the viewport's depth range. The driver has the GPU clamp to [0, 1] (bit 0 of
+// SET_VIEWPORT_CLIP_CONTROL, method 0x193c) and never sends the ranges. The driver file is changed to XOR its clip mode bits (0xad0 in the
+// encoder's state) into that value instead of ORing them (tools/fix_kepler_driver.py), which is the same until bit 0 is set there. For an
+// encoder that clamps to another range, this sets it and sends the ranges: SET_VIEWPORT_CLIP_MIN_Z / MAX_Z, methods 0xc08 / 0xc0c + 16 per
+// viewport, in the driver's command space, after the driver's own check that a draw's 4096 bytes fit too. (n70)
+typedef void (*NVSetDepthClipModeIMP)(id, SEL, MTLDepthClipMode);
+static NVSetDepthClipModeIMP origNVSetDepthClipMode;
+static ptrdiff_t nvClipStateOffset = -1, nvClipStateOffsetB = -1;  // _KEPLER_A, _KEPLER_B
+static void (*nvMakeRoom)(void *commands);
+static void nvDepthRange(__unsafe_unretained id self, const NVClipState *st) {
+    const ptrdiff_t offset = nvIsKeplerB(self) ? nvClipStateOffsetB : nvClipStateOffset;
+    char *state = nvMakeRoom && offset >= 0 ? *(char **)((char *)(__bridge void *)self + offset) : NULL;
+    if (!state) return;
+    enum { kViewports = 16, kWords = 3 * kViewports, kDraw = 0x1000 };
+    BOOL whole = YES;
+    for (NSUInteger i = 0; i < st->viewportCount; i++)
+        whole &= fmin(st->viewports[i].znear, st->viewports[i].zfar) == 0 && fmax(st->viewports[i].znear, st->viewports[i].zfar) == 1;
+    uint32_t *const mode = (uint32_t *)(state + 0xad0);
+    *mode = whole ? *mode & ~1u : *mode | 1;
+    state[0x940] |= 1;  // the next draw sends the clip control again
+    if (whole) return;
+    char *commands = *(char **)(state + 0x20);
+    if (*(char **)commands + kWords * 4 + kDraw >= *(char **)(commands + 0x88)) nvMakeRoom(commands);
+    uint32_t *words = *(uint32_t **)commands;
+    for (uint32_t i = 0; i < kViewports; i++) {  // the driver repeats viewport 0 in the slots that aren't set
+        const MTLViewport *v = &st->viewports[i < st->viewportCount ? i : 0];
+        const float range[2] = {(float)fmin(v->znear, v->zfar), (float)fmax(v->znear, v->zfar)};
+        *words++ = 0x20020000 | (0xc08 + 16 * i) / 4;
+        memcpy(words, range, sizeof range);
+        words += 2;
+    }
+    *(uint32_t **)commands = words;
+}
+static void nvSetDepthClipMode(__unsafe_unretained id self, SEL _cmd, MTLDepthClipMode mode) {
+    NVO(origNVSetDepthClipMode)(self, _cmd, mode);
+    NVClipState *st = &nvState(self)->clip;
+    st->clampsDepth = mode == MTLDepthClipModeClamp;
+    if (st->clampsDepth) nvDepthRange(self, st);  // clipping: the driver has just written the mode without bit 0
+}
+static void keplerDepthRange(void) {
+    static BOOL done;
+    static const char *const kClass = "NVMTLRenderCommandEncoder_KEPLER_A", *const kClassB = "NVMTLRenderCommandEncoder_KEPLER_B", *const kSet = "setDepthClipMode:";
+    Dl_info info;
+    Class device = objc_getClass("NVMTLDevice");
+    if (done || !origClipSetViewport || !device || switchedOff("LEGACY_METAL_KEPLER_DEPTH_RANGE") || !definesMethod(kClass, kSet) ||
+        !dladdr((__bridge const void *)device, &info))
+        return;  // item 69 knows the viewports
+    done = YES;
+    const struct mach_header_64 *driver = (const struct mach_header_64 *)info.dli_fbase;
+    if (!driverCode(driver, "\xb8\x1d\x00\x00\x00\x33\x87", 7)) return;
+    // movl $0x1000, %eax; addq (%rdi), %rax; cmpq 0x88(%rdi), %rax; jb over the call; callq: a draw's check, with the commands in %rdi
+    static const char kRoom[] = "\xb8\x00\x10\x00\x00\x48\x03\x07\x48\x3b\x87\x88\x00\x00\x00\x72\x05\xe8";
+    const unsigned char *call = driverCode(driver, kRoom, sizeof kRoom - 1);
+    if (!call) return;
+    call += sizeof kRoom - 1;
+    int32_t distance;
+    memcpy(&distance, call, 4);
+    // movl %esi, 0xad0(%rax), with the next instructions' first bytes
+    static const unsigned char kMode[1][9] = {{0x89, 0xb0, 0xd0, 0x0a, 0x00, 0x00, 0xff, 0xc9, 0x75}};
+    nvClipStateOffset = nvSetterStateOffset(kClass, kSet, 0x3e, kMode, 1);
+    if (nvClipStateOffset < 0) return;
+    nvClipStateOffsetB = nvSetterStateOffset(kClassB, kSet, 0x3e, kMode, 1);
+    nvMakeRoom = (void (*)(void *))(uintptr_t)(call + 4 + distance);
+    origNVSetDepthClipMode = (NVSetDepthClipModeIMP)keplerSwizzle(kClass, kSet, (IMP)nvSetDepthClipMode);
+    report("Kepler depth clamp: to the viewports' depth ranges");
 }
 
 // 71. Kepler's 2x and 8x sample patterns use the standard positions in another order than Metal reports
@@ -1922,6 +1996,7 @@ void installKeplerFixes(void) {
         keplerResolveResidency();
         keplerReversedDepth();
         keplerGuardBand();
+        keplerDepthRange();
         keplerSamplePositions();
         nvStencilUploads();
         nvVolumeCopies();
