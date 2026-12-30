@@ -785,9 +785,11 @@ static unsigned sampleLodOperands(std::string &s) {
 // ---- cube-array comparisons at a level ----------------------------------------------------------------------------------
 // iCBE takes a cube array's SAMPLE_LC level from rC.w, the array index, so layer n compared at level n (i79). The
 // projective SAMPLE_PLC takes the level as an operand but divides coordinates and reference by rC.w, so they are first
-// multiplied by max(index, 2^-8); the reference can come back one ulp off (FIXES.md, known limitations).
+// multiplied by max(index, 2^-8); the reference can come back one ulp off (FIXES.md, known limitations). In vertex functions
+// it doesn't divide the reference, so nothing is multiplied there.
 static unsigned cubeArrayCompareLevels(std::string &s) {
     if (disabled("INTEL_CUBE_ARRAY_LEVEL_FIX") || s.find(", CUBEARRAY;") == std::string::npos) return 0;
+    const bool divides = s.find("\tVERTEXSHADER ") == std::string::npos;
     size_t decl = s.find("\tDCL_TEMPS r0..r");
     unsigned last = 0;
     int declLen = 0;
@@ -811,9 +813,10 @@ static unsigned cubeArrayCompareLevels(std::string &s) {
                 std::string offsets = tail.substr(0, close), resources = tail.substr(close + 3, refStart - (close + 3));
                 std::string ref = tail.substr(refStart + 2, refEnd - (refStart + 2));
                 auto r = [](unsigned k) { return "r" + std::to_string(k); };
-                std::string rest = "\tFMAX " + r(a) + ".w, " + r(c) + ".wwww, 0x3B800000;\n\tFMUL " + r(a) + ".xyz, " + r(c) + ".xyzx, " + r(a) +
-                                   ".wwww;\n\tFMUL " + r(b) + ".x, " + ref + ", " + r(a) + ".w;\n\tSAMPLE_PLC " + r(d) + ", " + r(a) + "(" + offsets +
-                                   "), " + resources + ", " + r(d) + ".w, " + r(b) + ".x, CUBEARRAY;";
+                std::string scaled = "\tFMAX " + r(a) + ".w, " + r(c) + ".wwww, 0x3B800000;\n\tFMUL " + r(a) + ".xyz, " + r(c) + ".xyzx, " + r(a) +
+                                     ".wwww;\n\tFMUL " + r(b) + ".x, " + ref + ", " + r(a) + ".w;\n";
+                std::string rest = (divides ? scaled : "") + "\tSAMPLE_PLC " + r(d) + ", " + r(divides ? a : c) + "(" + offsets + "), " + resources + ", " +
+                                   r(d) + ".w, " + (divides ? r(b) + ".x" : ref) + ", CUBEARRAY;";
                 s.replace(pos, eol - pos, rest);
                 eol = s.find('\n', pos + rest.size() - 1);
                 if (eol == std::string::npos) eol = s.size();
@@ -3058,6 +3061,7 @@ static std::vector<LLVMValueRef> gathersWithResult(LLVMModuleRef module, const s
     }
     return calls;
 }
+static bool isVectorOf(LLVMTypeRef type, LLVMTypeRef element) { return LLVMGetTypeKind(type) == kTypeKindVector && LLVMGetElementType(type) == element; }
 static std::vector<LLVMValueRef> argumentsOf(LLVMValueRef call) {
     std::vector<LLVMValueRef> arguments;
     for (unsigned i = 0; i + 1 < (unsigned)LLVMGetNumOperands(call); i++) arguments.push_back(LLVMGetOperand(call, i));
@@ -3088,6 +3092,42 @@ static unsigned wideGathers(LLVMModuleRef module) {
         LLVMPositionBuilderBefore(b, call);
         LLVMValueRef wide = callNamed(b, module, name.substr(0, name.size() - narrow.size()) + ".v4i32", LLVMVectorType(LLVMInt32TypeInContext(context), 4), argumentsOf(call));
         LLVMReplaceAllUsesWith(call, LLVMBuildTrunc(b, wide, LLVMTypeOf(call), ""));
+        LLVMInstructionEraseFromParent(call);
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)calls.size();
+}
+
+// The plugins' library takes the sample of a multisampled read at 16-bit coordinates for a 32-bit number, which ended the compiler service for
+// integer textures, and has no write of half4 to a texture buffer at a 16-bit position (n87). The forms with 32-bit coordinates are right.
+static bool isWrongAtShortCoordinates(const std::string &name) {
+    return !name.compare(0, 24, "air.read_texture_2d_ms.i") || !name.compare(0, 30, "air.read_texture_2d_ms_array.i") || name == "air.write_texture_buffer_1d.i16.v4f16";
+}
+static unsigned wideCoordinates(LLVMModuleRef module) {
+    if (disabled("INTEL_SHORT_COORDINATE_FIX") || runtimeNamesBound(module)) return 0;
+    const std::string narrow = ".i16.";
+    std::vector<LLVMValueRef> calls;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        const std::string name = LLVMGetValueName(f);
+        if (!isWrongAtShortCoordinates(name) || name.find(narrow) == std::string::npos) continue;
+        for (LLVMUseRef use = LLVMGetFirstUse(f); use; use = LLVMGetNextUse(use))
+            if (LLVMIsACallInst(LLVMGetUser(use)) && calledName(LLVMGetUser(use)) == name) calls.push_back(LLVMGetUser(use));
+    }
+    if (calls.empty()) return 0;
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMTypeRef i16 = LLVMIntTypeInContext(context, 16), i32 = LLVMInt32TypeInContext(context);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    for (LLVMValueRef call : calls) {
+        LLVMPositionBuilderBefore(b, call);
+        std::vector<LLVMValueRef> arguments = argumentsOf(call);
+        for (LLVMValueRef &argument : arguments) {
+            LLVMTypeRef type = LLVMTypeOf(argument);
+            if (type == i16) argument = LLVMBuildZExt(b, argument, i32, "");
+            else if (isVectorOf(type, i16)) argument = LLVMBuildZExt(b, argument, LLVMVectorType(i32, lanes(type)), "");
+        }
+        std::string name = calledName(call);
+        name.erase(name.find(narrow), narrow.size() - 1);
+        LLVMReplaceAllUsesWith(call, callNamed(b, module, name, LLVMTypeOf(call), arguments));
         LLVMInstructionEraseFromParent(call);
     }
     LLVMDisposeBuilder(b);
@@ -7801,7 +7841,6 @@ struct OffsetSample {
     unsigned coord, offset, dimensions;
     bool isGather, hasGradients;
 };
-static bool isVectorOf(LLVMTypeRef type, LLVMTypeRef element) { return LLVMGetTypeKind(type) == kTypeKindVector && LLVMGetElementType(type) == element; }
 static bool parseOffsetSample(LLVMModuleRef module, LLVMValueRef call, OffsetSample &sample) {  // "air.<sample|gather>_[compare_]<type>[_grad].<result>"
     static const std::string kGather = "air.gather_", kCompare = "compare_", kGradient = "_grad";
     sample.call = call;
@@ -8682,6 +8721,7 @@ static const ModuleFix kModuleFixes[] = {
     {cubeReads, "%u cube read(s) in vertex/fragment functions given the hardware's coordinates"},
     {cubeArrayReads, "%u cube array read(s) in vertex/fragment functions done as samples"},
     {wideGathers, "%u gather(s) of 16-bit integers done with 32 bits"},
+    {wideCoordinates, "%u read(s) and write(s) at 16-bit texture coordinates done at 32-bit ones"},
     {shortCubesAsInt, "%u 16-bit integer cube(s) in a kernel called 32-bit ones"},
     {alphaGathers, "%u alpha gather(s) from integer textures checked against a sample", kIvyBridgeOnly},  // before the next, whose sampler is for gathers only
     {linearCubeGathers, "%u cube gather(s) given a linear constexpr sampler (seamless at face edges)"},
