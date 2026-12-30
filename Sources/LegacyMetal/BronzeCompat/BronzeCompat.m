@@ -701,8 +701,8 @@ static void installWebKitFixes(void) {
 // the process on it (-[MTLTextureDescriptorInternal validateWithDevice:], called by the driver's texture init). Apps check
 // supportsFamily:Apple*, which this device answers NO, but some versions of WebKit's WebGPU asked for it for every transient
 // attachment (WebGPU conformance render_pass,resolve). The driver gets a copy of the descriptor with private storage,
-// so the app's descriptor stays as it was; the texture then takes video memory, as it would on any GPU but Apple's. Only
-// newTextureWithDescriptor: is hooked: heap, buffer and IOSurface textures take their storage from what backs them. Test: s27.
+// so the app's descriptor stays as it was; the texture then takes video memory, as it would on any GPU but Apple's. Only the
+// device's own newTextureWithDescriptor: does this: heap, buffer and IOSurface textures take their storage from what backs them. Test: s27.
 typedef void *(*NewTextureIMP)(void *, SEL, void *);
 static NewTextureIMP origNewTexture;
 static BOOL memorylessFix;
@@ -713,6 +713,27 @@ static void markDepthMipTexture(void *texture, uint32_t levels);
 static BOOL needsStencil8StandIn(MTLTextureDescriptor *descriptor);  // item 11
 static void finishStencil8StandIn(void *texture);
 
+// Makes a texture with what items 10 and 11 change in its layout. Tests: s37, s48, s115.
+static MTLTextureDescriptor *stencil8StandInDescriptor(MTLTextureDescriptor *requested) {
+    MTLTextureDescriptor *standIn = [requested copy];
+    standIn.pixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    standIn.usage |= MTLTextureUsagePixelFormatView;
+    return standIn;
+}
+static void withChangedLayout(MTLTextureDescriptor *requested, void *(^make)(void *descriptor)) {
+    BOOL standIn = needsStencil8StandIn(requested);
+    if (standIn) requested = stencil8StandInDescriptor(requested);
+    BOOL outer = creatingDepthMips;
+    uint32_t outerLevels = changedDepthLevels;
+    creatingDepthMips = needsDepthMipLayout(requested);
+    changedDepthLevels = 0;
+    void *texture = make((__bridge void *)requested);
+    if (texture && creatingDepthMips && changedDepthLevels) markDepthMipTexture(texture, changedDepthLevels);
+    if (texture && standIn) finishStencil8StandIn(texture);
+    creatingDepthMips = outer;
+    changedDepthLevels = outerLevels;
+}
+
 static void *newTexture(void *self, SEL _cmd, void *descriptor) {
     MTLTextureDescriptor *requested = (__bridge MTLTextureDescriptor *)descriptor;
     if (memorylessFix && requested.storageMode == MTLStorageModeMemoryless) {
@@ -720,26 +741,43 @@ static void *newTexture(void *self, SEL _cmd, void *descriptor) {
         requested.storageMode = MTLStorageModePrivate;
         if (verbose()) fprintf(stderr, "[bronzecompat] memoryless texture made private\n");
     }
-    BOOL standIn = needsStencil8StandIn(requested);
-    if (standIn) {
-        requested = [requested copy];
-        requested.pixelFormat = MTLPixelFormatDepth32Float_Stencil8;
-        requested.usage |= MTLTextureUsagePixelFormatView;
-    }
-    BOOL outer = creatingDepthMips;
-    uint32_t outerLevels = changedDepthLevels;
-    creatingDepthMips = needsDepthMipLayout(requested);
-    changedDepthLevels = 0;
-    void *texture = origNewTexture(self, _cmd, (__bridge void *)requested);
-    if (texture && creatingDepthMips && changedDepthLevels) markDepthMipTexture(texture, changedDepthLevels);
-    if (texture && standIn) finishStencil8StandIn(texture);
-    creatingDepthMips = outer;
-    changedDepthLevels = outerLevels;
+    __block void *texture = NULL;
+    withChangedLayout(requested, ^(void *changed) { return texture = origNewTexture(self, _cmd, changed); });
     return texture;
 }
 
-static void installNewTextureHook(void) {
-    origNewTexture = (NewTextureIMP)swizzle(objc_getClass("BronzeMtlDevice"), @selector(newTextureWithDescriptor:), (IMP)newTexture);
+// Textures from heaps get the same layouts, and apps ask first how much of the heap they take. One that didn't ask may have made its heap
+// too small for the changed texture, and gets the unchanged one.
+typedef void *(*NewHeapTextureIMP)(void *, SEL, void *), *(*NewHeapTextureAtIMP)(void *, SEL, void *, NSUInteger);
+typedef MTLSizeAndAlign (*HeapTextureSizeIMP)(void *, SEL, void *);
+static NewHeapTextureIMP origNewHeapTexture;
+static NewHeapTextureAtIMP origNewHeapTextureAt;
+static HeapTextureSizeIMP origHeapTextureSize;
+
+static void *newHeapTexture(void *self, SEL _cmd, void *descriptor) {
+    __block void *texture = NULL;
+    withChangedLayout((__bridge id)descriptor, ^(void *changed) { return texture = origNewHeapTexture(self, _cmd, changed); });
+    return texture ?: origNewHeapTexture(self, _cmd, descriptor);
+}
+static void *newHeapTextureAt(void *self, SEL _cmd, void *descriptor, NSUInteger offset) {
+    __block void *texture = NULL;
+    withChangedLayout((__bridge id)descriptor, ^(void *changed) { return texture = origNewHeapTextureAt(self, _cmd, changed, offset); });
+    return texture ?: origNewHeapTextureAt(self, _cmd, descriptor, offset);
+}
+static MTLSizeAndAlign heapTextureSize(void *self, SEL _cmd, void *descriptor) {
+    __block MTLSizeAndAlign size;
+    withChangedLayout((__bridge id)descriptor, ^(void *changed) { size = origHeapTextureSize(self, _cmd, changed); return (void *)NULL; });
+    return size;
+}
+
+static void installNewTextureHooks(void) {
+    Class device = objc_getClass("BronzeMtlDevice"), heap = objc_getClass("BronzeMtlHeap");
+    origNewTexture = (NewTextureIMP)swizzle(device, @selector(newTextureWithDescriptor:), (IMP)newTexture);
+    SEL size = @selector(heapTextureSizeAndAlignWithDescriptor:), make = @selector(newTextureWithDescriptor:), makeAt = sel_registerName("newTextureWithDescriptor:atOffset:");
+    if (disabled("AMD_BRONZE_HEAP_TEXTURES") || !definesMethod(device, size) || !definesMethod(heap, make) || !definesMethod(heap, makeAt)) return;
+    origHeapTextureSize = (HeapTextureSizeIMP)swizzle(device, size, (IMP)heapTextureSize);
+    origNewHeapTexture = (NewHeapTextureIMP)swizzle(heap, make, (IMP)newHeapTexture);
+    origNewHeapTextureAt = (NewHeapTextureAtIMP)swizzle(heap, makeAt, (IMP)newHeapTextureAt);
 }
 
 // ---- 11. Stencil8 textures with several levels or slices --------------------------------------------------------------
@@ -754,7 +792,7 @@ static void installNewTextureHook(void) {
 // MTLBlitOptionStencilFromDepthStencil; copies with a real Stencil8 texture go through a buffer; render passes get the
 // depth attachment of item 12; Stencil8 views of them are stencil views (item 1). The texture reports
 // Depth32Float_Stencil8 (5 bytes a texel instead of 1), and Stencil8 views of it are X32_Stencil8 views (Metal refuses
-// Stencil8 ones). Heap textures are left alone. Test: s37, s48.
+// Stencil8 ones). Textures from heaps too: AMD_BRONZE_HEAP_TEXTURES=0 turns that off, for item 10 as well. Tests: s37, s48, s115.
 static const void *const kStencil8StandIn = &kStencil8StandIn;
 
 static BOOL needsStencil8StandIn(MTLTextureDescriptor *descriptor) {
@@ -1260,7 +1298,7 @@ __attribute__((constructor)) static void init(void) {
         installStencil8Fix();
         installWebKitFixes();
         memorylessFix = !disabled("AMD_BRONZE_MEMORYLESS");
-        installNewTextureHook();
+        installNewTextureHooks();
         if (!disabled("AMD_EXACT_TRILINEAR")) installTrilinearFix(name);
         BOOL coherence = installCoherenceFix();
         BOOL logicOperation = installLogicOperationFix();
