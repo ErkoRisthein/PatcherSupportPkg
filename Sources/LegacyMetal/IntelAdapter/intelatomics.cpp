@@ -4137,16 +4137,31 @@ static unsigned expandSaturation(LLVMModuleRef module) {
     return fixed;
 }
 
+// ---- constexpr samplers of our own -----------------------------------------------------------------------------------
+static LLVMValueRef constexprSampler(LLVMModuleRef module, const char *name, uint64_t word, LLVMTypeRef type) {
+    LLVMValueRef state = LLVMGetNamedGlobal(module, name);
+    if (!state) {
+        LLVMContextRef context = LLVMGetModuleContext(module);
+        LLVMTypeRef i64 = LLVMInt64TypeInContext(context);
+        state = LLVMAddGlobalInAddressSpace(module, i64, name, 2);
+        LLVMSetInitializer(state, LLVMConstInt(i64, word, false));
+        LLVMSetGlobalConstant(state, 1);
+        LLVMSetLinkage(state, 8 /* internal */);
+        LLVMSetAlignment(state, 8);
+        LLVMValueRef parts[2] = {LLVMMDStringInContext(context, "air.sampler_state", 17), state};
+        LLVMAddNamedMetadataOperand(module, "air.sampler_states", LLVMMDNodeInContext(context, parts, 2));
+    }
+    return LLVMConstBitCast(state, type);
+}
+
 // ---- cube gathers: a sampler that keeps seamless addressing -----------------------------------------------------------
 // LegacyMetalCompat/IntelSamplers.m gives nearest-filter samplers clamped cube addressing (integer cube textures with tiny faces
 // sample as 0 with seamless addressing), but a gather's 2x2 footprint spans face edges and came back clamped there
 // (i20). A gather doesn't filter and seamless addressing ignores the address modes, so cube gathers (color and depth,
 // not compare) in vertex and fragment functions take a constexpr linear sampler instead, which item 30 leaves seamless.
+// Constexpr samplers get clamped addressing for integer cubes only.
 static unsigned linearCubeGathers(LLVMModuleRef module) {
     if (disabled("INTEL_CUBE_GATHER_SAMPLER_FIX") || runtimeNamesBound(module)) return 0;
-    static const char kGlobal[] = "__air_sampler_state.cube_gather";
-    LLVMContextRef context = LLVMGetModuleContext(module);
-    LLVMValueRef state = nullptr;
     unsigned fixed = 0;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
         const char *name = LLVMGetValueName(f);
@@ -4159,21 +4174,10 @@ static unsigned linearCubeGathers(LLVMModuleRef module) {
             int n = LLVMGetNumOperands(call);
             if (!LLVMIsACallInst(call) || n < 3 || LLVMGetOperand(call, n - 1) != f) continue;
             LLVMValueRef sampler = LLVMGetOperand(call, 1);
-            if (LLVMIsAConstant(sampler) || kernelOnly(module, callerOf(call))) continue;  // constexpr already; kernels are right
-            if (!state) {
-                state = LLVMGetNamedGlobal(module, kGlobal);
-                if (!state) {
-                    LLVMTypeRef i64 = LLVMInt64TypeInContext(context);
-                    state = LLVMAddGlobalInAddressSpace(module, i64, kGlobal, 2);
-                    LLVMSetInitializer(state, LLVMConstInt(i64, 0x807bff0000080a49ull, false));  // filter::linear, the rest default
-                    LLVMSetGlobalConstant(state, 1);
-                    LLVMSetLinkage(state, 8 /* internal */);
-                    LLVMSetAlignment(state, 8);
-                    LLVMValueRef parts[2] = {LLVMMDStringInContext(context, "air.sampler_state", 17), state};
-                    LLVMAddNamedMetadataOperand(module, "air.sampler_states", LLVMMDNodeInContext(context, parts, 2));
-                }
-            }
-            LLVMSetOperand(call, 1, LLVMConstBitCast(state, LLVMTypeOf(sampler)));
+            const bool isInteger = strstr(name, ".u.") || strstr(name, ".s.");
+            if ((LLVMIsAConstant(sampler) && !isInteger) || kernelOnly(module, callerOf(call))) continue;  // kernels are right
+            const uint64_t kLinear = 0x807bff0000080a49ull;  // the rest default
+            LLVMSetOperand(call, 1, constexprSampler(module, "__air_sampler_state.cube_gather", kLinear, LLVMTypeOf(sampler)));
             fixed++;
         }
     }

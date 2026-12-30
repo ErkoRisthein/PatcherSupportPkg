@@ -10,7 +10,7 @@
 #   11.7.10-3802-21 (Ivy Bridge) and 12.0 Beta 6 (Kepler), the sets of macOS 12: the same plugins under their own names
 #                         libMTLIntelCompilerPlugin.dylib and GeForceAIRPlugin (+ weak load of the adapter), the adapter
 #   all of the 3802 sets above and 12.0 Beta 6-3802-25: the GPU's MTLDriver.bundle/Contents/MacOS/
-#                         the MTLDriver (+ weak load of LegacyMetalCompat.dylib; Intel's calls PatchSamplerObject through a pointer,
+#                         the MTLDriver (+ weak load of LegacyMetalCompat.dylib; Intel's calls PatchSamplerObject, Ivy Bridge's also the functions that set up samplers, through a pointer,
 #                         tools/redirect_calls.py; Haswell's allows more private memory, tools/fix_haswell_scratch.py), LegacyMetalCompat.dylib
 #   12.7.6-31001, -24 and -25 (Broadwell), 12.5, 12.5-24, 12.5-25 and 12.5-GCN-SKL-22 to -25 (Skylake), 12.5, 12.5-24 and 12.5-25 (Vega, Navi): the GPU's MTLDriver.bundle/Contents/MacOS/
 #                         the MTLDriver (+ weak load of LegacyMetalCompat.dylib), LegacyMetalCompat.dylib
@@ -150,6 +150,10 @@ cd "$B"
 for set in "${FRAMEBUFFER_SETS[@]}"; do python3 -I "$HERE/tools/relax_haswell_rc6.py" "stock/framebuffer-$set.plist" "framebuffer-$set.plist"; done
 SAMPLER_PATCH=__ZN10CHAL_INTEL11ChalContext18PatchSamplerObjectEPKNS_20tagArgumentPatchInfoERK16sSamplerArgumentPNS_20tagCHALCommandPacketEPK16sTextureArgument
 for driver in AppleIntelHD*-3802 AppleIntelHD*-3802-24; do python3 -I "$HERE/tools/redirect_calls.py" "$driver" "$driver" $SAMPLER_PATCH 1; done
+for driver in AppleIntelHD4000*-3802 AppleIntelHD4000*-3802-24; do
+    python3 -I "$HERE/tools/redirect_calls.py" "$driver" "$driver" __ZN12SamplerStage20bindSamplerToTextureEhhRbRKbS2_ 1
+    python3 -I "$HERE/tools/redirect_calls.py" "$driver" "$driver" __ZN12SamplerStage23setupInlineSamplerStateEhh19sInlineSamplerStateRKbS2_ 1
+done
 for set in "${BRONZE_SETS[@]}"; do
     driver=$(bronze "$set") darwin=$(untranslated_texture_descriptors "$set")
     [ -z "$darwin" ] || python3 -I "$HERE/tools/fix_bronze_texture_descriptor.py" "$driver" "$darwin"

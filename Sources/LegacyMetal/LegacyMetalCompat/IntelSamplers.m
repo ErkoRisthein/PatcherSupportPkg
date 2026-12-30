@@ -6,19 +6,63 @@
 static ptrdiff_t stateOffset;  // of MTLIGSampler's samplerState, a Gen7 SAMPLER_STATE
 static uint32_t *samplerState(void *sampler) { return (uint32_t *)((char *)sampler + stateOffset); }
 
-// Cube textures with 1x1 or 2x2 faces of an integer format sample as 0: the sampler can't do seamless addressing on faces that small.
-// Nearest samplers, where it changes nothing, get clamped addressing, but not those with a border: it would show along the faces' edges.
-// (s34, s52, s122)
+// Gen7 looks up 2x2 texels even for a nearest sample. With seamless cube addressing one of them is missing at a face's corner, and an integer
+// format, which can't average the rest, gives 0: the last texel of each face, and all of faces with 1x1 or 2x2. Nearest samplers, where
+// it changes nothing, get addressing within the face, but not those with a border: it would show along the faces' edges. (s34, s52, s122)
+static BOOL isNearest(const uint32_t *state) { return !(state[0] >> 14 & 7) && !(state[0] >> 17 & 7); }  // MinModeFilter, MagModeFilter
+static void stayOnFace(uint32_t *state) { state[1] &= ~1u; }                                             // CubeSurfaceControlMode: programmed
 static BOOL usesBorder(const uint32_t *state) {
     enum { kBorder = 4 };
     return (state[3] & 7) == kBorder || (state[3] >> 3 & 7) == kBorder || (state[3] >> 6 & 7) == kBorder;  // the r, t and s address modes
 }
+
 static void (*originalInitState)(id, SEL, id);
 static void initState(id self, SEL _cmd, id descriptor) {
     originalInitState(self, _cmd, descriptor);
     uint32_t *state = samplerState((__bridge void *)self);
-    BOOL nearest = !(state[0] >> 14 & 7) && !(state[0] >> 17 & 7);  // MinModeFilter, MagModeFilter
-    if (nearest && !usesBorder(state)) state[1] &= ~1u;              // CubeSurfaceControlMode: programmed
+    if (isNearest(state) && !usesBorder(state)) stayOnFace(state);
+}
+
+// Ivy Bridge's driver sets up each sampler of a draw for the texture it goes with, also those written in the shader. So only the samplers of
+// integer cubes change there, and they clamp: any other addressing would take the texels along a face's edge from its other side or
+// the border. Its two functions for that are called through pointers. (s122)
+typedef uint32_t *(*SetUpSampler)(char *stage, uint8_t texture, uint8_t sampler, uintptr_t, const bool *isEmulated, const bool *);
+static SetUpSampler originalSetUpArgument, originalSetUpConstant;
+static id (*currentTexture)(void *encoder, uint32_t stage, uint8_t texture, bool isEmulated);
+
+static uint32_t *withinFace(uint32_t *state, char *stage, uint8_t index, const bool *isEmulated) {
+    if (!isNearest(state)) return state;
+    enum { kEncoder = 0x278, kStage = 0x240 };  // in the driver's SamplerStage, as in kTextureLookup
+    id<MTLTexture> texture = currentTexture(*(void **)(stage + kEncoder), *(uint32_t *)(stage + kStage), index, *isEmulated);
+    if (!texture || !isCube(texture) || !holdsIntegers(texture.pixelFormat)) return state;
+    const uint32_t kClamp = 2, kAddressModes = 0x1ff;
+    stayOnFace(state);
+    state[3] = (state[3] & ~kAddressModes) | kClamp << 6 | kClamp << 3 | kClamp;
+    return state;
+}
+static uint32_t *setUpArgument(char *stage, uint8_t texture, uint8_t sampler, uintptr_t depth, const bool *isEmulated, const bool *isExtra) {
+    return withinFace(originalSetUpArgument(stage, texture, sampler, depth, isEmulated, isExtra), stage, texture, isEmulated);
+}
+static uint32_t *setUpConstant(char *stage, uint8_t texture, uint8_t sampler, uintptr_t constant, const bool *isEmulated, const bool *isExtra) {
+    return withinFace(originalSetUpConstant(stage, texture, sampler, constant, isEmulated, isExtra), stage, texture, isEmulated);
+}
+
+static BOOL fixIntegerCubes(void) {
+    char *argument = dlsym(RTLD_DEFAULT, "_ZN12SamplerStage20bindSamplerToTextureEhhRbRKbS2_");
+    char *constant = dlsym(RTLD_DEFAULT, "_ZN12SamplerStage23setupInlineSamplerStateEhh19sInlineSamplerStateRKbS2_");
+    void **argumentPointer = argument ? redirectedCallPointer(argument) : NULL, **constantPointer = constant ? redirectedCallPointer(constant) : NULL;
+    // currentTexture(stage->encoder, stage->number, texture, *isEmulated)
+    static const unsigned char kTextureLookup[] = {0x49, 0x8b, 0xbc, 0x24, 0x78, 0x02, 0, 0, 0x41, 0x8b, 0x84, 0x24, 0x40, 0x02,
+                                                   0, 0, 0x41, 0x0f, 0xb6, 0x08, 0x40, 0x0f, 0xb6, 0xd6, 0x89, 0xc6, 0xe8};
+    enum { kLookupOffset = 0xd8 };
+    if (!argumentPointer || !constantPointer || memcmp(argument + kLookupOffset, kTextureLookup, sizeof kTextureLookup)) return NO;
+    char *distance = argument + kLookupOffset + sizeof kTextureLookup;
+    currentTexture = (void *)(distance + sizeof(int32_t) + *(int32_t *)distance);
+    originalSetUpArgument = (SetUpSampler)argument;
+    originalSetUpConstant = (SetUpSampler)constant;
+    __atomic_store_n(argumentPointer, (void *)setUpArgument, __ATOMIC_RELEASE);
+    __atomic_store_n(constantPointer, (void *)setUpConstant, __ATOMIC_RELEASE);
+    return YES;
 }
 
 // The encoders' LOD clamps are packed into 4.8 fixed point without a limit, so they wrap at 16: ANGLE's default of 1000 became 8. (s35)
@@ -98,7 +142,7 @@ static void fixComputeSamplers(void) {
 
 void installIntelSamplers(void) {
     Class sampler = objc_getClass("MTLIGSampler");
-    if (originalInitState || !sampler || switchedOff("LEGACY_METAL_INTEL_SAMPLERS")) return;
+    if (stateOffset || !sampler || switchedOff("LEGACY_METAL_INTEL_SAMPLERS")) return;
     limitEncoderLods();
     Ivar state = class_getInstanceVariable(sampler, "samplerState");
     const char *encoding = state ? ivar_getTypeEncoding(state) : "";
@@ -106,6 +150,7 @@ void installIntelSamplers(void) {
         !strstr(encoding, "\"LODPreClampEnable\"b1\"TextureBorderColorMode\"b1\"\"b1\"SamplerDisable\"b1\"CubeSurfaceControlMode\"b1\"ShadowFunction\"b3"))
         return report("the Intel driver's sampler layout isn't the known one");
     stateOffset = ivar_getOffset(state);
-    originalInitState = (void *)replaceMethod("MTLIGSampler", "initializeSamplerState:", (IMP)initState);
+    if (!isIvyBridgeDriver()) originalInitState = (void *)replaceMethod("MTLIGSampler", "initializeSamplerState:", (IMP)initState);
+    else if (!fixIntegerCubes()) report("the driver's functions that set up samplers aren't the known ones, or their calls aren't redirected");
     fixComputeSamplers();
 }

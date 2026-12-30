@@ -43,6 +43,19 @@ static inline BOOL holdsStencil(MTLPixelFormat format, MTLBlitOption options) { 
 static inline BOOL holdsDepthOrStencil(MTLPixelFormat format) {
     return format >= MTLPixelFormatDepth16Unorm && format <= MTLPixelFormatX24_Stencil8;
 }
+static inline BOOL holdsIntegers(MTLPixelFormat format) {
+    switch (format) {
+    case MTLPixelFormatR8Uint: case MTLPixelFormatR8Sint: case MTLPixelFormatR16Uint: case MTLPixelFormatR16Sint:
+    case MTLPixelFormatRG8Uint: case MTLPixelFormatRG8Sint: case MTLPixelFormatR32Uint: case MTLPixelFormatR32Sint:
+    case MTLPixelFormatRG16Uint: case MTLPixelFormatRG16Sint: case MTLPixelFormatRGBA8Uint: case MTLPixelFormatRGBA8Sint:
+    case MTLPixelFormatRGB10A2Uint: case MTLPixelFormatRG32Uint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRGBA16Uint:
+    case MTLPixelFormatRGBA16Sint: case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint: case MTLPixelFormatStencil8:
+    case MTLPixelFormatX32_Stencil8: case MTLPixelFormatX24_Stencil8:
+        return YES;
+    default:
+        return NO;
+    }
+}
 static inline BOOL isCube(id<MTLTexture> texture) {
     return texture.textureType == MTLTextureTypeCube || texture.textureType == MTLTextureTypeCubeArray;
 }

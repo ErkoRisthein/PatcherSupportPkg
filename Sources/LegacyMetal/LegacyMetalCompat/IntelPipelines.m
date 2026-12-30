@@ -1,5 +1,5 @@
 // Render pipelines the Haswell and Ivy Bridge drivers get wrong.
-#import "Descriptors.h"
+#import "IntelDrivers.h"
 
 static BOOL isIntel(id<MTLDevice> device) {
     return [device isKindOfClass:objc_getClass("MTLIGAccelDevice")] && (isHaswellDriver() || isIvyBridgeDriver());
@@ -52,18 +52,7 @@ MTLRenderPipelineDescriptor *pipelineWithSampleMask(id<MTLDevice> device, MTLRen
 // A fragment function's coverage ([[sample_mask]], alpha-to-coverage) travels with the color write: without depth, stencil or a color
 // attachment that is written it is dropped, and occlusion queries count every sample. Such pipelines write their first blendable
 // attachment through a blend that keeps it. (s38) LEGACY_METAL_COVERAGE=0 turns it off.
-static BOOL blendable(MTLPixelFormat format) {
-    switch (format) {
-    case MTLPixelFormatR8Uint: case MTLPixelFormatR8Sint: case MTLPixelFormatR16Uint: case MTLPixelFormatR16Sint:
-    case MTLPixelFormatRG8Uint: case MTLPixelFormatRG8Sint: case MTLPixelFormatR32Uint: case MTLPixelFormatR32Sint:
-    case MTLPixelFormatRG16Uint: case MTLPixelFormatRG16Sint: case MTLPixelFormatRGBA8Uint: case MTLPixelFormatRGBA8Sint:
-    case MTLPixelFormatRGB10A2Uint: case MTLPixelFormatRG32Uint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRGBA16Uint:
-    case MTLPixelFormatRGBA16Sint: case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint: case MTLPixelFormatInvalid:
-        return NO;
-    default:
-        return YES;
-    }
-}
+static BOOL blendable(MTLPixelFormat format) { return format != MTLPixelFormatInvalid && !holdsIntegers(format); }
 static BOOL writesColor(MTLRenderPipelineDescriptor *descriptor) {
     for (NSUInteger i = 0; i < kColorAttachments; i++)
         if (descriptor.colorAttachments[i].pixelFormat != MTLPixelFormatInvalid && descriptor.colorAttachments[i].writeMask != MTLColorWriteMaskNone)
