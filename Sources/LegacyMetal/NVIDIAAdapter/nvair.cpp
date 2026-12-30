@@ -29,7 +29,7 @@
 
 enum { LLVMIntEQ = 32, LLVMIntNE, LLVMIntUGT, LLVMIntUGE, LLVMIntULT, LLVMIntULE, LLVMIntSGT, LLVMIntSGE, LLVMIntSLT, LLVMIntSLE };
 enum { LLVMInternalLinkage = 8 };
-enum { LLVMIntegerTypeKind = 8 };
+enum { LLVMHalfTypeKind = 1, LLVMFloatTypeKind = 2, LLVMIntegerTypeKind = 8 };
 static const unsigned LLVMAttributeFunctionIndex = ~0u;
 enum { LLVMUDiv = 14, LLVMSDiv = 15, LLVMURem = 17, LLVMSRem = 18, LLVMShl = 20, LLVMLShr = 21, LLVMAShr = 22, LLVMTrunc = 30, LLVMZExt = 31, LLVMSExt = 32 };
 enum { LLVMArrayTypeKind = 11, LLVMVectorTypeKind = 13 };
@@ -2874,6 +2874,75 @@ static unsigned scalarizeOddVectors(LLVMModuleRef module, Gen &g) {
     return (unsigned)ops.size();
 }
 
+// ---- SIMD-group functions in fragment functions ----------------------------------------------------------------------
+// The plugin has no SIMD-group reduction, ballot, vote or broadcast_first ("Unhandled constant", or a crash of the
+// compiler service), and no lane mask to build them from. Metal doesn't say which fragments share a SIMD-group, so one
+// of a single fragment is as good: a reduction is then its operand, a ballot bit 0, the lane 0 and the size 1. Only in a
+// fragment function that uses one of them (Godot's Forward+ shaders) and doesn't name other lanes with simd_shuffle or
+// simd_broadcast, which the plugin has. Helper fragments don't count as such: the hardware drops their writes, which is
+// what shaders ask it for. NVAIR_FRAGMENT_GROUPS_FIX. (n65)
+enum LoneLane { kLoneSame, kLoneZero, kLoneOne, kLoneBallot, kLoneVote };
+static const struct { const char *name; bool typed; LoneLane result; } kLoneLane[] = {  // typed: a type follows the name
+    {"air.simd_min.", true, kLoneSame}, {"air.simd_max.", true, kLoneSame}, {"air.simd_sum.", true, kLoneSame},
+    {"air.simd_product.", true, kLoneSame}, {"air.simd_and.", true, kLoneSame}, {"air.simd_or.", true, kLoneSame},
+    {"air.simd_xor.", true, kLoneSame}, {"air.simd_broadcast_first.", true, kLoneSame},
+    {"air.simd_prefix_inclusive_sum.", true, kLoneSame}, {"air.simd_prefix_inclusive_product.", true, kLoneSame},
+    {"air.simd_prefix_exclusive_sum.", true, kLoneZero}, {"air.simd_prefix_exclusive_product.", true, kLoneOne},
+    {"air.simd_ballot.i64", false, kLoneBallot}, {"air.simd_active_threads_mask.i64", false, kLoneOne},
+    {"air.simd_vote_all.i64", false, kLoneVote}, {"air.simd_vote_any.i64", false, kLoneVote},
+    {"air.simd_all", false, kLoneSame}, {"air.simd_any", false, kLoneSame}, {"air.simd_is_first", false, kLoneOne},
+    {"air.simd_is_helper_thread", false, kLoneZero},
+};
+static LLVMValueRef splat(LLVMTypeRef type, unsigned value) {  // 0 or 1 in every lane; null: no such type
+    bool vector = LLVMGetTypeKind(type) == LLVMVectorTypeKind;
+    LLVMTypeRef lane = vector ? LLVMGetElementType(type) : type;
+    int kind = LLVMGetTypeKind(lane);
+    if (kind != LLVMIntegerTypeKind && kind != LLVMHalfTypeKind && kind != LLVMFloatTypeKind) return nullptr;
+    LLVMValueRef one = kind == LLVMIntegerTypeKind ? LLVMConstInt(lane, value, 0) : LLVMConstReal(lane, value);
+    return vector ? LLVMConstVector(std::vector<LLVMValueRef>(LLVMGetVectorSize(type), one).data(), LLVMGetVectorSize(type)) : one;
+}
+static unsigned separateFragments(LLVMModuleRef module, Gen &g) {
+    std::vector<EntryPoint> fragments = entryPoints(module, "air.fragment");
+    if (fragments.empty() || LLVMGetNamedMetadataNumOperands(module, "air.kernel")) return 0;
+    std::vector<std::pair<LLVMValueRef, LoneLane>> found;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        const char *name = LLVMGetValueName(f);
+        if (!startsWith(name, "air.simd_") || !LLVMIsDeclaration(f) || !LLVMGetFirstUse(f)) continue;
+        if (startsWith(name, "air.simd_shuffle") || (startsWith(name, "air.simd_broadcast.") && LLVMCountParams(f) == 2)) return 0;
+        for (const auto &l : kLoneLane)
+            if (l.typed ? startsWith(name, l.name) : !strcmp(name, l.name)) found.push_back({f, l.result});
+    }
+    unsigned replaced = 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    for (const auto &[f, result] : found)
+        for (LLVMValueRef call : callsTo(f)) {
+            LLVMTypeRef type = LLVMTypeOf(call);
+            LLVMValueRef operand = LLVMCountParams(f) == 1 ? LLVMGetOperand(call, 0) : nullptr, value = nullptr;
+            LLVMPositionBuilderBefore(b, call);
+            switch (result) {
+                case kLoneSame: value = operand; break;
+                case kLoneZero: case kLoneOne: value = splat(type, result == kLoneOne); break;
+                case kLoneBallot: value = operand && isInt(LLVMTypeOf(operand), 1) ? LLVMBuildZExt(b, operand, type, "") : nullptr; break;
+                case kLoneVote: value = operand && isInt(LLVMTypeOf(operand), 64) ? LLVMBuildTrunc(b, operand, g.i1, "") : nullptr; break;
+            }
+            if (!value || LLVMTypeOf(value) != type) continue;
+            LLVMReplaceAllUsesWith(call, value);
+            LLVMInstructionEraseFromParent(call);
+            replaced++;
+        }
+    LLVMDisposeBuilder(b);
+    if (!replaced) return 0;
+    for (const EntryPoint &e : fragments)
+        for (LLVMValueRef arg : e.args) {
+            std::vector<LLVMValueRef> f = metadataOperands(arg);
+            if (f.size() < 2 || !LLVMIsAConstantInt(f[0]) || LLVMConstIntGetZExtValue(f[0]) >= LLVMCountParams(e.function)) continue;
+            bool lane = isString(f[1], "air.thread_index_in_simdgroup"), size = isString(f[1], "air.threads_per_simdgroup");
+            LLVMValueRef param = LLVMGetParam(e.function, (unsigned)LLVMConstIntGetZExtValue(f[0])), value = splat(LLVMTypeOf(param), size);
+            if ((lane || size) && value) LLVMReplaceAllUsesWith(param, value);
+        }
+    return replaced;
+}
+
 // The module fixes, in the order they run (each counts what it rewrote; 0 = nothing to do). A null switch name: the
 // fix reads its own switches. needsInlining: the fix calls bodies made internal and always_inline, inlined afterwards.
 struct ModuleFix {
@@ -2883,6 +2952,7 @@ struct ModuleFix {
     bool needsInlining;
 };
 static const ModuleFix kModuleFixes[] = {
+    {"NVAIR_FRAGMENT_GROUPS_FIX", separateFragments, "[nvair] %u SIMD-group function(s) done for a group of one fragment\n", false},
     {"NVAIR_INLINE_ASM_FIX", [](LLVMModuleRef m, Gen &) { return dropUnusedInlineAsmCalls(m); }, "[nvair] %u inline asm call(s) dropped\n", false},
     {"NVAIR_ARRAY_STRUCT_FIX", unwrapArrayStructs, "[nvair] %u private array(s) in a struct (metal::array) made plain arrays\n", false},  // before the private-array fixes
     {"NVAIR_LARGE_CONSTANT_FIX", moveLargeConstants, "[nvair] %u constant pointer(s) made device pointers\n", false},  // before the hidden arguments
