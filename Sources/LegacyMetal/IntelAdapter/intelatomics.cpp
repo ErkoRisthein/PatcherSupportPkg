@@ -7034,12 +7034,19 @@ public:
     Offsets(LLVMBuilderRef builder, LLVMTargetDataRef dataLayout, LLVMContextRef context)
         : b(builder), layout(dataLayout), i8(LLVMInt8TypeInContext(context)), i32(LLVMInt32TypeInContext(context)), i64(LLVMInt64TypeInContext(context)) {}
     static bool isPickedBySelect(LLVMValueRef pointer) {
+        return isPicked(pointer, [](LLVMValueRef v) { return LLVMIsASelectInst(v) != nullptr; });
+    }
+    static bool isPickedByPhi(LLVMValueRef pointer) {
+        return isPicked(pointer, [](LLVMValueRef v) { return LLVMIsAPHINode(v) != nullptr; });
+    }
+    template <typename Picks>
+    static bool isPicked(LLVMValueRef pointer, Picks picks) {
         std::vector<LLVMValueRef> open = {pointer};
         std::set<LLVMValueRef> seen;
         while (!open.empty()) {
             LLVMValueRef v = open.back();
             open.pop_back();
-            if (LLVMIsASelectInst(v)) return true;
+            if (picks(v)) return true;
             if (seen.insert(v).second && (isChoice(v) || isStep(v))) eachSource(v, [&](LLVMValueRef source) { open.push_back(source); });
         }
         return false;
@@ -7050,6 +7057,12 @@ public:
         LLVMPositionBuilderBefore(b, access);
         LLVMValueRef wide = LLVMBuildSExt(b, chosen, i64, ""), at = LLVMBuildGEP(b, LLVMBuildBitCast(b, buffer, bytes, ""), &wide, 1, "");
         LLVMSetOperand(access, operand, LLVMBuildBitCast(b, at, type, ""));
+    }
+    LLVMValueRef elementFor(LLVMValueRef load, LLVMValueRef array) {  // the element of an array of pointers that `load` reads
+        LLVMValueRef pointer = LLVMGetOperand(load, 0), chosen = offset(pointer);
+        LLVMPositionBuilderBefore(b, load);
+        LLVMValueRef indices[2] = {LLVMConstInt(i64, 0, false), LLVMBuildZExt(b, LLVMBuildLShr(b, chosen, constant(3), ""), i64, "")};
+        return LLVMBuildLoad(b, LLVMBuildInBoundsGEP(b, array, indices, 2, ""), "");
     }
 
 private:
@@ -7171,6 +7184,101 @@ static unsigned chooseBufferOffsets(LLVMModuleRef module) {
         if (!LLVMGetFirstBasicBlock(f) || !kernelOnly(module, f) || !choices::choosesPointers(f)) continue;
         choices::Offsets offsets(b, layout, context);
         for (const choices::Access &access : choices::accessesWithinOneBuffer(f)) offsets.useFor(access.inst, access.operand, access.buffers[0]), fixed++;
+    }
+    LLVMDisposeTargetData(layout);
+    LLVMDisposeBuilder(b);
+    return fixed;
+}
+
+// The plugin follows an array's textures and samplers through an index and through a select of their addresses, but a phi of them, as from a
+// choice in a choice, ended it (i121). Their load is done at a chosen index. The front end may pick between local copies of the elements, one
+// variable each: those variables become the elements first.
+static bool isHandleArray(LLVMValueRef v) {
+    LLVMTypeRef type = LLVMTypeOf(v), array = LLVMGetTypeKind(type) == kTypeKindPointer ? LLVMGetElementType(type) : type;
+    return LLVMIsAArgument(v) && LLVMGetTypeKind(array) == kTypeKindArray && isHandleType(LLVMGetElementType(array));
+}
+static LLVMValueRef elementOfHandleArray(LLVMValueRef v) {  // the address v was loaded from, if that is a constant place in such an array
+    LLVMValueRef from = LLVMIsALoadInst(v) ? LLVMGetOperand(v, 0) : nullptr;
+    if (!from || !LLVMIsAGetElementPtrInst(from) || !isHandleArray(LLVMGetOperand(from, 0))) return nullptr;
+    for (unsigned k = 1; k < (unsigned)LLVMGetNumOperands(from); k++)
+        if (!LLVMIsAConstantInt(LLVMGetOperand(from, k))) return nullptr;
+    return from;
+}
+struct HandleCopy { LLVMValueRef variable, element = nullptr; std::vector<LLVMValueRef> writes; bool isPicked = false; };  // writes: and lifetime marks
+static bool isLifetimeMark(LLVMValueRef inst) { return LLVMIsACallInst(inst) && coherent::hasPrefix(calledName(inst), "llvm.lifetime."); }
+static bool followCopy(LLVMValueRef pointer, HandleCopy &copy, std::set<LLVMValueRef> &seen) {  // false if it isn't one element's copy throughout
+    if (!seen.insert(pointer).second) return true;
+    for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
+        LLVMValueRef user = LLVMGetUser(u);
+        if (LLVMIsALoadInst(user)) continue;
+        if (choices::isChoice(user) || LLVMIsABitCastInst(user)) {
+            copy.isPicked |= choices::isChoice(user);
+            if (!followCopy(user, copy, seen)) return false;
+        } else if (isLifetimeMark(user)) {
+            copy.writes.push_back(user);
+        } else {
+            if (!LLVMIsAStoreInst(user) || LLVMGetOperand(user, 1) != copy.variable || copy.element) return false;
+            copy.element = elementOfHandleArray(LLVMGetOperand(user, 0));
+            if (!copy.element) return false;
+            copy.writes.push_back(user);
+        }
+    }
+    return true;
+}
+static void dropHandleCopies(LLVMBuilderRef b, LLVMValueRef f) {
+    std::vector<HandleCopy> copies;
+    LLVMBasicBlockRef entry = LLVMGetFirstBasicBlock(f);
+    for (LLVMValueRef inst = entry ? LLVMGetFirstInstruction(entry) : nullptr; inst; inst = LLVMGetNextInstruction(inst)) {
+        HandleCopy copy = {inst};
+        std::set<LLVMValueRef> seen;
+        if (LLVMIsAAllocaInst(inst) && isHandleType(LLVMGetElementType(LLVMTypeOf(inst))) && followCopy(inst, copy, seen) && copy.element && copy.isPicked)
+            copies.push_back(copy);
+    }
+    for (const HandleCopy &copy : copies) {
+        LLVMValueRef element = LLVMInstructionClone(copy.element);
+        LLVMPositionBuilderBefore(b, copy.variable);
+        LLVMInsertIntoBuilder(b, element);
+        for (LLVMValueRef write : copy.writes) LLVMInstructionEraseFromParent(write);
+        LLVMReplaceAllUsesWith(copy.variable, element);
+        LLVMInstructionEraseFromParent(copy.variable);
+    }
+}
+// `load` may have loaded the handle as a number. In vertex and fragment functions the plugin takes a texture made from one for a writable one.
+static void replaceHandleLoad(LLVMBuilderRef b, LLVMValueRef load, LLVMValueRef handle) {
+    if (LLVMTypeOf(load) == LLVMTypeOf(handle)) {
+        LLVMReplaceAllUsesWith(load, handle);
+    } else {
+        std::vector<LLVMValueRef> made;
+        for (LLVMUseRef u = LLVMGetFirstUse(load); u; u = LLVMGetNextUse(u))
+            if (LLVMGetInstructionOpcode(LLVMGetUser(u)) == kOpIntToPtr && LLVMTypeOf(LLVMGetUser(u)) == LLVMTypeOf(handle)) made.push_back(LLVMGetUser(u));
+        for (LLVMValueRef v : made) LLVMReplaceAllUsesWith(v, handle), LLVMInstructionEraseFromParent(v);
+        if (LLVMGetFirstUse(load)) LLVMReplaceAllUsesWith(load, LLVMBuildPtrToInt(b, handle, LLVMTypeOf(load), ""));
+    }
+    LLVMInstructionEraseFromParent(load);
+}
+static bool loadsHandle(LLVMValueRef inst) {
+    if (!LLVMIsALoadInst(inst)) return false;
+    LLVMTypeRef type = LLVMTypeOf(inst);
+    return isHandleType(type) || (LLVMGetTypeKind(type) == kTypeKindInteger && LLVMGetIntTypeWidth(type) == 64);
+}
+static unsigned indexChosenHandles(LLVMModuleRef module) {
+    const char *dataLayout = LLVMGetDataLayoutStr(module);
+    if (disabled("INTEL_HANDLE_CHOICE_FIX") || !dataLayout) return 0;
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
+    unsigned fixed = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        dropHandleCopies(b, f);
+        std::vector<std::pair<LLVMValueRef, LLVMValueRef>> loads;  // and the array each reads
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                if (!loadsHandle(inst) || !choices::Offsets::isPickedByPhi(LLVMGetOperand(inst, 0))) continue;
+                std::vector<LLVMValueRef> arrays = choices::buffersOf(LLVMGetOperand(inst, 0));
+                if (arrays.size() == 1 && isHandleArray(arrays[0])) loads.push_back({inst, arrays[0]});
+            }
+        choices::Offsets offsets(b, layout, context);
+        for (auto &[load, array] : loads) replaceHandleLoad(b, load, offsets.elementFor(load, array)), fixed++;
     }
     LLVMDisposeTargetData(layout);
     LLVMDisposeBuilder(b);
@@ -8365,6 +8473,7 @@ static const ModuleFix kModuleFixes[] = {
     {selectBufferIndices, "%u select(s) of pointers into one buffer turned into a selected index or loads of both fields"},  // after flattenBranchChains, whose selects can pick pointers
     {splitBufferChoices, "%u access(es) through a pointer chosen between buffers done per buffer"},  // after the two rewrites above, which make and remove such selects
     {chooseBufferOffsets, "%u access(es) in a kernel through a pointer selected within a buffer done at a selected offset"},  // after the split, which leaves such pointers
+    {indexChosenHandles, "%u texture/sampler load(s) from a chosen place in an array done at a chosen index"},
     {keepBufferSteps, "%u load(s) in a vertex/fragment function done at an offset in bytes from the buffer's start"},
     {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
     {structurizeNestedEscapes, "%u function(s) with nested early exits structurized"},  // after the rewrites that change the control flow
