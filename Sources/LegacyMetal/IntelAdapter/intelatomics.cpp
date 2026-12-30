@@ -3193,6 +3193,48 @@ static unsigned greenGathers(LLVMModuleRef module) {
     return fixed;
 }
 
+// The state of a sampler written in the shader, as in constexprSampler; 0: the app sets it
+static uint64_t writtenState(LLVMValueRef sampler) {
+    LLVMValueRef state = LLVMIsAConstant(sampler) && LLVMGetNumOperands(sampler) ? LLVMIsAGlobalVariable(LLVMGetOperand(sampler, 0)) : nullptr;
+    LLVMValueRef word = state ? LLVMGetInitializer(state) : nullptr;
+    return word && LLVMIsAConstantInt(word) ? LLVMConstIntGetZExtValue(word) : 0;
+}
+static bool isWrittenWithPixelCoordinates(LLVMValueRef sampler) {
+    enum { kPixelCoordinates = 1 << 15 };
+    return writtenState(sampler) & kPixelCoordinates;
+}
+// Whether a sample's sampler takes normalized coordinates, an i1. Only kernels learn it about the app's samplers from the driver.
+static LLVMValueRef hasNormalizedCoordinates(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef call) {
+    enum { kIntNE = 33 };
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(context);
+    LLVMValueRef sampler = LLVMGetOperand(call, 1);
+    if (writtenState(sampler) || runtimeNamesBound(module) || !kernelOnly(module, callerOf(call)))
+        return LLVMConstInt(LLVMInt1TypeInContext(context), !isWrittenWithPixelCoordinates(sampler), false);
+    static const char kName[] = "llvm.igil.is.normalized.", kReadNone[] = "readnone";  // without it the compiler takes another operand for the sampler
+    LLVMValueRef zero = LLVMConstInt(i32, 0, false), isNormalized = LLVMGetNamedFunction(module, kName), arguments[] = {sampler, zero};
+    if (!isNormalized) {
+        LLVMTypeRef types[] = {LLVMTypeOf(sampler), i32};
+        isNormalized = LLVMAddFunction(module, kName, LLVMFunctionType(i32, types, 2, 0));
+        LLVMAddAttributeAtIndex(isNormalized, ~0u /* the function */, LLVMCreateEnumAttribute(context, LLVMGetEnumAttributeKindForName(kReadNone, strlen(kReadNone)), 0));
+    }
+    return LLVMBuildICmp(b, kIntNE, LLVMBuildCall(b, isNormalized, arguments, 2, ""), zero, "");
+}
+// Moves a sample's or gather's offset into its coordinates, as texels of the given level.
+static void moveOffsetIntoCoordinates(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef call, const char *type, unsigned coordIndex, unsigned offsetIndex, LLVMValueRef level) {
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(context), f32 = LLVMFloatTypeInContext(context);
+    LLVMValueRef coord = LLVMGetOperand(call, coordIndex), offset = LLVMGetOperand(call, offsetIndex), isNormalized = hasNormalizedCoordinates(b, module, call);
+    for (unsigned d = 0; d < lanes(LLVMTypeOf(offset)); d++) {
+        LLVMValueRef index = LLVMConstInt(i32, d, false), texels = LLVMBuildSIToFP(b, LLVMBuildExtractElement(b, offset, index, ""), f32, "");
+        LLVMValueRef part = LLVMBuildFDiv(b, texels, textureSize(b, module, LLVMGetOperand(call, 0), type, d, level), "");
+        LLVMValueRef moved = LLVMBuildFAdd(b, LLVMBuildExtractElement(b, coord, index, ""), LLVMBuildSelect(b, isNormalized, part, texels, ""), "");
+        coord = LLVMBuildInsertElement(b, coord, moved, index, "");
+    }
+    LLVMSetOperand(call, coordIndex, coord);
+    LLVMSetOperand(call, offsetIndex, LLVMConstNull(LLVMTypeOf(offset)));
+}
+
 // Texel offsets on integer textures: into the coordinates.
 static unsigned foldIntegerSampleOffsets(LLVMModuleRef module) {
     bool integers = !disabled("INTEL_INTEGER_OFFSET_FIX"), kernelGathers = !disabled("INTEL_KERNEL_GATHER_OFFSET_FIX");
@@ -3256,16 +3298,7 @@ static unsigned foldIntegerSampleOffsets(LLVMModuleRef module) {
                     LLVMSetOperand(call, kind.offsetIndex + 1, LLVMConstInt(i1, 1, false));
                     LLVMSetOperand(call, kind.offsetIndex + 2, LLVMBuildSIToFP(b, lod, f32, ""));
                 }
-                LLVMValueRef shifted = coord;
-                for (unsigned d = 0; d < kind.dims; d++) {
-                    LLVMValueRef size = textureSize(b, module, texture, kind.size, d, lod);
-                    LLVMValueRef index = LLVMConstInt(i32, d, false);
-                    LLVMValueRef texels = LLVMBuildSIToFP(b, LLVMBuildExtractElement(b, offset, index, ""), f32, "");
-                    LLVMValueRef component = LLVMBuildFAdd(b, LLVMBuildExtractElement(b, shifted, index, ""), LLVMBuildFDiv(b, texels, size, ""), "");
-                    shifted = LLVMBuildInsertElement(b, shifted, component, index, "");
-                }
-                LLVMSetOperand(call, kind.coordIndex, shifted);
-                LLVMSetOperand(call, kind.offsetIndex, LLVMConstNull(LLVMTypeOf(offset)));
+                moveOffsetIntoCoordinates(b, module, call, kind.size, kind.coordIndex, kind.offsetIndex, lod);
                 fixed++;
             }
         }
@@ -7670,6 +7703,150 @@ static unsigned kernelGradientSamples(LLVMModuleRef module) {
     return (unsigned)samples.size();
 }
 
+// ---- computed texel offsets ----------------------------------------------------------------------------------------
+// The compiler only knows texel offsets that are constants. A computed one crashes it in kernels and vertex functions, whose pass for samplers
+// with pixel coordinates reads the offset's parts as constants without a look, and Ivy Bridge's refuses it in fragment functions (i115). Such
+// offsets go into the coordinates, as texels of the level that is read. Where the sampler blends two levels, each has texels of its own, so both
+// are read and blended here. Whether a sampler of the app's does shows in one more sample, at the level between the two: without a blend it
+// gives the nearer level's texels. Neighbouring pixels may differ in their offsets, so where the GPU would pick the level it is worked out from
+// the sample's own coordinates.
+// The GPU ignores every offset where a sampler has pixel coordinates; Intel's pass moves them into the coordinates in kernels only, so for samplers
+// written in the shader it is done here in the other functions. foldIntegerSampleOffsets does the same for all offsets on integer textures.
+struct OffsetSample {
+    LLVMValueRef call;
+    std::string type, plainName;  // "depth_2d_array", and the name of the form that takes a level
+    unsigned coord, offset, dimensions;
+    bool isGather, hasGradients;
+};
+static bool isVectorOf(LLVMTypeRef type, LLVMTypeRef element) { return LLVMGetTypeKind(type) == kTypeKindVector && LLVMGetElementType(type) == element; }
+static bool parseOffsetSample(LLVMModuleRef module, LLVMValueRef call, OffsetSample &sample) {  // "air.<sample|gather>_[compare_]<type>[_grad].<result>"
+    static const std::string kGather = "air.gather_", kCompare = "compare_", kGradient = "_grad";
+    sample.call = call;
+    sample.plainName = calledName(call);
+    if (integerResult(sample.plainName.c_str(), sample.plainName.size())) return false;
+    sample.isGather = !sample.plainName.compare(0, kGather.size(), kGather);
+    const size_t gradient = sample.plainName.find(kGradient + ".");
+    sample.hasGradients = gradient != std::string::npos;
+    if (sample.hasGradients) sample.plainName.erase(gradient, kGradient.size());
+    sample.type = sample.plainName.substr(kGather.size(), sample.plainName.find('.', kGather.size()) - kGather.size());
+    if (!sample.type.compare(0, kCompare.size(), kCompare)) sample.type.erase(0, kCompare.size());
+
+    // texture, sampler, [i32,] coordinates, [i32 layer,] [reference,] [dPdx, dPdy,] i1, offset, [i1 is a level, level or bias,] [component,] i32
+    const std::vector<LLVMValueRef> arguments = argumentsOf(call);
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    sample.coord = sample.offset = 0;
+    for (unsigned i = 0; i < arguments.size(); i++) {
+        if (!sample.coord && isVectorOf(LLVMTypeOf(arguments[i]), LLVMFloatTypeInContext(context))) sample.coord = i;
+        if (isVectorOf(LLVMTypeOf(arguments[i]), LLVMInt32TypeInContext(context))) sample.offset = i;
+    }
+    if (!sample.coord || !sample.offset) return false;
+    sample.dimensions = lanes(LLVMTypeOf(arguments[sample.offset]));
+    return lanes(LLVMTypeOf(arguments[sample.coord])) == sample.dimensions && (sample.isGather || sample.hasGradients || LLVMIsAConstantInt(arguments[sample.offset + 1]));
+}
+static bool isOffsetWrong(LLVMModuleRef module, const OffsetSample &sample) {
+    const std::vector<LLVMValueRef> arguments = argumentsOf(sample.call);
+    LLVMValueRef function = callerOf(sample.call), offset = arguments[sample.offset];
+    if (LLVMIsAConstantAggregateZero(offset)) return false;
+    if (isWrittenWithPixelCoordinates(arguments[1]) && !kernelOnly(module, function)) return true;
+    return !LLVMIsAConstant(offset) && (!onlyIn(module, "air.fragment", function) || (ivyBridgePlugin && !sample.isGather));
+}
+
+// The level a sample asks for, a float: given, selected by its gradients or, in fragment functions, by those of its coordinates
+static LLVMValueRef requestedLevel(LLVMBuilderRef b, LLVMModuleRef module, const OffsetSample &sample) {
+    const std::vector<LLVMValueRef> arguments = argumentsOf(sample.call);
+    LLVMValueRef coord = arguments[sample.coord], gradients[2], bias = nullptr;
+    if (sample.hasGradients) {
+        std::copy_n(arguments.begin() + sample.offset - 3, 2, gradients);
+    } else {
+        if (LLVMConstIntGetZExtValue(arguments[sample.offset + 1])) return arguments[sample.offset + 2];
+        if (!onlyIn(module, "air.fragment", callerOf(sample.call))) return LLVMConstReal(LLVMFloatTypeInContext(LLVMGetModuleContext(module)), 0);
+        const std::string vector = ".v" + std::to_string(sample.dimensions) + "f32";
+        for (unsigned k = 0; k < 2; k++) gradients[k] = callNamed(b, module, (k ? "air.dfdy" : "air.dfdx") + vector, LLVMTypeOf(coord), {coord});
+        bias = arguments[sample.offset + 2];
+    }
+    LLVMValueRef level = exactLevel(b, module, arguments[0], sample.type.c_str(), sample.dimensions, gradients[0], gradients[1]);
+    return bias ? LLVMBuildFAdd(b, level, bias, "") : level;
+}
+// The same sample at a level, with its offset as texels of `texels`, a level's number
+static LLVMValueRef sampledAt(LLVMBuilderRef b, LLVMModuleRef module, const OffsetSample &sample, LLVMValueRef level, LLVMValueRef texels) {
+    std::vector<LLVMValueRef> arguments = argumentsOf(sample.call);
+    unsigned offset = sample.offset;
+    LLVMValueRef last = arguments.back();
+    arguments.resize(offset + 1);
+    arguments.insert(arguments.end(), {LLVMConstInt(LLVMInt1TypeInContext(LLVMGetModuleContext(module)), 1, false), level, last});
+    if (sample.hasGradients) arguments.erase(arguments.begin() + offset - 3, arguments.begin() + offset - 1), offset -= 2;
+    LLVMValueRef call = callNamed(b, module, sample.plainName, LLVMTypeOf(sample.call), arguments);
+    LLVMPositionBuilderBefore(b, call);
+    moveOffsetIntoCoordinates(b, module, call, sample.type.c_str(), sample.coord, offset, texels);
+    LLVMPositionBuilderBefore(b, sample.call);
+    return call;
+}
+// answer(lane) for each lane of a vector, or for a scalar as a whole
+template <typename Answer> static LLVMValueRef forLanes(LLVMBuilderRef b, LLVMModuleRef module, LLVMTypeRef type, Answer answer) {
+    const unsigned count = lanes(type);
+    if (!count) return answer([](LLVMValueRef v) { return v; });
+    LLVMValueRef result = LLVMGetUndef(type);
+    for (unsigned k = 0; k < count; k++) {
+        LLVMValueRef index = LLVMConstInt(LLVMInt32TypeInContext(LLVMGetModuleContext(module)), k, false);
+        result = LLVMBuildInsertElement(b, result, answer([&](LLVMValueRef v) { return LLVMBuildExtractElement(b, v, index, ""); }), index, "");
+    }
+    return result;
+}
+static LLVMValueRef withOffsetInCoordinates(LLVMBuilderRef b, LLVMModuleRef module, const OffsetSample &sample) {
+    enum { kNoMipFilter = 0, kNearestMipFilter = 1, kMipFilterShift = 13, kMipFilterMask = 3, kIntEQ = 32, kRealOEQ = 1 };
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(context), f32 = LLVMFloatTypeInContext(context);
+    LLVMValueRef texture = LLVMGetOperand(sample.call, 0), level = requestedLevel(b, module, sample);
+    auto numberOf = [&](double more) { return clampedLevel(b, module, texture, sample.type.c_str(), LLVMBuildFAdd(b, level, LLVMConstReal(f32, more), "")); };
+    const uint64_t state = writtenState(LLVMGetOperand(sample.call, 1));
+    const unsigned mipFilter = state >> kMipFilterShift & kMipFilterMask;
+    if (state && mipFilter == kNoMipFilter) return sampledAt(b, module, sample, level, LLVMConstInt(i32, 0, false));
+    int lossy = 0;
+    const bool isWhole = LLVMIsAConstantFP(level) && LLVMConstRealGetDouble(level, &lossy) == floor(LLVMConstRealGetDouble(level, &lossy));
+    if (isWhole || (state && mipFilter == kNearestMipFilter)) return sampledAt(b, module, sample, level, numberOf(0.5));
+    LLVMValueRef low = numberOf(0), high = numberOf(1), lowLevel = LLVMBuildSIToFP(b, low, f32, "");
+    LLVMValueRef isOne = LLVMBuildICmp(b, kIntEQ, low, high, "");  // below level 0 or above the last
+    LLVMValueRef weight = LLVMBuildSelect(b, isOne, LLVMConstReal(f32, 0), LLVMBuildFSub(b, level, lowLevel, ""), "");
+    LLVMValueRef lower = sampledAt(b, module, sample, lowLevel, low), upper = sampledAt(b, module, sample, LLVMBuildSIToFP(b, high, f32, ""), high);
+    LLVMTypeRef scalar = scalarOf(LLVMTypeOf(lower));
+    if (scalar != f32) weight = LLVMBuildFPTrunc(b, weight, scalar, "");
+    LLVMValueRef nearer = state ? nullptr : numberOf(0.5), between = state ? nullptr : sampledAt(b, module, sample, level, nearer);
+    LLVMValueRef isUpper = state ? nullptr : LLVMBuildICmp(b, kIntEQ, nearer, high, "");
+    return forLanes(b, module, LLVMTypeOf(lower), [&](auto lane) {
+        LLVMValueRef x = lane(lower), y = lane(upper), blend = LLVMBuildFAdd(b, x, LLVMBuildFMul(b, LLVMBuildFSub(b, y, x, ""), weight, ""), "");
+        if (state) return blend;
+        LLVMValueRef single = LLVMBuildSelect(b, isUpper, y, x, "");
+        return LLVMBuildSelect(b, LLVMBuildFCmp(b, kRealOEQ, lane(between), single, ""), single, blend, "");
+    });
+}
+static unsigned foldComputedOffsets(LLVMModuleRef module) {
+    if (disabled("INTEL_COMPUTED_OFFSET_FIX") || runtimeNamesBound(module)) return 0;
+    std::vector<OffsetSample> samples;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        const char *name = LLVMGetValueName(f);
+        if (strncmp(name, "air.sample_", 11) && strncmp(name, "air.gather_", 11)) continue;
+        for (LLVMUseRef use = LLVMGetFirstUse(f); use; use = LLVMGetNextUse(use)) {
+            LLVMValueRef call = LLVMGetUser(use);
+            OffsetSample sample;
+            if (LLVMIsACallInst(call) && LLVMGetCalledValue(call) == f && parseOffsetSample(module, call, sample) && isOffsetWrong(module, sample)) samples.push_back(sample);
+        }
+    }
+    if (samples.empty()) return 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
+    for (const OffsetSample &sample : samples) {
+        LLVMPositionBuilderBefore(b, sample.call);
+        if (sample.isGather) {
+            LLVMValueRef first = LLVMConstInt(LLVMInt32TypeInContext(LLVMGetModuleContext(module)), 0, false);
+            moveOffsetIntoCoordinates(b, module, sample.call, sample.type.c_str(), sample.coord, sample.offset, first);
+        } else {
+            LLVMReplaceAllUsesWith(sample.call, withOffsetInCoordinates(b, module, sample));
+            LLVMInstructionEraseFromParent(sample.call);
+        }
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)samples.size();
+}
+
 // Struct copies (llvm.memcpy of a constant length): the back end moves a copy's loads above an earlier store that may
 // alias its source, the stock compiler too, although the alias scopes say they may alias (n12). Each word-aligned copy
 // of whole words up to 1 KiB becomes 32-bit loads and stores, volatile on the device and threadgroup side (the HD 4000
@@ -8069,6 +8246,7 @@ static const ModuleFix kModuleFixes[] = {
     {greenGathers, "%u green gather(s) checked against a red one, sampled where the two agree"},  // before foldIntegerSampleOffsets, which then fixes the offsets of both gathers
     {foldIntegerSampleOffsets, "%u integer texture sample(s): texel offset moved into the coordinates"},
     {fixSamplerStateWords, "%u constexpr sampler(s) in the [2 x i64] form rewritten as i64"},
+    {foldComputedOffsets, "%u computed texel offset(s) moved into the coordinates"},  // reads those samplers' words
     {remapComputeLevels, "%u explicit level(s) in a compute kernel remapped for the sampler's mip blend"},
     {selectNarrowVectorInserts, "%u insert(s) at a run-time index into a bool / byte / halfword vector done with a select per lane"},
     {widenThreadgroupBools, "%u threadgroup bool(s) widened to i8"},
