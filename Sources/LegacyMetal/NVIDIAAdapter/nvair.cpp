@@ -17,6 +17,7 @@
 #include <string.h>
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -32,7 +33,7 @@ enum { LLVMInternalLinkage = 8 };
 enum { LLVMIntegerTypeKind = 8 };
 static const unsigned LLVMAttributeFunctionIndex = ~0u;
 enum { LLVMUDiv = 14, LLVMSDiv = 15, LLVMURem = 17, LLVMSRem = 18, LLVMShl = 20, LLVMLShr = 21, LLVMAShr = 22, LLVMTrunc = 30, LLVMZExt = 31, LLVMSExt = 32 };
-enum { LLVMHalfTypeKind = 1, LLVMFloatTypeKind = 2, LLVMArrayTypeKind = 11, LLVMVectorTypeKind = 13 };
+enum { LLVMHalfTypeKind = 1, LLVMFloatTypeKind = 2, LLVMStructTypeKind = 10, LLVMArrayTypeKind = 11, LLVMVectorTypeKind = 13 };
 enum { kOrderedGreater = 2, kOrderedLess = 4 };  // LLVMRealPredicate
 extern "C" int passManagerRun(void *self, LLVMModuleRef module) asm("__ZN4llvm6legacy11PassManager3runERNS_6ModuleE");
 // std::unique_ptr<llvm::Module> llvm::CloneModule(const Module *): the result goes to the address in the first argument
@@ -79,8 +80,8 @@ static bool argumentNamed(const std::vector<LLVMValueRef> &f, const char *start)
 
 // ---- bodies for AIR intrinsics the plugin lacks ---------------------------------------------------------------------
 // AIR intrinsics newer than the plugin stay bare declarations that instruction selection rejects ("Unhandled
-// constant"): the 64-bit integer ones and quad_shuffle_xor get exact bodies, inlined afterwards; SIMD reductions and
-// ballot can't be built without a vote instruction. NVAIR_INTRINSICS. (a21, a22, a34, i27, i49)
+// constant"): the 64-bit integer ones and quad_shuffle_xor get exact bodies, inlined afterwards; the SIMD-group
+// functions that need a vote have theirs further down (buildGroupFunctions). NVAIR_INTRINSICS. (a21, a22, a34, i27, i49)
 struct Gen {
     LLVMModuleRef module;
     LLVMContextRef context;
@@ -2443,6 +2444,225 @@ static void logBareIntrinsics(LLVMModuleRef module) {
     }
 }
 
+// ---- small private arrays in fragment functions ----------------------------------------------------------------------
+// A helper thread reads 0 from scratch memory, where the back end keeps a private array with a variable index: at a
+// triangle's edge a derivative, a texture sample's mip level or a shuffle of such a value came out wrong. Where a
+// fragment function has one of these, a small array (of vectors or structs, in a struct, a matrix, of arrays) becomes
+// one variable for each value in it: a load picks among those its index can mean, a store changes the one it is for.
+// NVAIR_HELPER_ARRAYS_FIX. (n73)
+enum { kMostValues = 64, kMostPerAccess = 16, kMostPicks = 512 };
+static bool readsNeighbors(LLVMValueRef function) {
+    const char *name = LLVMGetValueName(function);
+    for (const char *kind : {"air.dfdx", "air.dfdy", "air.fwidth", "air.sample_", "air.calculate_", "air.quad_", "air.simd_"})
+        if (startsWith(name, kind)) return true;
+    return false;
+}
+struct ArrayValue { std::vector<unsigned> path; LLVMTypeRef type; LLVMValueRef variable; };  // a scalar or vector somewhere in the array
+struct ArrayIndex { LLVMValueRef gep; unsigned operand; };  // looked up when it's needed: it can be a load of the same array, replaced by then
+struct ArrayAccess { LLVMValueRef inst; std::vector<ArrayIndex> path; };
+struct ArrayUses { std::vector<ArrayAccess> accesses; std::vector<LLVMValueRef> clears, dead; bool variable = false; };
+
+// Adds the type's values; its size in bytes, or 0 if it holds something else or too much
+static unsigned arrayValues(LLVMTypeRef type, std::vector<unsigned> &path, std::vector<ArrayValue> &values, unsigned &align) {
+    int kind = LLVMGetTypeKind(type);
+    unsigned size = 0;
+    align = 1;
+    if (kind == LLVMStructTypeKind || kind == LLVMArrayTypeKind) {
+        unsigned count = kind == LLVMArrayTypeKind ? LLVMGetArrayLength(type) : LLVMCountStructElementTypes(type), own;
+        if (!count || count > kMostValues || (kind == LLVMStructTypeKind && LLVMIsPackedStruct(type))) return 0;
+        for (unsigned n = 0; n < count; n++) {
+            path.push_back(n);
+            unsigned bytes = arrayValues(kind == LLVMArrayTypeKind ? LLVMGetElementType(type) : LLVMStructGetTypeAtIndex(type, n), path, values, own);
+            path.pop_back();
+            if (!bytes) return 0;
+            size = (size + own - 1) / own * own + bytes;
+            align = std::max(align, own);
+        }
+        return (size + align - 1) / align * align;
+    }
+    unsigned lanes = kind == LLVMVectorTypeKind ? LLVMGetVectorSize(type) : 1;
+    LLVMTypeRef scalar = kind == LLVMVectorTypeKind ? LLVMGetElementType(type) : type;
+    kind = LLVMGetTypeKind(scalar);
+    size = kind == LLVMFloatTypeKind || isInt(scalar, 32) ? 4 : kind == LLVMHalfTypeKind || isInt(scalar, 16) ? 2 : isInt(scalar, 8) ? 1 : isInt(scalar, 64) ? 8 : 0;
+    if (!size || lanes > 4 || values.size() >= kMostValues) return 0;
+    values.push_back({path, type, nullptr});
+    return align = size * (lanes == 3 ? 4 : lanes);
+}
+// Every use of a pointer into the array; false if one is something else than an access to one value, its lifetime or clearing it all
+static bool arrayUses(LLVMValueRef pointer, const std::vector<ArrayIndex> &path, unsigned bytes, ArrayUses &uses) {
+    for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
+        LLVMValueRef user = LLVMGetUser(u);
+        if (LLVMIsAGetElementPtrInst(user)) {
+            LLVMValueRef first = LLVMGetOperand(user, 1);
+            if (LLVMGetOperand(user, 0) != pointer || !LLVMIsAConstantInt(first) || LLVMConstIntGetZExtValue(first)) return false;
+            std::vector<ArrayIndex> longer = path;
+            for (int n = 2; n < LLVMGetNumOperands(user); n++) {
+                if (LLVMGetTypeKind(LLVMTypeOf(LLVMGetOperand(user, n))) != LLVMIntegerTypeKind) return false;
+                longer.push_back({user, (unsigned)n});
+                uses.variable |= !LLVMIsAConstantInt(LLVMGetOperand(user, n));
+            }
+            if (!arrayUses(user, longer, bytes, uses)) return false;
+            uses.dead.push_back(user);
+        } else if (LLVMIsALoadInst(user) || (LLVMIsAStoreInst(user) && LLVMGetOperand(user, 1) == pointer && LLVMGetOperand(user, 0) != pointer)) {
+            if (LLVMGetVolatile(user)) return false;
+            uses.accesses.push_back({user, path});
+        } else if (LLVMIsABitCastInst(user)) {
+            for (LLVMUseRef v = LLVMGetFirstUse(user); v; v = LLVMGetNextUse(v)) {
+                LLVMValueRef call = LLVMIsACallInst(LLVMGetUser(v));
+                const char *name = call ? LLVMGetValueName(LLVMGetCalledValue(call)) : "";
+                if (startsWith(name, "llvm.memset.")) {
+                    LLVMValueRef value = LLVMGetOperand(call, 1), size = LLVMGetOperand(call, 2);
+                    if (!path.empty() || !LLVMIsAConstantInt(value) || LLVMConstIntGetZExtValue(value) || !LLVMIsAConstantInt(size) || LLVMConstIntGetZExtValue(size) != bytes) return false;
+                    uses.clears.push_back(call);
+                } else if (!startsWith(name, "llvm.lifetime.")) {
+                    return false;
+                }
+                uses.dead.push_back(call);
+            }
+            uses.dead.push_back(user);
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+// The values an access can mean (those its constant indices allow); false if it isn't an access to a whole value or a constant lane of one
+static bool meantValues(const ArrayAccess &a, const std::vector<ArrayValue> &values, std::vector<unsigned> &meant) {
+    for (unsigned n = 0; n < values.size(); n++) {
+        const std::vector<unsigned> &path = values[n].path;
+        bool fits = true;
+        for (size_t d = 0; d < path.size() && d < a.path.size(); d++) {
+            LLVMValueRef index = LLVMGetOperand(a.path[d].gep, a.path[d].operand);
+            fits &= !LLVMIsAConstantInt(index) || LLVMConstIntGetZExtValue(index) == path[d];
+        }
+        if (!fits) continue;
+        if (a.path.size() < path.size() || a.path.size() > path.size() + 1) return false;
+        if (a.path.size() > path.size() && !LLVMIsAConstantInt(LLVMGetOperand(a.path.back().gep, a.path.back().operand))) return false;
+        meant.push_back(n);
+    }
+    return !meant.empty() && meant.size() <= kMostPerAccess;
+}
+static void replaceAccess(LLVMBuilderRef b, Gen &g, const ArrayAccess &a, const std::vector<ArrayValue> &values, const std::vector<unsigned> &meant) {
+    LLVMPositionBuilderBefore(b, a.inst);
+    size_t depth = values[meant[0]].path.size();
+    std::vector<LLVMValueRef> index(depth);  // the variable ones, as i32
+    for (size_t d = 0; d < depth; d++) {
+        LLVMValueRef i = LLVMGetOperand(a.path[d].gep, a.path[d].operand);
+        if (LLVMIsAConstantInt(i)) continue;
+        unsigned width = LLVMGetIntTypeWidth(LLVMTypeOf(i));
+        index[d] = width > 32 ? LLVMBuildTrunc(b, i, g.i32, "") : width < 32 ? LLVMBuildSExt(b, i, g.i32, "") : i;
+    }
+    auto isIt = [&](const ArrayValue &v) {  // null: no doubt
+        LLVMValueRef all = nullptr;
+        for (size_t d = 0; d < depth; d++) {
+            if (!index[d]) continue;
+            LLVMValueRef same = LLVMBuildICmp(b, LLVMIntEQ, index[d], g.c32(v.path[d]), "");
+            all = all ? LLVMBuildAnd(b, all, same, "") : same;
+        }
+        return all;
+    };
+    LLVMValueRef lane = a.path.size() > depth ? LLVMGetOperand(a.path.back().gep, a.path.back().operand) : nullptr;
+    if (LLVMIsALoadInst(a.inst)) {
+        LLVMValueRef value = nullptr;
+        for (unsigned n : meant) {
+            LLVMValueRef other = LLVMBuildLoad(b, values[n].variable, "");
+            value = value ? LLVMBuildSelect(b, isIt(values[n]), other, value, "") : other;
+        }
+        LLVMReplaceAllUsesWith(a.inst, lane ? LLVMBuildExtractElement(b, value, lane, "") : value);
+    } else {
+        for (unsigned n : meant) {
+            LLVMValueRef old = LLVMBuildLoad(b, values[n].variable, ""), value = LLVMGetOperand(a.inst, 0), it = isIt(values[n]);
+            if (lane) value = LLVMBuildInsertElement(b, old, value, lane, "");
+            LLVMBuildStore(b, it ? LLVMBuildSelect(b, it, value, old, "") : value, values[n].variable);
+        }
+    }
+    LLVMInstructionEraseFromParent(a.inst);
+}
+// Whether something read from the array gets to where neighbors are read. Else it stays in memory, which can be faster. In doubt it does.
+static bool reachesNeighbors(LLVMValueRef f, const ArrayUses &uses) {
+    std::vector<LLVMValueRef> work;
+    std::set<LLVMValueRef> seen;
+    auto add = [&](LLVMValueRef v) { if (seen.insert(v).second) work.push_back(v); };
+    std::function<bool(LLVMValueRef)> addLoads = [&](LLVMValueRef pointer) {  // of a private variable
+        for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
+            LLVMValueRef user = LLVMGetUser(u);
+            if (LLVMIsALoadInst(user)) add(user);
+            else if (LLVMIsAGetElementPtrInst(user) || LLVMIsABitCastInst(user)) { if (!addLoads(user)) return false; }
+            else if (LLVMIsACallInst(user)) { if (startsWith(LLVMGetValueName(LLVMGetCalledValue(user)), "llvm.memcpy.")) return false; }
+            else if (!LLVMIsAStoreInst(user)) return false;
+        }
+        return true;
+    };
+    bool branched = false;
+    for (const ArrayAccess &a : uses.accesses) if (LLVMIsALoadInst(a.inst)) add(a.inst);
+    while (!work.empty()) {
+        LLVMValueRef v = work.back();
+        work.pop_back();
+        for (LLVMUseRef u = LLVMGetFirstUse(v); u; u = LLVMGetNextUse(u)) {
+            LLVMValueRef user = LLVMGetUser(u);
+            if (LLVMValueRef call = LLVMIsACallInst(user)) {
+                LLVMValueRef callee = LLVMGetCalledValue(call);
+                bool known = LLVMIsAFunction(callee) && (LLVMIsDeclaration(callee) || startsWith(LLVMGetValueName(callee), "air."));
+                if (!known || readsNeighbors(callee)) return true;
+            } else if (LLVMIsAStoreInst(user)) {
+                LLVMValueRef to = LLVMGetOperand(user, 1);
+                while (LLVMIsAGetElementPtrInst(to) || LLVMIsABitCastInst(to)) to = LLVMGetOperand(to, 0);
+                if (LLVMIsAAllocaInst(to) ? !addLoads(to) : !LLVMGetPointerAddressSpace(LLVMTypeOf(to))) return true;
+            } else if ((LLVMGetInstructionOpcode(user) == 2 || LLVMGetInstructionOpcode(user) == 3) && !branched) {  // br, switch: which way a thread goes decides about any phi or variable
+                branched = true;
+                for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+                    for (LLVMValueRef i = LLVMGetFirstInstruction(bb); i; i = LLVMGetNextInstruction(i))
+                        if (LLVMIsAPHINode(i)) add(i);
+                        else if (LLVMIsAAllocaInst(i) && !addLoads(i)) return true;
+            }
+            add(user);
+        }
+    }
+    return false;
+}
+static unsigned keepArraysInRegisters(LLVMModuleRef module, Gen &g) {
+    if (!LLVMGetNamedMetadataNumOperands(module, "air.fragment")) return 0;
+    unsigned kept = 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        if (LLVMIsDeclaration(f)) continue;
+        std::vector<LLVMValueRef> arrays;
+        for (LLVMValueRef a = LLVMGetFirstInstruction(LLVMGetEntryBasicBlock(f)); a; a = LLVMGetNextInstruction(a))
+            if (LLVMIsAAllocaInst(a)) arrays.push_back(a);
+        for (LLVMValueRef array : arrays) {
+            LLVMTypeRef type = LLVMGetAllocatedType(array);
+            int kind = LLVMGetTypeKind(type);
+            std::vector<ArrayValue> values;
+            std::vector<unsigned> path;
+            ArrayUses uses;
+            unsigned align, bytes = kind == LLVMArrayTypeKind || kind == LLVMStructTypeKind ? arrayValues(type, path, values, align) : 0;
+            if (!bytes || !arrayUses(array, {}, bytes, uses) || !uses.variable) continue;
+            std::vector<std::vector<unsigned>> meant(uses.accesses.size());
+            size_t picks = 0;
+            bool fits = true;
+            for (size_t n = 0; fits && n < meant.size(); n++) fits = meantValues(uses.accesses[n], values, meant[n]), picks += meant[n].size();
+            if (!fits || picks > kMostPicks || !reachesNeighbors(f, uses)) continue;
+            LLVMPositionBuilderBefore(b, array);
+            for (ArrayValue &v : values) v.variable = LLVMBuildAlloca(b, v.type, "");
+            for (LLVMValueRef clear : uses.clears) {
+                LLVMPositionBuilderBefore(b, clear);
+                for (const ArrayValue &v : values) LLVMBuildStore(b, LLVMConstNull(v.type), v.variable);
+            }
+            for (size_t n = 0; n < meant.size(); n++) replaceAccess(b, g, uses.accesses[n], values, meant[n]);
+            for (LLVMValueRef d : uses.dead) LLVMInstructionEraseFromParent(d);
+            LLVMInstructionEraseFromParent(array);
+            kept++;
+        }
+    }
+    LLVMDisposeBuilder(b);
+    if (!kept) return 0;
+    LLVMPassManagerRef pm = LLVMCreatePassManager();
+    LLVMAddPromoteMemoryToRegisterPass(pm);
+    LLVMRunPassManager(pm, module);
+    LLVMDisposePassManager(pm);
+    return kept;
+}
+
 // ---- private arrays: loads at a constant index ----------------------------------------------------------------------
 // The back end took two loads of one private-array element at a constant index for one value across a store at a
 // variable index: such loads get an always-zero index from the thread position, a different one each.
@@ -3437,6 +3657,7 @@ static const ModuleFix kModuleFixes[] = {
     {"NVAIR_SIMD_GROUPS", buildGroupFunctions, "[nvair] %u SIMD-group function(s) built from votes\n", true},
     {"NVAIR_CALL_CHAIN_LOOP", rollCallChains, "[nvair] %u chain(s) of calls to a large function made loops\n", true},
     {"NVAIR_INLINE_ASM_FIX", [](LLVMModuleRef m, Gen &) { return dropUnusedInlineAsmCalls(m); }, "[nvair] %u inline asm call(s) dropped\n", false},
+    {"NVAIR_HELPER_ARRAYS_FIX", keepArraysInRegisters, "[nvair] %u small private array(s) kept in registers\n", false},  // before the next, which leaves casts
     {"NVAIR_ARRAY_STRUCT_FIX", unwrapArrayStructs, "[nvair] %u private array(s) in a struct (metal::array) made plain arrays\n", false},  // before the private-array fixes
     {"NVAIR_LARGE_CONSTANT_FIX", moveLargeConstants, "[nvair] %u constant pointer(s) made device pointers\n", false},  // before the hidden arguments
     {"NVAIR_TEXTURE_ATOMICS", lowerTextureAtomics, "[nvair] %u texture atomic(s) made global atomics on linear texture buffers\n", false},

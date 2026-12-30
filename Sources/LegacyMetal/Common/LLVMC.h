@@ -17,6 +17,7 @@ typedef struct LLVMOpaqueUse *LLVMUseRef;
 typedef struct LLVMOpaqueValue *LLVMValueRef;
 
 void LLVMAddAlwaysInlinerPass(LLVMPassManagerRef);
+void LLVMAddPromoteMemoryToRegisterPass(LLVMPassManagerRef);
 void LLVMAddAttributeAtIndex(LLVMValueRef, unsigned, LLVMAttributeRef);
 LLVMValueRef LLVMAddFunction(LLVMModuleRef, const char *, LLVMTypeRef);
 LLVMValueRef LLVMAddGlobalInAddressSpace(LLVMModuleRef, LLVMTypeRef, const char *, unsigned);
