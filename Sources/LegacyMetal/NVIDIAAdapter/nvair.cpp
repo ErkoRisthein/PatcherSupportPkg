@@ -422,11 +422,14 @@ static void emitMemoryBarrier(LLVMModuleRef module, LLVMBuilderRef builder, LLVM
 }
 
 // ---- 16-bit texture coordinates -------------------------------------------------------------------------------------
-// read(ushort...) is a function of its own in AIR (.i16.). The plugin turns it into the 32-bit one for every kind of texture
-// but texture buffers and multisampled integer textures, whose pipelines then didn't build: done here for these two, before
-// the clone, as the plugin links only library functions it finds a use of. NVAIR_SHORT_COORDINATES. (n87)
+// read(ushort...) and write(..., ushort...) are functions of their own in AIR (.i16.). The plugin turns them into the 32-bit
+// ones for every kind of texture but texture buffers and multisampled integer textures: with such a read the pipeline didn't
+// build, and such a write did nothing. Done here for these two, before the clone, as the plugin links only library functions
+// it finds a use of. NVAIR_SHORT_COORDINATES. (n87)
 static unsigned widenShortCoordinates(LLVMModuleRef module) {
-    static const char *const kReads[] = {"air.read_texture_buffer_1d.", "air.read_texture_2d_ms."};
+    static const struct { const char *name; size_t coordinates; } kFunctions[] = {  // how many arguments after the texture are coordinates
+        {"air.read_texture_buffer_1d.", 1}, {"air.write_texture_buffer_1d.", 1}, {"air.read_texture_2d_ms.", 2},
+    };
     LLVMContextRef context = LLVMGetModuleContext(module);
     LLVMTypeRef i16 = LLVMInt16TypeInContext(context), i32 = LLVMInt32TypeInContext(context);
     LLVMBuilderRef b = nullptr;
@@ -434,19 +437,19 @@ static unsigned widenShortCoordinates(LLVMModuleRef module) {
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
         const std::string name = LLVMGetValueName(f);
         if (!LLVMIsDeclaration(f) || !LLVMGetFirstUse(f)) continue;
-        for (const char *read : kReads) {
-            const size_t length = strlen(read);
-            if (name.compare(0, length, read) || name.compare(length, 4, "i16.")) continue;
+        for (const auto &function : kFunctions) {
+            const size_t length = strlen(function.name);
+            if (name.compare(0, length, function.name) || name.compare(length, 4, "i16.")) continue;
             LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(f));
             std::vector<LLVMTypeRef> params(LLVMCountParamTypes(type));
             LLVMGetParamTypes(type, params.data());
             std::vector<bool> isShort(params.size());
-            for (size_t i = 0; i < params.size(); i++) {
+            for (size_t i = 1; i < params.size() && i <= function.coordinates; i++) {
                 const bool vector = LLVMGetTypeKind(params[i]) == LLVMVectorTypeKind;
                 if (!(isShort[i] = (vector ? LLVMGetElementType(params[i]) : params[i]) == i16)) continue;
                 params[i] = vector ? LLVMVectorType(i32, LLVMGetVectorSize(params[i])) : i32;
             }
-            const std::string wideName = read + name.substr(length + 4);
+            const std::string wideName = function.name + name.substr(length + 4);
             LLVMTypeRef wideType = LLVMFunctionType(LLVMGetReturnType(type), params.data(), (unsigned)params.size(), 0);
             LLVMValueRef wide = LLVMGetNamedFunction(module, wideName.c_str());
             if (!wide) wide = LLVMAddFunction(module, wideName.c_str(), wideType);
@@ -459,7 +462,8 @@ static unsigned widenShortCoordinates(LLVMModuleRef module) {
                     args[i] = LLVMGetOperand(call, (unsigned)i);
                     if (isShort[i]) args[i] = LLVMBuildZExt(b, args[i], params[i], "");
                 }
-                LLVMReplaceAllUsesWith(call, LLVMBuildCall(b, wide, args.data(), (unsigned)args.size(), ""));
+                LLVMValueRef replacement = LLVMBuildCall(b, wide, args.data(), (unsigned)args.size(), "");
+                if (LLVMGetFirstUse(call)) LLVMReplaceAllUsesWith(call, replacement);
                 LLVMInstructionEraseFromParent(call);
                 widened++;
             }
@@ -859,6 +863,27 @@ static unsigned fixCubeReadLevels(LLVMModuleRef module, Gen &g) {
         LLVMValueRef old = LLVMGetOperand(samples[0], 1);
         LLVMSetOperand(samples[0], 1, LLVMConstIntToPtr(g.c64(kLevelSampler), LLVMTypeOf(old)));
         fixed++;
+    }
+    return fixed;
+}
+
+// ---- faces of cubes that are read and written -----------------------------------------------------------------------
+// read() of a read_write cube gave face 0's texel for every face: the plugin's body loads (x, y, face, layer 0) from the
+// 2D array the cube is to the GPU, which ignores the third coordinate. The face becomes the layer, as in the body for cube
+// arrays. NVAIR_CUBE_READ_FACE. (n88)
+static unsigned fixCubeReadFaces(LLVMModuleRef module, Gen &g) {
+    unsigned fixed = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        if (!startsWith(LLVMGetValueName(f), "air.read_texture_cube.") || LLVMIsDeclaration(f) || LLVMCountParams(f) < 3) continue;
+        LLVMValueRef load = LLVMGetNamedFunction(module, "llvm.nvvm.surface.load.i32"), face = LLVMGetParam(f, 2);
+        if (!load) break;
+        for (LLVMValueRef call : callsTo(load, 6)) {
+            LLVMValueRef layer = LLVMGetOperand(call, 5);
+            if (LLVMGetOperand(call, 4) != face || !LLVMIsAConstantInt(layer) || LLVMConstIntGetZExtValue(layer)) continue;
+            LLVMSetOperand(call, 4, g.c32(0));
+            LLVMSetOperand(call, 5, face);
+            fixed++;
+        }
     }
     return fixed;
 }
@@ -3929,6 +3954,7 @@ static const ModuleFix kModuleFixes[] = {
     {"NVAIR_TEXTURE_ATOMICS", lowerTextureAtomics, "[nvair] %u texture atomic(s) made global atomics on linear texture buffers\n", false},
     {"NVAIR_DEPTH_CHANNELS", fixDepthChannels, nullptr, false},
     {"NVAIR_CUBE_READ_LEVEL", fixCubeReadLevels, "[nvair] %u cube read body(ies) given the level's size and a mip-filtered sampler\n", false},
+    {"NVAIR_CUBE_READ_FACE", fixCubeReadFaces, "[nvair] %u read(s) of a read_write cube given the face as the layer\n", false},
     {"NVAIR_ARRAY_LAYER_CLAMP", clampArrayLayers, "[nvair] %u texture-array layer(s) clamped at 0\n", false},
     {"NVAIR_BIAS_CLAMP", clampSampleBias, "[nvair] %u sample bias(es) clamped to [-16, 15.99]\n", false},
     {"NVAIR_POW_SIGN_FIX", fixNegativePowBases, "[nvair] %u fast pow / powr call(s) given |x|\n", false},
@@ -4004,7 +4030,7 @@ static void *hookedClone(void *result, LLVMModuleRef module) {
             fprintf(stderr, "[nvair] %u coherent access(es) and fence(s) lowered\n", count);
     if (module && !disabled("NVAIR_SHORT_COORDINATES"))
         if (unsigned count = widenShortCoordinates(module); count && logging())
-            fprintf(stderr, "[nvair] %u texture read(s) with 16-bit coordinates widened\n", count);
+            fprintf(stderr, "[nvair] %u texture read(s) and write(s) with 16-bit coordinates widened\n", count);
     return cloneModule(result, module);
 }
 
