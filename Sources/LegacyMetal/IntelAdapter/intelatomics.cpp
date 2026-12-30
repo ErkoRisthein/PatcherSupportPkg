@@ -445,6 +445,82 @@ static unsigned separateConstantReads(std::string &s) {
     return separated;
 }
 
+// ---- group numbers of partial groups --------------------------------------------------------------------------------
+// dispatchThreads: with a grid that groups don't fill runs the partial groups at its far edges as walks of their own, which
+// count groups from 0 again (i105). A group that is smaller than asked for along an axis is the last one along it.
+class HiddenConstants {  // the DCL_CONSTANTREGISTER blocks: four values the driver fills in per register
+public:
+    explicit HiddenConstants(std::vector<std::string> &lines) : lines(lines) {}
+    std::string lane(const std::string &name, int axis) {  // "c0.x"
+        std::string value = name + ", 0, " + std::to_string(4 * axis);
+        size_t next = 0;
+        for (size_t i = 0; i + kEntries + 1 < lines.size(); i++) {
+            unsigned reg;
+            if (sscanf(lines[i].c_str(), " DCL_CONSTANTREGISTER c%u", &reg) != 1) continue;
+            next = reg + 1;
+            for (size_t k = 0; k < kEntries; k++) {
+                std::string &entry = lines[i + 2 + k];
+                size_t unused = entry.find(kUnused);
+                if (unused != std::string::npos) entry.replace(unused, strlen(kUnused), value);
+                if (entry.find("\t" + value) != std::string::npos) return "c" + std::to_string(reg) + "." + "xyzw"[k];
+            }
+        }
+        declare(next);
+        return lane(name, axis);
+    }
+
+private:
+    static constexpr size_t kEntries = 4;
+    static constexpr const char *kUnused = "UNUSED, 0, 0";
+    std::vector<std::string> &lines;
+    void declare(size_t reg) {
+        std::vector<std::string> block = {"\tDCL_CONSTANTREGISTER c" + std::to_string(reg) + " =", "\t{"};
+        for (size_t k = 0; k < kEntries; k++) block.push_back(std::string("\t\t") + kUnused + (k + 1 < kEntries ? "," : ""));
+        block.push_back("\t};");
+        auto input = std::find_if(lines.begin(), lines.end(), [](const std::string &line) { return line.find("DCL_INPUT") != std::string::npos; });
+        lines.insert(input, block.begin(), block.end());
+    }
+};
+static unsigned numberPartialGroups(std::string &s) {
+    size_t declared = s.find(", THREAD_GROUP_ID;"), temporaries = s.find("DCL_TEMPS r0..r");
+    unsigned long last = 0;
+    if (declared == std::string::npos || temporaries == std::string::npos || disabled("INTEL_PARTIAL_GROUP_FIX")) return 0;
+    if (sscanf(s.c_str() + temporaries, "DCL_TEMPS r0..r%lu", &last) != 1) return 0;
+    size_t name = s.rfind(" i", declared);
+    if (name == std::string::npos) return 0;
+    const std::string group = s.substr(name, s.find_first_of(".,", name) - name);  // " i0"
+    std::vector<std::string> lines = splitLines(s), corrections;
+    unsigned numbered = 0;
+    HiddenConstants constants(lines);
+    for (int axis = 0; axis < 3; axis++) {
+        const std::string number = group + "." + "xyz"[axis];
+        auto reads = [&](const std::string &line) {
+            std::string opcode;
+            std::vector<std::string> ops = instructionOperands(line, &opcode);
+            return opcode.compare(0, 4, "DCL_") && std::find(ops.begin(), ops.end(), number) != ops.end();
+        };
+        if (std::none_of(lines.begin(), lines.end(), reads)) continue;
+        const std::string count = constants.lane("NUM_WORK_GROUPS", axis), size = constants.lane("LOCAL_WORK_SIZE", axis),
+                          full = constants.lane("ENQUEUED_LOCAL_WORK_SIZE", axis);
+        auto temporary = [&] { return "r" + std::to_string(++last) + ".x"; };
+        const std::string isFull = temporary(), lastGroup = temporary(), result = temporary();
+        corrections.push_back("\tICMP.eq " + isFull + ", " + size + ", " + full + ";");
+        corrections.push_back("\tAND " + isFull + ", " + isFull + ", 0x1;");
+        corrections.push_back("\tIADD " + lastGroup + ", " + count + ", -1;");
+        corrections.push_back("\tMOV_CND.nz " + result + ", " + isFull + "," + number + ", " + lastGroup + ";");
+        for (std::string &line : lines)
+            if (reads(line))
+                for (size_t at; (at = line.find(number)) != std::string::npos;) line.replace(at + 1, number.size() - 1, result);
+        numbered++;
+    }
+    if (!numbered) return 0;
+    auto first = std::find_if(lines.begin(), lines.end(), [](const std::string &line) { return line.find("DCL_TEMPS") != std::string::npos; });
+    lines.insert(first + 1, corrections.begin(), corrections.end());
+    s = joinLines(lines);
+    declareTemporariesUpTo(s, last);
+    return numbered;
+}
+
 // ---- immediates assembled into vectors with per-pixel values ---------------------------------------------------------
 // In a long fragment function iCBE gets the immediate lanes of a MOV_SWZ that mixes immediates and per-pixel values
 // right in only one pixel of eight (i11). FMAX(FMIN(p, -inf), c) is c for any per-pixel p, so those lanes are computed
@@ -1290,6 +1366,7 @@ static const IGILTextFix kIGILTextFixes[] = {
     {sampleLodOperands, "%u explicit-LOD sample(s) given the register holding the LOD"},
     {cubeArrayCompareLevels, "%u cube-array comparison(s) at a level made projective"},
     {separateConstantReads, "%u constant read(s) at a device read's address given one of their own"},
+    {numberPartialGroups, "%u axis(es) of the group number corrected for partial groups"},
 };
 
 extern "C" void intelatomicsFixIGIL(std::string *text) {
