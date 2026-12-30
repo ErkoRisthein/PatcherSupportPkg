@@ -1,5 +1,5 @@
 // i115-intel-computed-offsets: a sample with a texel offset that isn't a constant crashed Intel's compiler in kernels and vertex functions: a pass
-// read the offset as a constant without looking. Ivy Bridge's compiler refused it in fragment functions too. Fix: IntelTextureAtomics,
+// read the offset as a constant without looking. In fragment functions it was refused. Fix: IntelTextureAtomics,
 // INTEL_COMPUTED_OFFSET_FIX. Checks: samples, comparisons and gathers with an offset of each thread's own, from 2D, array and 3D textures at both
 // levels, given or picked by the GPU, and between the two for samplers that blend them and samplers that don't, with the shader's and the app's
 // samplers and with pixel coordinates, against the CPU. The same with a constant offset, which the GPU ignores where a sampler has pixel coordinates (vertex and fragment functions can't tell that of the app's samplers).
