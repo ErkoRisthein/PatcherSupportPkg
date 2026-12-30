@@ -366,7 +366,7 @@ The rest of `LegacyMetalCompat/`, on OCLP 3.0.0's slimmed 3802 sets: one file pe
 | s108, n64 | both | The driver splits a parallel pass into parts that neither store nor load in between. Depth clears are lost, and so is all that the fixes in this table keep in temporary textures. | Every part stores and loads. |
 | s56 | both | Only viewport 0 has a default, so primitives sent to another one are dropped. | All 16 get it. |
 | s71 | both | Depth32Float clears keep only about 16 bits; on Ivy Bridge some clears of slices above 0 are lost. | The pass starts with a full-screen draw of the clear depth. |
-| s66, s108 | Ivy Bridge | Shaders see a clear of multisampled depth only in part, and what a pass draws over loaded depth not at all. | A compute read repairs it, before a pass on another texture or the commit: it takes as long as a pass. |
+| s66, s108 | Ivy Bridge | Shaders see a clear of multisampled depth only in part, and what a pass draws over loaded depth not at all. | A compute read repairs it, before a pass on another texture or the commit: about 1 ms at 1024x1024 with 4 samples, for every pass when two such textures are drawn in turns, for the last one otherwise. |
 | s105 | Ivy Bridge | Depth cleared through a view of a slice or face above the first is lost. | The texture itself is attached in place of the view. |
 | s67 | Ivy Bridge | A fragment function that writes the sample mask writes no stencil in a pass without depth. | A combined texture is attached as depth too. |
 | s21, i85 | both | A pipeline without a fragment function leaves depth that later Equal passes can't match. | It gets an empty fragment function. Off: `LEGACY_METAL_DEPTH_ONLY=0`. |
