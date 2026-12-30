@@ -2778,6 +2778,29 @@ static void logBareIntrinsics(LLVMModuleRef module) {
     }
 }
 
+// ---- functions there is no code for -----------------------------------------------------------------------------------
+// A texture function that is still called after the last passes crashes the plugin, and with it the compiler service, which
+// macOS then starts again only after 10 seconds: each such shader kept an app waiting for 20 (atomics on 3D, 1D and array
+// textures and texture buffers, which Godot's global illumination uses; reads of a multisampled array). The calls are taken
+// out there, and hookedBuildRequest gives the function's name as the reason instead of the result. Not earlier: in code that
+// is never reached the passes remove them, and the shader is fine. Only texture functions: 64-bit atomics without code don't
+// crash the plugin, they do nothing, and a shader may never get to them. NVAIR_REFUSE_MISSING. (n90)
+static bool canRefuse;  // hookedBuildRequest is in place
+static thread_local std::string missingFunction;
+static thread_local unsigned lateRuns;  // of the pass managers that run on the plugin's own form of the shader: two for each
+static void takeOutMissingFunctions(LLVMModuleRef module) {
+    if (!canRefuse || !LLVMGetNamedMetadataNumOperands(module, "nvvm.entry") || ++lateRuns < 2 || disabled("NVAIR_REFUSE_MISSING")) return;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        const char *name = LLVMGetValueName(f);
+        if (!startsWith(name, "air.") || !strstr(name, "_texture_") || !LLVMIsDeclaration(f)) continue;
+        for (LLVMValueRef call : callsTo(f)) {
+            if (missingFunction.empty()) missingFunction = name;
+            if (LLVMGetTypeKind(LLVMTypeOf(call)) != 0 /* LLVMVoidTypeKind */) LLVMReplaceAllUsesWith(call, LLVMGetUndef(LLVMTypeOf(call)));
+            LLVMInstructionEraseFromParent(call);
+        }
+    }
+}
+
 // ---- small private arrays in fragment functions ----------------------------------------------------------------------
 // The back end keeps a private array with a variable index in scratch memory, where a helper thread can find another thread's
 // old value instead of what it stored (values the back end saves there itself, at fixed places, were right): at a
@@ -4057,8 +4080,14 @@ typedef int (*BuildRequest)(void *, void *, void *, unsigned, void *, uint8_t **
 static BuildRequest buildRequest;
 static int hookedBuildRequest(void *compiler, void *request, void *module, unsigned options, void *p, uint8_t **reply, size_t *size, void *o2, void *o3, void *o4, void *o5,
                               char **message) {
-    votesMade = helperReads = 0;
+    votesMade = helperReads = lateRuns = 0;
+    missingFunction.clear();
     int error = buildRequest(compiler, request, module, options, p, reply, size, o2, o3, o4, o5, message);
+    if (!error && !missingFunction.empty()) {
+        if (logging()) fprintf(stderr, "[nvair] refused: no code for %s\n", missingFunction.c_str());
+        if (message) asprintf(message, "The Kepler backend does not support %s", missingFunction.c_str());  // as OCLP's wrapper says it
+        return 1;
+    }
     if (!error && reply && *reply && size) {
         unsigned votes = votesMade ? swapInstructions(*reply, *size, kVoteSwaps) : 0, reads = helperReads ? swapInstructions(*reply, *size, kHelperSwaps) : 0;
         if (logging() && (votesMade || helperReads)) fprintf(stderr, "[nvair] %u of %u vote(s) and %u of %u helper register read(s) put into the finished code\n", votes, votesMade, reads, helperReads);
@@ -4070,7 +4099,7 @@ static void *hookedSymbol(void *handle, const char *name) {
     void *symbol = dlsym(handle, name);
     if (!symbol || strcmp(name, "MTLCompilerBuildRequestWithOptions")) return symbol;
     buildRequest = (BuildRequest)symbol;
-    votesCanBeSwapped = true;
+    votesCanBeSwapped = canRefuse = true;
     return (void *)hookedBuildRequest;
 }
 
@@ -4158,7 +4187,9 @@ static int hookedRun(void *self, LLVMModuleRef module) {
         if (inliningNeeded) inlineBodies(module);
         if (logging()) logBareIntrinsics(module);
     }
-    return passManagerRun(self, module);
+    int changed = passManagerRun(self, module);
+    if (module) takeOutMissingFunctions(module);
+    return changed;
 }
 
 static void *hookedClone(void *result, LLVMModuleRef module) {
