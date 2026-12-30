@@ -2,13 +2,14 @@
 // store action on the encoder. The fixes that render into a temporary texture (s23, s47) copied it back only for MTLStoreActionStore, so
 // the drawing was lost. Fix: LegacyMetalCompat, IntelColorTargets.m and IntelStencilTargets.m. Checks: clears of a 3D texture's planes and
 // of a stencil array's slices at each level, with the store action given at the start and later; the others keep what they held.
-// Stencil only at levels 0 and 1: level 2 holds nothing on Ivy Bridge, whatever the store action (s37). Argument: GPU name.
+// On Ivy Bridge stencil only at levels 0 and 1: level 2 holds nothing there, whatever the store action (s37). Argument: GPU name.
 #import "repro.h"
 
-enum { Side = 16, Levels = 3, StencilLevels = 2, Slices = 2, Row = 256, Image = Row * Side };
+enum { Side = 16, Levels = 3, Slices = 2, Row = 256, Image = Row * Side };
 
 static id<MTLDevice> gpu;
 static id<MTLCommandQueue> queue;
+static NSUInteger stencilLevels;
 
 static id<MTLTexture> newTexture(BOOL stencil) {
     MTLTextureDescriptor *td = [MTLTextureDescriptor new];
@@ -17,7 +18,7 @@ static id<MTLTexture> newTexture(BOOL stencil) {
     td.width = td.height = Side;
     if (stencil) td.arrayLength = Slices;
     else td.depth = Slices << (Levels - 1);
-    td.mipmapLevelCount = stencil ? StencilLevels : Levels;
+    td.mipmapLevelCount = stencil ? stencilLevels : Levels;
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     td.storageMode = MTLStorageModePrivate;
     return [gpu newTextureWithDescriptor:td];
@@ -45,10 +46,12 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (!(gpu = reproDevice(argc, argv, "Intel"))) return SKIP(bug, "no such GPU");
     const char *name = gpu.name.UTF8String;
     queue = [gpu newCommandQueue];
+    const BOOL ivyBridge = [gpu.name containsString:@"HD Graphics 4000"];
+    stencilLevels = ivyBridge ? 2 : Levels;
     int wrong = 0, clears = 0;
     NSMutableString *what = [NSMutableString string];
     for (int stencil = 0; stencil < 2; stencil++) {
-        const NSUInteger levels = stencil ? StencilLevels : Levels;
+        const NSUInteger levels = stencil ? stencilLevels : Levels;
         for (int later = 0; later < 2; later++)
             for (NSUInteger level = 0; level < levels; level++)
                 for (NSUInteger part = 0; part < Slices; part++) {
@@ -84,5 +87,6 @@ int main(int argc, char **argv) { @autoreleasepool {
                 }
     }
     if (wrong) return FAIL(bug, "%s: %d wrong:%s", name, wrong, what.UTF8String);
-    return PASS(bug, "%s: %d clears of 3D planes and stencil slices arrive, also with store actions set later", name, clears);
+    return PASS(bug, "%s: %d clears of 3D planes and stencil slices arrive, also with store actions set later%s", name, clears,
+                ivyBridge ? " (stencil level 2 left out: s37)" : "");
 }}
