@@ -1,0 +1,26 @@
+target 960x600 format 90 samples 1
+indexed: 6 indexes, 1 instances
+buffer 1: offset 1413120 of 33554432 bytes, storage 2; 1048576 bytes saved
+buffer 2: offset 1470464 of 33554432 bytes, storage 2; 1048576 bytes saved
+buffer 3: offset 1527808 of 33554432 bytes, storage 2; 1048576 bytes saved
+buffer 4: offset 1376256 of 33554432 bytes, storage 2; 1048576 bytes saved
+buffer 5: offset 13568 of 33554432 bytes, storage 2; 1048576 bytes saved
+buffer 8: offset 1585152 of 33554432 bytes, storage 2; 1048576 bytes saved
+buffer 10: offset 1852672 of 33554432 bytes, storage 1; 1048576 bytes saved
+buffer 11: offset 917504 of 33554432 bytes, storage 1; 1048576 bytes saved
+buffer 13: offset 810240 of 33554432 bytes, storage 2; 1048576 bytes saved
+bytes 0: 32
+bytes 28: 120
+bytes 30: 8
+texture 0: type 2 format 70 32x32x1, levels 5, layers 1, samples 1
+texture 1: type 2 format 71 32x32x1, levels 5, layers 1, samples 1
+texture 2: type 2 format 125 64x64x1, levels 1, layers 1, samples 1
+texture 3: type 2 format 125 64x64x1, levels 1, layers 1, samples 1
+texture 4: type 2 format 70 128x128x1, levels 8, layers 1, samples 1
+texture 5: type 3 format 70 4x4x1, levels 1, layers 1, samples 1
+texture 6: type 3 format 70 4x4x1, levels 1, layers 1, samples 1
+texture 7: type 2 format 250 4x4x1, levels 1, layers 1, samples 1
+texture 8: type 2 format 250 4x4x1, levels 1, layers 1, samples 1
+texture 27: type 2 format 70 4x4x1, levels 1, layers 1, samples 1
+texture 28: type 2 format 70 4x4x1, levels 1, layers 1, samples 1
+texture 29: type 2 format 70 4x4x1, levels 1, layers 1, samples 1
