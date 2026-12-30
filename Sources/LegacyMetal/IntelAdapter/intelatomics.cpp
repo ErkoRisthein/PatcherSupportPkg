@@ -6223,6 +6223,60 @@ static unsigned expandConstantCopies(LLVMModuleRef module) {
     return (unsigned)copies.size();
 }
 
+// Vectors of three halves or halfwords in private memory next to such a copy, as in `S s = d[0]; x = s.v[i];` with half3 v[3]: the optimizer puts
+// one together from the copy's words as a 48-bit integer, which the back end can't do, and it came out as 0 (i98). They have room for a fourth
+// component, unless packed, so all four are read and written.
+static bool holdsFourthComponent(LLVMValueRef pointer, unsigned alignment) {
+    enum { kFourHalves = 8 };
+    return alignment ? alignment >= kFourHalves : LLVMIsAGetElementPtrInst(pointer) || LLVMIsAAllocaInst(pointer);
+}
+static bool isThreeHalves(LLVMTypeRef type) {
+    if (LLVMGetTypeKind(type) != kTypeKindVector || LLVMGetVectorSize(type) != 3) return false;
+    LLVMTypeRef component = LLVMGetElementType(type);
+    return LLVMGetTypeKind(component) == kTypeKindHalf ||
+           (LLVMGetTypeKind(component) == kTypeKindInteger && LLVMGetIntTypeWidth(component) == 16);
+}
+static unsigned widenPrivateThreeHalves(LLVMModuleRef module) {
+    if (disabled("INTEL_THREE_HALVES_FIX")) return 0;
+    enum { kPrivate = 0 };
+    std::vector<LLVMValueRef> accesses;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                const bool stores = LLVMIsAStoreInst(inst);
+                if (!stores && !LLVMIsALoadInst(inst)) continue;
+                LLVMValueRef pointer = LLVMGetOperand(inst, stores ? 1 : 0);
+                LLVMTypeRef type = LLVMTypeOf(pointer);
+                if (LLVMGetPointerAddressSpace(type) == kPrivate && isThreeHalves(LLVMGetElementType(type)) &&
+                    holdsFourthComponent(pointer, LLVMGetAlignment(inst)))
+                    accesses.push_back(inst);
+            }
+    if (accesses.empty()) return 0;
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(context);
+    LLVMValueRef lanes[] = {LLVMConstInt(i32, 0, false), LLVMConstInt(i32, 1, false), LLVMConstInt(i32, 2, false), LLVMGetUndef(i32)};
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    for (LLVMValueRef access : accesses) {
+        LLVMPositionBuilderBefore(b, access);
+        const bool stores = LLVMIsAStoreInst(access);
+        LLVMValueRef pointer = LLVMGetOperand(access, stores ? 1 : 0);
+        LLVMTypeRef three = LLVMGetElementType(LLVMTypeOf(pointer)), four = LLVMVectorType(LLVMGetElementType(three), 4);
+        pointer = LLVMBuildBitCast(b, pointer, LLVMPointerType(four, kPrivate), "");
+        LLVMValueRef undefined = LLVMGetUndef(stores ? three : four), wide;
+        if (stores) {
+            wide = LLVMBuildStore(b, LLVMBuildShuffleVector(b, LLVMGetOperand(access, 0), undefined, LLVMConstVector(lanes, 4), ""), pointer);
+        } else {
+            wide = LLVMBuildLoad(b, pointer, "");
+            LLVMReplaceAllUsesWith(access, LLVMBuildShuffleVector(b, wide, undefined, LLVMConstVector(lanes, 3), ""));
+        }
+        LLVMSetAlignment(wide, LLVMGetAlignment(access));
+        LLVMSetVolatile(wide, LLVMGetVolatile(access));
+        LLVMInstructionEraseFromParent(access);
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)accesses.size();
+}
+
 // Private arrays indexed with a variable whose size isn't a multiple of 16 bytes, as `int n[17] = {}`: where the array is cleared or copied whole,
 // the back end merges the stores into wider ones, takes the array to start at a multiple of their size from then on and makes addresses in it
 // with an or. But the copies of a SIMD group's threads lie one right after the other, so with 68 bytes the second thread's starts at 4, and its
@@ -6338,6 +6392,7 @@ static const ModuleFix kModuleFixes[] = {
     {sharePrivateArrays, "%u private array(s) put in the memory of one that no path uses with them"},
     {volatilizePunnedAccesses, "%u access(es) to a buffer viewed as different types made volatile"},
     {expandConstantCopies, "%u constant-length copie(s) done as 32-bit loads and stores"},  // after volatilizePunnedAccesses (see there)
+    {widenPrivateThreeHalves, "%u private vector(s) of 3 halves read or written as 4", kEveryPlugin, kOnlyIfPreviousChanged},
     {flattenBranchChains, "%u short branch(es) folded into selects"},
     {selectBufferIndices, "%u select(s) of pointers into one buffer turned into a selected index or loads of both fields"},  // after flattenBranchChains, whose selects can pick pointers
     {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
