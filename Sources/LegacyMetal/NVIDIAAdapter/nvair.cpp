@@ -3066,6 +3066,35 @@ static unsigned hideSignExtendedDividends(LLVMModuleRef module, Gen &g) {
     return (unsigned)divs.size();
 }
 
+// ---- 8- and 16-bit values that meet others where branches join ------------------------------------------------------
+// The plugin's optimizer makes a join (phi) of extended 8/16-bit values and constants a 16-bit one. Its copies there write
+// half a register and leave the other half as it was, but the back end takes that half for 0 and drops the masks after it:
+// a division by such a value read whatever the register had held, even another shader's leftovers. The extended values go
+// through the opaque min, so that the join stays a 32-bit one. NVAIR_NARROW_JOIN_FIX. (n83)
+static unsigned hideNarrowJoins(LLVMModuleRef module, Gen &g) {
+    std::vector<std::pair<LLVMValueRef, unsigned>> uses;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef phi = LLVMGetFirstInstruction(bb); phi && LLVMIsAPHINode(phi); phi = LLVMGetNextInstruction(phi)) {
+                if (!isInt(LLVMTypeOf(phi), 32)) continue;
+                for (unsigned i = 0, n = LLVMCountIncoming(phi); i < n; i++) {
+                    LLVMValueRef v = LLVMGetIncomingValue(phi, i);
+                    if (!LLVMIsAInstruction(v) || (LLVMGetInstructionOpcode(v) != LLVMZExt && LLVMGetInstructionOpcode(v) != LLVMSExt)) continue;
+                    LLVMTypeRef from = LLVMTypeOf(LLVMGetOperand(v, 0));
+                    if (isInt(from, 8) || isInt(from, 16)) uses.push_back({phi, i});
+                }
+            }
+    if (uses.empty()) return 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    for (auto &u : uses) {
+        LLVMValueRef v = LLVMGetIncomingValue(u.first, u.second);
+        LLVMPositionBuilderBefore(b, LLVMGetBasicBlockTerminator(LLVMGetIncomingBlock(u.first, u.second)));
+        LLVMSetOperand(u.first, u.second, g.opaqueMin(b, v, g.c32(~0u)));
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)uses.size();
+}
+
 // ---- arithmetic on 3-lane vectors of 8- and 16-bit integers ---------------------------------------------------------
 // Lane z of a 3-lane 8/16-bit vector, beside the back end's undefined padding lane, came out wrong: integer arithmetic
 // on such vectors is done lane by lane. NVAIR_ODD_VECTOR_FIX. (n33)
@@ -3157,6 +3186,7 @@ static const ModuleFix kModuleFixes[] = {
     {"NVAIR_SAMPLER_STATE_FIX", fixSamplerStateWords, "[nvair] %u constexpr sampler(s) in the [2 x i64] form rewritten as i64\n", false},
     {"NVAIR_THREADGROUP_BOOL_FIX", widenThreadgroupBools, "[nvair] %u threadgroup bool(s) widened to i8\n", false},
     {nullptr, fixGradientSamples, "[nvair] %u 3D / cube gradient sample(s) done at their level\n", false},  // NVAIR_GRADIENT_FIX, NVAIR_CUBE_GRADIENT_FIX
+    {"NVAIR_NARROW_JOIN_FIX", hideNarrowJoins, "[nvair] %u extended 8/16-bit value(s) at branch joins made opaque\n", false},
     {"NVAIR_NARROW_MULTIPLY_FIX", hideNarrowProducts, "[nvair] %u product(s) of 16-bit factors given an opaque factor\n", false},
     {"NVAIR_FRAGMENT_LOAD_GUARD", guardFragmentLoads, "[nvair] %u fragment device load(s) kept from a negative index\n", false},
     {"NVAIR_DEMOTE_DISCARD", demoteDiscards, nullptr, true},
