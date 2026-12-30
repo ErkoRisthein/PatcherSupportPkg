@@ -5,7 +5,8 @@
 # apps-page.html, which makes their GPU process build ANGLE's pipelines (WebGL 2 with loops, texture reads, mipmaps, a copy
 # and a multisample resolve, 2D canvas blits, CSS blurs and shadows), and the Electron apps draw their own window. After
 # [seconds] (default 25) the app is quit. FAIL: MTLCompilerService or one of the app's processes wrote a crash report
-# meanwhile, it logged a compiler error (internal error, LLVM ERROR), or a browser's page didn't log "apps.sh: done". INSTALLED=1: the installed stack, nothing injected (after a
+# meanwhile, the GPU was reset or gave up on the app's work, it logged a compiler error (internal error, LLVM ERROR), or a
+# browser's page didn't log "apps.sh: done". INSTALLED=1: the installed stack, nothing injected (after a
 # root patch). APPS=<dir>[:<dir>...]: where to look (default Tests/apps, which tools/fetch-apps.sh fills, /Applications
 # and ~/Applications). Exit status: FAIL count.
 # The apps run in-process (--in-process-gpu) so that the shim, inserted into the app, is in the process that uses Metal.
@@ -49,6 +50,9 @@ fi
 # APPS_IGPU=1: the shim gives Chromium the integrated GPU on a dual-GPU Mac (MTLSHIM_TEST_IGPU_ONLY), to run once per GPU
 [ -n "${APPS_IGPU:-}" ] && inject+=(MTLSHIM_TEST_IGPU_ONLY=1)
 pass=0 fail=0 skip=0
+gpu_resets_since() { find "${GPU_REPORTS:-/Library/Logs/DiagnosticReports}" -name '*.gpuRestart' -newer "$1" 2>/dev/null; }
+# Not "device lost": Dawn also logs that when an app simply quits
+lost_gpu_work() { grep -cE 'Metal command buffer failed|(GPU (Timeout|Hang) Error)|kIOAccelCommandBufferCallbackError(Timeout|Hang|SubmissionsIgnored)' "$1"; }
 # the logs of apps that fail are kept here
 logs=${APPS_LOGS:-$T/build/apps-logs}; mkdir -p "$logs"
 IFS=: read -r -a dirs <<< "${APPS:-$T/apps:/Applications:$HOME/Applications}"  # Tests/apps: tools/fetch-apps.sh
@@ -121,8 +125,9 @@ for dir in "${dirs[@]}"; do
         kill "$pid" 2>/dev/null; pkill -f "$prof" 2>/dev/null; pkill -f "$out/project" 2>/dev/null; sleep 2
         pkill -9 -f "$prof" 2>/dev/null; pkill -9 -f "$out/project" 2>/dev/null; kill -9 "$pid" 2>/dev/null
         wait "$pid" 2>/dev/null
-        sleep 1; crashlist=$("$T/tools/crashwatch.sh" new "$out/reports" MTLCompilerService "$exe")
+        sleep 3; crashlist=$("$T/tools/crashwatch.sh" new "$out/reports" MTLCompilerService "$exe")
         crashes=$(printf '%s' "$crashlist" | grep -c .)
+        resets=$(gpu_resets_since "$marker"); lost=$(lost_gpu_work "$out/log")
         page=; [ -n "$browser" ] && page=$(grep -o 'apps.sh: [^"]*' "$out/log" | tail -1)
         # compiler failures the log had meanwhile, crash report or not: a client's "Compiler failed with XPC_ERROR" (one per crashed
         # request; ReportCrash throttles repeated crashes), "Compiler encountered an internal error", "LLVM ERROR"
@@ -131,6 +136,10 @@ for dir in "${dirs[@]}"; do
         if [ "$crashes" != 0 ]; then
             echo "FAIL $name: $crashes crash report(s): $(head -3 <<< "$crashlist" | tr '\n' ' ')"
             fail=$((fail + 1))
+        elif [ -n "$resets" ]; then
+            echo "FAIL $name: the GPU was reset: $(tr '\n' ' ' <<< "$resets")"; fail=$((fail + 1))
+        elif [ "$lost" != 0 ]; then
+            echo "FAIL $name: the GPU gave up on $lost command buffer(s): $(grep -E 'Metal command buffer failed|GPU (Timeout|Hang) Error|kIOAccel' "$out/log" | head -1 | cut -c1-200)"; fail=$((fail + 1))
         elif [ "${errors:-0}" != 0 ]; then
             echo "FAIL $name: $errors compiler failure(s) in the log (Compiler failed with XPC_ERROR / internal error / LLVM ERROR)"
             fail=$((fail + 1))
