@@ -118,10 +118,10 @@ static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) 
     }
     id<MTLRenderCommandEncoder> encoder = originalEncoder(self, _cmd, currentPass(&pass));
     if (!encoder) return nil;
+    resolveAllSamples(encoder);  // and again at its end: the driver may send a long pass in parts
     if (depthAdded) keepDepthOutOfStencilPass(encoder);
     if (pass.hasDepth) clearDepthWithDraw(&pass, encoder);
     setDefaultViewport(encoder, &pass);
-    if (pass.hasDepth) resolveClearedDepth(&pass);
     texturesWrittenByPass(&pass);  // last: after the copies out of temporaries
     if (pass.afterwards) {
         anyAfterwards = YES;
@@ -143,6 +143,7 @@ static void setColorStoreAction(id self, SEL _cmd, MTLStoreAction action, NSUInt
 static void (*originalEndEncoding)(id, SEL);
 static void endEncoding(id self, SEL _cmd) {
     NSArray<dispatch_block_t> *afterwards = anyAfterwards ? objc_getAssociatedObject(self, kAfterwardsKey) : nil;
+    resolveAllSamples(self);
     originalEndEncoding(self, _cmd);
     if (!afterwards) return;
     objc_setAssociatedObject(self, kAfterwardsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);

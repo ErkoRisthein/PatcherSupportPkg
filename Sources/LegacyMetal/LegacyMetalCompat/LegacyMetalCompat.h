@@ -15,6 +15,7 @@
 void installANGLE(void);                      // ANGLE.m
 void installWebGPUDivideByZero(void);        // WebGPUDivideByZero.m
 void installIntelRenderPasses(void);         // IntelRenderPasses.m
+void installIntelResolves(void);             // IntelResolves.m
 void installIntelTextures(void);             // IntelTextures.m
 void installIntelSamplers(void);             // IntelSamplers.m
 void installIntelCopies(void);               // IntelCopies.m

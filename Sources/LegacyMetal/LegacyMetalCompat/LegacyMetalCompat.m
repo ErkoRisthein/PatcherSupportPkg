@@ -39,6 +39,7 @@ BOOL comesFromDriver(const char *className, const char *bundle) {
 
 static void installIntelFixes(void) {
     installIntelRenderPasses();
+    installIntelResolves();
     installIntelTextures();
     installIntelSamplers();
     installIntelCopies();

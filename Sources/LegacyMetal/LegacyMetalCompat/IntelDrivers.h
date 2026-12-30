@@ -82,4 +82,5 @@ void installIntelStencilTargets(void);
 // IntelDepthTargets.m
 void clearDepthWithDraw(IntelPass *pass, id<MTLRenderCommandEncoder> encoder);
 void attachOwnersOfViews(IntelPass *pass);
-void resolveClearedDepth(IntelPass *pass);
+// IntelResolves.m
+void resolveAllSamples(id<MTLRenderCommandEncoder> encoder);

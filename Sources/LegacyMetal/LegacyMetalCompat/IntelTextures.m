@@ -35,7 +35,8 @@ static BOOL hasMoreThanOnePlane(MTLTextureType type, NSUInteger levels, NSUInteg
 // keeps it, for drawing up to 4 times faster, until a level above 0 is first used. (s70, s71, s72, s105) For slices see IntelDepthCopies.m.
 static BOOL hasHiZFlags;
 enum { kDepthState = 0x44, kClearRequirements = 0x5c, kFlags = 0x118 };                       // in m_Info
-enum { kEnablesHiZ = 1 << 22, kClearsHiZ = 1 << 6, kHasHiZ = 1 << 1, kNeedsHiZInit = 1 << 18, kIsStencilView = 1 << 14 };  // in these
+enum { kEnablesHiZ = 1 << 22, kClearsHiZ = 1 << 6, kHasHiZ = 1 << 1, kNeedsHiZInit = 1 << 18 };  // in these
+enum { kIsStencilView = 1 << 14, kHasValidDepth = 1 << 11 };                                     // in kFlags, too
 static _Atomic uint32_t *infoBits(id<MTLTexture> texture, ptrdiff_t field) {
     return (_Atomic uint32_t *)((char *)(__bridge void *)texture + infoOffset + field);
 }
@@ -118,13 +119,14 @@ static id heapNewTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
 
 // Shaders read multisampled Stencil8 wrong past the largest power of two below the width, but Depth32Float_Stencil8's stencil right:
 // such textures are made as that, and their Stencil8 views as X32_Stencil8. Shaders given the texture itself would read its depth, so it
-// says that it is such a view. Not in heaps, which were sized for Stencil8. (s40, s67, s113)
+// says that it is such a view, and has no valid depth: the kernel driver brings only that up to date where there is any. Not in heaps, which
+// were sized for Stencil8. (s40, s67, s113, s121)
 static id (*originalNewTexture)(id, SEL, MTLTextureDescriptor *) NS_RETURNS_RETAINED;
 static void showStencilToShaders(id<MTLTexture> texture) {
     id<MTLTexture> stencil = infoOffset ? [texture newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8] : nil;
     if (!stencil) return;
     memcpy(samplerState((__bridge void *)texture), samplerState((__bridge void *)stencil), kSurfaceDwords * sizeof(uint32_t));
-    *infoBits(texture, kFlags) |= kIsStencilView;
+    *infoBits(texture, kFlags) = (*infoBits(texture, kFlags) & ~(uint32_t)kHasValidDepth) | kIsStencilView;
 }
 static id newTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) NS_RETURNS_RETAINED;
 static id newTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {

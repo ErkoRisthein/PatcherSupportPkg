@@ -5,8 +5,7 @@ static NSString *const kSource =
     @"#include <metal_stdlib>\nusing namespace metal;\n"
     "vertex float4 fullScreen(uint id [[vertex_id]]) { float2 p = float2((id << 1) & 2, id & 2); return float4(p * 2 - 1, 0, 1); }\n"
     "struct Depth { float value [[depth(any)]]; };\n"
-    "fragment Depth clearDepth(constant float &value [[buffer(0)]]) { return { value }; }\n"
-    "kernel void touch(texture2d_ms<float> t [[texture(0)]], device float *o [[buffer(0)]]) { o[0] = t.read(uint2(0, 0), 0).r; }\n";
+    "fragment Depth clearDepth(constant float &value [[buffer(0)]]) { return { value }; }\n";
 
 static id<MTLLibrary> library(id<MTLDevice> device) {
     return madeOnce(@"depth targets", ^id { return [device newLibraryWithSource:kSource options:nil error:nil]; });
@@ -94,30 +93,4 @@ void attachOwnersOfViews(IntelPass *pass) {
     attachOwner(changed.depthAttachment);
     if (pass->hasStencil) attachOwner(changed.stencilAttachment);
     report("depth attached as the texture that a view shows");
-}
-
-// On Ivy Bridge a later pass sees a clear of multisampled depth only in the texture's first quarter. A compute read makes the driver
-// write all of it. (s66)
-void resolveClearedDepth(IntelPass *pass) {
-    MTLRenderPassDepthAttachmentDescriptor *depth = pass->asked.depthAttachment;
-    id<MTLTexture> texture = depth.texture;
-    if (texture.textureType != MTLTextureType2DMultisample || !(texture.usage & MTLTextureUsageShaderRead) ||
-        depth.loadAction != MTLLoadActionClear || !isIvyBridgeDriver())
-        return;
-    id<MTLCommandBuffer> commandBuffer = pass->commandBuffer;
-    id<MTLDevice> device = commandBuffer.device;
-    id<MTLComputePipelineState> pipeline = madeOnce(@"touch", ^id {
-        return [device newComputePipelineStateWithFunction:[library(device) newFunctionWithName:@"touch"] error:nil];
-    });
-    id<MTLBuffer> scratch = madeOnce(@"scratch", ^id { return [device newBufferWithLength:16 options:MTLResourceStorageModePrivate]; });
-    if (!pipeline || !scratch) return;
-    afterPass(pass, ^{
-        id<MTLComputeCommandEncoder> compute = [commandBuffer computeCommandEncoder];
-        [compute setComputePipelineState:pipeline];
-        [compute setTexture:texture atIndex:0];
-        [compute setBuffer:scratch offset:0 atIndex:0];
-        [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-        [compute endEncoding];
-        report("cleared multisampled depth resolved by a compute read");
-    });
 }
