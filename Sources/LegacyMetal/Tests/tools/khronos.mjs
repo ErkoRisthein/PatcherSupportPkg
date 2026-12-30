@@ -19,7 +19,7 @@ const listed = (folder, list = '00_test_list.txt') => readFileSync(join(root, fo
 const finished = existsSync(out) ? readFileSync(out, 'utf8') : '';
 const pages = listed('conformance2').filter(page => new RegExp(pattern).test(page) && !finished.includes(` ${page}\n`) && !finished.includes(` ${page}:`));
 
-const types = { html: 'text/html', js: 'text/javascript', css: 'text/css', png: 'image/png', jpg: 'image/jpeg', mp4: 'video/mp4', webm: 'video/webm' };
+const types = { html: 'text/html', js: 'text/javascript', css: 'text/css', png: 'image/png', jpg: 'image/jpeg', svg: 'image/svg+xml', mp4: 'video/mp4', webm: 'video/webm' };
 const server = createServer((request, answer) => {
   const path = decodeURIComponent(request.url.slice(1).split('?')[0]);
   try { const body = readFileSync(root + path); answer.setHeader('content-type', types[path.split('.').pop()] ?? 'application/octet-stream'); answer.end(body); }
