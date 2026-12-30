@@ -1,5 +1,5 @@
-// LegacyMetalCompat.dylib: fixes in the app's process for the GPUs OCLP 3.0.0 runs on its slimmed 3802 driver sets (Haswell,
-// Ivy Bridge, Kepler) with macOS's own Metal. FIXES.md lists them, each with its test.
+// LegacyMetalCompat.dylib: fixes in the app's process for the old GPU drivers that OCLP 3.0.0 runs with macOS's own Metal. FIXES.md lists
+// them, each with its test. Broadwell, Skylake, Vega and Navi get only those that don't depend on the GPU.
 //
 // Every GPU driver bundle holds a copy, weak-loaded by its MTLDriver binary (../build.sh). So it arrives with the driver, when
 // a process makes its first Metal device, after the process has started: dyld applies no __interpose section then, and what
@@ -37,9 +37,7 @@ BOOL comesFromDriver(const char *className, const char *bundle) {
     return image && !strcmp(fileName(image), bundle);
 }
 
-__attribute__((visibility("default"))) void installLegacyMetalFixes(void) {
-    installANGLE();
-    installWebGPUDivideByZero();
+static void installIntelFixes(void) {
     installIntelRenderPasses();
     installIntelTextures();
     installIntelSamplers();
@@ -48,6 +46,12 @@ __attribute__((visibility("default"))) void installLegacyMetalFixes(void) {
     installIntelCommandBuffers();
     installIntelFrameworks();
     installIvyBridgeDraws();
+}
+
+__attribute__((visibility("default"))) void installLegacyMetalFixes(void) {
+    installANGLE();
+    installWebGPUDivideByZero();
+    if (isHaswellDriver() || isIvyBridgeDriver()) installIntelFixes();
     installDescriptorChanges();  // over the Intel passes, which get the changed descriptors
     installIvyBridgeArgumentBuffers();  // over the changed pipelines
     installHaswellNilArguments();

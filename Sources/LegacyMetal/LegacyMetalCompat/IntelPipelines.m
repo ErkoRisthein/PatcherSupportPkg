@@ -1,7 +1,9 @@
 // Render pipelines the Haswell and Ivy Bridge drivers get wrong.
 #import "Descriptors.h"
 
-static BOOL isIntel(id<MTLDevice> device) { return [device isKindOfClass:objc_getClass("MTLIGAccelDevice")]; }
+static BOOL isIntel(id<MTLDevice> device) {
+    return [device isKindOfClass:objc_getClass("MTLIGAccelDevice")] && (isHaswellDriver() || isIvyBridgeDriver());
+}
 
 // A pipeline without a fragment function leaves a depth attachment that later passes can't use: Equal passes nowhere. With an empty
 // fragment function it writes the right depth. (s21, i85) LEGACY_METAL_DEPTH_ONLY=0 turns it off.

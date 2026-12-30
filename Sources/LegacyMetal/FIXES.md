@@ -7,7 +7,7 @@ one small program for each id. Most fail with OpenCore Legacy Patcher 3.0.0's ow
 
 ## 1. `AMDTextureAtomics.dylib`
 
-Weak-loaded by AMDSharedOriginal.dylib (`12.7.6-GCN-Extended-22` and `-23`: GCN 1-3 on Macs without AVX2) and by AMDShared (`12.5` and `12.5-GCN-25`: Polaris, and Vega up to macOS 15, on Macs without AVX2), so it runs on every shader compile for these GPUs. Both sets have the same libAMDIL902 code, linked at two addresses; the library knows each file by its UUID and the hash of its code, and does nothing in any other. Source: `AMDAdapter/`; libAMDIL902 is the compiler's LLVM half, SC its machine-code back end.
+Weak-loaded by AMDSharedOriginal.dylib (`12.7.6-GCN-Extended-22` and `-23`: GCN 1-3 on Macs without AVX2) and by AMDShared (`12.5`, `12.5-25` and `12.5-GCN-25`: Polaris, Vega and Navi on Macs without AVX2), so it runs on every shader compile for these GPUs. All sets have the same libAMDIL902 code, linked at three addresses; the library knows each file by its UUID and the hash of its code, and does nothing in any other. Source: `AMDAdapter/`; libAMDIL902 is the compiler's LLVM half, SC its machine-code back end.
 
 | Tests | Problem | Fix | Off switch |
 |---|---|---|---|
@@ -348,11 +348,11 @@ Weak-loaded by GeForceAIRPlugin_real.dylib (`12.0 Beta 6-3802` and `-24`) and by
 | 89 | s92 | Kepler binds a buffer in the constant address space at offsets in 256-byte steps (it rounds an offset down), but its argument encoder reports 8-byte alignment. MoltenVK 1.4 packs its descriptor sets (Metal argument buffers, its default) at that alignment in one buffer, so every set but the first read another set's bytes. In Godot's Mobile renderer with glow or auto exposure on, as in its editor's 3D view, that was a texture handle of 0: a GPU fault, "Invalid Resource" on the next command buffer, and Godot lost the device. | The Kepler argument encoder's `alignment` is at least 256, so MoltenVK's argument buffers stay on. | `LEGACY_METAL_KEPLER_ARGUMENT_ALIGNMENT=0` |
 | 93 | n66 | Many small draws whose fragment constants change in between, with a fragment function that reads a `device` buffer in a loop, lose the GPU after a few frames (WebGPU in Chrome, Godot's Forward+): when another constant buffer is selected, the driver's programs for the GPU's command processor send `PIPE_NOP` three times, and that ends in an MMU fault. | The 13 groups of `PIPE_NOP` are taken out; the driver's second set of these programs, for other chips, has none there either. | in the driver file (`tools/fix_kepler_driver.py`) |
 
-## 8. `LegacyMetalCompat.dylib`: Ivy Bridge, Haswell and all three drivers
+## 8. `LegacyMetalCompat.dylib`: Ivy Bridge, Haswell and all drivers
 
-The rest of `LegacyMetalCompat/`, on OCLP 3.0.0's slimmed 3802 sets: one file per subject, weak-loaded by the GPU's MTLDriver as in section 7. The compiler's bugs are section 3's. "Both" means Ivy Bridge and Haswell. `LEGACY_METAL_LOG=1` logs what it does.
+The rest of `LegacyMetalCompat/`: one file per subject, weak-loaded by the GPU's MTLDriver as in section 7. The compiler's bugs are section 3's. "Both" means Ivy Bridge and Haswell. `LEGACY_METAL_LOG=1` logs what it does.
 
-**All three drivers**
+**All drivers**, Broadwell's (`12.7.6-31001`, `-24`, `-25`) and Skylake's (`12.5`, `12.5-24`, `12.5-25`, `12.5-GCN-SKL-22` to `-25`), Vega's and Navi's (`12.5`, `12.5-24`, `12.5-25`) too
 
 | Tests | Problem | Fix (file) | Off switch |
 |---|---|---|---|
@@ -435,8 +435,9 @@ The rest of `LegacyMetalCompat/`, on OCLP 3.0.0's slimmed 3802 sets: one file pe
 | GPUs | Limitation | Tests / notes |
 |---|---|---|
 | AMD GCN 1-3 on Macs with AVX2 | OCLP 3.0.0 leaves macOS's own AMD driver in place there, so none of the AMD fixes are loaded. | For example the 2015 MacBook Pro with an R9 M370X |
-| AMD Polaris and Vega on Macs without AVX2 | Nobody has run these files on a Polaris or Vega card. Their sets get the compiler fixes (`12.5`, `12.5-GCN-25`) and, for Polaris, the driver fixes (`12.5`, `12.5-24`, `12.5-25`, `12.5-GCN-SKL-22` to `-25`): the same sources as the tested set, on a driver with the same code. An earlier version of the `12.5` files ran on an R9 M370X; against those files the new ones differ in the ten layout calls that now go through a pointer, in the second weak load command, and in nothing else. Vega's Metal driver gets no fixes, and on Tahoe Vega's compiler (`12.5-25`, another build of libAMDIL902) gets none either. | Untested |
+| AMD Polaris, Vega and Navi on Macs without AVX2 | Nobody has run these files on such a card. Their sets get the compiler fixes (`12.5`, `12.5-25`, `12.5-GCN-25`) and, for Polaris, the driver fixes (`12.5`, `12.5-24`, `12.5-25`, `12.5-GCN-SKL-22` to `-25`): the same sources as the tested set, on a driver with the same code. An earlier version of the `12.5` files ran on an R9 M370X; against those files the new ones differ in the ten layout calls that now go through a pointer, in the second weak load command, and in nothing else. Vega's and Navi's Metal drivers get only the fixes that don't depend on the GPU (section 8, "All drivers"), above all the newer encoder calls. | Untested |
 | AMD | A Stencil8 texture with several levels or slices says `Depth32Float_Stencil8` when it's asked for its `pixelFormat`, and its stencil views say `X32_Stencil8`, since it's made as one. | s48, n59. WebGL and WebGPU go by their own formats |
+| Broadwell, Skylake | Nobody has run these files on such a Mac. They get only the fixes that don't depend on the GPU: browsers, WebGPU's division by zero, rendering without attachments, 2x MSAA where it's missing, memoryless textures, placement heaps, newer encoder calls, zeroed textures (section 8, "All drivers"). Nobody has looked for bugs of their own drivers and compilers yet. | Untested |
 | AMD Polaris on macOS 15 without a Skylake CPU | No full blending speed: the `12.5-24` driver keeps reading a texture's usage and storage mode at Monterey's offsets, and its `impostor.dylib` doesn't move them. The offsets of macOS 15 would fit, but the FMASK fix (a11) was tested on that driver as it is. | — |
 | AMD on macOS 13 and 14 | `12.5` and `12.7.6-GCN-Extended-22` and `-23` keep the driver's texture descriptor reads too: macOS 13 has the fields where Monterey has them as far as the type encoding shows, and macOS 14's offsets aren't confirmed. | — |
 | Ivy Bridge and Kepler on macOS 12 | Only the shader compiler fixes are added (`11.7.10-3802-21`, `12.0 Beta 6`), none of the driver fixes, and they haven't run on macOS 12. | Untested |

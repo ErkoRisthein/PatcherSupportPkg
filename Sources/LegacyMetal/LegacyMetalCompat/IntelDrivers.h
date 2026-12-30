@@ -1,9 +1,6 @@
 // What the fixes for the Haswell and Ivy Bridge drivers share. Both drivers have the same class names.
 #import "Descriptors.h"
 
-BOOL isIvyBridgeDriver(void);
-BOOL isHaswellDriver(void);
-
 // The texture a view looks into, with the view's level and slice added (same pixel format only).
 id<MTLTexture> rootTexture(id<MTLTexture> texture, NSUInteger *level, NSUInteger *slice);
 static inline NSUInteger widthAt(id<MTLTexture> texture, NSUInteger level) { return MAX(texture.width >> level, 1ul); }

@@ -47,6 +47,9 @@ BOOL definesMethod(const char *className, const char *selector);  // itself, not
 IMP replaceMethod(const char *className, const char *selector, IMP replacement);
 // Whether the class comes from the GPU driver bundle of that name: Haswell's and Ivy Bridge's drivers share class names.
 BOOL comesFromDriver(const char *className, const char *bundle);
+// Broadwell's and Skylake's drivers have these two's class names too, but other layouts and bugs.
+BOOL isHaswellDriver(void);
+BOOL isIvyBridgeDriver(void);
 
 // ImportStubs.m: makes the image's calls of the imported function `original` go to `replacement`. In the shared cache other images'
 // calls go there too: `replacement` has to check who calls it.

@@ -12,6 +12,8 @@
 #   all of the 3802 sets above and 12.0 Beta 6-3802-25: the GPU's MTLDriver.bundle/Contents/MacOS/
 #                         the MTLDriver (+ weak load of LegacyMetalCompat.dylib; Intel's calls PatchSamplerObject through a pointer,
 #                         tools/redirect_calls.py; Haswell's allows more private memory, tools/fix_haswell_scratch.py), LegacyMetalCompat.dylib
+#   12.7.6-31001, -24 and -25 (Broadwell), 12.5, 12.5-24, 12.5-25 and 12.5-GCN-SKL-22 to -25 (Skylake), 12.5, 12.5-24 and 12.5-25 (Vega, Navi): the GPU's MTLDriver.bundle/Contents/MacOS/
+#                         the MTLDriver (+ weak load of LegacyMetalCompat.dylib), LegacyMetalCompat.dylib
 #   12.7.6-GCN-Extended-22 to -25 (GCN 1-3 without AVX2), 12.5, 12.5-24, 12.5-25 and 12.5-GCN-SKL-22 to -25 (Polaris)
 #                         AMDMTLBronzeDriver.bundle/Contents/MacOS/AMDMTLBronzeDriver with right viewport state (tools/fix_bronze_driver.py),
 #                         its layout calls through a pointer (tools/redirect_calls.py) and, in 12.7.6-GCN-Extended-24 and -25, the texture
@@ -20,7 +22,7 @@
 #   12.7.6-GCN-Extended-22 and -23 AMDShared.bundle/Contents/ (their shader compiler; -23 is also installed on macOS 15 and 26)
 #                         MacOS/AMDSharedOriginal.dylib (+ weak load of AMDTextureAtomics.dylib), MacOS/AMDTextureAtomics.dylib,
 #                         MacOS/AMDShared (tools/pass_bitcode_through.py), PlugIns/libAMDIL902.dylib (libAMDIL902/make_parser_fix.py)
-#   12.5 and 12.5-GCN-25 AMDShared.bundle/Contents/ (the shader compiler of Polaris and Vega; 12.5-GCN-25 is Polaris on macOS 26)
+#   12.5, 12.5-25 and 12.5-GCN-25 AMDShared.bundle/Contents/ (the shader compiler of Polaris, Vega and Navi; on macOS 26 12.5-GCN-25 is Polaris', 12.5-25 the others')
 #                         MacOS/AMDShared (+ weak load of AMDTextureAtomics.dylib), MacOS/AMDTextureAtomics.dylib, PlugIns/libAMDIL902.dylib
 #   LegacyMetal ForceFeedback.framework/Versions/A/ForceFeedback, the stand-in that lets Chromium use these GPUs (ForceFeedback/)
 # The stock inputs come from git (STOCK_REF, default: the commit before the one that added this folder), never from
@@ -44,11 +46,13 @@ untranslated_texture_descriptors() { case $1 in 12.7.6-GCN-Extended-2[45]) echo 
 bronze() { echo "bronze-${1#12.7.6-GCN-Extended-}"; }  # <set>: its driver in build/ (bronze-24, bronze-12.5-24); the signature's identifier is this name
 BRONZE_FILES=() && for set in "${BRONZE_SETS[@]}"; do BRONZE_FILES+=("$(bronze "$set")"); done
 AMD_COMPILER_SETS=("12.7.6-GCN-Extended-22" "12.7.6-GCN-Extended-23") AMD_COMPILER=$EXTENSIONS/AMDShared.bundle/Contents
-AMD_UNWRAPPED_COMPILER_SETS=("12.5" "12.5-GCN-25")  # no wrapper: AMDShared is the plugin itself
+AMD_UNWRAPPED_COMPILER_SETS=("12.5" "12.5-25" "12.5-GCN-25")  # no wrapper: AMDShared is the plugin itself
 DRIVERS=("AppleIntelHD5000GraphicsMTLDriver/12.7.6-3802" "AppleIntelHD5000GraphicsMTLDriver/12.7.6-3802-24"
     "AppleIntelHD4000GraphicsMTLDriver/11.7.10-3802" "AppleIntelHD4000GraphicsMTLDriver/11.7.10-3802-24"
-    "GeForceMTLDriver/12.0 Beta 6-3802" "GeForceMTLDriver/12.0 Beta 6-3802-24" "GeForceMTLDriver/12.0 Beta 6-3802-25")  # <driver>/<set>
-COMPAT_DRIVERS="AppleIntelHD5000GraphicsMTLDriver AppleIntelHD4000GraphicsMTLDriver GeForceMTLDriver AMDMTLBronzeDriver"
+    "GeForceMTLDriver/12.0 Beta 6-3802" "GeForceMTLDriver/12.0 Beta 6-3802-24" "GeForceMTLDriver/12.0 Beta 6-3802-25"
+    AppleIntelBDWGraphicsMTLDriver/12.7.6-31001{,-24,-25} AppleIntelSKLGraphicsMTLDriver/12.5{,-24,-25,-GCN-SKL-22,-GCN-SKL-23,-GCN-SKL-24,-GCN-SKL-25}
+    AMDRadeonX5000MTLDriver/12.5{,-24,-25} AMDRadeonX6000MTLDriver/12.5{,-24,-25})  # <driver>/<set>
+COMPAT_DRIVERS="AppleIntelHD5000GraphicsMTLDriver AppleIntelHD4000GraphicsMTLDriver AppleIntelBDWGraphicsMTLDriver AppleIntelSKLGraphicsMTLDriver GeForceMTLDriver AMDMTLBronzeDriver AMDRadeonX5000MTLDriver AMDRadeonX6000MTLDriver"
 INTEL_PLUGIN=libMTLIntelCompilerPlugin_real.dylib KEPLER_PLUGIN=GeForceAIRPlugin_real.dylib
 # macOS 12 has no wrappers: the plugins keep their names
 IVY_BRIDGE_MONTEREY_SET="11.7.10-3802-21" KEPLER_MONTEREY_SET="12.0 Beta 6" INTEL_MONTEREY_PLUGIN=${INTEL_PLUGIN/_real/} KEPLER_MONTEREY_PLUGIN=GeForceAIRPlugin
@@ -92,11 +96,23 @@ adapter GeForceAIRCompat-test.dylib GeForceAIRPlugin.bundle -DNVAIR_INTERPOSE -W
     "$HERE/NVIDIAAdapter/nvair.cpp" "$HERE/NVIDIAAdapter/libLLVM3802.tbd" &
 # what the shader compilers' adapters and patches are made from: apps' shader caches are keyed on it (LegacyMetalCompat/ShaderCacheKey.m)
 ADAPTERS=$(cd "$HERE" && find IntelAdapter NVIDIAAdapter AMDAdapter libAMDIL902 Common tools -type f ! -name '.*' ! -name '*.tbd' | LC_ALL=C sort | tr '\n' '\0' | xargs -0 cat | shasum -a 256 | cut -c1-32)
-for driver in $COMPAT_DRIVERS; do  # a copy for each driver, build/<driver>/LegacyMetalCompat.dylib: they differ in their class names
-    mkdir -p "$B/$driver"
-    clang -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -dynamiclib -O2 -Wall -Wextra -Wno-unused-parameter -I"$HERE/Common" -DLEGACY_METAL_ADAPTERS="\"$ADAPTERS\"" -DLEGACY_METAL_DRIVER="\"$driver\"" \
-        -framework Foundation -framework IOKit -framework Metal -install_name @loader_path/LegacyMetalCompat.dylib \
-        "$HERE"/LegacyMetalCompat/*.m -o "$B/$driver/LegacyMetalCompat.dylib" &
+# LegacyMetalCompat: a copy for each driver, build/<driver>/LegacyMetalCompat.dylib. They differ in their class names, so most sources are compiled once.
+compile_compat() {  # <source> <driver, or "every">
+    clang -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter -I"$HERE/Common" -DLEGACY_METAL_ADAPTERS="\"$ADAPTERS\"" \
+        -DLEGACY_METAL_DRIVER="\"$2\"" -c "$1" -o "$B/$2/$(basename "$1" .m).o"
+}
+export -f compile_compat && export HERE B ADAPTERS
+for driver in every $COMPAT_DRIVERS; do mkdir -p "$B/$driver"; done
+for source in "$HERE"/LegacyMetalCompat/*.m; do
+    if grep -q NAMED_FOR_DRIVER "$source"; then drivers=$COMPAT_DRIVERS; else drivers=every; fi
+    for driver in $drivers; do printf '%s\0%s\0' "$source" "$driver"; done
+done | xargs -0 -n 2 -P "$(sysctl -n hw.ncpu)" bash -c 'compile_compat "$1" "$2"' _
+for driver in $COMPAT_DRIVERS; do
+    objects=() && for source in "$HERE"/LegacyMetalCompat/*.m; do
+        object=$(basename "$source" .m).o; if [ -f "$B/$driver/$object" ]; then objects+=("$B/$driver/$object"); else objects+=("$B/every/$object"); fi
+    done
+    clang -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -dynamiclib -O2 -framework Foundation -framework IOKit -framework Metal \
+        -install_name @loader_path/LegacyMetalCompat.dylib "${objects[@]}" -o "$B/$driver/LegacyMetalCompat.dylib" &
 done
 clang -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -dynamiclib -O2 -Wall -Wextra -fvisibility=hidden -Wl,-no_warn_inits -DLEGACY_METAL_DRIVER='"ForceFeedback"' -framework Foundation -framework IOKit \
     -install_name "/$FORCE_FEEDBACK/ForceFeedback" -compatibility_version 1.0.0 -current_version 1.0.2 \
