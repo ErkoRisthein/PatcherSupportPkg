@@ -1530,6 +1530,41 @@ static unsigned plainSignedSaturation(void *module) {
     return rewritten;
 }
 
+// The library's pack_float_to_snorm10a2 and its half version put a negative value's sign bits over the fields above it (i111). Each field
+// is packed on its own, and only its bits are kept.
+static unsigned packSignedFields(void *module) {
+    if (disabled("AMD_SNORM_PACK_FIX") || !api.binaryCreate || !api.constantFP || !api.splat) return 0;
+    static const char *const kNames[] = {"air.pack.snorm.rgb10a2.v4f32", "air.pack.snorm.rgb10a2.v4f16"};
+    static const uint32_t kFieldBits[4] = {0x3ff, 0x3ffu << 10, 0x3ffu << 20, 3u << 30};
+    enum { kMaxPacks = 256, kCombine = 27 };
+    unsigned rewritten = 0;
+    for (int n = 0; n < 2; n++) {
+        void *function = api.getFunction(module, kNames[n], strlen(kNames[n])), *packs[kMaxPacks];
+        if (!function) continue;
+        calls(function, packs, kMaxPacks);  // all of them first: the new calls use the function too
+        for (int i = 0; i < kMaxPacks && packs[i]; i++) {
+            void *call = packs[i];
+            if (!isCall(call, function, 2)) continue;
+            void *colour = operand(call, 0), *type = typeOf(colour), *packed = typeOf(call), *functionType = api.functionTypeGet(packed, &type, 1, false);
+            void *nothing = api.splat(4, api.constantFP(elementType(type), 0)), *result = NULL;
+            for (int k = 0; k < 4; k++) {
+                void *index = api.constantIntGet(packed, k, false);
+                char *channel = api.userNew(96, 2), *alone = api.userNew(96, 3);
+                api.extractElement(channel, colour, index, &kNoName, call);
+                api.insertElement(alone, nothing, channel, index, &kNoName, call);
+                void *argument = alone;
+                void *field = api.binaryCreate(kOpcodeAnd, createCall(function, functionType, &argument, 1, call),
+                                               api.constantIntGet(packed, kFieldBits[k], false), &kNoName, call);
+                result = result ? api.binaryCreate(kCombine, result, field, &kNoName, call) : field;
+            }
+            api.replaceAllUsesWith(call, result);
+            api.eraseFromParent(call);
+            rewritten++;
+        }
+    }
+    return rewritten;
+}
+
 // libAMDIL902 computes the tanh of a half in a way that overflows from |x| = 44 on: NaN instead of 1 (a41). In halves tanh is 1
 // from 5 on, so the argument is kept within a limit well between the two.
 static const double kTanhLimit = 10;
@@ -2491,10 +2526,20 @@ static bool usesValue(void *v, void *target, int depth) {  // target somewhere i
     for (unsigned i = 0; i < numOperands(v); i++) if (usesValue(operand(v, i), target, depth + 1)) return true;
     return false;
 }
+static bool canKeepRolled(void) {
+    return api.mdStringGet && api.mdTupleGet && api.mdTupleGetDistinct && api.mdReplaceOperandWith && api.setMetadataNamed && api.getContext;
+}
+static bool keepRolled(void *context, void **lastBranches, unsigned count) {  // the branches back to the loop's start
+    void *disable = api.mdStringGet(context, "llvm.loop.unroll.disable", strlen("llvm.loop.unroll.disable"));
+    void *operands[2] = {NULL, api.mdTupleGet(context, &disable, 1)};
+    void *id = api.mdTupleGetDistinct(context, operands, 2);  // a loop ID names itself first
+    if (!id) return false;
+    api.mdReplaceOperandWith(id, 0, id);
+    for (unsigned i = 0; i < count; i++) api.setMetadataNamed(lastBranches[i], "llvm.loop", strlen("llvm.loop"), id);
+    return true;
+}
 static unsigned rolledOuterLoops(void *module) {
-    if (disabled("AMD_DIVERGENT_LOOP_FIX") || !api.mdStringGet || !api.mdTupleGet || !api.mdTupleGetDistinct ||
-        !api.mdReplaceOperandWith || !api.setMetadataNamed || !api.getContext)
-        return 0;
+    if (disabled("AMD_DIVERGENT_LOOP_FIX") || !canKeepRolled()) return 0;
     unsigned marked = 0;
     char *functions = (char *)module + kModuleFunctions;
     for (char *fn = nextNode(functions); fn != functions; fn = nextNode(fn)) {
@@ -2562,14 +2607,7 @@ static unsigned rolledOuterLoops(void *module) {
         void *context = api.getContext(function);
         for (unsigned l = 0; l < nloops; l++) {
             if (!loops[l].mark) continue;
-            void *disable = api.mdStringGet(context, "llvm.loop.unroll.disable", strlen("llvm.loop.unroll.disable"));
-            void *hint = api.mdTupleGet(context, &disable, 1);
-            void *operands[2] = {NULL, hint};
-            void *id = api.mdTupleGetDistinct(context, operands, 2);  // a loop ID names itself first
-            if (!id) continue;
-            api.mdReplaceOperandWith(id, 0, id);
-            api.setMetadataNamed(loops[l].branch, "llvm.loop", strlen("llvm.loop"), id);
-            marked++;
+            marked += keepRolled(context, &loops[l].branch, 1);
         }
         free(block); free(last); free(loops);
     }
@@ -2948,6 +2986,101 @@ typedef struct {
     unsigned (*apply)(void *module);
     const char *logFormat;  // with %u for the count; NULL: the fix logs for itself
 } ModuleFix;
+// IL has no jumps, so code that is reached from both sides of an `if` without the sides having met is written twice. A round of
+// "if (a) { ...; if (b) break; continue; } ...; if (c) break; ..." goes on from both sides: in a loop that libAMDIL902 unrolls, each round
+// doubled the code (i114: 120,853 lines of IL for 12 rounds, 41 s). Such loops stay loops. Only loops small enough to be unrolled count.
+enum { kMaxLoopBlocks = 64 };
+typedef struct {
+    unsigned count, next[kMaxLoopBlocks][2];  // the places of a block's successors in the loop, or kOutside
+    void *block[kMaxLoopBlocks], *last[kMaxLoopBlocks];
+} SmallLoop;
+enum { kOutside = kMaxLoopBlocks };
+static void *lastInstruction(void *block) { return (char *)prevNode((char *)block + kBlockInstructions) - kInstructionNode; }
+static unsigned placeInLoop(const SmallLoop *loop, void *block) {
+    for (unsigned k = 0; k < loop->count; k++) if (loop->block[k] == block) return k;
+    return kOutside;
+}
+static unsigned successors(void *last, void *out[2]) {  // 0 for anything but a plain or a conditional branch
+    if (!isInstruction(last, kOpcodeBr) || hungOffUses(last)) return 0;
+    const unsigned operands = numOperands(last);
+    if (operands != 1 && operands != 3) return 0;
+    out[0] = operand(last, operands - 1);
+    if (operands == 3) out[1] = operand(last, 1);
+    return operands == 3 ? 2 : 1;
+}
+// The loop that starts with blocks[0] and whose last way back is in blocks[count - 1]: the blocks between them that lead back to the start.
+static bool collectLoop(void **blocks, unsigned count, SmallLoop *loop) {
+    if (count > kMaxLoopBlocks) return false;
+    bool has[kMaxLoopBlocks] = {false}, grows = true;
+    has[0] = true;
+    while (grows) {
+        grows = false;
+        for (unsigned b = count; b-- > 1;) {
+            void *to[2];
+            for (unsigned n = has[b] ? 0 : successors(lastInstruction(blocks[b]), to); n-- > 0;)
+                for (unsigned k = 0; k < count && !has[b]; k++) if (has[k] && blocks[k] == to[n]) has[b] = grows = true;
+        }
+    }
+    loop->count = 0;
+    for (unsigned b = 0; b < count; b++) if (has[b]) loop->block[loop->count++] = blocks[b];
+    for (unsigned k = 0; k < loop->count; k++) {
+        void *to[2], *last = loop->last[k] = lastInstruction(loop->block[k]);
+        const unsigned ways = successors(last, to);
+        if (!ways) return false;
+        for (unsigned n = 0; n < 2; n++) loop->next[k][n] = placeInLoop(loop, to[n < ways ? n : 0]);
+    }
+    return true;
+}
+static bool leavesWithout(const SmallLoop *loop, unsigned from, unsigned avoided) {  // a way out of the loop that doesn't pass `avoided`
+    bool seen[kMaxLoopBlocks] = {false};
+    unsigned open[kMaxLoopBlocks], count = 0;
+    for (open[count++] = from, seen[from] = true; count;) {
+        const unsigned k = open[--count];
+        for (unsigned n = 0; n < 2; n++) {
+            const unsigned to = loop->next[k][n];
+            if (to == kOutside) return true;
+            if (to != avoided && !seen[to]) seen[to] = true, open[count++] = to;
+        }
+    }
+    return false;
+}
+static bool roundsFork(const SmallLoop *loop) {  // the sides of a branch both go on in the loop, and don't always meet there
+    for (unsigned k = 0; k < loop->count; k++) {
+        if (loop->next[k][0] == loop->next[k][1] || loop->next[k][0] == kOutside || loop->next[k][1] == kOutside) continue;
+        bool meet = false;
+        for (unsigned at = 0; at < loop->count && !meet; at++) meet = at != k && !leavesWithout(loop, k, at);
+        if (!meet) return true;
+    }
+    return false;
+}
+static bool hasFixedCount(const SmallLoop *loop) {
+    for (unsigned k = 0; k < loop->count; k++)
+        if ((loop->next[k][0] == kOutside) != (loop->next[k][1] == kOutside) && counterCompare(operand(loop->last[k], 0))) return true;
+    return false;
+}
+static unsigned rolledForkingLoops(void *module) {
+    if (disabled("AMD_FORKING_LOOP_FIX") || !canKeepRolled()) return 0;
+    unsigned kept = 0;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *fn = nextNode(functions); fn != functions; fn = nextNode(fn)) {
+        char *function = fn - kFunctionNode, *blocks = function + kFunctionBlocks;
+        if (*(void **)(function + kFunctionParent) != module) return kept;  // layout mismatch: leave the module alone
+        for (char *start = nextNode(blocks); start != blocks; start = nextNode(start)) {
+            void *between[kMaxLoopBlocks], *backwards[kMaxLoopBlocks];
+            unsigned count = 0, ways = 0, upToLast = 0;
+            for (char *bn = start; bn != blocks && count < kMaxLoopBlocks; bn = nextNode(bn)) {
+                void *to[2], *block = between[count++] = bn - kBlockNode;
+                for (unsigned n = successors(lastInstruction(block), to); n-- > 0;)
+                    if (to[n] == start - kBlockNode) { backwards[ways++] = lastInstruction(block), upToLast = count; break; }
+            }
+            SmallLoop loop;
+            if (ways && collectLoop(between, upToLast, &loop) && hasFixedCount(&loop) && roundsFork(&loop))
+                kept += keepRolled(api.getContext(function), backwards, ways);
+        }
+    }
+    return kept;
+}
+
 static const ModuleFix kModuleFixes[] = {
     {fixEscapedHandleLoads, NULL},
     {keepCompareNaNs, "%u function(s) compiled with NaN-safe compares"},
@@ -2961,6 +3094,7 @@ static const ModuleFix kModuleFixes[] = {
     {floatAtomicsAsInteger, "%u float atomic(s) done on the integer bits"},
     {boolAndNotSelects, "%u and(s) of a bool with a not built as selects"},
     {rolledOuterLoops, "%u outer loop(s) around divergent loops kept rolled"},
+    {rolledForkingLoops, "%u loop(s) that go on from both sides of a branch kept rolled"},
     {plainUnsignedAverages, "%u unsigned average(s) built with bitwise arithmetic"},
     {wideMulHi, "%u 64-bit mul_hi call(s) built from 32-bit halves"},
     {zextShiftHalves, "%u zext shift(s) built from halves"},
@@ -2973,6 +3107,7 @@ static const ModuleFix kModuleFixes[] = {
     {singleBitTests, "%u single-bit test(s) done as bit-field extracts"},
     {plainSaturatingAddSub, "%u unsigned saturating add/sub call(s) done as arithmetic"},
     {plainSignedSaturation, "%u signed 8- and 16-bit saturating add/sub call(s) done as arithmetic"},
+    {packSignedFields, "%u snorm10a2 pack(s) done field by field"},
     {rotatesAsShifts, "%u rotate call(s) done as shifts"},
     {halfTanhsInRange, "%u tanh call(s) on halves kept in range"},
     {privateArrayIndexedStores, "%u variable-index private array store(s) done per element"},
@@ -3346,114 +3481,173 @@ static int identityFmaskLookups(const char *in, Text *out) {
     return n;
 }
 
-// SC's code for a loop ending in an if/else whose branches both end in break_logicalz + continue is wrong once threads
-// diverge: the else branch's mask is computed from the threads still in the loop, so the else branch runs for none of
-// them that iteration (a15). Each branch sets a flag instead and one break follows the endif:
-//     if_logicalnz c  ...  mov f, a  else  ...  mov f, b  endif  break_logicalz f  endloop
-// A branch without a break sets the flag to "stay". Both branches' breaks must test the same way.
+// SC's code for an if/else in a loop that can be left on both sides is wrong once threads diverge: the else side's mask is computed
+// from the threads still in the loop, so that side can run for none of them that round (a15, a42). In such a loop no exit stays inside
+// an `if`: it sets a flag, which skips what follows, and the loop's own block has the only exits:
+//     if_logicalnz c  ...  break_logicalnz a  <more>       else  ...  break_logicalnz b     endif
+//  -> if_logicalnz c  ...  ior f, f, a  if_logicalz f  <more>  endif  else  ...  ior f, f, b  endif  break_logicalnz f
 static int ilIndent(const char *line) { return (int)strspn(line, " "); }
 static bool ilIs(const char *line, const char *word) {
     const char *t = line + ilIndent(line);
     size_t n = strlen(word);
     return !strncmp(t, word, n) && (t[n] == 0 || t[n] == ' ');
 }
-static int singleLoopExits(const char *in, Text *out) {
-    if (disabled("AMD_LOOP_EXIT_FIX") || !strstr(in, "continue")) return 0;
-    char *copy = strdup(in);
-    size_t count = 0, cap = 1024;
-    char **lines = malloc(cap * sizeof *lines);
-    for (char *save, *line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-        if (count == cap) lines = realloc(lines, (cap *= 2) * sizeof *lines);
-        lines[count++] = line;
+typedef struct {
+    char **lines;
+    size_t count;
+    unsigned nextFlag;
+    int rewritten;
+    bool unknown;  // a structure this doesn't follow
+    Text *out;
+} LoopText;
+static bool ilOpensIf(const char *line) { return ilIs(line, "if_logicalnz") || ilIs(line, "if_logicalz"); }
+static bool ilLeaves(const char *line) { return ilIs(line, "break") || ilIs(line, "break_logicalnz") || ilIs(line, "break_logicalz"); }
+static size_t ilNext(LoopText *t, size_t from, const char *word) {  // the line with this word that belongs to the one at `from`
+    const int indent = ilIndent(t->lines[from]);
+    for (size_t i = from + 1; i < t->count && ilIndent(t->lines[i]) >= indent; i++)
+        if (ilIndent(t->lines[i]) == indent && ilIs(t->lines[i], word)) return i;
+    return 0;
+}
+typedef struct { size_t elseLine, end; } IfLines;  // elseLine: the endif if there is no else
+static IfLines ilIfLines(LoopText *t, size_t at) {
+    const size_t end = ilNext(t, at, "endif"), elseLine = ilNext(t, at, "else");
+    if (!end) t->unknown = true;
+    return (IfLines){elseLine && elseLine < end ? elseLine : end, end};
+}
+static size_t ilLoopEnd(LoopText *t, size_t at) {
+    const size_t end = ilNext(t, at, "endloop");
+    if (!end) t->unknown = true;
+    return end;
+}
+static bool ilCanLeave(LoopText *t, size_t from, size_t to) {  // the loop these lines are in, not one inside them
+    for (size_t i = from; i < to && !t->unknown; i++) {
+        if (ilIs(t->lines[i], "whileloop")) i = ilLoopEnd(t, i);
+        else if (ilLeaves(t->lines[i])) return true;
     }
-    unsigned maxReg = 0;  // a free temporary for the flags: above every r<n> under the special r8192+
+    return false;
+}
+static bool ilEndsRound(LoopText *t, size_t at) {  // a `continue` with nothing left to skip
+    for (size_t i = at + 1; i < t->count; i++) {
+        if (ilIs(t->lines[i], "endloop")) return true;
+        if (ilIs(t->lines[i], "else")) {
+            if (!(i = ilNext(t, i, "endif"))) return false;
+        } else if (!ilIs(t->lines[i], "endif")) return false;
+    }
+    return false;
+}
+static bool ilNeedsOneExit(LoopText *t, size_t from, size_t end) {
+    bool needs = false;
+    for (size_t i = from; i < end && !t->unknown; i++) {
+        const char *line = t->lines[i];
+        if (ilIs(line, "whileloop")) {
+            i = ilLoopEnd(t, i);
+        } else if (ilIs(line, "switch") || ilIs(line, "continue_logicalnz") || ilIs(line, "continue_logicalz") ||
+                   (ilIs(line, "continue") && !ilEndsRound(t, i))) {
+            return false;
+        } else if (ilOpensIf(line)) {
+            const IfLines at = ilIfLines(t, i);
+            if (t->unknown || at.elseLine == at.end) continue;
+            const bool roundsEnd = at.end + 1 == end && ilIs(t->lines[at.elseLine - 1], "continue") && ilIs(t->lines[at.end - 1], "continue");
+            needs |= roundsEnd || (ilCanLeave(t, i + 1, at.elseLine) && ilCanLeave(t, at.elseLine + 1, at.end));
+        }
+    }
+    return needs;
+}
+__attribute__((format(printf, 3, 4))) static void ilPut(LoopText *t, int indent, const char *format, ...) {
+    char line[256];
+    va_list args;
+    va_start(args, format);
+    const int length = vsnprintf(line, sizeof line, format, args);
+    va_end(args);
+    for (int i = 0; i < indent; i++) append(t->out, " ", 1);
+    append(t->out, line, length < (int)sizeof line ? (size_t)length : sizeof line - 1);
+    append(t->out, "\n", 1);
+}
+static void ilCopy(LoopText *t, size_t at, int deeper) {
+    for (int i = 0; i < deeper; i++) append(t->out, " ", 1);
+    append(t->out, t->lines[at], strlen(t->lines[at]));
+    append(t->out, "\n", 1);
+}
+static void ilSetFlag(LoopText *t, const char *exit, unsigned flag, int indent) {
+    const char *condition = strchr(exit + ilIndent(exit), ' ');
+    if (ilIs(exit, "break")) {
+        ilPut(t, indent, "mov_lit r%u.x___, 0xFFFFFFFF, 0x00000000, 0x00000000, 0x00000000", flag);
+    } else if (ilIs(exit, "break_logicalnz")) {
+        ilPut(t, indent, "ior r%u.x___, r%u.x,%s", flag, flag, condition);
+    } else {
+        ilPut(t, indent, "mov_lit r%u._yz_, 0x00000000, 0x00000000, 0xFFFFFFFF, 0x00000000", flag);
+        ilPut(t, indent, "cmov_logical r%u._y__,%s, r%u.y, r%u.z", flag, condition, flag, flag);
+        ilPut(t, indent, "ior r%u.x___, r%u.x, r%u.y", flag, flag, flag);
+    }
+}
+// Writes the lines of one block. flag: the register that says a thread leaves the loop around it, 0 where exits stay as they are.
+// Returns whether the flag can be set in it.
+static bool ilWriteBlock(LoopText *t, size_t from, size_t to, unsigned flag, bool isLoopsOwn, int deeper) {
+    bool canLeave = false;
+    int skips = 0;
+    if (flag && to > from && ilIs(t->lines[to - 1], "continue")) to--;
+    for (size_t i = from; i < to && !t->unknown; i++) {
+        const char *line = t->lines[i];
+        const int indent = ilIndent(line) + deeper;
+        bool leaves = false;
+        if (ilIs(line, "whileloop")) {
+            const size_t end = ilLoopEnd(t, i);
+            const unsigned inner = !t->unknown && ilNeedsOneExit(t, i + 1, end) ? t->nextFlag++ : 0;
+            if (t->unknown) break;
+            if (inner) ilPut(t, indent, "mov_lit r%u.x___, 0x00000000, 0x00000000, 0x00000000, 0x00000000", inner), t->rewritten++;
+            ilCopy(t, i, deeper);
+            ilWriteBlock(t, i + 1, end, inner, true, deeper);
+            ilCopy(t, i = end, deeper);
+        } else if (ilOpensIf(line)) {
+            const IfLines at = ilIfLines(t, i);
+            if (t->unknown) break;
+            ilCopy(t, i, deeper);
+            leaves = ilWriteBlock(t, i + 1, at.elseLine, flag, false, deeper);
+            if (at.elseLine != at.end) {
+                ilCopy(t, at.elseLine, deeper);
+                leaves |= ilWriteBlock(t, at.elseLine + 1, at.end, flag, false, deeper);
+            }
+            ilCopy(t, i = at.end, deeper);
+            if (leaves && isLoopsOwn) ilPut(t, indent, "break_logicalnz r%u.x", flag);
+        } else if (flag && !isLoopsOwn && ilLeaves(line)) {
+            ilSetFlag(t, line, flag, indent);
+            leaves = true;
+        } else {
+            ilCopy(t, i, deeper);
+        }
+        if (!leaves || isLoopsOwn) continue;
+        canLeave = true;
+        if (i + 1 < to) ilPut(t, indent, "if_logicalz r%u.x", flag), skips++, deeper += 4;
+    }
+    for (const int indent = from < t->count ? ilIndent(t->lines[from]) : 0; skips > 0; skips--) ilPut(t, indent + (deeper -= 4), "endif");
+    return canLeave;
+}
+static int singleLoopExits(const char *in, Text *out) {
+    if (disabled("AMD_LOOP_EXIT_FIX") || !strstr(in, "break")) return 0;
+    char *copy = strdup(in);
+    size_t cap = 1024;
+    LoopText text = {.lines = malloc(cap * sizeof(char *)), .out = out};
+    for (char *save, *line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        if (text.count == cap) text.lines = realloc(text.lines, (cap *= 2) * sizeof(char *));
+        text.lines[text.count++] = line;
+    }
+    unsigned maxReg = 0;  // free temporaries for the flags: above every r<n> under the special r8192+
     for (const char *p = in; (p = strchr(p, 'r'));) {
         p++;
         if (p[-2] != ' ' && p[-2] != ',' && p[-2] != '(') continue;
         unsigned r = (unsigned)strtoul(p, NULL, 10);
         if (r < 8192 && r > maxReg) maxReg = r;
     }
-    unsigned flag = maxReg + 1;
-    // per line: 0 keep, 1 drop, 2 replace with replacement[i]; extra[i]: a line to add after line i
-    char *action = calloc(count, 1), **replacement = calloc(count, sizeof *replacement), **extra = calloc(count, sizeof *extra);
-    int n = 0;
-    for (size_t i = 0; i < count && flag < 8192; i++) {
-        if (!ilIs(lines[i], "if_logicalnz") && !ilIs(lines[i], "if_logicalz")) continue;
-        int ind = ilIndent(lines[i]);
-        size_t elseLine = 0, endifLine = 0;
-        for (size_t j = i + 1; j < count; j++) {
-            int k = ilIndent(lines[j]);
-            if (k < ind) break;
-            if (k > ind) continue;
-            if (!elseLine && ilIs(lines[j], "else")) { elseLine = j; continue; }
-            if (ilIs(lines[j], "endif")) endifLine = j;
-            break;
-        }
-        if (!elseLine || !endifLine || endifLine + 1 >= count || !ilIs(lines[endifLine + 1], "endloop") ||
-            ilIndent(lines[endifLine + 1]) != ind - 4)
-            continue;
-        size_t ends[2] = {elseLine - 1, endifLine - 1}, starts[2] = {i + 1, elseLine + 1};
-        bool ok = true;
-        const char *breakOp = NULL, *operand[2] = {NULL, NULL};
-        for (int b = 0; b < 2 && ok; b++) {
-            size_t e = ends[b];
-            ok = e >= starts[b] && ilIndent(lines[e]) == ind + 4 && ilIs(lines[e], "continue");
-            if (!ok) break;
-            if (e > starts[b] && ilIndent(lines[e - 1]) == ind + 4 && (ilIs(lines[e - 1], "break_logicalz") || ilIs(lines[e - 1], "break_logicalnz"))) {
-                const char *t = lines[e - 1] + ilIndent(lines[e - 1]);
-                const char *op = ilIs(lines[e - 1], "break_logicalz") ? "break_logicalz" : "break_logicalnz";
-                if (breakOp && strcmp(breakOp, op)) ok = false;
-                breakOp = op;
-                operand[b] = t + strlen(op) + 1;
-            }
-        }
-        if (!ok) continue;
-        for (int b = 0; b < 2; b++) {
-            size_t e = ends[b];
-            action[e] = 1;  // the continue
-            if (!breakOp) continue;
-            char *line = malloc(160);
-            if (operand[b]) {
-                snprintf(line, 160, "%*smov r%u.x___, %s", ind + 4, "", flag, operand[b]);
-                action[e - 1] = 2;
-                replacement[e - 1] = line;
-            } else {  // stays in the loop: break_logicalz needs nonzero, break_logicalnz zero
-                snprintf(line, 160, "%*smov_lit r%u.x___, %s, 0x00000000, 0x00000000, 0x00000000", ind + 4, "", flag,
-                         !strcmp(breakOp, "break_logicalz") ? "0xFFFFFFFF" : "0x00000000");
-                action[e] = 2;
-                replacement[e] = line;
-            }
-        }
-        if (breakOp) {
-            char *line = malloc(96);
-            snprintf(line, 96, "%*s%s r%u.x", ind, "", breakOp, flag);
-            extra[endifLine] = line;
-            flag++;
-        }
-        n++;
+    text.nextFlag = maxReg + 1;
+    ilWriteBlock(&text, 0, text.count, 0, false, 0);
+    const bool usable = text.rewritten && !text.unknown && text.nextFlag <= 8192;
+    if (!usable) {
+        free(out->buf);
+        *out = (Text){0};
     }
-    if (n)
-        for (size_t i = 0; i < count; i++) {
-            if (action[i] != 1) {
-                const char *line = action[i] == 2 ? replacement[i] : lines[i];
-                append(out, line, strlen(line));
-                append(out, "\n", 1);
-            }
-            if (extra[i]) {
-                append(out, extra[i], strlen(extra[i]));
-                append(out, "\n", 1);
-            }
-        }
-    for (size_t i = 0; i < count; i++) {
-        free(replacement[i]);
-        free(extra[i]);
-    }
-    free(action);
-    free(replacement);
-    free(extra);
-    free(lines);
+    free(text.lines);
     free(copy);
-    return n;
+    return usable ? text.rewritten : 0;
 }
 
 // SC numbers a buffer load by its address and the last store before it that may write there, and two stores of the same
