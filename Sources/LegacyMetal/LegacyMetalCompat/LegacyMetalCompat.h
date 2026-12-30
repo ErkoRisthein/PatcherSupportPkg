@@ -31,6 +31,7 @@ void installNewerEncoderCalls(void);         // NewerEncoderCalls.m
 void installZeroedTextures(void);            // ZeroedTextures.m
 void installShaderCacheKey(void);            // ShaderCacheKey.m
 void installKeplerFixes(void);                // Kepler.m
+void installCoherentTextures(void);          // CoherentTextures.m
 
 // Logs a change with LEGACY_METAL_LOG=1.
 void report(const char *format, ...) __attribute__((format(printf, 1, 2)));

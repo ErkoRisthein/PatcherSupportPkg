@@ -60,6 +60,7 @@ __attribute__((visibility("default"))) void installLegacyMetalFixes(void) {
     installPlacementHeaps();
     installNewerEncoderCalls();
     installShaderCacheKey();
+    installCoherentTextures();
     installZeroedTextures();  // over every other change of new textures
 }
 
