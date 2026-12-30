@@ -220,14 +220,23 @@ void copyStencilWithKernel(id<MTLBlitCommandEncoder> encoder, Place place, MTLSi
         runStencilKernelOnRows(commandBuffer, intoTexture ? @"writeStencil" : @"readStencil", place, size, rows);
     });
 }
-// The driver's copy between textures writes stencil even when told to copy depth only, which clears the depth of deeper levels. (s90)
-void copyDepthThroughBuffer(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize size, Place to) {
+void copyDepthRows(id<MTLBlitCommandEncoder> encoder, Place from, MTLSize size, Place to) {
     if (!size.width || !size.height) return;
     Rows rows = tightRows(to.texture.device, size, depthBytes(to.texture.pixelFormat));
-    blit(commandBuffer, ^(id<MTLBlitCommandEncoder> encoder) {
-        copyToBuffer(encoder, from, size, rows, MTLBlitOptionDepthFromDepthStencil);
-        copyToTexture(encoder, rows, size, to, MTLBlitOptionDepthFromDepthStencil);
-    });
+    copyToBuffer(encoder, from, size, rows, depthOnly(from.texture.pixelFormat));
+    copyToTexture(encoder, rows, size, to, depthOnly(to.texture.pixelFormat));
+}
+// The driver's copy between textures writes stencil even when told to copy depth only, which clears the depth of deeper levels. (s90)
+void copyDepthThroughBuffer(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize size, Place to) {
+    blit(commandBuffer, ^(id<MTLBlitCommandEncoder> encoder) { copyDepthRows(encoder, from, size, to); });
+}
+// On Ivy Bridge the driver's copy of depth between textures takes the columns in fours, and twice as many as asked for: it writes over what is
+// to the right of the region. (s118)
+BOOL writesPastDepth(Place to, MTLSize size) {
+    const MTLPixelFormat format = to.texture.pixelFormat;
+    const BOOL hasDepth = format == MTLPixelFormatDepth16Unorm || format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth32Float_Stencil8;
+    const BOOL reachesEdge = to.origin.x + size.width >= widthAt(to.texture, to.level);
+    return hasDepth && !reachesEdge && to.texture.sampleCount == 1 && isIvyBridgeDriver();
 }
 void copyStencilBetween(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize size, Place to) {
     if (!size.width || !size.height) return;

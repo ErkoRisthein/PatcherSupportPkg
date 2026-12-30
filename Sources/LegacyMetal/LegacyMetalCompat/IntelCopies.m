@@ -200,9 +200,14 @@ static void between(id self, SEL _cmd, id source, NSUInteger sourceSlice, NSUInt
         });
     if (waitsForHiZ(self, from) || waitsForHiZ(self, to))
         return afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) { copyInNextEncoder(commandBuffer, options); });
+    const BOOL onlyStencil = options & MTLBlitOptionStencilFromDepthStencil, isCombined = to.texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
     void (^copy)(id<MTLBlitCommandEncoder>) = ^(id<MTLBlitCommandEncoder> encoder) {
-        driverBetween(encoder, from, size, to, options);
-        rewriteCopied(encoder, to, size, options);
+        const BOOL depthInRows = !onlyStencil && writesPastDepth(to, size);
+        if (depthInRows) copyDepthRows(encoder, from, size, to);
+        if (depthInRows && (onlyDepth || !isCombined)) return;
+        const MTLBlitOption planes = depthInRows ? MTLBlitOptionStencilFromDepthStencil : options;
+        driverBetween(encoder, from, size, to, planes);
+        rewriteCopied(encoder, to, size, planes);
         textureWrittenByBlit(encoder, to.texture);
     };
     if (!copiesFaceTooEarly(from)) return copy(self);

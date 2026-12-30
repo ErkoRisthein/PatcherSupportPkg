@@ -65,7 +65,9 @@ void settleDepth(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture);
 BOOL hasSeveralParts(id<MTLTexture> texture);  // levels, slices or faces
 BOOL kernelsCopyStencil(id<MTLTexture> texture);
 void copyStencilWithKernel(id<MTLBlitCommandEncoder> blit, Place place, MTLSize size, Rows rows, BOOL intoTexture);
+void copyDepthRows(id<MTLBlitCommandEncoder> blit, Place from, MTLSize size, Place to);
 void copyDepthThroughBuffer(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize size, Place to);
+BOOL writesPastDepth(Place to, MTLSize size);
 void copyStencilBetween(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize size, Place to);
 // IntelSwizzledViews.m: called for each texture written, so that swizzled copies of it follow
 void textureWrittenByBlit(id<MTLBlitCommandEncoder> blit, id<MTLTexture> texture);

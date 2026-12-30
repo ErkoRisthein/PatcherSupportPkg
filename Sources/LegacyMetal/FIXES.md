@@ -410,6 +410,7 @@ The rest of `LegacyMetalCompat/`: one file per subject, weak-loaded by the GPU's
 | s111 | Ivy Bridge | Work on faces 1 to 5 of a depth or stencil cube from a heap ends in a GPU error (`Internal Error`), and the command buffer is lost. | Such a cube is a view of a 2D array, which takes the same memory. `makeAliasable` goes to the array (`IntelTextures.m`). |
 | s112, s115 | Ivy Bridge | Shaders that read a depth or stencil texture from a heap through a view see old memory or 0 instead of what was drawn. The kernel driver finds what is left to write out by the texture's id, and a view has another. | The view gets the texture's id (`IntelTextures.m`). |
 | s104 | Ivy Bridge | A copy out of a depth cube's face holds the face's old contents if it was drawn alone, without the first face (`blitFramebuffer` out of a cube map in Chrome). | An empty pass on the first face before the copy. |
+| s118 | Ivy Bridge | A copy of part of a depth texture into another writes twice as many columns as asked for, over what is to the right of the region. | Such copies go through a buffer. Those that reach the right edge are left to the driver. |
 | s94 | both | MoltenVK's command buffers don't keep what is encoded, and would lose the temporary resources above. | They keep it (`IntelCommandBuffers.m`). |
 
 **Textures and samplers** (`IntelTextures.m`, `IntelSamplers.m`, `IntelSwizzledViews.m`; off: `LEGACY_METAL_INTEL_TEXTURES=0`, `LEGACY_METAL_INTEL_SAMPLERS=0`, `LEGACY_METAL_SWIZZLED_VIEWS=0`)
