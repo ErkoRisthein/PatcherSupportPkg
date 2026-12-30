@@ -6754,6 +6754,8 @@ static unsigned bitTestCompares(LLVMModuleRef module) {
 // fragment functions (i67; compute functions are right). In such modules, outside functions only kernels call, each is
 // done on 32-bit halves: shifts as 32-bit shifts and a select on s & 32, division as 64 shift-and-subtract steps (a
 // 65-bit remainder, so divisors above 2^63 are right). Division by zero gives all ones and the dividend.
+// Conversions from float and half to 64-bit integers crash it too, since the plugin's library shifts by a variable in them (i122).
+// They are done in halves as well: upper = |x| / 2^32, lower = |x| - upper * 2^32, both exact.
 namespace int64 {
 enum { kUDiv = 14, kSDiv = 15, kURem = 17, kSRem = 18, kShl = 20, kLShr = 21, kAShr = 22,
        kIntEQ = 32, kIntNE = 33, kIntUGT = 34, kIntUGE = 35, kIntULT = 36 };
@@ -6817,6 +6819,25 @@ struct Builder {
         LLVMValueRef lo = bitOr(lshr(x.lo, t), shl(shl(x.hi, c(1)), back));
         LLVMValueRef hi = op == kAShr ? ashr(x.hi, t) : lshr(x.hi, t), fill = op == kAShr ? ashr(x.hi, c(31)) : c(0);
         return {sel(far, hi, lo), sel(far, fill, hi)};
+    }
+    LLVMValueRef floatToWord(LLVMValueRef x) {  // lane by lane: the plugin has no such conversion of vectors
+        if (!n) return LLVMBuildFPToUI(b, x, i32, "");
+        LLVMValueRef words = LLVMGetUndef(type);
+        for (unsigned k = 0; k < n; k++) {
+            LLVMValueRef index = LLVMConstInt(i32, k, false);
+            words = LLVMBuildInsertElement(b, words, LLVMBuildFPToUI(b, LLVMBuildExtractElement(b, x, index, ""), i32, ""), index, "");
+        }
+        return words;
+    }
+    Halves converted(LLVMValueRef x, bool isSigned) {  // x: a float, half or vector of them
+        LLVMTypeRef floats = shaped(LLVMFloatTypeInContext(context), n);
+        if (LLVMTypeOf(x) != floats) x = LLVMBuildFPExt(b, x, floats, "");
+        LLVMValueRef bits = LLVMBuildBitCast(b, x, type, ""), size = LLVMBuildBitCast(b, LLVMBuildAnd(b, bits, c(0x7fffffff), ""), floats, "");
+        auto number = [&](double v) { return splat(LLVMConstReal(LLVMFloatTypeInContext(context), v), n); };
+        LLVMValueRef hi = floatToWord(LLVMBuildFMul(b, size, number(0x1p-32), ""));
+        LLVMValueRef rest = LLVMBuildFSub(b, size, LLVMBuildFMul(b, LLVMBuildUIToFP(b, hi, floats, ""), number(0x1p32), ""), "");
+        const Halves result = {floatToWord(rest), hi};
+        return isSigned ? negatedWhere(result, ashr(bits, c(31))) : result;
     }
     // x / y and x % y by 64 shift-and-subtract steps, in a loop between the end of `bb` (left without a terminator)
     // and `tail`
@@ -7040,12 +7061,19 @@ public:
     Offsets(LLVMBuilderRef builder, LLVMTargetDataRef dataLayout, LLVMContextRef context)
         : b(builder), layout(dataLayout), i8(LLVMInt8TypeInContext(context)), i32(LLVMInt32TypeInContext(context)), i64(LLVMInt64TypeInContext(context)) {}
     static bool isPickedBySelect(LLVMValueRef pointer) {
+        return isPicked(pointer, [](LLVMValueRef v) { return LLVMIsASelectInst(v) != nullptr; });
+    }
+    static bool isPickedByPhi(LLVMValueRef pointer) {
+        return isPicked(pointer, [](LLVMValueRef v) { return LLVMIsAPHINode(v) != nullptr; });
+    }
+    template <typename Picks>
+    static bool isPicked(LLVMValueRef pointer, Picks picks) {
         std::vector<LLVMValueRef> open = {pointer};
         std::set<LLVMValueRef> seen;
         while (!open.empty()) {
             LLVMValueRef v = open.back();
             open.pop_back();
-            if (LLVMIsASelectInst(v)) return true;
+            if (picks(v)) return true;
             if (seen.insert(v).second && (isChoice(v) || isStep(v))) eachSource(v, [&](LLVMValueRef source) { open.push_back(source); });
         }
         return false;
@@ -7056,6 +7084,12 @@ public:
         LLVMPositionBuilderBefore(b, access);
         LLVMValueRef wide = LLVMBuildSExt(b, chosen, i64, ""), at = LLVMBuildGEP(b, LLVMBuildBitCast(b, buffer, bytes, ""), &wide, 1, "");
         LLVMSetOperand(access, operand, LLVMBuildBitCast(b, at, type, ""));
+    }
+    LLVMValueRef elementFor(LLVMValueRef load, LLVMValueRef array) {  // the element of an array of pointers that `load` reads
+        LLVMValueRef pointer = LLVMGetOperand(load, 0), chosen = offset(pointer);
+        LLVMPositionBuilderBefore(b, load);
+        LLVMValueRef indices[2] = {LLVMConstInt(i64, 0, false), LLVMBuildZExt(b, LLVMBuildLShr(b, chosen, constant(3), ""), i64, "")};
+        return LLVMBuildLoad(b, LLVMBuildInBoundsGEP(b, array, indices, 2, ""), "");
     }
 
 private:
@@ -7177,6 +7211,101 @@ static unsigned chooseBufferOffsets(LLVMModuleRef module) {
         if (!LLVMGetFirstBasicBlock(f) || !kernelOnly(module, f) || !choices::choosesPointers(f)) continue;
         choices::Offsets offsets(b, layout, context);
         for (const choices::Access &access : choices::accessesWithinOneBuffer(f)) offsets.useFor(access.inst, access.operand, access.buffers[0]), fixed++;
+    }
+    LLVMDisposeTargetData(layout);
+    LLVMDisposeBuilder(b);
+    return fixed;
+}
+
+// The plugin follows an array's textures and samplers through an index and through a select of their addresses, but a phi of them, as from a
+// choice in a choice, ended it (i121). Their load is done at a chosen index. The front end may pick between local copies of the elements, one
+// variable each: those variables become the elements first.
+static bool isHandleArray(LLVMValueRef v) {
+    LLVMTypeRef type = LLVMTypeOf(v), array = LLVMGetTypeKind(type) == kTypeKindPointer ? LLVMGetElementType(type) : type;
+    return LLVMIsAArgument(v) && LLVMGetTypeKind(array) == kTypeKindArray && isHandleType(LLVMGetElementType(array));
+}
+static LLVMValueRef elementOfHandleArray(LLVMValueRef v) {  // the address v was loaded from, if that is a constant place in such an array
+    LLVMValueRef from = LLVMIsALoadInst(v) ? LLVMGetOperand(v, 0) : nullptr;
+    if (!from || !LLVMIsAGetElementPtrInst(from) || !isHandleArray(LLVMGetOperand(from, 0))) return nullptr;
+    for (unsigned k = 1; k < (unsigned)LLVMGetNumOperands(from); k++)
+        if (!LLVMIsAConstantInt(LLVMGetOperand(from, k))) return nullptr;
+    return from;
+}
+struct HandleCopy { LLVMValueRef variable, element = nullptr; std::vector<LLVMValueRef> writes; bool isPicked = false; };  // writes: and lifetime marks
+static bool isLifetimeMark(LLVMValueRef inst) { return LLVMIsACallInst(inst) && coherent::hasPrefix(calledName(inst), "llvm.lifetime."); }
+static bool followCopy(LLVMValueRef pointer, HandleCopy &copy, std::set<LLVMValueRef> &seen) {  // false if it isn't one element's copy throughout
+    if (!seen.insert(pointer).second) return true;
+    for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
+        LLVMValueRef user = LLVMGetUser(u);
+        if (LLVMIsALoadInst(user)) continue;
+        if (choices::isChoice(user) || LLVMIsABitCastInst(user)) {
+            copy.isPicked |= choices::isChoice(user);
+            if (!followCopy(user, copy, seen)) return false;
+        } else if (isLifetimeMark(user)) {
+            copy.writes.push_back(user);
+        } else {
+            if (!LLVMIsAStoreInst(user) || LLVMGetOperand(user, 1) != copy.variable || copy.element) return false;
+            copy.element = elementOfHandleArray(LLVMGetOperand(user, 0));
+            if (!copy.element) return false;
+            copy.writes.push_back(user);
+        }
+    }
+    return true;
+}
+static void dropHandleCopies(LLVMBuilderRef b, LLVMValueRef f) {
+    std::vector<HandleCopy> copies;
+    LLVMBasicBlockRef entry = LLVMGetFirstBasicBlock(f);
+    for (LLVMValueRef inst = entry ? LLVMGetFirstInstruction(entry) : nullptr; inst; inst = LLVMGetNextInstruction(inst)) {
+        HandleCopy copy = {inst};
+        std::set<LLVMValueRef> seen;
+        if (LLVMIsAAllocaInst(inst) && isHandleType(LLVMGetElementType(LLVMTypeOf(inst))) && followCopy(inst, copy, seen) && copy.element && copy.isPicked)
+            copies.push_back(copy);
+    }
+    for (const HandleCopy &copy : copies) {
+        LLVMValueRef element = LLVMInstructionClone(copy.element);
+        LLVMPositionBuilderBefore(b, copy.variable);
+        LLVMInsertIntoBuilder(b, element);
+        for (LLVMValueRef write : copy.writes) LLVMInstructionEraseFromParent(write);
+        LLVMReplaceAllUsesWith(copy.variable, element);
+        LLVMInstructionEraseFromParent(copy.variable);
+    }
+}
+// `load` may have loaded the handle as a number. In vertex and fragment functions the plugin takes a texture made from one for a writable one.
+static void replaceHandleLoad(LLVMBuilderRef b, LLVMValueRef load, LLVMValueRef handle) {
+    if (LLVMTypeOf(load) == LLVMTypeOf(handle)) {
+        LLVMReplaceAllUsesWith(load, handle);
+    } else {
+        std::vector<LLVMValueRef> made;
+        for (LLVMUseRef u = LLVMGetFirstUse(load); u; u = LLVMGetNextUse(u))
+            if (LLVMGetInstructionOpcode(LLVMGetUser(u)) == kOpIntToPtr && LLVMTypeOf(LLVMGetUser(u)) == LLVMTypeOf(handle)) made.push_back(LLVMGetUser(u));
+        for (LLVMValueRef v : made) LLVMReplaceAllUsesWith(v, handle), LLVMInstructionEraseFromParent(v);
+        if (LLVMGetFirstUse(load)) LLVMReplaceAllUsesWith(load, LLVMBuildPtrToInt(b, handle, LLVMTypeOf(load), ""));
+    }
+    LLVMInstructionEraseFromParent(load);
+}
+static bool loadsHandle(LLVMValueRef inst) {
+    if (!LLVMIsALoadInst(inst)) return false;
+    LLVMTypeRef type = LLVMTypeOf(inst);
+    return isHandleType(type) || (LLVMGetTypeKind(type) == kTypeKindInteger && LLVMGetIntTypeWidth(type) == 64);
+}
+static unsigned indexChosenHandles(LLVMModuleRef module) {
+    const char *dataLayout = LLVMGetDataLayoutStr(module);
+    if (disabled("INTEL_HANDLE_CHOICE_FIX") || !dataLayout) return 0;
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
+    unsigned fixed = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        dropHandleCopies(b, f);
+        std::vector<std::pair<LLVMValueRef, LLVMValueRef>> loads;  // and the array each reads
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                if (!loadsHandle(inst) || !choices::Offsets::isPickedByPhi(LLVMGetOperand(inst, 0))) continue;
+                std::vector<LLVMValueRef> arrays = choices::buffersOf(LLVMGetOperand(inst, 0));
+                if (arrays.size() == 1 && isHandleArray(arrays[0])) loads.push_back({inst, arrays[0]});
+            }
+        choices::Offsets offsets(b, layout, context);
+        for (auto &[load, array] : loads) replaceHandleLoad(b, load, offsets.elementFor(load, array)), fixed++;
     }
     LLVMDisposeTargetData(layout);
     LLVMDisposeBuilder(b);
@@ -7337,6 +7466,9 @@ static unsigned splitRenderVectors(LLVMModuleRef module) {
     return (unsigned)found.size();
 }
 
+static bool isFloatToInt64(LLVMValueRef inst) {  // "air.convert.<s|u>.[v<N>]i64.f.<type>"
+    return LLVMIsACallInst(inst) && coherent::hasPrefix(calledName(inst), "air.convert.") && calledName(inst).find("i64.f.") != std::string::npos;
+}
 static unsigned expandRenderInt64(LLVMModuleRef module) {
     using namespace int64;
     if (disabled("INTEL_RENDER_INT64_FIX")) return 0;
@@ -7351,7 +7483,7 @@ static unsigned expandRenderInt64(LLVMModuleRef module) {
                 LLVMTypeRef scalar = scalarOf(LLVMTypeOf(inst));
                 if (LLVMGetTypeKind(scalar) != kTypeKindInteger || LLVMGetIntTypeWidth(scalar) != 64) continue;
                 if (op == kUDiv || op == kSDiv || op == kURem || op == kSRem ||
-                    (op >= kShl && op <= kAShr && !LLVMIsAConstant(LLVMGetOperand(inst, 1))))
+                    (op >= kShl && op <= kAShr && !LLVMIsAConstant(LLVMGetOperand(inst, 1))) || isFloatToInt64(inst))
                     found.push_back(inst);
             }
     }
@@ -7364,6 +7496,12 @@ static unsigned expandRenderInt64(LLVMModuleRef module) {
         LLVMTypeRef wide = LLVMTypeOf(inst);
         g.n = lanes(wide), g.type = shaped(g.i32, g.n);
         LLVMPositionBuilderBefore(g.b, inst);
+        if (isFloatToInt64(inst)) {
+            const bool isSigned = coherent::hasPrefix(calledName(inst), "air.convert.s.");
+            LLVMReplaceAllUsesWith(inst, g.join(g.converted(LLVMGetOperand(inst, 0), isSigned), wide));
+            LLVMInstructionEraseFromParent(inst);
+            continue;
+        }
         Halves x = g.split(LLVMGetOperand(inst, 0)), y = g.split(LLVMGetOperand(inst, 1)), result;
         if (op >= kShl && op <= kAShr) {
             result = g.shifted(op, x, y.lo);
@@ -8749,13 +8887,14 @@ static const ModuleFix kModuleFixes[] = {
     {selectBufferIndices, "%u select(s) of pointers into one buffer turned into a selected index or loads of both fields"},  // after flattenBranchChains, whose selects can pick pointers
     {splitBufferChoices, "%u access(es) through a pointer chosen between buffers done per buffer"},  // after the two rewrites above, which make and remove such selects
     {chooseBufferOffsets, "%u access(es) in a kernel through a pointer selected within a buffer done at a selected offset"},  // after the split, which leaves such pointers
+    {indexChosenHandles, "%u texture/sampler load(s) from a chosen place in an array done at a chosen index"},
     {keepBufferSteps, "%u load(s) in a vertex/fragment function done at an offset in bytes from the buffer's start"},
     {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
     {structurizeNestedEscapes, "%u function(s) with nested early exits structurized"},  // after the rewrites that change the control flow
     {keepForkingLoopsRolled, "%u loop(s) whose rounds fork kept from unrolling"},
     {bitTestCompares, "%u compare(s) of a 0/1 value with 1 in a vertex/fragment module done as a compare with 0"},
     {splitRenderVectors, "%u vector load(s)/store(s) in a vertex/fragment function done lane by lane"},
-    {expandRenderInt64, "%u 64-bit division(s) / variable shift(s) in a vertex/fragment function done on 32-bit halves"},
+    {expandRenderInt64, "%u 64-bit division(s) / variable shift(s) / conversion(s) in a vertex/fragment function done on 32-bit halves"},
     {widenNarrowVectorCompares, "%u compare(s), select(s) and operation(s) on byte / halfword vectors in a vertex/fragment module done on 32-bit lanes"},
     {splitHalfwordBytes, "%u bitcast(s) of halfwords to bytes in a vertex/fragment module done lane by lane"},  // after the rewrites above, which see the module as before
     {packByteHalfwords, "%u bitcast(s) of bytes to halfwords put together lane by lane (Ivy Bridge)"},
