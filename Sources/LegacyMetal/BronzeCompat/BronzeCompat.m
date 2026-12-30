@@ -1063,6 +1063,7 @@ static void installDepthMipFix(const char *driverPath) {
 static NSString *const kTranslatedDescriptor = @"_metal31001BronzeDescriptorPrivate";
 enum { FlagsOffset = 0xe0, TranslatedFlagsOffset = 0xd0, FlagsBeforeGap = 29, FlagsAfterGap = 32 };
 static void *(*translateDescriptor)(id, SEL);
+static Class renderPipelineDescriptor;
 static ptrdiff_t descriptorPrivateOffset;
 
 static uint64_t translatedByOCLP(uint64_t flags) {
@@ -1072,9 +1073,11 @@ static uint64_t translatedByOCLP(uint64_t flags) {
 static uint64_t withoutGap(uint64_t flags) {
     return (flags & ((1ull << FlagsBeforeGap) - 1)) | (flags >> FlagsAfterGap) << FlagsBeforeGap;
 }
+// GCN31001Compat gives NSObject one method for the descriptors of render pipelines, compute pipelines and color attachments. The last
+// one's translation is 8 bytes long.
 static void *translatedDescriptor(id descriptor, SEL selector) {
     char *translated = translateDescriptor(descriptor, selector);
-    if (!translated) return NULL;
+    if (!translated || ![descriptor isKindOfClass:renderPipelineDescriptor]) return translated;
     const char *current = (const char *)(__bridge void *)descriptor + descriptorPrivateOffset;
     uint64_t flags, *translatedFlags = (uint64_t *)(translated + TranslatedFlagsOffset);
     memcpy(&flags, current + FlagsOffset, sizeof flags);
@@ -1086,6 +1089,7 @@ static BOOL installLogicOperationFix(void) {
     Ivar private = class ? class_getInstanceVariable(class, "_private") : NULL;
     Method method = class ? class_getInstanceMethod(class, NSSelectorFromString(kTranslatedDescriptor)) : NULL;
     if (!private || !method || disabled("AMD_BRONZE_LOGIC_OPERATION")) return NO;
+    renderPipelineDescriptor = class;
     descriptorPrivateOffset = ivar_getOffset(private);
     translateDescriptor = (void *(*)(id, SEL))method_setImplementation(method, (IMP)translatedDescriptor);
     return YES;
