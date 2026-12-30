@@ -107,7 +107,7 @@ static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) 
     MTLRenderPassColorAttachmentDescriptorArray *colors = descriptor.colorAttachments;
     for (NSUInteger i = 0; i < kColorAttachments; i++)
         if (colors[i].texture) pass.colors |= 1 << i;
-    resolveMultisampledDepth(self, descriptor.depthAttachment.texture);
+    writeOutDepthBeforePass(self, descriptor);
     clearThroughTemporaries(&pass);
     resolveThroughTemporaries(&pass);
     render3DLevelsThroughTemporaries(&pass);
@@ -122,7 +122,7 @@ static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) 
     if (depthAdded) keepDepthOutOfStencilPass(encoder);
     if (pass.hasDepth) clearDepthWithDraw(&pass, encoder);
     setDefaultViewport(encoder, &pass);
-    if (pass.hasDepth) multisampledDepthStored(self, descriptor.depthAttachment);
+    if (pass.hasDepth) depthStored(self, descriptor.depthAttachment);
     texturesWrittenByPass(&pass);  // last: after the copies out of temporaries
     if (pass.afterwards) {
         anyAfterwards = YES;
@@ -164,9 +164,9 @@ static void storeAndLoadBetween(MTLRenderPassAttachmentDescriptor *first, MTLRen
 }
 static id (*originalParallelEncoder)(id, SEL, MTLRenderPassDescriptor *);
 static id parallelEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
-    resolveMultisampledDepth(self, descriptor.depthAttachment.texture);
+    writeOutDepthBeforePass(self, descriptor);
     id<MTLParallelRenderCommandEncoder> encoder = originalParallelEncoder(self, _cmd, descriptor);
-    multisampledDepthStored(self, descriptor.depthAttachment);
+    depthStored(self, descriptor.depthAttachment);
     return encoder;
 }
 static void (*originalMakeParts)(id, SEL, MTLRenderPassDescriptor *);

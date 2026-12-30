@@ -5,8 +5,7 @@ static NSString *const kSource =
     @"#include <metal_stdlib>\nusing namespace metal;\n"
     "vertex float4 fullScreen(uint id [[vertex_id]]) { float2 p = float2((id << 1) & 2, id & 2); return float4(p * 2 - 1, 0, 1); }\n"
     "struct Depth { float value [[depth(any)]]; };\n"
-    "fragment Depth clearDepth(constant float &value [[buffer(0)]]) { return { value }; }\n"
-    "kernel void touch(texture2d_ms<float> t [[texture(0)]], device float *o [[buffer(0)]]) { o[0] = t.read(uint2(0, 0), 0).r; }\n";
+    "fragment Depth clearDepth(constant float &value [[buffer(0)]]) { return { value }; }\n";
 
 static id<MTLLibrary> library(id<MTLDevice> device) {
     return madeOnce(@"depth targets", ^id { return [device newLibraryWithSource:kSource options:nil error:nil]; });
@@ -94,36 +93,4 @@ void attachOwnersOfViews(IntelPass *pass) {
     attachOwner(changed.depthAttachment);
     if (pass->hasStencil) attachOwner(changed.stencilAttachment);
     report("depth attached as the texture that a view shows");
-}
-
-// On Ivy Bridge a later pass sees a clear of multisampled depth only in the texture's first quarter, and what a pass draws over loaded
-// depth not at all. A compute read makes the driver write all of it, which takes as long as a pass: so it waits for a pass on another
-// texture, which may read it, or the commit. (s66, s108)
-static const void *kUnresolvedKey = &kUnresolvedKey;
-static _Atomic BOOL anyUnresolved;  // most apps never have any
-void multisampledDepthStored(id<MTLCommandBuffer> commandBuffer, MTLRenderPassDepthAttachmentDescriptor *depth) {
-    id<MTLTexture> texture = depth.texture;
-    if (texture.textureType != MTLTextureType2DMultisample || !(texture.usage & MTLTextureUsageShaderRead) ||
-        depth.storeAction == MTLStoreActionDontCare || !isIvyBridgeDriver())
-        return;
-    anyUnresolved = YES;
-    objc_setAssociatedObject(commandBuffer, kUnresolvedKey, texture, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-void resolveMultisampledDepth(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> drawnNext) {
-    id<MTLTexture> texture = anyUnresolved ? objc_getAssociatedObject(commandBuffer, kUnresolvedKey) : nil;
-    if (!texture || texture == drawnNext) return;
-    objc_setAssociatedObject(commandBuffer, kUnresolvedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    id<MTLDevice> device = commandBuffer.device;
-    id<MTLComputePipelineState> pipeline = madeOnce(@"touch", ^id {
-        return [device newComputePipelineStateWithFunction:[library(device) newFunctionWithName:@"touch"] error:nil];
-    });
-    id<MTLBuffer> scratch = madeOnce(@"scratch", ^id { return [device newBufferWithLength:16 options:MTLResourceStorageModePrivate]; });
-    if (!pipeline || !scratch) return;
-    id<MTLComputeCommandEncoder> compute = [commandBuffer computeCommandEncoder];
-    [compute setComputePipelineState:pipeline];
-    [compute setTexture:texture atIndex:0];
-    [compute setBuffer:scratch offset:0 atIndex:0];
-    [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-    [compute endEncoding];
-    report("multisampled depth resolved by a compute read");
 }

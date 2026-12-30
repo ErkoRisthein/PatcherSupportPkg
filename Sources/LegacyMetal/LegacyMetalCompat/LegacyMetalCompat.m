@@ -41,6 +41,7 @@ __attribute__((visibility("default"))) void installLegacyMetalFixes(void) {
     installANGLE();
     installWebGPUDivideByZero();
     installIntelRenderPasses();
+    installIntelDepthWriteOut();
     installIntelTextures();
     installIntelSamplers();
     installIntelCopies();
