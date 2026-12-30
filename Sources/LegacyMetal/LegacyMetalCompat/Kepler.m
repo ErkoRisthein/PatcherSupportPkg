@@ -326,19 +326,19 @@ typedef void (*TextureToBufferIMP)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigi
 typedef void (*TextureToBufferOptionsIMP)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigin, MTLSize, id, NSUInteger, NSUInteger, NSUInteger,
                                           MTLBlitOption);
 
-// 53. On the Kepler driver a stencil upload of at most 16 KB isn't ordered before the blit encoder's next command, so a
-// copy out right after can read the old contents (sizes 4x3 to 128x128 failed in 10-83% of runs on a GTX 770). Any
-// command in between orders it: a 4-byte fillBuffer into a scratch buffer follows every stencil upload. Test: s62 on
-// the GTX 770.
+// 53. On the Kepler driver a small upload into a stencil texture, or into either part of a combined depth and stencil
+// texture, isn't ordered before the blit encoder's next command, so a copy out right after can read the old contents
+// (sizes 4x3 to 128x128 failed in 10-83% of runs on a GTX 770). Any command in between orders it: a 4-byte fillBuffer
+// into a scratch buffer follows every such upload. Tests: s62, n68 on the GTX 770.
 static BufferToTextureIMP origNVBufferToTexture;
 static BufferToTextureOptionsIMP origNVBufferToTextureOptions;
 static const void *kNVOrderScratch = &kNVOrderScratch;
 static void nvOrderStencilUpload(id encoder, id<MTLTexture> t, MTLBlitOption options) {
     MTLPixelFormat f = t.pixelFormat;
-    BOOL stencil = f == MTLPixelFormatStencil8 || ((options & MTLBlitOptionStencilFromDepthStencil) &&
-                                                   (f == MTLPixelFormatDepth32Float_Stencil8 || f == MTLPixelFormatDepth24Unorm_Stencil8 ||
-                                                    f == MTLPixelFormatX32_Stencil8 || f == MTLPixelFormatX24_Stencil8));
-    if (!stencil) return;
+    BOOL onePart = (options & (MTLBlitOptionDepthFromDepthStencil | MTLBlitOptionStencilFromDepthStencil)) &&
+                   (f == MTLPixelFormatDepth32Float_Stencil8 || f == MTLPixelFormatDepth24Unorm_Stencil8 ||
+                    f == MTLPixelFormatX32_Stencil8 || f == MTLPixelFormatX24_Stencil8);
+    if (f != MTLPixelFormatStencil8 && !onePart) return;
     id<MTLDevice> device = t.device;
     id<MTLBuffer> scratch = objc_getAssociatedObject(device, kNVOrderScratch);
     if (!scratch) {
@@ -347,7 +347,7 @@ static void nvOrderStencilUpload(id encoder, id<MTLTexture> t, MTLBlitOption opt
         objc_setAssociatedObject(device, kNVOrderScratch, scratch, OBJC_ASSOCIATION_RETAIN);
     }
     [(id<MTLBlitCommandEncoder>)encoder fillBuffer:scratch range:NSMakeRange(0, 4) value:0];
-    report("stencil upload ordered (format %lu)", (unsigned long)f);
+    report("depth or stencil upload ordered (format %lu)", (unsigned long)f);
 }
 static void nvBufferToTexture(id self, SEL _cmd, id buffer, NSUInteger offset, NSUInteger row, NSUInteger image, MTLSize size, id t,
                               NSUInteger slice, NSUInteger level, MTLOrigin origin) {
