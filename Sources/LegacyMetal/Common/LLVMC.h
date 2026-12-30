@@ -253,6 +253,8 @@ LLVMValueRef LLVMMDStringInContext(LLVMContextRef, const char *, unsigned);
 void LLVMMoveBasicBlockAfter(LLVMBasicBlockRef, LLVMBasicBlockRef);
 unsigned long long LLVMOffsetOfElement(LLVMTargetDataRef, LLVMTypeRef, unsigned);
 LLVMTypeRef LLVMPointerType(LLVMTypeRef, unsigned);
+LLVMTypeRef LLVMGetTypeByName(LLVMModuleRef, const char *);
+LLVMTypeRef LLVMStructCreateNamed(LLVMContextRef, const char *);
 void LLVMPositionBuilderAtEnd(LLVMBuilderRef, LLVMBasicBlockRef);
 void LLVMPositionBuilderBefore(LLVMBuilderRef, LLVMValueRef);
 char *LLVMPrintModuleToString(LLVMModuleRef);

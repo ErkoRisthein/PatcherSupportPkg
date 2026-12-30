@@ -4225,6 +4225,73 @@ static unsigned cubeReads(LLVMModuleRef module) {
     return fixed;
 }
 
+// The plain read has no place for a cube array's layer: it always read the first cube (i107). A sample has, so these reads become samples
+// at the texel's center, with a nearest filter and the level given.
+static unsigned cubeArrayReads(LLVMModuleRef module) {
+    if (disabled("INTEL_CUBE_READ_FIX") || runtimeNamesBound(module)) return 0;
+    enum { kIntEQ = 32 };
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(context), i1 = LLVMInt1TypeInContext(context), f32 = LLVMFloatTypeInContext(context);
+    LLVMTypeRef float3 = LLVMVectorType(f32, 3);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    auto constant = [&](unsigned value) { return LLVMConstInt(i32, value, false); };
+    unsigned fixed = 0;
+    std::vector<LLVMValueRef> reads;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        const char *name = LLVMGetValueName(f);
+        if (!strncmp(name, "air.read_texture_cube_array.", 28) || !strncmp(name, "air.read_depth_cube_array.", 26)) reads.push_back(f);
+    }
+    LLVMTypeRef sampler = LLVMGetTypeByName(module, "struct._sampler_t");
+    if (!sampler) sampler = LLVMStructCreateNamed(context, "struct._sampler_t");
+    for (LLVMValueRef read : reads) {
+        const std::string name = LLVMGetValueName(read);
+        const bool isDepth = !name.compare(0, 15, "air.read_depth_");
+        const char *const type = isDepth ? "depth_cube_array" : "texture_cube_array";
+        std::vector<LLVMValueRef> calls;
+        for (LLVMUseRef u = LLVMGetFirstUse(read); u; u = LLVMGetNextUse(u)) calls.push_back(LLVMGetUser(u));
+        for (LLVMValueRef call : calls) {  // texture, [i32,] texel, face, layer, level, i32
+            const unsigned texel = isDepth ? 2 : 1;
+            if (!LLVMIsACallInst(call) || LLVMGetNumOperands(call) != (int)texel + 6 || LLVMGetOperand(call, texel + 5) != read || kernelOnly(module, callerOf(call)))
+                continue;
+            LLVMPositionBuilderBefore(b, call);
+            LLVMValueRef texture = LLVMGetOperand(call, 0), side = LLVMGetOperand(call, texel + 1), layer = LLVMGetOperand(call, texel + 2);
+            LLVMValueRef level = LLVMGetOperand(call, texel + 3), size = textureSize(b, module, texture, type, 0, level);
+            LLVMValueRef onFace[2], back[2];  // from -1 to 1
+            for (unsigned i = 0; i < 2; i++) {
+                LLVMValueRef center = LLVMBuildFAdd(b, LLVMBuildUIToFP(b, LLVMBuildExtractElement(b, LLVMGetOperand(call, texel), constant(i), ""), f32, ""), LLVMConstReal(f32, 0.5), "");
+                onFace[i] = LLVMBuildFSub(b, LLVMBuildFDiv(b, LLVMBuildFAdd(b, center, center, ""), size, ""), LLVMConstReal(f32, 1), "");
+                back[i] = LLVMBuildFSub(b, LLVMConstReal(f32, 0), onFace[i], "");
+            }
+            LLVMValueRef axis = LLVMBuildLShr(b, side, constant(1), ""), isNegative = LLVMBuildTrunc(b, side, i1, "");
+            LLVMValueRef onX = LLVMBuildICmp(b, kIntEQ, axis, constant(0), ""), onY = LLVMBuildICmp(b, kIntEQ, axis, constant(1), "");
+            auto either = [&](LLVMValueRef ifNegative, LLVMValueRef otherwise) { return LLVMBuildSelect(b, isNegative, ifNegative, otherwise, ""); };
+            LLVMValueRef one = either(LLVMConstReal(f32, -1), LLVMConstReal(f32, 1));
+            LLVMValueRef parts[3] = {  // the faces' own directions, from the Metal specification
+                LLVMBuildSelect(b, onX, one, LLVMBuildSelect(b, onY, onFace[0], either(back[0], onFace[0]), ""), ""),
+                LLVMBuildSelect(b, onY, one, back[1], ""),
+                LLVMBuildSelect(b, onX, either(onFace[0], back[0]), LLVMBuildSelect(b, onY, either(back[1], onFace[1]), one, ""), "")};
+            LLVMValueRef direction = LLVMGetUndef(float3);
+            for (unsigned i = 0; i < 3; i++) direction = LLVMBuildInsertElement(b, direction, parts[i], constant(i), "");
+            const std::string wanted = "air.sample_" + name.substr(strlen("air.read_"));
+            const uint64_t kNearestLevel = 0x807bff0000082049ull;  // mip_filter::nearest, the rest default
+            std::vector<LLVMValueRef> arguments = {texture, constexprSampler(module, "__air_sampler_state.cube_read", kNearestLevel, LLVMPointerType(sampler, 2))};
+            if (isDepth) arguments.push_back(LLVMGetOperand(call, 1));
+            arguments.insert(arguments.end(), {direction, layer, LLVMConstInt(i1, 1, false), LLVMBuildUIToFP(b, level, f32, ""), constant(0)});
+            LLVMValueRef sample = LLVMGetNamedFunction(module, wanted.c_str());
+            if (!sample) {
+                std::vector<LLVMTypeRef> types;
+                for (LLVMValueRef argument : arguments) types.push_back(LLVMTypeOf(argument));
+                sample = LLVMAddFunction(module, wanted.c_str(), LLVMFunctionType(LLVMTypeOf(call), types.data(), (unsigned)types.size(), 0));
+            }
+            LLVMReplaceAllUsesWith(call, LLVMBuildCall(b, sample, arguments.data(), (unsigned)arguments.size(), ""));
+            LLVMInstructionEraseFromParent(call);
+            fixed++;
+        }
+    }
+    LLVMDisposeBuilder(b);
+    return fixed;
+}
+
 // ---- constexpr samplers from newer front ends ----------------------------------------------------------------------
 // Xcode 26's front end (metalfe-32023.850) writes a constexpr sampler as a [2 x i64] constant (the second word 0, bit
 // 63 of the first clear); the runtime compiler that goes with the 3802 back end writes one i64, the same word with bit
@@ -7464,6 +7531,7 @@ static const ModuleFix kModuleFixes[] = {
     {exactMadSat, "%u madsat / mulhi / madhi call(s) done with 32-bit operations"},
     {exact64BitMultiplies, "%u 64-bit multiply / mulhi / madhi call(s) built from 32-bit limbs"},
     {cubeReads, "%u cube read(s) in vertex/fragment functions given the hardware's coordinates"},
+    {cubeArrayReads, "%u cube array read(s) in vertex/fragment functions done as samples"},
     {wideGathers, "%u gather(s) of 16-bit integers done with 32 bits"},
     {alphaGathers, "%u alpha gather(s) from integer textures checked against a sample", kIvyBridgeOnly},  // before the next, whose sampler is for gathers only
     {linearCubeGathers, "%u cube gather(s) given a linear constexpr sampler (seamless at face edges)"},
