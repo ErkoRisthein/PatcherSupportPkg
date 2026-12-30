@@ -143,7 +143,7 @@ static NSString *fault(id<MTLCommandQueue> queue, const Shape *shape, Stage stag
     id pipeline = library ? stagePipeline(library, stage, &error) : nil;
     if (!pipeline) return error.localizedDescription ?: @"doesn't compile";
     id<MTLBuffer> items = itemsFor(queue.device, shape), out = [queue.device newBufferWithLength:kItems * 8 options:0];
-    if (!runStageWith(queue, pipeline, stage, items, out, texture(queue, shape), appSamplers(queue.device, shape->isBlended))) return @"the GPU failed";
+    if (!runStageWith(queue, pipeline, stage, items, out, @[texture(queue, shape)], appSamplers(queue.device, shape->isBlended))) return @"the GPU failed";
     for (int i = 0; i < kItems; i++) {
         const Item *item = (const Item *)items.contents + i;
         float got;
