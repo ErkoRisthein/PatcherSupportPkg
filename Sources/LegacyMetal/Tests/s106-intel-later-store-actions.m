@@ -2,10 +2,10 @@
 // store action on the encoder. The fixes that render into a temporary texture (s23, s47) copied it back only for MTLStoreActionStore, so
 // the drawing was lost. Fix: LegacyMetalCompat, IntelColorTargets.m and IntelStencilTargets.m. Checks: clears of a 3D texture's planes and
 // of a stencil array's slices at each level, with the store action given at the start and later; the others keep what they held.
-// Argument: GPU name.
+// Stencil only at levels 0 and 1: level 2 holds nothing on Ivy Bridge, whatever the store action (s37). Argument: GPU name.
 #import "repro.h"
 
-enum { Side = 16, Levels = 3, Slices = 2, Row = 256, Image = Row * Side };
+enum { Side = 16, Levels = 3, StencilLevels = 2, Slices = 2, Row = 256, Image = Row * Side };
 
 static id<MTLDevice> gpu;
 static id<MTLCommandQueue> queue;
@@ -17,7 +17,7 @@ static id<MTLTexture> newTexture(BOOL stencil) {
     td.width = td.height = Side;
     if (stencil) td.arrayLength = Slices;
     else td.depth = Slices << (Levels - 1);
-    td.mipmapLevelCount = Levels;
+    td.mipmapLevelCount = stencil ? StencilLevels : Levels;
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     td.storageMode = MTLStorageModePrivate;
     return [gpu newTextureWithDescriptor:td];
@@ -47,9 +47,10 @@ int main(int argc, char **argv) { @autoreleasepool {
     queue = [gpu newCommandQueue];
     int wrong = 0, clears = 0;
     NSMutableString *what = [NSMutableString string];
-    for (int stencil = 0; stencil < 2; stencil++)
+    for (int stencil = 0; stencil < 2; stencil++) {
+        const NSUInteger levels = stencil ? StencilLevels : Levels;
         for (int later = 0; later < 2; later++)
-            for (NSUInteger level = 0; level < Levels; level++)
+            for (NSUInteger level = 0; level < levels; level++)
                 for (NSUInteger part = 0; part < Slices; part++) {
                     id<MTLTexture> texture = newTexture(stencil);
                     id<MTLBuffer> held = [gpu newBufferWithLength:Image options:MTLResourceStorageModeShared];
@@ -57,7 +58,7 @@ int main(int argc, char **argv) { @autoreleasepool {
                     memset(held.contents, 0x33, held.length);
                     id<MTLCommandBuffer> cb = [queue commandBuffer];
                     id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
-                    for (NSUInteger l = 0; l < Levels; l++)
+                    for (NSUInteger l = 0; l < levels; l++)
                         for (NSUInteger p = 0; p < Slices; p++)
                             [be copyFromBuffer:held sourceOffset:0 sourceBytesPerRow:Row sourceBytesPerImage:Image
                                     sourceSize:MTLSizeMake(Side >> l, Side >> l, 1) toTexture:texture destinationSlice:stencil ? p : 0
@@ -66,14 +67,14 @@ int main(int argc, char **argv) { @autoreleasepool {
                     clear(cb, texture, stencil, level, part, 0x80, later);
                     clears++;
                     be = [cb blitCommandEncoder];
-                    for (NSUInteger l = 0; l < Levels; l++)
+                    for (NSUInteger l = 0; l < levels; l++)
                         for (NSUInteger p = 0; p < Slices; p++)
                             [be copyFromTexture:texture sourceSlice:stencil ? p : 0 sourceLevel:l sourceOrigin:MTLOriginMake(0, 0, stencil ? 0 : p)
                                      sourceSize:MTLSizeMake(Side >> l, Side >> l, 1) toBuffer:out destinationOffset:Image * (l * Slices + p)
                          destinationBytesPerRow:Row destinationBytesPerImage:Image];
                     [be endEncoding];
                     if (!reproRun(cb)) return FAIL(bug, "%s: command buffer failed", name);
-                    for (NSUInteger l = 0; l < Levels; l++)
+                    for (NSUInteger l = 0; l < levels; l++)
                         for (NSUInteger p = 0; p < Slices; p++) {
                             uint8_t got = ((const uint8_t *)out.contents)[Image * (l * Slices + p) + Row + 1], want = l == level && p == part ? 0x80 : 0x33;
                             if (abs(got - want) < 2 || wrong++ > 4) continue;
@@ -81,6 +82,7 @@ int main(int argc, char **argv) { @autoreleasepool {
                                                level, stencil ? "slice" : "plane", part, later ? "set later" : "given", l, stencil ? "slice" : "plane", p, got, want];
                         }
                 }
+    }
     if (wrong) return FAIL(bug, "%s: %d wrong:%s", name, wrong, what.UTF8String);
     return PASS(bug, "%s: %d clears of 3D planes and stencil slices arrive, also with store actions set later", name, clears);
 }}
