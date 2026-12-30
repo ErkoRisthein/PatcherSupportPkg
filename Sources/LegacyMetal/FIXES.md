@@ -378,6 +378,7 @@ The rest of `LegacyMetalCompat/`, on OCLP 3.0.0's slimmed 3802 sets: one file pe
 | s20 | both | An 8-byte fill at 4 beyond a multiple of 8 also fills the 8 bytes before it. | Two fills of 4 bytes. |
 | s22, s32, s42 | both | Render passes don't see the depth or stencil a copy wrote, because of HiZ. | Haswell: such textures are made without HiZ. Ivy Bridge: a pass writes the region again. |
 | s70, s90 | Ivy Bridge | Copies of single levels of mipmapped depth textures read or damage other levels and slices. | A kernel and a pass do them; deeper levels are kept aside. |
+| s104 | Ivy Bridge | A copy out of a depth cube's face holds the face's old contents if it was drawn alone, without the first face (`blitFramebuffer` out of a cube map in Chrome). | An empty pass on the first face before the copy. |
 | s94 | both | MoltenVK's command buffers don't keep what is encoded, and would lose the temporary resources above. | They keep it (`IntelCommandBuffers.m`). |
 
 **Textures and samplers** (`IntelTextures.m`, `IntelSamplers.m`, `IntelSwizzledViews.m`; off: `LEGACY_METAL_INTEL_TEXTURES=0`, `LEGACY_METAL_INTEL_SAMPLERS=0`, `LEGACY_METAL_SWIZZLED_VIEWS=0`)

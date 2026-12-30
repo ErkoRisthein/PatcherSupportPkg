@@ -155,6 +155,22 @@ BOOL copiesDepthLevelWrong(Place place, MTLSize size, MTLBlitOption options) {
            (format == MTLPixelFormatDepth16Unorm || format == MTLPixelFormatDepth32Float ||
             (format == MTLPixelFormatDepth32Float_Stencil8 && (options & MTLBlitOptionDepthFromDepthStencil)));
 }
+// On Ivy Bridge the driver brings a cube's depth up to date for a copy only when its first face was drawn since the last time: a face drawn
+// alone is copied as it was before. An empty pass on the first face helps. (s104)
+BOOL copiesFaceTooEarly(Place from) {
+    id<MTLTexture> texture = from.texture;
+    return from.slice && !from.level && (texture.textureType == MTLTextureTypeCube || texture.textureType == MTLTextureTypeCubeArray) &&
+           isIvyBridgeDriver() && texture.pixelFormat != MTLPixelFormatStencil8 && (texture.usage & MTLTextureUsageRenderTarget) && !texture.parentTexture;
+}
+void copyAfterEmptyPass(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> cube, void (^copy)(id<MTLBlitCommandEncoder> encoder)) {
+    MTLRenderPassDescriptor *empty = [MTLRenderPassDescriptor renderPassDescriptor];
+    empty.depthAttachment.texture = cube;
+    empty.depthAttachment.loadAction = MTLLoadActionLoad;
+    empty.depthAttachment.storeAction = MTLStoreActionStore;
+    [[commandBuffer renderCommandEncoderWithDescriptor:empty] endEncoding];
+    blit(commandBuffer, copy);
+    report("empty pass on a depth cube's first face before a copy of another");
+}
 void readDepth(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize size, Rows to) {
     id<MTLTexture> texture = from.texture;
     MTLPixelFormat format = texture.pixelFormat;
