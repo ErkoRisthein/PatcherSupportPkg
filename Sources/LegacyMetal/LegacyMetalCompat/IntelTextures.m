@@ -1,6 +1,7 @@
 // Textures and views the Haswell and Ivy Bridge drivers describe wrong to the GPU.
 #import "IntelDrivers.h"
 #include <objc/message.h>
+#include <IOSurface/IOSurfaceObjC.h>
 
 static const char kTexture[] = "MTLIGAccelTexture";
 static ptrdiff_t infoOffset, arrayLengthOffset;  // of the ivars m_Info and _arrayLength
@@ -183,8 +184,17 @@ static void fixQueries(uint32_t *sampler, uint32_t *target) {
 static void alignStencil(uint32_t *sampler, MTLPixelFormat format) {
     if (format == MTLPixelFormatX32_Stencil8 || format == MTLPixelFormatX24_Stencil8) sampler[0] |= 1u << 15;
 }
+// The kernel driver returns plane 0's row length for all planes of an IOSurface. Theirs get what it does to plane 0's: whole tiles. (s117)
+enum { kRowLength = 0x64, kTiling = 0x70 };  // in m_Info
+enum { kTiledY = 3, kTileRowLength = 128 };
+static void useRowLengthOfPlane(id<MTLTexture> texture) {
+    if (!texture.iosurface || !texture.iosurfacePlane || *infoBits(texture, kTiling) != kTiledY) return;
+    NSUInteger length = [(__bridge IOSurface *)texture.iosurface bytesPerRowOfPlaneAtIndex:texture.iosurfacePlane];
+    *infoBits(texture, kRowLength) = (uint32_t)((length + kTileRowLength - 1) / kTileRowLength * kTileRowLength);
+}
 static void (*originalSurfaceState)(id, SEL);
 static void surfaceState(id self, SEL _cmd) {
+    useRowLengthOfPlane(self);
     originalSurfaceState(self, _cmd);
     void *texture = (__bridge void *)self;
     fixQueries(samplerState(texture), targetState(texture));
