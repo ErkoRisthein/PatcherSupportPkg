@@ -3,6 +3,7 @@
 // Fix: LegacyMetalCompat's ShaderCacheKey.m mixes the adapters' fingerprint in. Checks, in two child processes, that the UUID Metal's
 // compiler is set up with differs from the one with LEGACY_METAL_CACHE_KEY=0, and stays the same from run to run. Argument: GPU name.
 #import "repro.h"
+#import <mach-o/dyld.h>
 #import <objc/runtime.h>
 
 typedef struct { uint8_t bytes[32]; } UUID32;
@@ -30,6 +31,11 @@ static NSString *uuids(const char *self, NSString *setting) {
     return [[NSString alloc] initWithData:said encoding:NSUTF8StringEncoding];
 }
 
+static BOOL libraryIsLoaded(void) {
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) if (strstr(_dyld_get_image_name(i), "/LegacyMetalCompa")) return YES;
+    return NO;
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     const char *bug = "s101-shader-cache-key";
     Method init = class_getInstanceMethod(objc_getClass("MTLCompiler"), sel_registerName("initWithTargetData:cacheUUID:pluginPath:device:compilerFlags:"));
@@ -43,9 +49,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     id<MTLDevice> dev = argc > 1 ? reproDevice(argc, argv, "") : MTLCreateSystemDefaultDevice();
     if (!dev) return SKIP(bug, "no such GPU");
-    const char *driver = object_getClassName(dev), *name = dev.name.UTF8String;
-    BOOL alwaysLoadsIt = !strncmp(driver, "NVMTL", 5) || !strncmp(driver, "MTLIGAccel", 10);  // on GCN only OCLP's set without AVX2 does
-    if (!alwaysLoadsIt && strcmp(driver, "BronzeMtlDevice")) return SKIP(bug, "not a driver LegacyMetalCompat is for");
+    const char *name = dev.name.UTF8String;
+    if (!libraryIsLoaded()) return SKIP(bug, "no compiler adapters without LegacyMetalCompat, so nothing to tell apart");
     if (!init || strcmp(method_getTypeEncoding(init), "@56@0:8@16^{?=[32C]}24@32@40Q48"))
         return FAIL(bug, "%s: this macOS sets Metal's compiler up another way (%s)", name, init ? method_getTypeEncoding(init) : "no such method");
     NSString *plain = uuids(argv[0], @"0"), *keyed = uuids(argv[0], @"1"), *again = uuids(argv[0], @"1");
