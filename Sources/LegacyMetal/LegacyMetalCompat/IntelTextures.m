@@ -127,9 +127,11 @@ static id newTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
     if (texture) showStencilToShaders(texture);
     return texture;
 }
+static BOOL showsStencil(id<MTLTexture> texture) { return infoOffset && (*infoBits(texture, kFlags) & kIsStencilView); }
 static MTLPixelFormat viewFormat(id<MTLTexture> texture, MTLPixelFormat format) {
-    BOOL standIn = format == MTLPixelFormatStencil8 && texture.sampleCount > 1 && texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
-    return standIn ? MTLPixelFormatX32_Stencil8 : format;
+    if (texture.sampleCount < 2 || texture.pixelFormat != MTLPixelFormatDepth32Float_Stencil8) return format;
+    BOOL wantsStencil = format == MTLPixelFormatStencil8 || (format == texture.pixelFormat && showsStencil(texture));
+    return wantsStencil ? MTLPixelFormatX32_Stencil8 : format;
 }
 static id (*originalNewView)(id, SEL, MTLPixelFormat) NS_RETURNS_RETAINED;
 static id newView(id self, SEL _cmd, MTLPixelFormat format) NS_RETURNS_RETAINED;
