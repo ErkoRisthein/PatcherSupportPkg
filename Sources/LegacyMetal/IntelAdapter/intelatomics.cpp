@@ -31,6 +31,8 @@
 #include <functional>
 #include <algorithm>
 #include <atomic>
+#include <tuple>
+#include <utility>
 #include "gen7eu.h"
 #include "LLVM38.h"
 #include "PluginFile.h"
@@ -301,6 +303,8 @@ static unsigned lowerTextureAtomics(LLVMModuleRef module) {
 
 // ---- step 2: IGIL --------------------------------------------------------------------------------------------------
 // Text helpers for the IGIL fixes.
+// To scan one line, copy it: sscanf measures its whole input first, so scanning every line in place takes the text's length squared.
+static std::string lineAt(const std::string &text, size_t start) { return text.substr(start, text.find('\n', start) - start); }
 static std::vector<std::string> splitLines(const std::string &text) {
     std::vector<std::string> lines;
     for (size_t pos = 0; pos <= text.size();) {
@@ -483,7 +487,7 @@ static unsigned sampleLodOperands(std::string &s) {
             char op[32];
             unsigned d, c;
             int at = 0;
-            if (sscanf(s.c_str() + pos, "\t%31[A-Z_] r%u, r%u(%n", op, &d, &c, &at) == 3 && at && !strncmp(op, "SAMPLE_L", 8) && d != c &&
+            if (sscanf(lineAt(s, pos).c_str(), "\t%31[A-Z_] r%u, r%u(%n", op, &d, &c, &at) == 3 && at && !strncmp(op, "SAMPLE_L", 8) && d != c &&
                 previous[0] != std::string::npos) {
                 char coords[64], lod[64];
                 snprintf(coords, sizeof coords, "\tMOV r%u.xyz, r%u.xyzx;", d, c);
@@ -528,8 +532,8 @@ static unsigned cubeArrayCompareLevels(std::string &s) {
         unsigned d, c, d2;
         int at = 0;
         if (eol > pos && previous != std::string::npos && eol - pos >= 12 &&
-            sscanf(s.c_str() + pos, "\tSAMPLE_LC r%u, r%u(%n", &d, &c, &at) == 2 && at &&
-            !s.compare(eol - 12, 12, ", CUBEARRAY;") && sscanf(s.c_str() + previous, "\tMOV r%u.w, ", &d2) == 1 && d2 == d) {
+            sscanf(lineAt(s, pos).c_str(), "\tSAMPLE_LC r%u, r%u(%n", &d, &c, &at) == 2 && at &&
+            !s.compare(eol - 12, 12, ", CUBEARRAY;") && sscanf(lineAt(s, previous).c_str(), "\tMOV r%u.w, ", &d2) == 1 && d2 == d) {
             // "(OFFSETS), tT, sS, REF, CUBEARRAY;" after "rC("
             std::string tail = s.substr(pos + at, eol - (pos + at));
             size_t close = tail.find("), ");
@@ -573,8 +577,8 @@ static unsigned redundantNarrowMasks(std::string &s) {
         unsigned c, b, b2, a;
         char mask[32], first[32];
         int at = 0;
-        if (previous != std::string::npos && sscanf(s.c_str() + pos, "\tAND r%u.x, r%u.x, %31[0-9A-Fx];%n", &c, &b, mask, &at) == 3 && at &&
-            sscanf(s.c_str() + previous, "\tAND r%u.x, r%u.x, %31[0-9A-Fx];", &b2, &a, first) == 3 && b2 == b) {
+        if (previous != std::string::npos && sscanf(lineAt(s, pos).c_str(), "\tAND r%u.x, r%u.x, %31[0-9A-Fx];%n", &c, &b, mask, &at) == 3 && at &&
+            sscanf(lineAt(s, previous).c_str(), "\tAND r%u.x, r%u.x, %31[0-9A-Fx];", &b2, &a, first) == 3 && b2 == b) {
             unsigned long outer = strtoul(mask, nullptr, 0), inner = strtoul(first, nullptr, 0);
             if ((outer == 0xFFFF || outer == 0xFF) && inner && (inner & ~outer) == 0) {
                 char replacement[64];
@@ -737,14 +741,16 @@ static unsigned loopExitCopies(std::string &s) {
         if (sscanf(l.c_str(), "\tMOV r%u.x, %63[^;];%n", &d, source, &at) == 2 && at == (int)l.size())
             moveTarget[i] = (int)d, moveSource[i] = source;
     }
-    auto readOutside = [&](unsigned r, size_t top, size_t end) {  // outside lines [top, end], other than MOV r.x, <not r>
-        for (size_t i = 0; i < lines.size(); i++) {
-            if ((i >= top && i <= end) || !mentions[i].count(r)) continue;
+    std::map<unsigned, std::pair<size_t, size_t>> reads;  // the first and last line with each register, other than MOV r.x, <not r>
+    for (size_t i = 0; i < lines.size(); i++)
+        for (unsigned r : mentions[i]) {
             bool onlySets = moveTarget[i] == (int)r &&
                             !(moveSource[i][0] == 'r' && strtoul(moveSource[i].c_str() + 1, nullptr, 10) == r);
-            if (!onlySets) return true;
+            if (!onlySets) reads.insert({r, {i, i}}).first->second.second = i;
         }
-        return false;
+    auto readOutside = [&](unsigned r, size_t top, size_t end) {  // outside lines [top, end]
+        auto read = reads.find(r);
+        return read != reads.end() && (read->second.first < top || read->second.second > end);
     };
     std::vector<size_t> loops;
     std::vector<std::pair<size_t, std::vector<size_t>>> moves;  // BREAK_CND line, the copies to put after it
@@ -951,18 +957,20 @@ static unsigned narrowNegations(std::string &s) {
     unsigned n = 0;
     std::string out;
     out.reserve(s.size() + 256);
+    std::set<std::string> zeroMoves;  // the MOV rN.c, 0 lines so far
     for (size_t pos = 0; pos < s.size();) {
         size_t eol = s.find('\n', pos);
         if (eol == std::string::npos) eol = s.size();
         std::string line = s.substr(pos, eol - pos);
+        if (!line.compare(0, 6, "\tMOV r") && line.size() > 4 && !line.compare(line.size() - 4, 4, ", 0;")) zeroMoves.insert(line);
         char width, cd, cz, cx;
         unsigned d, z, x;
         int at = 0;
         if (sscanf(line.c_str(), "\t%cADD r%u.%c, r%u.%c, -r%u.%c;%n", &width, &d, &cd, &z, &cz, &x, &cx, &at) == 7 && at &&
             (width == 'B' || width == 'S')) {
             char zero[48];
-            snprintf(zero, sizeof zero, "\tMOV r%u.%c, 0;\n", z, cz);
-            if (s.rfind(zero, pos) != std::string::npos) {
+            snprintf(zero, sizeof zero, "\tMOV r%u.%c, 0;", z, cz);
+            if (zeroMoves.count(zero)) {
                 unsigned flipped = ++last, one = ++last;
                 char buffer[256];
                 snprintf(buffer, sizeof buffer, "\tXOR r%u.x, r%u.%c, %s;\n\tMOV r%u.x, 1;\n\t%cADD r%u.%c, r%u.x, r%u.x;", flipped, x, cx,
@@ -4843,80 +4851,72 @@ static LLVMValueRef withoutBitcasts(LLVMValueRef pointer) {
     while (pointer && LLVMIsABitCastInst(pointer)) pointer = LLVMGetOperand(pointer, 0);
     return pointer;
 }
-static bool sameAddress(LLVMValueRef a, LLVMValueRef b) {  // one pointer, or equal GEPs of one pointer
-    a = withoutBitcasts(a);
-    b = withoutBitcasts(b);
-    if (a == b) return true;
-    if (!LLVMIsAGetElementPtrInst(a) || !LLVMIsAGetElementPtrInst(b) || LLVMGetNumOperands(a) != LLVMGetNumOperands(b)) return false;
-    for (int i = 1; i < LLVMGetNumOperands(a); i++)
-        if (LLVMGetOperand(a, i) != LLVMGetOperand(b, i)) return false;
-    return sameAddress(LLVMGetOperand(a, 0), LLVMGetOperand(b, 0));
-}
 static unsigned addressSpaceOf(LLVMValueRef pointer) { return LLVMGetPointerAddressSpace(LLVMTypeOf(pointer)); }
 
 static bool isEntryPoint(LLVMModuleRef module, LLVMValueRef function) {
     return isEntry(module, "air.kernel", function) || isEntry(module, "air.vertex", function) || isEntry(module, "air.fragment", function);
 }
-struct AliasScope {  // the function whose accesses are followed
-    bool isEntryPoint;
-    std::vector<LLVMValueRef> writtenPointers;  // device / threadgroup pointers it stores through or passes to a writing call
-    mutable std::map<LLVMValueRef, bool> aliasesWritten;  // per address: may it alias one of them
-};
-static bool isEntryBufferArgument(const AliasScope &scope, LLVMValueRef root) {  // not a hidden argument-buffer member
+static bool isEntryBufferArgument(LLVMValueRef root, bool inEntryPoint) {  // not a hidden argument-buffer member
     static const char kArgumentBufferMemberPrefix[] = "__ivbab_";
-    return scope.isEntryPoint && LLVMIsAArgument(root) &&
+    return inEntryPoint && LLVMIsAArgument(root) &&
            strncmp(LLVMGetValueName(root), kArgumentBufferMemberPrefix, sizeof kArgumentBufferMemberPrefix - 1);
 }
-static bool mayAlias(const AliasScope &scope, LLVMValueRef a, LLVMValueRef b) {
-    if (addressSpaceOf(a) != addressSpaceOf(b)) return false;
-    LLVMValueRef rootA = pointerRoot(a), rootB = pointerRoot(b);
-    if (rootA == rootB) return true;
-    bool distinctGlobals = LLVMIsAGlobalVariable(rootA) && LLVMIsAGlobalVariable(rootB);
-    bool distinctEntryBuffers = isEntryBufferArgument(scope, rootA) && isEntryBufferArgument(scope, rootB);
+struct Memory {  // what a pointer leads to, as far as is known: addresses in the same memory may be the same one
+    unsigned addressSpace;
+    LLVMValueRef root;
+    bool operator<(const Memory &other) const { return std::tie(addressSpace, root) < std::tie(other.addressSpace, other.root); }
+};
+static bool mayAlias(const Memory &a, const Memory &b, bool inEntryPoint) {
+    if (a.addressSpace != b.addressSpace) return false;
+    if (a.root == b.root) return true;
+    bool distinctGlobals = LLVMIsAGlobalVariable(a.root) && LLVMIsAGlobalVariable(b.root);
+    bool distinctEntryBuffers = isEntryBufferArgument(a.root, inEntryPoint) && isEntryBufferArgument(b.root, inEntryPoint);
     return !distinctGlobals && !distinctEntryBuffers;
 }
 
-struct TrackedAddress {
-    LLVMValueRef pointer;
-    // Since the last load of it, on some path. A store to the address itself doesn't clear it: after "a = *p; *q = b;
-    // *p = c;" the back end can still give the next load of p the value a (a loop swapping *p and *q, unrolled).
-    bool storedThroughAnotherSinceLoad;
-};
-using AccessState = std::vector<TrackedAddress>;
-
-static TrackedAddress *trackedAt(AccessState &state, LLVMValueRef pointer) {
-    for (TrackedAddress &tracked : state)
-        if (sameAddress(tracked.pointer, pointer)) return &tracked;
-    return nullptr;
-}
-static TrackedAddress &track(AccessState &state, LLVMValueRef pointer) {
-    if (TrackedAddress *tracked = trackedAt(state, pointer)) return *tracked;
-    state.push_back({pointer, false});
-    return state.back();
-}
-static void noteLoad(AccessState &state, LLVMValueRef pointer) {
-    track(state, pointer).storedThroughAnotherSinceLoad = false;
-}
-static void noteStore(const AliasScope &scope, AccessState &state, LLVMValueRef pointer) {
-    for (TrackedAddress &tracked : state)
-        if (!sameAddress(tracked.pointer, pointer) && mayAlias(scope, tracked.pointer, pointer))
-            tracked.storedThroughAnotherSinceLoad = true;
-    track(state, pointer);
-}
-static bool mergeInto(AccessState &into, const AccessState &from) {  // true when `into` changed
-    bool changed = false;
-    for (const TrackedAddress &incoming : from) {
-        TrackedAddress *tracked = trackedAt(into, incoming.pointer);
-        if (!tracked) {
-            into.push_back(incoming);
-            changed = true;
-        } else if (incoming.storedThroughAnotherSinceLoad && !tracked->storedThroughAnotherSinceLoad) {
-            tracked->storedThroughAnotherSinceLoad = true;
-            changed = true;
-        }
+class BitSet {
+public:
+    explicit BitSet(size_t bits = 0) : words((bits + 63) / 64) {}
+    bool has(unsigned bit) const { return words[bit / 64] >> bit % 64 & 1; }
+    void set(unsigned bit, bool value) {
+        const uint64_t mask = 1ull << bit % 64;
+        words[bit / 64] = value ? words[bit / 64] | mask : words[bit / 64] & ~mask;
     }
-    return changed;
-}
+    void addAll(const BitSet &other) {
+        for (size_t i = 0; i < words.size(); i++) words[i] |= other.words[i];
+    }
+    void addCommon(const BitSet &a, const BitSet &b) {
+        for (size_t i = 0; i < words.size(); i++) words[i] |= a.words[i] & b.words[i];
+    }
+    bool operator!=(const BitSet &other) const { return words != other.words; }
+
+private:
+    std::vector<uint64_t> words;
+};
+
+// Numbers for the addresses a function uses: one for each pointer, and the same one for equal GEPs of one pointer.
+class AddressNumbers {
+public:
+    unsigned of(LLVMValueRef pointer) {
+        pointer = withoutBitcasts(pointer);
+        if (auto known = numbers.find(pointer); known != numbers.end()) return known->second;
+        const unsigned number = LLVMIsAGetElementPtrInst(pointer) ? ofElement(pointer) : next++;
+        return numbers[pointer] = number;
+    }
+    size_t count() const { return next; }
+
+private:
+    unsigned ofElement(LLVMValueRef gep) {
+        std::vector<LLVMValueRef> indices;
+        for (int i = 1; i < LLVMGetNumOperands(gep); i++) indices.push_back(LLVMGetOperand(gep, i));
+        auto [element, isNew] = elements.insert({{of(LLVMGetOperand(gep, 0)), indices}, 0});
+        if (isNew) element->second = next++;
+        return element->second;
+    }
+    unsigned next = 0;
+    std::map<LLVMValueRef, unsigned> numbers;
+    std::map<std::pair<unsigned, std::vector<LLVMValueRef>>, unsigned> elements;  // by the pointer's number and the indices
+};
 // A call that can write memory counts as a store through every other pointer: atomics, barriers, copies and fills, and
 // functions with a body (the back end forwards loads across those too).
 static bool callMayWriteMemory(LLVMValueRef call) {
@@ -4928,75 +4928,152 @@ static bool callMayWriteMemory(LLVMValueRef call) {
     return std::any_of(std::begin(kWritingPrefixes), std::end(kWritingPrefixes),
                        [name](const char *prefix) { return !strncmp(name, prefix, strlen(prefix)); });
 }
-static bool aliasesWrittenMemory(const AliasScope &scope, LLVMValueRef pointer) {
-    auto cached = scope.aliasesWritten.find(pointer);
-    if (cached != scope.aliasesWritten.end()) return cached->second;
-    bool aliases = std::any_of(scope.writtenPointers.begin(), scope.writtenPointers.end(), [&](LLVMValueRef written) {
-        return sameAddress(written, pointer) || mayAlias(scope, written, pointer);
-    });
-    return scope.aliasesWritten[pointer] = aliases;
-}
-static void noteCallWriting(const AliasScope &scope, AccessState &state) {  // only memory the function itself writes changes
-    for (TrackedAddress &tracked : state)
-        if (aliasesWrittenMemory(scope, tracked.pointer)) tracked.storedThroughAnotherSinceLoad = true;
-}
-// Runs a block's device / threadgroup loads and stores over `state`; with `mark`, makes the stale-prone loads volatile.
-static unsigned followBlock(const AliasScope &scope, LLVMBasicBlockRef bb, AccessState &state, bool mark) {
-    unsigned marked = 0;
-    for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
-        if (LLVMIsAStoreInst(inst) && sharedPointer(LLVMGetOperand(inst, 1))) {
-            noteStore(scope, state, LLVMGetOperand(inst, 1));
-        } else if (LLVMIsACallInst(inst) && callMayWriteMemory(inst)) {
-            noteCallWriting(scope, state);
-        } else if (LLVMIsALoadInst(inst) && sharedPointer(LLVMGetOperand(inst, 0))) {
-            LLVMValueRef pointer = LLVMGetOperand(inst, 0);
-            TrackedAddress *tracked = trackedAt(state, pointer);
-            if (mark && tracked && tracked->storedThroughAnotherSinceLoad && !LLVMGetVolatile(inst)) {
-                LLVMSetVolatile(inst, 1);
-                marked++;
+struct Access {
+    enum Kind { kLoad, kStore, kWritingCall } kind;
+    LLVMValueRef instruction;
+    unsigned address, memory;  // a load's or store's: the numbers of its address and of the memory that is in
+};
+struct AccessState {  // sets of addresses
+    BitSet accessed;
+    // Since the last load of each, on some path. A store to the address itself doesn't clear it: after "a = *p; *q = b;
+    // *p = c;" the back end can still give the next load of p the value a (a loop swapping *p and *q, unrolled).
+    BitSet storedThroughAnotherSinceLoad;
+    bool operator!=(const AccessState &other) const {
+        return accessed != other.accessed || storedThroughAnotherSinceLoad != other.storedThroughAnotherSinceLoad;
+    }
+    void merge(const AccessState &other) {
+        accessed.addAll(other.accessed);
+        storedThroughAnotherSinceLoad.addAll(other.storedThroughAnotherSinceLoad);
+    }
+};
+// Every block after those that lead to it, except back around a loop.
+static std::vector<LLVMBasicBlockRef> blocksInFlowOrder(LLVMValueRef f) {
+    std::vector<LLVMBasicBlockRef> lastFirst;
+    std::set<LLVMBasicBlockRef> seen;
+    auto addAllReachedFrom = [&](LLVMBasicBlockRef start) {
+        if (!seen.insert(start).second) return;
+        for (std::vector<std::pair<LLVMBasicBlockRef, unsigned>> path{{start, 0}}; !path.empty();) {
+            auto &[block, next] = path.back();
+            LLVMValueRef terminator = LLVMGetBasicBlockTerminator(block);
+            if (terminator && next < LLVMGetNumSuccessors(terminator)) {
+                LLVMBasicBlockRef successor = LLVMGetSuccessor(terminator, next++);
+                if (seen.insert(successor).second) path.push_back({successor, 0});
+            } else {
+                lastFirst.push_back(block);
+                path.pop_back();
             }
-            noteLoad(state, pointer);
         }
-    }
-    return marked;
+    };
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb)) addAllReachedFrom(bb);
+    return {lastFirst.rbegin(), lastFirst.rend()};
 }
-static std::vector<LLVMValueRef> sharedPointersWrittenIn(LLVMValueRef f) {  // stored through, or passed to a writing call
-    std::vector<LLVMValueRef> pointers;
-    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
-        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
-            if (LLVMIsAStoreInst(inst) && sharedPointer(LLVMGetOperand(inst, 1))) pointers.push_back(LLVMGetOperand(inst, 1));
-            if (!LLVMIsACallInst(inst) || !callMayWriteMemory(inst)) continue;
+// A function's device / threadgroup accesses, block by block.
+class SharedAccesses {
+public:
+    SharedAccesses(LLVMModuleRef module, LLVMValueRef f) : function(f), inEntryPoint(isEntryPoint(module, f)) {
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) collect(inst, accesses[bb]);
+        findAliases();
+    }
+    unsigned makeStaleReloadsVolatile() {
+        if (writtenMemories.empty() || !hasLoads) return 0;
+        const BlockPredecessors predecessors = blockPredecessors(function);
+        const std::vector<LLVMBasicBlockRef> blocks = blocksInFlowOrder(function);  // in another order it takes many more passes
+        std::map<LLVMBasicBlockRef, AccessState> atExit;
+        const AccessState nothing = {BitSet(addresses.count()), BitSet(addresses.count())};
+        for (LLVMBasicBlockRef bb : blocks) atExit[bb] = nothing;
+        auto atEntry = [&](LLVMBasicBlockRef bb) {
+            AccessState state = nothing;
+            if (auto before = predecessors.find(bb); before != predecessors.end())
+                for (LLVMBasicBlockRef predecessor : before->second) state.merge(atExit[predecessor]);
+            return state;
+        };
+        for (bool changed = true; changed;) {  // the states only grow, so this ends
+            changed = false;
+            for (LLVMBasicBlockRef bb : blocks) {
+                AccessState state = atEntry(bb);
+                for (const Access &access : accesses[bb]) follow(access, state);
+                if (state != atExit[bb]) atExit[bb] = state, changed = true;
+            }
+        }
+        unsigned marked = 0;
+        for (LLVMBasicBlockRef bb : blocks) {
+            AccessState state = atEntry(bb);
+            for (const Access &access : accesses[bb]) {
+                if (access.kind == Access::kLoad && state.storedThroughAnotherSinceLoad.has(access.address) && !LLVMGetVolatile(access.instruction)) {
+                    LLVMSetVolatile(access.instruction, 1);
+                    marked++;
+                }
+                follow(access, state);
+            }
+        }
+        return marked;
+    }
+
+private:
+    void collect(LLVMValueRef inst, std::vector<Access> &ofBlock) {
+        if (LLVMIsAStoreInst(inst) && sharedPointer(LLVMGetOperand(inst, 1))) {
+            ofBlock.push_back(accessThrough(LLVMGetOperand(inst, 1), Access::kStore, inst));
+            writtenMemories.insert(ofBlock.back().memory);
+        } else if (LLVMIsACallInst(inst) && callMayWriteMemory(inst)) {
+            ofBlock.push_back({Access::kWritingCall, inst, 0, 0});
             for (int i = 0, arguments = LLVMGetNumOperands(inst) - 1; i < arguments; i++)  // the last operand is the callee
-                if (sharedPointer(LLVMGetOperand(inst, i))) pointers.push_back(LLVMGetOperand(inst, i));
-        }
-    return pointers;
-}
-static unsigned volatileStaleReloadsIn(LLVMModuleRef module, LLVMValueRef f) {
-    enum { kMaxPasses = 64 };
-    const AliasScope scope = {isEntryPoint(module, f), sharedPointersWrittenIn(f), {}};
-    BlockPredecessors preds = blockPredecessors(f);
-    std::map<LLVMBasicBlockRef, AccessState> atEntry, atExit;
-    for (int pass = 0, changed = 1; changed && pass < kMaxPasses; pass++) {
-        changed = 0;
-        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb)) {
-            for (LLVMBasicBlockRef pred : preds[bb]) mergeInto(atEntry[bb], atExit[pred]);
-            AccessState state = atEntry[bb];
-            followBlock(scope, bb, state, false);
-            changed |= mergeInto(atExit[bb], state);
+                if (sharedPointer(LLVMGetOperand(inst, i))) writtenMemories.insert(memoryOf(LLVMGetOperand(inst, i)));
+        } else if (LLVMIsALoadInst(inst) && sharedPointer(LLVMGetOperand(inst, 0))) {
+            ofBlock.push_back(accessThrough(LLVMGetOperand(inst, 0), Access::kLoad, inst));
+            hasLoads = true;
         }
     }
-    unsigned marked = 0;
-    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb)) {
-        AccessState state = atEntry[bb];
-        marked += followBlock(scope, bb, state, true);
+    Access accessThrough(LLVMValueRef pointer, Access::Kind kind, LLVMValueRef inst) {
+        const Access access = {kind, inst, addresses.of(pointer), memoryOf(pointer)};
+        addressesIn[access.memory].insert(access.address);
+        return access;
     }
-    return marked;
-}
+    unsigned memoryOf(LLVMValueRef pointer) {
+        const Memory memory = {addressSpaceOf(pointer), pointerRoot(pointer)};
+        auto [known, isNew] = memoryNumbers.insert({memory, (unsigned)memories.size()});
+        if (isNew) memories.push_back(memory);
+        return known->second;
+    }
+    void findAliases() {
+        mayBeChangedByCall = BitSet(addresses.count());
+        for (unsigned written : writtenMemories) {
+            BitSet &aliases = mayBeChangedThrough[written] = BitSet(addresses.count());
+            for (const auto &[memory, inMemory] : addressesIn)
+                if (mayAlias(memories[memory], memories[written], inEntryPoint))
+                    for (unsigned address : inMemory) aliases.set(address, true);
+            mayBeChangedByCall.addAll(aliases);  // only memory the function itself writes changes
+        }
+    }
+    void follow(const Access &access, AccessState &state) const {
+        BitSet &stored = state.storedThroughAnotherSinceLoad;
+        if (access.kind == Access::kWritingCall) return stored.addCommon(state.accessed, mayBeChangedByCall);
+        if (access.kind == Access::kStore) {
+            const bool itself = stored.has(access.address);
+            stored.addCommon(state.accessed, mayBeChangedThrough.at(access.memory));
+            stored.set(access.address, itself);
+        } else
+            stored.set(access.address, false);
+        state.accessed.set(access.address, true);
+    }
+
+    const LLVMValueRef function;
+    const bool inEntryPoint;
+    bool hasLoads = false;
+    AddressNumbers addresses;
+    std::map<LLVMBasicBlockRef, std::vector<Access>> accesses;
+    std::map<Memory, unsigned> memoryNumbers;
+    std::vector<Memory> memories;                           // by number
+    std::map<unsigned, std::set<unsigned>> addressesIn;     // by memory
+    std::set<unsigned> writtenMemories;                     // stored through, or passed to a writing call
+    std::map<unsigned, BitSet> mayBeChangedThrough;         // the addresses a store to each written memory may change
+    BitSet mayBeChangedByCall;
+};
 static unsigned volatileStaleReloads(LLVMModuleRef module) {
     if (disabled("INTEL_STALE_RELOAD_FIX")) return 0;
     unsigned marked = 0;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
-        if (LLVMGetFirstBasicBlock(f)) marked += volatileStaleReloadsIn(module, f);
+        if (LLVMGetFirstBasicBlock(f)) marked += SharedAccesses(module, f).makeStaleReloadsVolatile();
     return marked;
 }
 
@@ -5159,15 +5236,38 @@ static std::vector<int> immediateDominators(const std::vector<std::vector<int>> 
     }
     return idom;
 }
-static bool dominates(const std::vector<int> &idom, int a, int b) {
-    for (;; b = idom[b]) {
-        if (a == b) return true;
-        if (b < 0 || idom[b] == b) return false;
+class DominatorTree {
+public:
+    DominatorTree(const std::vector<std::vector<int>> &edges, const std::vector<std::vector<int>> &reverse, int root)
+        : parent(immediateDominators(edges, reverse, root)), entered(edges.size()), left(edges.size()) {
+        std::vector<std::vector<int>> children(edges.size());
+        for (int i = 0; i < (int)parent.size(); i++)
+            if (parent[i] >= 0 && i != root) children[parent[i]].push_back(i);
+        int clock = 0;
+        for (std::vector<std::pair<int, size_t>> path{{root, 0}}; !path.empty();) {
+            auto &[node, next] = path.back();
+            if (!next) entered[node] = ++clock;
+            if (next < children[node].size()) {
+                const int child = children[node][next++];
+                path.push_back({child, 0});
+            } else {
+                left[node] = ++clock;
+                path.pop_back();
+            }
+        }
     }
-}
+    int operator[](int block) const { return parent[block]; }  // its immediate dominator, the root's is itself, -1: not reached
+    bool dominates(int a, int b) const {
+        if (a == b) return true;
+        return a >= 0 && b >= 0 && parent[a] >= 0 && parent[b] >= 0 && entered[a] < entered[b] && left[b] < left[a];
+    }
+
+private:
+    std::vector<int> parent, entered, left;  // the last two: when a walk through the tree came to a block and left it for good
+};
 // escaping[i][k]: block i's k-th successor edge leaves an if (a branch block dominating i) somewhere other than where its
 // arms meet (the branch block's immediate post-dominator)
-static std::vector<std::vector<char>> escapingEdges(const Graph &g, const std::vector<int> &idom, const std::vector<int> &ipdom) {
+static std::vector<std::vector<char>> escapingEdges(const Graph &g, const DominatorTree &idom, const DominatorTree &ipdom) {
     std::vector<std::vector<char>> escaping(g.exit);
     for (int u = 0; u < g.exit; u++) {
         escaping[u].assign(g.successors[u].size(), 0);
@@ -5177,8 +5277,8 @@ static std::vector<std::vector<char>> escapingEdges(const Graph &g, const std::v
             if (v == g.exit) continue;
             for (int b = u;; b = idom[b]) {
                 int merge = ipdom[b];
-                bool inRegion = g.successors[b].size() == 2 && merge >= 0 && u != merge && dominates(ipdom, merge, u);
-                bool leaves = v != merge && !(dominates(idom, b, v) && dominates(ipdom, merge, v));
+                bool inRegion = g.successors[b].size() == 2 && merge >= 0 && u != merge && ipdom.dominates(merge, u);
+                bool leaves = v != merge && !(idom.dominates(b, v) && ipdom.dominates(merge, v));
                 if (inRegion && leaves) {
                     escaping[u][k] = 1;
                     break;
@@ -5199,8 +5299,7 @@ static const Function &measure(LLVMValueRef f, Functions &functions) {
     if (auto it = functions.find(f); it != functions.end()) return it->second;
     functions[f];  // an entry before the callees' (a recursive call then counts 0)
     Graph g = graphOf(f);
-    std::vector<int> idom = immediateDominators(g.successors, g.predecessors, 0);
-    std::vector<int> ipdom = immediateDominators(g.predecessors, g.successors, g.exit);
+    const DominatorTree idom(g.successors, g.predecessors, 0), ipdom(g.predecessors, g.successors, g.exit);
     std::vector<std::vector<char>> escaping = escapingEdges(g, idom, ipdom);
     std::vector<unsigned> callWeight(g.exit), best(g.exit + 1);
     std::vector<LLVMValueRef> callees;
@@ -5217,7 +5316,7 @@ static const Function &measure(LLVMValueRef f, Functions &functions) {
         unsigned longest = 0;
         for (size_t k = 0; k < g.successors[u].size(); k++) {
             int v = g.successors[u][k];
-            if (v != g.exit && dominates(idom, v, u)) {  // back to a loop header
+            if (v != g.exit && idom.dominates(v, u)) {  // back to a loop header
                 hasLoop = true;
                 continue;
             }
