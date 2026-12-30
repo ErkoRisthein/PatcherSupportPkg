@@ -4,6 +4,7 @@
 // 1 to 3 passes per command buffer, slots shared between parts; parallel and ordinary against the expected sums.
 // Argument: GPU name (default: NVIDIA).
 #import "repro.h"
+#import <objc/runtime.h>
 
 static NSString *const src = @
     "#include <metal_stdlib>\n"
@@ -19,6 +20,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     const char *bug = "n74-kepler-visibility-parallel";
     id<MTLDevice> dev = reproDevice(argc, argv, "NVIDIA");
     if (!dev) return SKIP(bug, "no such GPU");
+    if (strncmp(object_getClassName(dev), "NVMTL", 5)) return SKIP(bug, "Kepler only: a pass comes back to a slot here, which Metal's validation forbids; the Kepler fix sums those draws too");
     const char *name = dev.name.UTF8String;
     NSError *err = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:[reproUniqueComment() stringByAppendingString:src] options:nil error:&err];

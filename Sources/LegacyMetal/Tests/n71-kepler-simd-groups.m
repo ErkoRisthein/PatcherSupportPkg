@@ -6,6 +6,7 @@
 // many turns as the thread's value says, and in the loop that takes one value of simd_broadcast_first at a time; in thread groups of 64
 // and 20, and in the fragment function of a slanted triangle, with its helper threads. Argument: GPU name.
 #import "repro.h"
+#import <objc/runtime.h>
 
 static const char *const bug = "n71-kepler-simd-groups";
 enum { kSide = 64, kThreads = kSide * kSide, kLanes = 32, kWho = 32 };
@@ -106,6 +107,7 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         id<MTLDevice> dev = reproDevice(argc, argv, "NVIDIA");
         if (!dev) return SKIP(bug, "no such GPU");
+        if (strncmp(object_getClassName(dev), "NVMTL", 5)) return SKIP(bug, "Kepler only: it takes SIMD groups of 32 lanes for granted; i94 has these functions for all GPUs");
         const char *name = dev.name.UTF8String;
         id<MTLCommandQueue> queue = [dev newCommandQueue];
         id<MTLBuffer> values = [dev newBufferWithLength:kThreads * 4 options:0], out = [dev newBufferWithLength:kThreads * Fields * 4 options:0];

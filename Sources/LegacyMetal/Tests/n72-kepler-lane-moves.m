@@ -98,6 +98,7 @@ int main(int argc, char **argv) {
         [r endEncoding];
         if (!reproRun(cb)) return FAIL(bug, "%s: the draw's command buffer failed", name);
         wrong += wrongValues(out.contents, true, &inFragment, first);
+        if (!wrong && !inKernel && !inFragment) return SKIP(bug, "%s compiles the shaders, but each thread is alone in its SIMD group", name);
         if (inKernel < kThreads * kMoves / 2 || inFragment < 10000) return FAIL(bug, "%s: only %d and %d values to look at", name, inKernel, inFragment);
         if (wrong) return FAIL(bug, "%s: %d of %d values wrong, the first: %s", name, wrong, inKernel + inFragment, first.UTF8String);
         return PASS(bug, "%s: rotations and fills give the right lanes' values, %d in a kernel and %d in a fragment function", name, inKernel, inFragment);

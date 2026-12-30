@@ -4,6 +4,7 @@
 // draws than a kept buffer has records for, result buffers of 512 bytes to 256 KB, command buffers thrown away, and four
 // threads. Every slot must be the sum of its draws. Argument: GPU name (default: NVIDIA).
 #import "repro.h"
+#import <objc/runtime.h>
 #import <pthread.h>
 
 static NSString *const src = @
@@ -94,6 +95,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     const char *bug = "n86-kepler-visibility-reuse";
     dev = reproDevice(argc, argv, "NVIDIA");
     if (!dev) return SKIP(bug, "no such GPU");
+    if (strncmp(object_getClassName(dev), "NVMTL", 5)) return SKIP(bug, "Kepler only: a pass comes back to a slot here, which Metal's validation forbids; the Kepler fix sums those draws too");
     const char *name = dev.name.UTF8String;
     NSError *err = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:[reproUniqueComment() stringByAppendingString:src] options:nil error:&err];
