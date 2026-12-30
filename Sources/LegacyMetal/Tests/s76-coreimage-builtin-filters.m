@@ -15,7 +15,7 @@ static NSArray<NSString *> *kNotCompared(void) {
 
 static NSArray<NSString *> *kGPUvsCPU(void) {
     return @[@"CICannyEdgeDetector", @"CIDisplacementDistortion", @"CIDroste", @"CIEdgeWork", @"CIHexagonalPixellate",
-             @"CILabDeltaE", @"CIRoundedRectangleStrokeGenerator", @"CIStarShineGenerator", @"CIStretchCrop"];
+             @"CILabDeltaE", @"CIRoundedRectangleStrokeGenerator", @"CISaliencyMapFilter", @"CIStarShineGenerator", @"CIStretchCrop"];
 }
 
 static CIImage *pattern(int seed) {
