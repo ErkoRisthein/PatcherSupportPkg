@@ -6337,6 +6337,105 @@ static unsigned lowerCoherentAccesses(LLVMModuleRef module) {
     return disabled("INTEL_COHERENT_FIX") ? 0 : coherent::lowerAccesses(module, emitSimdgroupBarrier);
 }
 
+// ---- SIMD groups of one ----------------------------------------------------------------------------------------------
+// The plugin builds five SIMD-group functions, the broadcast and shuffles by index, and crashes on the rest. MoltenVK 1.4.0 and
+// 1.4.1 offer Vulkan's subgroups even so, and Godot's Forward+ renderer takes them. In a module that uses one of the others, every
+// thread becomes a group of its own: each function then has a simple answer, and all of them agree. (i94)
+namespace groups {
+enum { kICmpNE = 33 };
+enum Answer { kOwnValue, kZero, kOne, kOwnBit, kLastBitSet, kAnyBitSet, kFilledUnlessStill };
+struct Rule { const char *prefix; Answer answer; bool built = false; };  // built: by the plugin itself
+static const Rule kRules[] = {  // the first that fits
+    {"air.simd_is_first", kOne},
+    {"air.simd_is_helper_thread", kZero},  // the plugin keeps helper threads from writing by itself
+    {"air.simd_active_threads_mask.", kOne},
+    {"air.get_simdgroup_size.", kOne},
+    {"air.simd_ballot.", kOwnBit},
+    {"air.simd_vote_all.", kLastBitSet},
+    {"air.simd_vote_any.", kAnyBitSet},
+    {"air.simd_prefix_exclusive_sum.", kZero},
+    {"air.simd_prefix_exclusive_product.", kOne},
+    {"air.simd_shuffle_and_fill_", kFilledUnlessStill},
+    {"air.simd_shuffle_rotate_", kOwnValue},
+    {"air.simd_shuffle", kOwnValue, true},
+    {"air.simd_broadcast.", kOwnValue, true},
+    {"air.simd_", kOwnValue},  // simd_broadcast_first, all, any, sum, product, min, max, and, or, xor, prefix_inclusive_...
+};
+
+static const Rule *ruleFor(LLVMValueRef function) {
+    for (const Rule &rule : kRules)
+        if (coherent::hasPrefix(LLVMGetValueName(function), rule.prefix)) return &rule;
+    return nullptr;
+}
+
+static LLVMValueRef one(LLVMTypeRef type) {
+    LLVMTypeRef scalar = scalarOf(type);
+    return splat(LLVMGetTypeKind(scalar) == kTypeKindInteger ? LLVMConstInt(scalar, 1, 0) : LLVMConstReal(scalar, 1), lanes(type));
+}
+
+static LLVMValueRef answerTo(LLVMValueRef call, Answer answer, LLVMBuilderRef b) {
+    LLVMTypeRef type = LLVMTypeOf(call);
+    LLVMValueRef first = LLVMGetOperand(call, 0);
+    LLVMValueRef none = LLVMConstNull(LLVMTypeOf(first));
+    switch (answer) {
+        case kOwnValue: return first;
+        case kZero: return LLVMConstNull(type);
+        case kOne: return one(type);
+        case kOwnBit: return LLVMBuildZExt(b, first, type, "");
+        case kLastBitSet: return LLVMBuildICmp(b, kICmpNE, LLVMBuildAnd(b, first, one(LLVMTypeOf(first)), ""), none, "");
+        case kAnyBitSet: return LLVMBuildICmp(b, kICmpNE, first, none, "");
+        case kFilledUnlessStill: {  // (data, filling, distance, modulo)
+            LLVMValueRef distance = LLVMGetOperand(call, 2);
+            LLVMValueRef still = LLVMBuildICmp(b, kICmpEQ, distance, LLVMConstNull(LLVMTypeOf(distance)), "");
+            return LLVMBuildSelect(b, still, first, LLVMGetOperand(call, 1), "");
+        }
+    }
+    return nullptr;
+}
+
+static bool needed(LLVMModuleRef module) {
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+        if (const Rule *rule = ruleFor(f); rule && !rule->built && LLVMGetFirstUse(f)) return true;
+    return false;
+}
+
+// A thread's place in its group and in the threadgroup
+static void answerArguments(LLVMModuleRef module) {
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    rewriteEachArgument(module, [&](LLVMValueRef function, std::vector<LLVMValueRef> description) {
+        const std::vector<LLVMValueRef> unchanged;
+        long param = description.size() < 2 ? -1 : metadataInt(description[0]);
+        if (!function || param < 0 || (unsigned long)param >= LLVMCountParams(function)) return unchanged;
+        LLVMValueRef argument = LLVMGetParam(function, (unsigned)param);
+        if (isString(description[1], "air.thread_index_in_simdgroup")) LLVMReplaceAllUsesWith(argument, LLVMConstNull(LLVMTypeOf(argument)));
+        if (isString(description[1], "air.threads_per_simdgroup")) LLVMReplaceAllUsesWith(argument, one(LLVMTypeOf(argument)));
+        if (!isString(description[1], "air.simdgroup_index_in_threadgroup")) return unchanged;
+        static const char kThread[] = "air.thread_index_in_threadgroup";
+        description[1] = LLVMMDStringInContext(context, kThread, strlen(kThread));
+        return description;
+    });
+}
+
+static unsigned makeGroupsOfOne(LLVMModuleRef module) {
+    if (disabled("INTEL_SIMD_GROUP_FIX") || !needed(module)) return 0;
+    unsigned answered = 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        const Rule *rule = ruleFor(f);
+        if (!rule) continue;
+        for (LLVMValueRef call : coherent::callsOf(f)) {
+            LLVMPositionBuilderBefore(b, call);
+            LLVMReplaceAllUsesWith(call, answerTo(call, rule->answer, b));
+            LLVMInstructionEraseFromParent(call);
+            answered++;
+        }
+    }
+    LLVMDisposeBuilder(b);
+    answerArguments(module);
+    return answered;
+}
+}  // namespace groups
+
 enum PluginScope { kEveryPlugin, kIvyBridgeOnly, kHaswellOnly };
 enum Condition { kAlways, kOnlyIfPreviousChanged };
 struct ModuleFix {
@@ -6348,6 +6447,7 @@ struct ModuleFix {
 // In this order: some rewrites prepare the module for later ones.
 static const ModuleFix kModuleFixes[] = {
     {lowerCoherentAccesses, "%u coherent access(es) and fence(s) lowered"},  // first: the others don't know them
+    {groups::makeGroupsOfOne, "%u SIMD-group call(s) answered for groups of one thread"},
     {ivbInlineConstants, "%u load(s) of program-scope constants read their values", kIvyBridgeOnly},
     {ivbArgumentBuffers, "%u function(s): argument-buffer pointers made hidden buffers", kIvyBridgeOnly},
     {ivbArgumentBufferOffsets, "%u argument-buffer member access(es) in vertex/fragment functions done at byte offsets", kIvyBridgeOnly},
