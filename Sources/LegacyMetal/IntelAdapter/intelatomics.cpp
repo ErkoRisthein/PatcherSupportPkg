@@ -521,6 +521,112 @@ static unsigned numberPartialGroups(std::string &s) {
     return numbered;
 }
 
+// ---- pixel coordinates outside the texture, in kernels -----------------------------------------------------------------
+// In a kernel the plugin samples at -1 where a pixel coordinate is negative. With a linear filter and clamp_to_zero or a border
+// colour that cuts off the blend from -0.5 to 0 (i106); the sampler gets every coordinate right by itself.
+static std::string withoutLeadingSpaces(const std::string &operand) {
+    return operand.substr(std::min(operand.find_first_not_of(' '), operand.size()));
+}
+class PixelCoordinates {
+public:
+    explicit PixelCoordinates(std::vector<std::string> &lines) : lines(lines) {
+        for (size_t i = 0; i < lines.size(); i++) {
+            unsigned number;
+            if (sscanf(lines[i].c_str(), " DCL_CONSTANTREGISTER c%u", &number) == 1) noteConstants(i, "c" + std::to_string(number));
+            if (sscanf(lines[i].c_str(), " DCL_SAMPLER s%u", &number) == 1) noteSampler(i, "s" + std::to_string(number));
+        }
+    }
+    bool keep(size_t sample) {  // whether the sample in this line now gets the coordinates the kernel gave
+        std::vector<std::string> ops = instructionOperands(lines[sample], nullptr);
+        if (ops.size() < 2) return false;
+        const std::string coordinates = operandRegister(ops[1]);
+        if (coordinates.empty()) return false;
+        auto isLinear = [&](const std::string &op) { return linearSamplers.count(withoutLeadingSpaces(op)) != 0; };
+        if (std::any_of(ops.begin() + 1, ops.end(), isLinear)) return dropClamps(sample, coordinates);
+        return takeOriginal(sample, coordinates);
+    }
+
+private:
+    std::vector<std::string> &lines;
+    std::set<std::string> normalizedFlags, linearSamplers;  // "c0.x"; "s0", those with pixel coordinates
+
+    void noteConstants(size_t block, const std::string &reg) {
+        for (size_t k = 0; k < 4 && block + 2 + k < lines.size(); k++)
+            if (lines[block + 2 + k].find("SAMPLER_NORMALIZED_COORDS") != std::string::npos) normalizedFlags.insert(reg + "." + "xyzw"[k]);
+    }
+    void noteSampler(size_t block, const std::string &reg) {
+        bool pixels = false, linear = false;
+        for (size_t i = block; i < lines.size() && lines[i].find("};") == std::string::npos; i++) {
+            pixels |= lines[i].find("NORMALIZED_FALSE") != std::string::npos;
+            linear |= lines[i].find("MIN_FILTER_LINEAR") != std::string::npos || lines[i].find("MAG_FILTER_LINEAR") != std::string::npos;
+        }
+        if (pixels && linear) linearSamplers.insert(reg);
+    }
+    // A sampler argument: MOV_CND.nz chosen, isNormalized, original, clamped
+    bool takeOriginal(size_t sample, const std::string &coordinates) {
+        std::string opcode;
+        std::vector<std::string> choice, test;
+        long chosen = definition(lines, sample, coordinates, opcode, choice);
+        if (chosen < 0 || opcode != "MOV_CND.nz" || choice.size() != 4) return false;
+        const std::string flag = operandRegister(choice[1]), original = operandRegister(choice[2]);
+        long mask = definition(lines, (size_t)chosen, flag, opcode, test);
+        if (mask < 0 || opcode != "AND" || original.empty()) return false;
+        if (definition(lines, (size_t)mask, flag, opcode, test) < 0 || opcode != "ICMP.eq" || test.size() != 3) return false;
+        if (!normalizedFlags.count(withoutLeadingSpaces(test[1]))) return false;
+        size_t at = lines[sample].find(" " + coordinates + "(");
+        if (at == std::string::npos) return false;
+        lines[sample].replace(at + 1, coordinates.size(), original);
+        return true;
+    }
+    // A constexpr sampler: MOV_CND.nz clamped.x, sign.x, minusOne.x, coordinate.x for each lane
+    bool dropClamps(size_t sample, const std::string &coordinates) {
+        bool dropped = false;
+        for (const char *lane : {".x", ".y", ".z"}) {
+            std::vector<std::string> clamp;
+            long at = clampOf(sample, coordinates + lane, clamp);
+            if (at < 0) continue;
+            lines[(size_t)at] = "\tMOV " + withoutLeadingSpaces(clamp[0]) + "," + clamp[3] + ";";
+            dropped = true;
+        }
+        return dropped;
+    }
+    long clampOf(size_t before, std::string lane, std::vector<std::string> &ops) const {
+        for (std::string reg = operandRegister(lane); !reg.empty() && lane.size() == reg.size() + 2; reg = operandRegister(lane)) {
+            std::string opcode;
+            long at = definition(lines, before, reg, opcode, ops);
+            if (at < 0) return -1;
+            size_t index = std::string("xyzw").find(lane.back());
+            if (opcode == "MOV_SWZ" && ops.size() == 5) lane = ops[index + 1];
+            else if (opcode == "MOV" && ops.size() == 2) lane = ops[1];
+            else return opcode == "MOV_CND.nz" && ops.size() == 4 && isMinusOne((size_t)at, ops[2]) && isSign((size_t)at, ops[1]) ? at : -1;
+            lane = withoutLeadingSpaces(lane);
+            before = (size_t)at;
+        }
+        return -1;
+    }
+    bool isMinusOne(size_t before, const std::string &token) const {
+        std::string opcode;
+        std::vector<std::string> ops;
+        return definition(lines, before, operandRegister(token), opcode, ops) >= 0 && opcode == "MOV" && ops.size() == 2 && ops[1] == " 0xBF800000";
+    }
+    bool isSign(size_t before, const std::string &token) const {
+        std::string opcode;
+        std::vector<std::string> ops;
+        long mask = definition(lines, before, operandRegister(token), opcode, ops);
+        if (mask < 0 || opcode != "AND" || ops.size() != 3 || ops[2] != " 1") return false;
+        return definition(lines, (size_t)mask, operandRegister(ops[1]), opcode, ops) >= 0 && opcode == "SHR" && ops.size() == 3 && ops[2] == " 31";
+    }
+};
+static unsigned keepPixelCoordinates(std::string &s) {
+    if (s.find("DCL_THREADGROUP") == std::string::npos || s.find("\tSAMPLE") == std::string::npos || disabled("INTEL_PIXEL_COORDINATE_FIX")) return 0;
+    std::vector<std::string> lines = splitLines(s);
+    PixelCoordinates coordinates(lines);
+    unsigned kept = 0;
+    for (size_t i = 0; i < lines.size(); i++) kept += !lines[i].compare(0, 7, "\tSAMPLE") && coordinates.keep(i);
+    if (kept) s = joinLines(lines);
+    return kept;
+}
+
 // ---- immediates assembled into vectors with per-pixel values ---------------------------------------------------------
 // In a long fragment function iCBE gets the immediate lanes of a MOV_SWZ that mixes immediates and per-pixel values
 // right in only one pixel of eight (i11). FMAX(FMIN(p, -inf), c) is c for any per-pixel p, so those lanes are computed
@@ -1367,6 +1473,7 @@ static const IGILTextFix kIGILTextFixes[] = {
     {cubeArrayCompareLevels, "%u cube-array comparison(s) at a level made projective"},
     {separateConstantReads, "%u constant read(s) at a device read's address given one of their own"},
     {numberPartialGroups, "%u axis(es) of the group number corrected for partial groups"},
+    {keepPixelCoordinates, "%u sample(s) in a kernel given their pixel coordinates as they are"},
 };
 
 extern "C" void intelatomicsFixIGIL(std::string *text) {
