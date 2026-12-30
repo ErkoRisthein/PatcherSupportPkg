@@ -2,7 +2,8 @@
 // for stencil on small levels saw nothing but the parts: the clear missed the attached depth (s47), and a part drew into a temporary (s44)
 // that never got what the texture held. Fix: BronzeCompat.m changes the parallel pass as a whole. Checks: stencil cleared or loaded, then
 // drawn over in the left half, by an ordinary pass and by parallel ones with 0 to 2 sub-encoders, on every level and slice of small
-// textures, alone or with depth, readable by shaders or not. Argument: GPU name.
+// textures, alone or with depth, readable by shaders or not. On Ivy Bridge only levels 0 and 1: deeper ones hold no stencil (s37).
+// Argument: GPU name.
 #import "repro.h"
 
 enum { kSmallest = 4, kLargest = 32, kMostLevels = 6, kSlices = 2, kRow = 64, kImage = kRow * kLargest, kMostParts = 2, kOrdinary = -1 };
@@ -138,8 +139,10 @@ static int wrongTexels(Case c, id<MTLBuffer> out) {
     return wrong;
 }
 
+static BOOL isIvyBridge(void) { return [gpu.name containsString:@"HD Graphics 4000"]; }
 static void eachSubresource(Case c, void (^check)(Case)) {
-    for (c.level = 0; c.level < levelsOf(c.side); c.level++)
+    const NSUInteger levels = isIvyBridge() ? MIN(levelsOf(c.side), 2) : levelsOf(c.side);
+    for (c.level = 0; c.level < levels; c.level++)
         for (c.slice = 0; c.slice < kSlices; c.slice++) check(c);
 }
 
@@ -191,5 +194,6 @@ int main(int argc, char **argv) { @autoreleasepool {
                         }
         }
     if (wrong) return FAIL(bug, "%s: %d of %d passes wrong:%s", name, wrong, passes, what.UTF8String);
-    return PASS(bug, "%s: %d ordinary and parallel passes clear, load and draw stencil on small levels right", name, passes);
+    return PASS(bug, "%s: %d ordinary and parallel passes clear, load and draw stencil on small levels right%s", name, passes,
+                isIvyBridge() ? " (level 2 and deeper left out: s37)" : "");
 }}
