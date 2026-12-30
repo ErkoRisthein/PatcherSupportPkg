@@ -5,6 +5,7 @@
 // the CPU computes, for random steps: the same ones for all pixels, and others in neighboring pixels.
 // Argument: GPU name.
 #import "repro.h"
+#import <objc/runtime.h>
 
 enum { kCases = 140, kSteps = 6, kChains = 2, kSide = 64, kTexture = 16, kSets = 24, kStride = 8, kParameters = kSteps * kStride + 8 };
 enum { kMostTimes = 5, kGiveUpSeconds = 240 };  // 12 calls: about 2 times with the fix, 12 and more without
@@ -62,6 +63,7 @@ int main(int argc, char **argv) {
         const char *bug = "n67-kepler-call-chain";
         id<MTLDevice> dev = reproDevice(argc, argv, "NVIDIA");
         if (!dev) return SKIP(bug, "no such GPU");
+        if (strncmp(object_getClassName(dev), "NVMTL", 5)) return SKIP(bug, "Kepler's compiler only; Intel's and AMD's take as long, see FIXES.md");
         const char *name = dev.name.UTF8String;
         NSError *err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:source() options:nil error:&err];
