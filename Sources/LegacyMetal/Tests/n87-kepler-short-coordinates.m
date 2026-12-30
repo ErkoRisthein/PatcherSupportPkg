@@ -1,7 +1,8 @@
 // n87-kepler-short-coordinates: read(ushort) of a texture buffer and read(ushort2, ushort) of a multisampled integer texture are
 // functions the plugin's library lacks, and unlike the other textures' it doesn't make them the 32-bit ones, so the pipelines failed with
-// "Compilation failed"; write(color, ushort) to a texture buffer did nothing. Fix: GeForceAIRCompat NVAIR_SHORT_COORDINATES. Checks: values
-// read (float, half, uint) and written (uint, ushort) near the end of 40,000-element texture buffers, so at indices above 32,767, and all
+// "Compilation failed"; write(color, ushort) to a texture buffer did nothing. Fix: GeForceAIRCompat NVAIR_SHORT_COORDINATES.
+// Intel's library lacks the integer reads and the write of half: IntelTextureAtomics, INTEL_SHORT_COORDINATE_FIX. Checks: values
+// read (float, half, uint) and written (uint, ushort, half) near the end of 40,000-element texture buffers, so at indices above 32,767, and all
 // samples of 4x textures (uint, int, float). Argument: GPU name (default: NVIDIA).
 #import "repro.h"
 
@@ -68,11 +69,13 @@ int main(int argc, char **argv) {
             if (wrong) return FAIL(bug, "%s: texture buffers: %d of %d values wrong", name, wrong, kReads * 12);
         }
 
-        for (int isShort = 0; isShort < 2; isShort++) {  // the color of a 16-bit texture isn't a coordinate
-            const char *type = isShort ? "ushort" : "uint";
+        const char *const written[] = {"uint", "ushort", "half"};  // the color of a 16-bit texture isn't a coordinate
+        for (int k = 0; k < 3; k++) {
+            const char *type = written[k];
+            const bool isHalf = k == 2;
             ps = [dev newComputePipelineStateWithFunction:function(dev, type, @"writeBuffer", &err) error:&err];
             if (!ps) return FAIL(bug, "%s: a write to a texture buffer of %s: %s", name, type, err.localizedDescription.UTF8String);
-            id<MTLTexture> t = textureBuffer(dev, MTLPixelFormatR32Uint, 4, ^(void *e, uint32_t i) { *(uint32_t *)e = 0; });
+            id<MTLTexture> t = textureBuffer(dev, isHalf ? MTLPixelFormatR32Float : MTLPixelFormatR32Uint, 4, ^(void *e, uint32_t i) { *(uint32_t *)e = 0; });
             uint32_t first = kElements - kReads;
             id<MTLCommandBuffer> cb = [queue commandBuffer];
             id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
@@ -82,9 +85,12 @@ int main(int argc, char **argv) {
             [ce dispatchThreads:MTLSizeMake(kReads, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             [ce endEncoding];
             if (!reproRun(cb)) return FAIL(bug, "%s: a write to a texture buffer of %s: command buffer failed", name, type);
-            const uint32_t *o = (const uint32_t *)((const char *)t.buffer.contents + t.bufferOffset);
+            const void *elements = (const char *)t.buffer.contents + t.bufferOffset;
             int wrong = 0;
-            for (uint32_t i = 0; i < kElements; i++) wrong += o[i] != (i < first ? 0 : i - first + 1);
+            for (uint32_t i = 0; i < kElements; i++) {
+                const uint32_t want = i < first ? 0 : i - first + 1;
+                wrong += isHalf ? ((const float *)elements)[i] != (float)want : ((const uint32_t *)elements)[i] != want;
+            }
             if (wrong) return FAIL(bug, "%s: %d of %d values written to a texture buffer of %s are wrong", name, wrong, kReads, type);
         }
 
