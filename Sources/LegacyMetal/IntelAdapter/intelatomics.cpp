@@ -1299,6 +1299,13 @@ static void hookedPrintUAVOperand(void *self, void *stream, unsigned reg, void *
     }
 }
 
+static bool overwriteCode(unsigned char *code, const unsigned char *bytes, size_t length) {
+    vm_address_t page = (vm_address_t)code & ~(vm_address_t)(vm_page_size - 1);
+    if (vm_protect(mach_task_self(), page, vm_page_size * 2, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) return false;
+    memcpy(code, bytes, length);
+    vm_protect(mach_task_self(), page, vm_page_size * 2, false, VM_PROT_READ | VM_PROT_EXECUTE);
+    return true;
+}
 // Inline hook: entry -> replacement; returns a trampoline that runs the relocated prologue and continues. The prologue
 // (whole instructions, none RIP-relative, at least the 12 bytes the jump takes) is checked byte for byte.
 static void *hookFunction(unsigned char *entry, void *replacement, const unsigned char *prologue = kPrologue,
@@ -1311,13 +1318,9 @@ static void *hookFunction(unsigned char *entry, void *replacement, const unsigne
     p = emitMovRax(p, entry + length);
     emit(p, jump, sizeof jump);
     if (mprotect(stub, 4096, PROT_READ | PROT_EXEC)) return nullptr;
-    vm_address_t page = (vm_address_t)entry & ~(vm_address_t)(vm_page_size - 1);
-    if (vm_protect(mach_task_self(), page, vm_page_size * 2, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) return nullptr;
     unsigned char patch[12];
     emit(emitMovRax(patch, replacement), jump, sizeof jump);
-    memcpy(entry, patch, sizeof patch);
-    vm_protect(mach_task_self(), page, vm_page_size * 2, false, VM_PROT_READ | VM_PROT_EXECUTE);
-    return stub;
+    return overwriteCode(entry, patch, sizeof patch) ? stub : nullptr;
 }
 
 
@@ -1345,14 +1348,9 @@ static bool hookIGILEntry(unsigned char *entry) {
     p = emitMovRax(p, entry + length);
     p = emit(p, jump, sizeof jump);
     if (mprotect(stub, 4096, PROT_READ | PROT_EXEC)) return false;
-    vm_address_t page = (vm_address_t)entry & ~(vm_address_t)(vm_page_size - 1);
-    if (vm_protect(mach_task_self(), page, vm_page_size * 2, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) return false;
     unsigned char patch[12];
-    unsigned char *q = emitMovRax(patch, stub);
-    emit(q, jump, sizeof jump);
-    memcpy(entry, patch, sizeof patch);
-    vm_protect(mach_task_self(), page, vm_page_size * 2, false, VM_PROT_READ | VM_PROT_EXECUTE);
-    return true;
+    emit(emitMovRax(patch, stub), jump, sizeof jump);
+    return overwriteCode(entry, patch, sizeof patch);
 }
 
 // Installs into the loaded plugin once: import redirect (unless interposed already) and the IGIL entry hooks.
@@ -5955,6 +5953,25 @@ static void hookDisplace(void *iCBE) {
     const bool hooked = known && !disabled("INTEL_DISPLACE_FIX") && hookFunction(displace, (void *)giveUpInsteadOfDisplacing);
     if (logging()) fprintf(stderr, "[inteltex] iCBE Displace %s\n", hooked ? "hooked" : "NOT hooked");
 }
+// After registers went to scratch memory, iCBE drops the saves that no later load reads (USC::CSpillFillManager::
+// BasicBlockSpillCodeCleanup). Of a load that fills several registers it only counts the first, so the saves of the others are dropped
+// too, and those registers come back with what another thread left there: a varying whose two barycentric coordinates were saved is 0 or
+// anything in single pixels (i100). Now every save stays: one that nobody reads costs less than one that is missing.
+static const uint64_t kSaveCleanupHashIvyBridge = 0x60495fc35350e767ULL, kSaveCleanupHashHaswell = 0x776deac228b1e3d6ULL;
+static const size_t kSaveCleanupSize = 3750, kBranchPastDroppingSaves = 0xc60;
+static void keepEverySave(void *iCBE) {
+    static const unsigned char jumpAlways[] = {0x90, 0xe9};  // nop, jmp: in place of je (0f 84), with its distance
+    unsigned char *cleanup = (unsigned char *)dlsym(iCBE, "_ZN3USC17CSpillFillManager26BasicBlockSpillCodeCleanupEPNS_18CGen4LIRBasicBlockEPKNS_"
+                                                          "24CShaderDebugLocationInfoEjj");
+    const uint64_t hash = cleanup ? fnv1a(cleanup, kSaveCleanupSize) : 0;
+    const bool known = hash == kSaveCleanupHashIvyBridge || hash == kSaveCleanupHashHaswell;
+    const bool patched = known && !disabled("INTEL_KEEP_SAVES_FIX") && overwriteCode(cleanup + kBranchPastDroppingSaves, jumpAlways, sizeof jumpAlways);
+    if (logging()) fprintf(stderr, "[inteltex] iCBE saves %s\n", patched ? "all kept" : "NOT patched");
+}
+static void fixRegisterAllocator(void *iCBE) {
+    hookDisplace(iCBE);
+    keepEverySave(iCBE);
+}
 static void installICBEHook() {
     static bool done;
     if (done) return;
@@ -5964,7 +5981,7 @@ static void installICBEHook() {
         void *h = dlopen(path, RTLD_NOLOAD | RTLD_LAZY);
         if (!h) h = dlopen(path, RTLD_LAZY);
         unsigned char *entry = h ? (unsigned char *)dlsym(h, "CompilePixelShaderOpenGL") : nullptr;
-        if (h) hookDisplace(h);
+        if (h) fixRegisterAllocator(h);
         if (entry) originalCompilePixelShaderIVB = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShaderIVB);
         if (logging()) fprintf(stderr, "[inteltex] Ivy Bridge iCBE CompilePixelShaderOpenGL %s\n", originalCompilePixelShaderIVB ? "hooked" : "NOT hooked");
         return;
@@ -5974,7 +5991,7 @@ static void installICBEHook() {
     for (const char *path : kICBEPaths) if ((h = dlopen(path, RTLD_NOLOAD | RTLD_LAZY))) break;
     for (const char *path : kICBEPaths) if (!h && (h = dlopen(path, RTLD_LAZY))) break;  // the plugin loads it on demand
     unsigned char *entry = h ? (unsigned char *)dlsym(h, "CompilePixelShaderOpenGL") : nullptr;
-    if (h) hookDisplace(h);
+    if (h) fixRegisterAllocator(h);
     if (entry) originalCompilePixelShader = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShader);
     if (logging()) fprintf(stderr, "[inteltex] iCBE CompilePixelShaderOpenGL %s\n", originalCompilePixelShader ? "hooked" : "NOT hooked");
 }
