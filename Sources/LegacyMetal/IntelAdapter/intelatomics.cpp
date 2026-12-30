@@ -4297,6 +4297,7 @@ static unsigned linearCubeGathers(LLVMModuleRef module) {
 // The driver describes a cube that a kernel only reads to the hardware as a 2D array, but not one that a vertex or fragment function
 // reads (i99). Gen7's plain read (ld) of a cube takes its three coordinates for a direction to choose the face, as floats, and then the two
 // that aren't on the face's axis for the texel, as integers. So the axis gets 1.0 or -1.0, larger than any texel's bits are as a float.
+// Haswell's modules reach the pass manager twice, so rewritten reads are marked.
 static unsigned cubeReads(LLVMModuleRef module) {
     if (disabled("INTEL_CUBE_READ_FIX") || runtimeNamesBound(module)) return 0;
     enum { kIntEQ = 32 };
@@ -4304,6 +4305,9 @@ static unsigned cubeReads(LLVMModuleRef module) {
     LLVMTypeRef i32 = LLVMInt32TypeInContext(context), i1 = LLVMInt1TypeInContext(context);
     LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
     auto constant = [&](unsigned value) { return LLVMConstInt(i32, value, false); };
+    static const char kMark[] = "legacymetal.cube_direction";
+    unsigned mark = LLVMGetMDKindIDInContext(context, kMark, sizeof kMark - 1);
+    LLVMValueRef marker = LLVMMDNodeInContext(context, nullptr, 0);
     unsigned fixed = 0;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
         const char *name = LLVMGetValueName(f);
@@ -4314,7 +4318,7 @@ static unsigned cubeReads(LLVMModuleRef module) {
         for (LLVMValueRef call : calls) {  // texture, [i32,] coordinates, face, level, i32
             const unsigned coordinates = isDepth ? 2 : 1, face = coordinates + 1;
             if (!LLVMIsACallInst(call) || LLVMGetNumOperands(call) != (int)face + 4 || LLVMGetOperand(call, face + 3) != f || kernelOnly(module, callerOf(call)) ||
-                LLVMTypeOf(LLVMGetOperand(call, coordinates)) != LLVMVectorType(i32, 2))
+                LLVMTypeOf(LLVMGetOperand(call, coordinates)) != LLVMVectorType(i32, 2) || LLVMGetMetadata(call, mark))
                 continue;
             LLVMPositionBuilderBefore(b, call);
             LLVMValueRef texel = LLVMGetOperand(call, coordinates), side = LLVMGetOperand(call, face);
@@ -4327,6 +4331,7 @@ static unsigned cubeReads(LLVMModuleRef module) {
             LLVMValueRef direction = LLVMBuildInsertElement(b, LLVMGetUndef(LLVMTypeOf(texel)), first, constant(0), "");
             LLVMSetOperand(call, coordinates, LLVMBuildInsertElement(b, direction, second, constant(1), ""));
             LLVMSetOperand(call, face, third);
+            LLVMSetMetadata(call, mark, marker);
             fixed++;
         }
     }
