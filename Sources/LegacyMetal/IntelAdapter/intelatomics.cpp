@@ -2670,6 +2670,91 @@ static unsigned lowerIntegerGradients(LLVMModuleRef module) {
     return fixed;
 }
 
+// ---- gathers from integer textures --------------------------------------------------------------------------------
+static const char kGather[] = "air.gather_texture_";
+static std::vector<LLVMValueRef> gathersWithResult(LLVMModuleRef module, const std::string &suffix) {  // the calls
+    std::vector<LLVMValueRef> calls;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        const std::string name = LLVMGetValueName(f);
+        if (name.compare(0, strlen(kGather), kGather) || name.size() < suffix.size() || name.compare(name.size() - suffix.size(), suffix.size(), suffix))
+            continue;
+        for (LLVMUseRef use = LLVMGetFirstUse(f); use; use = LLVMGetNextUse(use)) {
+            LLVMValueRef call = LLVMGetUser(use);
+            if (LLVMIsACallInst(call) && LLVMGetOperand(call, (unsigned)LLVMGetNumOperands(call) - 1) == f) calls.push_back(call);
+        }
+    }
+    return calls;
+}
+static std::vector<LLVMValueRef> argumentsOf(LLVMValueRef call) {
+    std::vector<LLVMValueRef> arguments;
+    for (unsigned i = 0; i + 1 < (unsigned)LLVMGetNumOperands(call); i++) arguments.push_back(LLVMGetOperand(call, i));
+    return arguments;
+}
+static LLVMValueRef callNamed(LLVMBuilderRef b, LLVMModuleRef module, const std::string &name, LLVMTypeRef result, std::vector<LLVMValueRef> arguments) {
+    LLVMValueRef function = LLVMGetNamedFunction(module, name.c_str());
+    if (!function) {
+        std::vector<LLVMTypeRef> types;
+        for (LLVMValueRef argument : arguments) types.push_back(LLVMTypeOf(argument));
+        function = LLVMAddFunction(module, name.c_str(), LLVMFunctionType(result, types.data(), (unsigned)types.size(), 0));
+    }
+    return LLVMBuildCall(b, function, arguments.data(), (unsigned)arguments.size(), "");
+}
+static std::string calledName(LLVMValueRef call) { return LLVMGetValueName(LLVMGetOperand(call, (unsigned)LLVMGetNumOperands(call) - 1)); }
+
+// The plugins have no gather of 16-bit integers from array and cube textures (i97): such a shader failed to compile. They are gathered as
+// 32-bit ones and cut.
+static unsigned wideGathers(LLVMModuleRef module) {
+    if (disabled("INTEL_WIDE_GATHER_FIX") || runtimeNamesBound(module)) return 0;
+    const std::string narrow = ".v4i16";
+    const std::vector<LLVMValueRef> calls = gathersWithResult(module, narrow);
+    if (calls.empty()) return 0;
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    for (LLVMValueRef call : calls) {
+        const std::string name = calledName(call);
+        LLVMPositionBuilderBefore(b, call);
+        LLVMValueRef wide = callNamed(b, module, name.substr(0, name.size() - narrow.size()) + ".v4i32", LLVMVectorType(LLVMInt32TypeInContext(context), 4), argumentsOf(call));
+        LLVMReplaceAllUsesWith(call, LLVMBuildTrunc(b, wide, LLVMTypeOf(call), ""));
+        LLVMInstructionEraseFromParent(call);
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)calls.size();
+}
+
+// Ivy Bridge's gather4 of an alpha that an integer format doesn't have returns the bits of 1.0f instead of 1 (i96). The shader can't tell the
+// formats apart, but a sample never returns those bits then: where all four texels have them and it doesn't, they are 1.
+static unsigned alphaGathers(LLVMModuleRef module) {
+    if (disabled("INTEL_ALPHA_GATHER_FIX") || runtimeNamesBound(module)) return 0;
+    enum { kIntEQ = 32, kIntNE = 33, kAlpha = 3, kBitsOfOne = 0x3f800000 };
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(context);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    unsigned fixed = 0;
+    for (LLVMValueRef call : gathersWithResult(module, ".v4i32")) {
+        std::vector<LLVMValueRef> arguments = argumentsOf(call);  // texture, sampler, coordinates, [layer,] [i1, offset,] component, i32
+        LLVMValueRef component = arguments[arguments.size() - 2], last = arguments.back();
+        if (!LLVMIsAConstantInt(component) || LLVMConstIntGetZExtValue(component) != kAlpha) continue;
+        LLVMPositionBuilderBefore(b, call);
+        LLVMValueRef gathered = callNamed(b, module, calledName(call), LLVMTypeOf(call), arguments);
+        arguments.resize(arguments.size() - 2);  // a sample at level 0 of the same: ..., i1 level, float, i32
+        arguments.push_back(LLVMConstInt(LLVMInt1TypeInContext(context), 1, false));
+        arguments.push_back(LLVMConstReal(LLVMFloatTypeInContext(context), 0));
+        arguments.push_back(last);
+        LLVMValueRef sampled = callNamed(b, module, "air.sample" + calledName(call).substr(strlen("air.gather")), LLVMTypeOf(call), arguments);
+        LLVMValueRef one = LLVMConstInt(i32, 1, false), bits = LLVMConstInt(i32, kBitsOfOne, false), ones[] = {one, one, one, one};
+        LLVMValueRef missing = LLVMBuildICmp(b, kIntNE, LLVMBuildExtractElement(b, sampled, LLVMConstInt(i32, kAlpha, false), ""), bits, "");
+        for (unsigned lane = 0; lane < 4; lane++) {
+            LLVMValueRef same = LLVMBuildICmp(b, kIntEQ, LLVMBuildExtractElement(b, gathered, LLVMConstInt(i32, lane, false), ""), bits, "");
+            missing = LLVMBuildAnd(b, missing, same, "");
+        }
+        LLVMReplaceAllUsesWith(call, LLVMBuildSelect(b, missing, LLVMConstVector(ones, 4), gathered, ""));
+        LLVMInstructionEraseFromParent(call);
+        fixed++;
+    }
+    LLVMDisposeBuilder(b);
+    return fixed;
+}
+
 // ---- green gathers from R32G32 textures ---------------------------------------------------------------------------
 // Haswell's and Ivy Bridge's gather4 return red for the green component of R32G32 formats, a hardware erratum (Mesa uses
 // a separate surface state for gathers; this driver has none), and the shader can't tell R32G32 from other formats
@@ -6486,6 +6571,8 @@ static const ModuleFix kModuleFixes[] = {
     {expandSaturation, "%u 32-bit addsat / signed subsat written out as add, compares and selects"},  // after the fold: what's left may still become constant in the plugin's passes
     {exactMadSat, "%u madsat / mulhi / madhi call(s) done with 32-bit operations"},
     {exact64BitMultiplies, "%u 64-bit multiply / mulhi / madhi call(s) built from 32-bit limbs"},
+    {wideGathers, "%u gather(s) of 16-bit integers done with 32 bits"},
+    {alphaGathers, "%u alpha gather(s) from integer textures checked against a sample", kIvyBridgeOnly},  // before the next, whose sampler is for gathers only
     {linearCubeGathers, "%u cube gather(s) given a linear constexpr sampler (seamless at face edges)"},
     {greenGathers, "%u green gather(s) checked against a red one, sampled where the two agree"},  // before foldIntegerSampleOffsets, which then fixes the offsets of both gathers
     {foldIntegerSampleOffsets, "%u integer texture sample(s): texel offset moved into the coordinates"},
