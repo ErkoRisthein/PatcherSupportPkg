@@ -6524,10 +6524,87 @@ private:
     }
 };
 
+// In a kernel the plugin also loops for a pointer that a select picks within one buffer (it can follow a phi's). There the
+// access gets the buffer's start plus a chosen offset in bytes. (32 bits: no buffer of these GPUs has offsets that need more.)
+class Offsets {
+public:
+    Offsets(LLVMBuilderRef builder, LLVMTargetDataRef dataLayout, LLVMContextRef context)
+        : b(builder), layout(dataLayout), i8(LLVMInt8TypeInContext(context)), i32(LLVMInt32TypeInContext(context)), i64(LLVMInt64TypeInContext(context)) {}
+    static bool isPickedBySelect(LLVMValueRef pointer) {
+        std::vector<LLVMValueRef> open = {pointer};
+        std::set<LLVMValueRef> seen;
+        while (!open.empty()) {
+            LLVMValueRef v = open.back();
+            open.pop_back();
+            if (LLVMIsASelectInst(v)) return true;
+            if (seen.insert(v).second && (isChoice(v) || isStep(v))) eachSource(v, [&](LLVMValueRef source) { open.push_back(source); });
+        }
+        return false;
+    }
+    void useFor(LLVMValueRef access, unsigned operand, LLVMValueRef buffer) {
+        LLVMValueRef pointer = LLVMGetOperand(access, operand), chosen = offset(pointer);
+        LLVMTypeRef type = LLVMTypeOf(pointer), bytes = LLVMPointerType(i8, LLVMGetPointerAddressSpace(type));
+        LLVMPositionBuilderBefore(b, access);
+        LLVMValueRef wide = LLVMBuildSExt(b, chosen, i64, ""), at = LLVMBuildGEP(b, LLVMBuildBitCast(b, buffer, bytes, ""), &wide, 1, "");
+        LLVMSetOperand(access, operand, LLVMBuildBitCast(b, at, type, ""));
+    }
+
+private:
+    LLVMBuilderRef b;
+    LLVMTargetDataRef layout;
+    LLVMTypeRef i8, i32, i64;
+    std::map<LLVMValueRef, LLVMValueRef> offsets;
+
+    LLVMValueRef constant(unsigned long long bytes) { return LLVMConstInt(i32, bytes, false); }
+    LLVMValueRef as32Bits(LLVMValueRef index) {
+        unsigned width = LLVMGetIntTypeWidth(LLVMTypeOf(index));
+        return width == 32 ? index : width > 32 ? LLVMBuildTrunc(b, index, i32, "") : LLVMBuildSExt(b, index, i32, "");
+    }
+    LLVMValueRef offset(LLVMValueRef pointer) {  // from the start of the buffer it points into
+        if (!isChoice(pointer) && !isStep(pointer)) return constant(0);
+        auto known = offsets.find(pointer);
+        if (known != offsets.end()) return known->second;
+        if (LLVMIsASelectInst(pointer)) {
+            LLVMValueRef first = offset(LLVMGetOperand(pointer, 1)), second = offset(LLVMGetOperand(pointer, 2));
+            LLVMPositionBuilderBefore(b, pointer);
+            return offsets[pointer] = LLVMBuildSelect(b, LLVMGetOperand(pointer, 0), first, second, "");
+        }
+        if (LLVMIsAPHINode(pointer)) {
+            LLVMPositionBuilderBefore(b, pointer);
+            LLVMValueRef phi = offsets[pointer] = LLVMBuildPhi(b, i32, "");  // known before its sources: a loop's lead back here
+            for (unsigned i = 0, n = LLVMCountIncoming(pointer); i < n; i++) {
+                LLVMValueRef source = offset(LLVMGetIncomingValue(pointer, i));
+                LLVMBasicBlockRef from = LLVMGetIncomingBlock(pointer, i);
+                LLVMAddIncoming(phi, &source, &from, 1);
+            }
+            return phi;
+        }
+        LLVMValueRef source = offset(LLVMGetOperand(pointer, 0));
+        return offsets[pointer] = LLVMIsAGetElementPtrInst(pointer) ? stepped(source, pointer) : source;
+    }
+    LLVMValueRef stepped(LLVMValueRef source, LLVMValueRef gep) {
+        LLVMPositionBuilderBefore(b, gep);
+        LLVMTypeRef type = LLVMTypeOf(LLVMGetOperand(gep, 0));
+        for (unsigned k = 1; k < (unsigned)LLVMGetNumOperands(gep); k++) {
+            LLVMValueRef index = LLVMGetOperand(gep, k), step;
+            if (LLVMGetTypeKind(type) == kTypeKindStruct) {
+                unsigned field = (unsigned)LLVMConstIntGetZExtValue(index);
+                step = constant(LLVMOffsetOfElement(layout, type, field));
+                type = LLVMStructGetTypeAtIndex(type, field);
+            } else {
+                type = LLVMGetElementType(type);
+                step = LLVMBuildMul(b, as32Bits(index), constant(LLVMABISizeOfType(layout, type)), "");
+            }
+            source = LLVMBuildAdd(b, source, step, "");
+        }
+        return source;
+    }
+};
+
 struct Access { LLVMValueRef inst; unsigned operand; std::vector<LLVMValueRef> buffers; };
-// f's accesses through pointers chosen between buffers; of a call with several such pointers only the first
-static std::vector<Access> accessesOf(LLVMValueRef f) {
-    std::vector<Access> accesses;
+// The buffer pointers f's loads, stores and calls use, if a choice or step made them
+template <typename Visit>
+static void eachAccess(LLVMValueRef f, Visit visit) {
     for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
         for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
             bool load = LLVMIsALoadInst(inst), store = LLVMIsAStoreInst(inst), call = LLVMIsACallInst(inst);
@@ -6535,13 +6612,27 @@ static std::vector<Access> accessesOf(LLVMValueRef f) {
             unsigned first = store ? 1 : 0, end = call ? LLVMGetNumOperands(inst) - 1 : first + 1;  // a call's last is the callee
             for (unsigned k = first; k < end; k++) {
                 LLVMValueRef pointer = LLVMGetOperand(inst, k);
-                if (!isBufferPointer(pointer) || !(isChoice(pointer) || isStep(pointer))) continue;
-                std::vector<LLVMValueRef> buffers = buffersOf(pointer);
-                if (buffers.size() < 2) continue;
-                accesses.push_back({inst, k, buffers});
-                break;
+                if (isBufferPointer(pointer) && (isChoice(pointer) || isStep(pointer))) visit(inst, k, pointer);
             }
         }
+}
+// f's accesses through pointers chosen between buffers; of a call with several such pointers only the first
+static std::vector<Access> accessesOf(LLVMValueRef f) {
+    std::vector<Access> accesses;
+    eachAccess(f, [&](LLVMValueRef inst, unsigned operand, LLVMValueRef pointer) {
+        if (!accesses.empty() && accesses.back().inst == inst) return;
+        std::vector<LLVMValueRef> buffers = buffersOf(pointer);
+        if (buffers.size() > 1) accesses.push_back({inst, operand, buffers});
+    });
+    return accesses;
+}
+static std::vector<Access> accessesWithinOneBuffer(LLVMValueRef f) {
+    std::vector<Access> accesses;
+    eachAccess(f, [&](LLVMValueRef inst, unsigned operand, LLVMValueRef pointer) {
+        if (!Offsets::isPickedBySelect(pointer)) return;
+        std::vector<LLVMValueRef> buffers = buffersOf(pointer);
+        if (buffers.size() == 1) accesses.push_back({inst, operand, buffers});
+    });
     return accesses;
 }
 static bool choosesPointers(LLVMValueRef f) {
@@ -6563,6 +6654,23 @@ static unsigned splitBufferChoices(LLVMModuleRef module) {
             for (const choices::Access &access : accesses) function.split(access.inst, access.operand, access.buffers), fixed++;
     }
     if (b) LLVMDisposeBuilder(b);
+    return fixed;
+}
+
+static unsigned chooseBufferOffsets(LLVMModuleRef module) {
+    const char *dataLayout = LLVMGetDataLayoutStr(module);
+    if (disabled("INTEL_BUFFER_CHOICE_FIX") || !dataLayout) return 0;
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
+    unsigned fixed = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        if (!LLVMGetFirstBasicBlock(f) || !kernelOnly(module, f) || !choices::choosesPointers(f)) continue;
+        choices::Offsets offsets(b, layout, context);
+        for (const choices::Access &access : choices::accessesWithinOneBuffer(f)) offsets.useFor(access.inst, access.operand, access.buffers[0]), fixed++;
+    }
+    LLVMDisposeTargetData(layout);
+    LLVMDisposeBuilder(b);
     return fixed;
 }
 
@@ -7377,6 +7485,7 @@ static const ModuleFix kModuleFixes[] = {
     {flattenBranchChains, "%u short branch(es) folded into selects"},
     {selectBufferIndices, "%u select(s) of pointers into one buffer turned into a selected index or loads of both fields"},  // after flattenBranchChains, whose selects can pick pointers
     {splitBufferChoices, "%u access(es) through a pointer chosen between buffers done per buffer"},  // after the two rewrites above, which make and remove such selects
+    {chooseBufferOffsets, "%u access(es) in a kernel through a pointer selected within a buffer done at a selected offset"},  // after the split, which leaves such pointers
     {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
     {structurizeNestedEscapes, "%u function(s) with nested early exits structurized"},  // after the rewrites that change the control flow
     {bitTestCompares, "%u compare(s) of a 0/1 value with 1 in a vertex/fragment module done as a compare with 0"},
