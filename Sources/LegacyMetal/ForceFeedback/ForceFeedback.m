@@ -10,13 +10,17 @@
 static const char kApplesPath[] = "/System/Library/Frameworks/ForceFeedback.framework/Versions/A/ForceFeedback";
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 typedef struct { uint64_t address, modified, inode; uint32_t path, padding; } CachedImage;
-enum { kRegionStartField = 0xE0, kImagesField = 0x1C0 };  // of the cache's header: where it was built for, its images' offset and count
+typedef struct { uint64_t address, size, fileOffset; uint32_t mostProtection, protection; } CachedMapping;
+// Of the cache's header: the offset of its mappings, which start where the header ends, and its images' offset and count (macOS 12 and newer)
+enum { kMappingsField = 0x10, kImagesField = 0x1C0, kHeaderWithImages = kImagesField + 2 * sizeof(uint32_t) };
 
 static const struct mach_header_64 *appleLibrary(intptr_t *slide) {
     size_t length;
     const char *cache = _dyld_get_shared_cache_range(&length);
     if (!cache || strncmp(cache, "dyld_v1", 7)) return NULL;
-    *slide = (intptr_t)cache - *(const intptr_t *)(cache + kRegionStartField);
+    const uint32_t mappings = *(const uint32_t *)(cache + kMappingsField);
+    if (mappings < kHeaderWithImages) return NULL;
+    *slide = (intptr_t)cache - (intptr_t)((const CachedMapping *)(cache + mappings))->address;
     const uint32_t *images = (const uint32_t *)(cache + kImagesField);
     const CachedImage *image = (const CachedImage *)(cache + images[0]);
     for (uint32_t i = 0; i < images[1]; i++)
@@ -64,6 +68,7 @@ static const uint8_t *exportsOf(const struct mach_header_64 *library, intptr_t s
         const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
         if (command->cmd == LC_SEGMENT_64 && !strcmp(segment->segname, SEG_LINKEDIT)) linkEdit = (const uint8_t *)(segment->vmaddr + slide - segment->fileoff);
         if (command->cmd == LC_DYLD_EXPORTS_TRIE) offset = ((const struct linkedit_data_command *)command)->dataoff;
+        if (command->cmd == LC_DYLD_INFO_ONLY) offset = ((const struct dyld_info_command *)command)->export_off;
     }
     return linkEdit && offset ? linkEdit + offset : NULL;
 }
