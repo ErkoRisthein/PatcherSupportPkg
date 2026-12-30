@@ -6513,20 +6513,51 @@ struct WithoutStructurizer {
     WithoutStructurizer() { compilingWithoutStructurizer = true; }
     ~WithoutStructurizer() { compilingWithoutStructurizer = false; }
 };
+// A call through a visible_function_table has no function the plugin could compile in, and its uniformity analysis crashes on that, and with it the
+// compiler service, which macOS starts again only after 10 seconds: each such shader kept an app waiting, and gave it no reason. It's refused
+// before the plugin sees it. A shader that never gets to such a call is fine: the clean-up takes the call out. (n90)
+static bool callsThroughTable(LLVMValueRef instruction) {
+    if (!LLVMIsACallInst(instruction)) return false;
+    LLVMValueRef called = LLVMGetCalledValue(instruction);
+    return !LLVMIsAConstant(called) && !LLVMIsAInlineAsm(called);
+}
+static bool callsThroughTables(LLVMModuleRef module) {
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+        for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(f); block; block = LLVMGetNextBasicBlock(block))
+            for (LLVMValueRef i = LLVMGetFirstInstruction(block); i; i = LLVMGetNextInstruction(i))
+                if (callsThroughTable(i)) return true;
+    return false;
+}
+static void takeOutUnreachedCode(LLVMModuleRef module) {
+    LLVMPassManagerRef cleanUp = LLVMCreatePassManager();
+    LLVMAddCFGSimplificationPass(cleanUp);
+    LLVMRunPassManager(cleanUp, module);
+    LLVMDisposePassManager(cleanUp);
+}
+static const char *reasonToRefuse(LLVMModuleRef module) {
+    if (disabled("INTEL_REFUSE_TABLES_FIX") || !callsThroughTables(module)) return nullptr;
+    takeOutUnreachedCode(module);
+    return callsThroughTables(module) ? "This GPU's compiler does not support visible_function_table" : nullptr;
+}
 using BuildRequest = int (*)(void *compiler, void *request, uintptr_t, unsigned flags, LLVMModuleRef module, uintptr_t,
-                             uintptr_t, uintptr_t, uintptr_t, void **reply, size_t *replySize, uintptr_t);
+                             uintptr_t, uintptr_t, uintptr_t, void **reply, size_t *replySize, char **message);
 static BuildRequest originalBuildRequest;
 static int hookedBuildRequest(void *compiler, void *request, uintptr_t a2, unsigned flags, LLVMModuleRef module, uintptr_t a5,
-                              uintptr_t a6, uintptr_t a7, uintptr_t a8, void **reply, size_t *replySize, uintptr_t a11) {
+                              uintptr_t a6, uintptr_t a7, uintptr_t a8, void **reply, size_t *replySize, char **message) {
+    if (const char *reason = module ? reasonToRefuse(module) : nullptr) {
+        if (logging()) fprintf(stderr, "[inteltex] refused: %s\n", reason);
+        if (message) *message = strdup(reason);
+        return 1;
+    }
     escapes::Functions functions;
     LLVMMemoryBufferRef asItCame = module && !functionsToStructurize(module, functions).empty() ? LLVMWriteBitcodeToMemoryBuffer(module) : nullptr;
     structurizedInThisRequest = 0;
-    int result = originalBuildRequest(compiler, request, a2, flags, module, a5, a6, a7, a8, reply, replySize, a11);
+    int result = originalBuildRequest(compiler, request, a2, flags, module, a5, a6, a7, a8, reply, replySize, message);
     LLVMModuleRef fresh = nullptr;
     if (result && asItCame && structurizedInThisRequest && !LLVMParseBitcodeInContext2(LLVMGetModuleContext(module), asItCame, &fresh)) {
         if (logging()) fprintf(stderr, "[inteltex] the structurized shader didn't compile (%d): compiling it without the structurizer\n", result);
         WithoutStructurizer duringThisCall;
-        result = originalBuildRequest(compiler, request, a2, flags, fresh, a5, a6, a7, a8, reply, replySize, a11);
+        result = originalBuildRequest(compiler, request, a2, flags, fresh, a5, a6, a7, a8, reply, replySize, message);
     }
     if (fresh) LLVMDisposeModule(fresh);
     if (asItCame) LLVMDisposeMemoryBuffer(asItCame);
