@@ -4346,6 +4346,39 @@ static unsigned addMissingFunctions(LLVMModuleRef module) {
     return (unsigned)calls.size();
 }
 
+// The library's pack_float_to_snorm10a2 and its half version put a negative value's sign bits over the fields above it, and pack a
+// negative alpha as 0. Each field is packed on its own, and only its bits are kept; the negative alphas come from -alpha. (i111)
+static unsigned packSignedFields(LLVMModuleRef module) {
+    if (disabled("INTEL_SNORM_PACK_FIX")) return 0;
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(context);
+    std::vector<LLVMValueRef> calls;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        if (strncmp(LLVMGetValueName(f), "air.pack.snorm.rgb10a2.", 23)) continue;
+        for (LLVMUseRef u = LLVMGetFirstUse(f); u; u = LLVMGetNextUse(u))
+            if (LLVMIsACallInst(LLVMGetUser(u))) calls.push_back(LLVMGetUser(u));
+    }
+    if (calls.empty()) return 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    for (LLVMValueRef call : calls) {
+        LLVMPositionBuilderBefore(b, call);
+        LLVMValueRef colour = LLVMGetOperand(call, 0), pack = LLVMGetOperand(call, 1);
+        auto channel = [&](unsigned k) { return LLVMBuildExtractElement(b, colour, LLVMConstInt(i32, k, false), ""); };
+        auto packedAlone = [&](LLVMValueRef value, unsigned k) {
+            static const unsigned kFields[4] = {0x3ff, 0x3ffu << 10, 0x3ffu << 20, 3u << 30};
+            LLVMValueRef alone = LLVMBuildInsertElement(b, LLVMConstNull(LLVMTypeOf(colour)), value, LLVMConstInt(i32, k, false), "");
+            return LLVMBuildAnd(b, LLVMBuildCall(b, pack, &alone, 1, ""), LLVMConstInt(i32, kFields[k], false), "");
+        };
+        LLVMValueRef alpha = channel(3), minusAlpha = LLVMBuildFSub(b, LLVMConstNull(LLVMTypeOf(alpha)), alpha, "");
+        LLVMValueRef packed = LLVMBuildSub(b, packedAlone(alpha, 3), packedAlone(minusAlpha, 3), "");
+        for (unsigned k = 0; k < 3; k++) packed = LLVMBuildOr(b, packed, packedAlone(channel(k), k), "");
+        LLVMReplaceAllUsesWith(call, packed);
+        LLVMInstructionEraseFromParent(call);
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)calls.size();
+}
+
 // ---- constexpr samplers of our own -----------------------------------------------------------------------------------
 static LLVMValueRef constexprSampler(LLVMModuleRef module, const char *name, uint64_t word, LLVMTypeRef type) {
     LLVMValueRef state = LLVMGetNamedGlobal(module, name);
@@ -7887,6 +7920,7 @@ static const ModuleFix kModuleFixes[] = {
     {foldConstantSaturation, "%u addsat / subsat of constants folded"},
     {expandSaturation, "%u 32-bit addsat / signed subsat written out as add, compares and selects"},  // after the fold: what's left may still become constant in the plugin's passes
     {addMissingFunctions, "%u call(s) of functions that the plugin's library lacks or has wrong written out"},
+    {packSignedFields, "%u snorm10a2 pack(s) done field by field"},
     {exactMadSat, "%u madsat / mulhi / madhi call(s) done with 32-bit operations"},
     {exact64BitMultiplies, "%u 64-bit multiply / mulhi / madhi call(s) built from 32-bit limbs"},
     {cubeReads, "%u cube read(s) in vertex/fragment functions given the hardware's coordinates"},
