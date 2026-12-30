@@ -117,6 +117,10 @@ static void toBuffer(id self, SEL _cmd, id texture, NSUInteger slice, NSUInteger
     }
     if (copiesDepthLevelWrong(from, size, options))
         return afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) { readDepth(commandBuffer, from, size, to); });
+    if (copiesFaceTooEarly(from))
+        return afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) {
+            copyAfterEmptyPass(commandBuffer, from.texture, ^(id<MTLBlitCommandEncoder> encoder) { toBufferByRow(encoder, from, size, to, options); });
+        });
     toBufferByRow(self, from, size, to, options);
 }
 
@@ -180,9 +184,13 @@ static void between(id self, SEL _cmd, id source, NSUInteger sourceSlice, NSUInt
             writeDepth(commandBuffer, rows, size, to);
         });
     BOOL writesStencil = !(options & MTLBlitOptionDepthFromDepthStencil);
-    keepingDeeperDepth(self, to, writesStencil, ^{ driverBetween(self, from, size, to, options); });
-    rewriteCopied(self, to, size, options);
-    textureWrittenByBlit(self, to.texture);
+    void (^copy)(id<MTLBlitCommandEncoder>) = ^(id<MTLBlitCommandEncoder> encoder) {
+        keepingDeeperDepth(encoder, to, writesStencil, ^{ driverBetween(encoder, from, size, to, options); });
+        rewriteCopied(encoder, to, size, options);
+        textureWrittenByBlit(encoder, to.texture);
+    };
+    if (!copiesFaceTooEarly(from)) return copy(self);
+    afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) { copyAfterEmptyPass(commandBuffer, from.texture, copy); });
 }
 
 // The methods without options do in the driver what those with options do for MTLBlitOptionNone, so they go there.

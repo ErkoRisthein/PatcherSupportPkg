@@ -54,6 +54,8 @@ void installIntelBlitEnds(void);
 // IntelDepthCopies.m
 void rewriteCopied(id<MTLBlitCommandEncoder> blit, Place to, MTLSize size, MTLBlitOption options);
 BOOL copiesDepthLevelWrong(Place place, MTLSize size, MTLBlitOption options);
+BOOL copiesFaceTooEarly(Place from);
+void copyAfterEmptyPass(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> cube, void (^copy)(id<MTLBlitCommandEncoder> encoder));
 void readDepth(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize size, Rows to);
 void writeDepth(id<MTLCommandBuffer> commandBuffer, Rows from, MTLSize size, Place to);
 void keepingDeeperDepth(id<MTLBlitCommandEncoder> blit, Place to, BOOL writesStencil, dispatch_block_t copy);
