@@ -4400,15 +4400,19 @@ static unsigned addMissingFunctions(LLVMModuleRef module) {
 
 // The library's pack_float_to_snorm10a2 and its half version put a negative value's sign bits over the fields above it, and pack a
 // negative alpha as 0. Each field is packed on its own, and only its bits are kept; the negative alphas come from -alpha. (i111)
+// Haswell's modules reach the pass manager twice, so the calls that pack one field are marked.
 static unsigned packSignedFields(LLVMModuleRef module) {
     if (disabled("INTEL_SNORM_PACK_FIX")) return 0;
     LLVMContextRef context = LLVMGetModuleContext(module);
     LLVMTypeRef i32 = LLVMInt32TypeInContext(context);
+    static const char kMark[] = "legacymetal.packed_field";
+    const unsigned mark = LLVMGetMDKindIDInContext(context, kMark, sizeof kMark - 1);
+    LLVMValueRef marker = LLVMMDNodeInContext(context, nullptr, 0);
     std::vector<LLVMValueRef> calls;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
         if (strncmp(LLVMGetValueName(f), "air.pack.snorm.rgb10a2.", 23)) continue;
         for (LLVMUseRef u = LLVMGetFirstUse(f); u; u = LLVMGetNextUse(u))
-            if (LLVMIsACallInst(LLVMGetUser(u))) calls.push_back(LLVMGetUser(u));
+            if (LLVMValueRef user = LLVMGetUser(u); LLVMIsACallInst(user) && !LLVMGetMetadata(user, mark)) calls.push_back(user);
     }
     if (calls.empty()) return 0;
     LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
@@ -4419,7 +4423,9 @@ static unsigned packSignedFields(LLVMModuleRef module) {
         auto packedAlone = [&](LLVMValueRef value, unsigned k) {
             static const unsigned kFields[4] = {0x3ff, 0x3ffu << 10, 0x3ffu << 20, 3u << 30};
             LLVMValueRef alone = LLVMBuildInsertElement(b, LLVMConstNull(LLVMTypeOf(colour)), value, LLVMConstInt(i32, k, false), "");
-            return LLVMBuildAnd(b, LLVMBuildCall(b, pack, &alone, 1, ""), LLVMConstInt(i32, kFields[k], false), "");
+            LLVMValueRef field = LLVMBuildCall(b, pack, &alone, 1, "");
+            LLVMSetMetadata(field, mark, marker);
+            return LLVMBuildAnd(b, field, LLVMConstInt(i32, kFields[k], false), "");
         };
         LLVMValueRef alpha = channel(3), minusAlpha = LLVMBuildFSub(b, LLVMConstNull(LLVMTypeOf(alpha)), alpha, "");
         LLVMValueRef packed = LLVMBuildSub(b, packedAlone(alpha, 3), packedAlone(minusAlpha, 3), "");
