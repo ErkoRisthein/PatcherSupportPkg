@@ -25,7 +25,7 @@
 // AMD_BRONZE_STENCIL_DEPTH=0 only item 12 (AMD_BRONZE_STENCIL_DEPTH_STATE=0 only its depth/stencil state copies),
 // AMD_BRONZE_VIEWPORTS=0 only item 13, AMD_BRONZE_VIEW_UPLOADS=0 only item 14,
 // AMD_BRONZE_LOGIC_OPERATION=0 only item 15, AMD_BRONZE_FMASK=0 only item 16, AMD_BRONZE_PARALLEL=0 only the changes to
-// parallel passes;
+// parallel passes, AMD_BRONZE_HEAP_TEXTURES=0 only those to textures from heaps, AMD_BRONZE_HEAP_DEPTH=0 only that their depth stays uncompressed;
 // AMD_BRONZE_VERBOSE=1 logs.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -775,19 +775,42 @@ static NewHeapTextureIMP origNewHeapTexture;
 static NewHeapTextureAtIMP origNewHeapTextureAt;
 static HeapTextureSizeIMP origHeapTextureSize;
 
+// Their depth stays uncompressed: after hundreds of heaps in the same memory, passes, shaders and copies saw old texels in depth textures that
+// had a compression table. ../tools/redirect_calls.py makes the driver ask here for the table's layout. Test: tools/depthfuzz.m, seeds 1 to 2500.
+typedef int (*AddrComputeHtileInfoFn)(void *, const void *, void *);
+static AddrComputeHtileInfoFn origAddrComputeHtileInfo;
+static __thread BOOL creatingHeapTexture;
+static int addrComputeHtileInfo(void *lib, const void *in, void *out) {
+    enum { kNotSupported = 4 };
+    return creatingHeapTexture ? kNotSupported : origAddrComputeHtileInfo(lib, in, out);
+}
+static void withHeapTextureLayout(void *descriptor, void *(^make)(void *descriptor)) {
+    creatingHeapTexture = YES;
+    __block BOOL made = NO;
+    withChangedLayout((__bridge MTLTextureDescriptor *)descriptor, ^(void *changed) {
+        void *texture = make(changed);
+        made = texture != NULL;
+        return texture;
+    });
+    if (!made) make(descriptor);
+    creatingHeapTexture = NO;
+}
+
 static void *newHeapTexture(void *self, SEL _cmd, void *descriptor) {
     __block void *texture = NULL;
-    withChangedLayout((__bridge id)descriptor, ^(void *changed) { return texture = origNewHeapTexture(self, _cmd, changed); });
-    return texture ?: origNewHeapTexture(self, _cmd, descriptor);
+    withHeapTextureLayout(descriptor, ^(void *changed) { return texture = origNewHeapTexture(self, _cmd, changed); });
+    return texture;
 }
 static void *newHeapTextureAt(void *self, SEL _cmd, void *descriptor, NSUInteger offset) {
     __block void *texture = NULL;
-    withChangedLayout((__bridge id)descriptor, ^(void *changed) { return texture = origNewHeapTextureAt(self, _cmd, changed, offset); });
-    return texture ?: origNewHeapTextureAt(self, _cmd, descriptor, offset);
+    withHeapTextureLayout(descriptor, ^(void *changed) { return texture = origNewHeapTextureAt(self, _cmd, changed, offset); });
+    return texture;
 }
 static MTLSizeAndAlign heapTextureSize(void *self, SEL _cmd, void *descriptor) {
     __block MTLSizeAndAlign size;
+    creatingHeapTexture = YES;
     withChangedLayout((__bridge id)descriptor, ^(void *changed) { size = origHeapTextureSize(self, _cmd, changed); return (void *)NULL; });
+    creatingHeapTexture = NO;
     return size;
 }
 
@@ -1182,14 +1205,20 @@ static void finishDepthMipRoute(id<MTLCommandBuffer> commandBuffer, NSArray *rou
     copyDepthStencil(commandBuffer, route[0], 0, 0, route[1], [route[2] unsignedIntegerValue], [route[3] unsignedIntegerValue], size);
 }
 
-// ../tools/redirect_calls.py makes the driver call the function through a pointer.
-static void installDepthMipFix(const char *driverPath) {
-    void *driver = dlopen(driverPath, RTLD_NOLOAD | RTLD_LAZY);
-    void *function = driver ? dlsym(driver, "AddrComputeSurfaceInfo") : NULL;
+// ../tools/redirect_calls.py makes the driver call both functions through pointers.
+static void *redirect(void *driver, const char *name, void *replacement) {
+    void *function = driver ? dlsym(driver, name) : NULL;
     void **pointer = function ? redirectedCallPointer(function) : NULL;
-    if (!pointer) return;
-    origAddrComputeSurfaceInfo = (AddrComputeSurfaceInfoFn)function;
-    *pointer = (void *)addrComputeSurfaceInfo;
+    if (!pointer) return NULL;
+    *pointer = replacement;
+    return function;
+}
+static void installLayoutHooks(const char *driverPath) {
+    void *driver = dlopen(driverPath, RTLD_NOLOAD | RTLD_LAZY);
+    if (!disabled("AMD_BRONZE_DEPTH_MIPS"))
+        origAddrComputeSurfaceInfo = (AddrComputeSurfaceInfoFn)redirect(driver, "AddrComputeSurfaceInfo", (void *)addrComputeSurfaceInfo);
+    if (!disabled("AMD_BRONZE_HEAP_DEPTH"))
+        origAddrComputeHtileInfo = (AddrComputeHtileInfoFn)redirect(driver, "AddrComputeHtileInfo", (void *)addrComputeHtileInfo);
 }
 
 // ---- 15. Logic operations ---------------------------------------------------------------------------------------------
@@ -1312,7 +1341,7 @@ __attribute__((constructor)) static void init(void) {
         if (length < sizeof kSuffix - 1 || strcmp(name + length - (sizeof kSuffix - 1), kSuffix)) continue;
         installViewFix((const struct mach_header_64 *)_dyld_get_image_header(i));
         installMipFix();
-        if (!disabled("AMD_BRONZE_DEPTH_MIPS")) installDepthMipFix(name);  // before the render pass hooks, which route for it
+        installLayoutHooks(name);  // before the render pass hooks, which route for item 10
         installRenderPassHooks();
         installDepthStateCopies();  // item 12, for the encoders installRenderPassHooks marks
         installCopyFix();

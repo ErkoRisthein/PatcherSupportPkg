@@ -2,8 +2,9 @@
 
 usage: python3 redirect_calls.py <in> <out> <function's symbol> <number of calls>
 Every call of the function goes to a stub in the free space between the load commands and the first section, which jumps to the
-pointer, or to the function itself while the pointer is 0. The pointer is in the free space at the end of the segment __DATA. Changing
-the function's code at run time instead would need amfi=0x80: macOS ends hardened processes for that.
+pointer, or to the function itself while the pointer is 0. The pointer is in the free space at the end of the segment __DATA. For a second
+function of the same driver, run it again on the output.
+Changing the function's code at run time instead would need amfi=0x80: macOS ends hardened processes for that.
 The input must be unsigned (codesign --remove-signature first); sign the output afterwards.
 """
 
@@ -51,7 +52,7 @@ assert segments[b"__TEXT"][2] == 0 and stub >= 32 + sizeofcmds + 64, "no room fo
 
 address, size, _, _ = segments[b"__DATA"]
 end = max(s[2] + s[3] for s in sections if s[0] == b"__DATA")
-pointer = (end + 7) & ~7
+pointer = ((end + 7) & ~7) + 8 * places.index(stub)  # a second function's pointer comes after the first one's
 assert pointer + 8 <= address + size, "no room for the pointer"
 file_offset = pointer - address + segments[b"__DATA"][2]
 if pointer + 8 <= address + segments[b"__DATA"][3]:
