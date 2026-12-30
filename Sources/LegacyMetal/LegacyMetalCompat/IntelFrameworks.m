@@ -1,4 +1,4 @@
-// What MPS and MetalFX get wrong about the Haswell and Ivy Bridge GPUs.
+// What MPS gets wrong about the Haswell and Ivy Bridge GPUs.
 #import "IntelDrivers.h"
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
@@ -44,50 +44,22 @@ static void fixMatrices(void) {
     class_addMethod(matrix, encode, (IMP)encodeMatrices, kEncodeTypes);
 }
 
-// MetalFX's temporal scaler needs quad-group functions, which these GPUs don't have, yet says it supports them, and the first frame
-// crashes the app. It says no and isn't made; the spatial scaler works. (s58)
-static BOOL (*originalSupports)(id, SEL, id);
-static BOOL supportsDevice(id self, SEL _cmd, id device) { return !isIntelDevice(device) && originalSupports(self, _cmd, device); }
-static id (*originalNewScaler)(id, SEL, id) NS_RETURNS_RETAINED;
-static id newScaler(id self, SEL _cmd, id device) NS_RETURNS_RETAINED;
-static id newScaler(id self, SEL _cmd, id device) { return isIntelDevice(device) ? nil : originalNewScaler(self, _cmd, device); }
-static id (*originalNewCompilerScaler)(id, SEL, id, id) NS_RETURNS_RETAINED;
-static id newCompilerScaler(id self, SEL _cmd, id device, id compiler) NS_RETURNS_RETAINED;
-static id newCompilerScaler(id self, SEL _cmd, id device, id compiler) {
-    return isIntelDevice(device) ? nil : originalNewCompilerScaler(self, _cmd, device, compiler);
-}
-// Stores the original before the replacement is in place: these run while the app's threads may already call the methods.
-static void replaceLate(Method method, IMP replacement, IMP *original) {
-    if (!method) return;
-    *original = method_getImplementation(method);
-    method_setImplementation(method, replacement);
-}
-static void fixTemporalScaler(void) {
-    Class scaler = objc_getClass("MTLFXTemporalScalerDescriptor");
-    if (originalSupports || !scaler) return;
-    replaceLate(class_getInstanceMethod(scaler, sel_getUid("newTemporalScalerWithDevice:")), (IMP)newScaler, (IMP *)&originalNewScaler);
-    replaceLate(class_getInstanceMethod(scaler, sel_getUid("newTemporalScalerWithDevice:compiler:")), (IMP)newCompilerScaler, (IMP *)&originalNewCompilerScaler);
-    replaceLate(class_getClassMethod(scaler, @selector(supportsDevice:)), (IMP)supportsDevice, (IMP *)&originalSupports);
-    report("MetalFX's temporal scaler reported as not supported");
-}
-
-static void fixFrameworks(void) {
+static void fixMatricesOnce(void) {
     @synchronized(objc_getClass("MTLIGComputePipelineState")) {
         fixMatrices();
-        fixTemporalScaler();
     }
 }
-// Frameworks loaded later: their classes are there only after this call, so an app that asks MetalFX at once is still told yes.
+// MPS loaded later: its classes are there only after this call.
 static void imageAdded(const struct mach_header *image, intptr_t slide) {
     Dl_info info;
-    if ((originalSupports && inheritedEncode) || !dladdr(image, &info) || !info.dli_fname) return;
+    if (inheritedEncode || !dladdr(image, &info) || !info.dli_fname) return;
     const char *name = fileName(info.dli_fname);
-    if (!strcmp(name, "MetalFX") || !strcmp(name, "MPSNDArray")) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ fixFrameworks(); });
+    if (!strcmp(name, "MPSNDArray")) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ fixMatricesOnce(); });
 }
 
 void installIntelFrameworks(void) {
     if (originalWidth || !objc_getClass("MTLIGComputePipelineState") || switchedOff("LEGACY_METAL_INTEL_FRAMEWORKS")) return;
     originalWidth = (void *)replaceMethod("MTLIGComputePipelineState", "threadExecutionWidth", (IMP)threadExecutionWidth);
-    fixFrameworks();
+    fixMatricesOnce();
     _dyld_register_func_for_add_image(imageAdded);
 }
