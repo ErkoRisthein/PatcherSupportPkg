@@ -1486,6 +1486,35 @@ static unsigned plainSaturatingAddSub(void *module) {
     return rewritten;
 }
 
+// libAMDIL902 computes the tanh of a half in a way that overflows from |x| = 44 on: NaN instead of 1 (a41). In halves tanh is 1
+// from 5 on, so the argument is kept within a limit well between the two.
+static const double kTanhLimit = 10;
+static void *keptWithin(double limit, void *value, void *before) {  // vectors lane by lane; NaN stays NaN
+    void *type = typeOf(value), *most = api.constantFP(type, limit), *least = api.constantFP(type, -limit);
+    char *notAbove = api.userNew(96, 3), *notBelow = api.userNew(96, 3);
+    api.selectInit(notAbove, api.cmpCreate(kOpcodeFCmp, kPredicateOGT, value, most, &kNoName, before), most, value, &kNoName, before);
+    api.selectInit(notBelow, api.cmpCreate(kOpcodeFCmp, kPredicateOLT, notAbove, least, &kNoName, before), least, notAbove, &kNoName, before);
+    return notBelow;
+}
+static unsigned halfTanhsInRange(void *module) {
+    if (disabled("AMD_HALF_TANH_FIX") || !api.constantFP || !api.selectInit) return 0;
+    static const char *const kNames[] = {"air.tanh.f16", "air.tanh.v2f16", "air.tanh.v3f16", "air.tanh.v4f16"};
+    unsigned rewritten = 0;
+    for (int n = 0; n < 4; n++) {
+        void *function = api.getFunction(module, kNames[n], strlen(kNames[n]));
+        if (!function) continue;
+        for (void *use = firstUse(function); use;) {
+            void *call = api.getUser(use);
+            use = nextUse(use);
+            if (!isCall(call, function, 2)) continue;
+            void *argument = operand(call, 0);
+            api.replaceUsesOfWith(call, argument, keptWithin(kTanhLimit, argument, call));
+            rewritten++;
+        }
+    }
+    return rewritten;
+}
+
 // SC folds bitalign by a multiple of 8 the wrong way when it knows both operands: rotate(37u, 24u) came out 0x2500
 // (a14). air.rotate becomes (x << m) | (x >> ((width - m) & (width - 1))), m = n & (width - 1). Rotates that can't meet
 // the bug stay calls (of 0 or ~0, or by a constant that isn't a nonzero multiple of 8): as shifts folded to constants
@@ -2900,6 +2929,7 @@ static const ModuleFix kModuleFixes[] = {
     {singleBitTests, "%u single-bit test(s) done as bit-field extracts"},
     {plainSaturatingAddSub, "%u unsigned saturating add/sub call(s) done as arithmetic"},
     {rotatesAsShifts, "%u rotate call(s) done as shifts"},
+    {halfTanhsInRange, "%u tanh call(s) on halves kept in range"},
     {privateArrayIndexedStores, "%u variable-index private array store(s) done per element"},
 };
 
