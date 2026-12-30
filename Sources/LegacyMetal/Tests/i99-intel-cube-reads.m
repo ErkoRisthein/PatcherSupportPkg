@@ -2,7 +2,8 @@
 // direction; the driver works around it in kernels that only read the cube, not in vertex and fragment functions, which got other texels.
 // Checks: cubes of float, half, uint, short and depth formats, three sizes, two levels, every texel of every face; read by a vertex, a
 // fragment and a compute function that only reads the texture, and by ones that sample it too; cube arrays the same way, of which vertex and
-// fragment functions read the first cube only (i107). Argument: GPU name.
+// fragment functions read the first cube only (i107). With access::read_write, which the plain read has no part in, the fix itself broke
+// them; those are checked at level 0 (i118). Argument: GPU name.
 #import "repro.h"
 
 typedef struct { const char *name, *type; MTLPixelFormat format; int channels, channelBytes; BOOL isFloat, isDepth; } Kind;
@@ -15,17 +16,26 @@ enum { kKindCount = sizeof kKinds / sizeof *kKinds, kLevels = 2, kCubes = 3, kRo
 static const int kSizes[] = {2, 7, 32};
 typedef enum { kVertex, kFragment, kCompute, kStages } Stage;
 static const char *const kStageNames[] = {"vertex", "fragment", "compute"};
-
 static id<MTLDevice> dev;
 static id<MTLCommandQueue> queue;
 
+typedef enum { kReads, kReadsAndSamples, kReadsAndWrites, kUses } Use;
+static const char *const kUseNames[] = {"", " that samples it too", " with access::read_write"};
+static int levelsFor(Use use) { return use == kReadsAndWrites ? 1 : kLevels; }
+static BOOL isPossible(const Kind *k, Use use) {
+    if (use != kReadsAndWrites) return YES;
+    const MTLReadWriteTextureTier tier = dev.readWriteTextureSupport;
+    return !k->isDepth && (tier == MTLReadWriteTextureTier2 || (tier == MTLReadWriteTextureTier1 && k->format == MTLPixelFormatR32Float));
+}
+
 static int valueAt(int x, int y, int face, int level) { return (x + 3 * y + 41 * face + 7 * level + 1) % 125; }  // fits every format
 
-static NSString *source(const Kind *k, BOOL isArray, BOOL samples) {
-    NSString *type = [NSString stringWithFormat:@"%s%s<%s>", k->isDepth ? "depthcube" : "texturecube", isArray ? "_array" : "", k->type];
+static NSString *source(const Kind *k, BOOL isArray, Use use) {
+    NSString *type = [NSString stringWithFormat:@"%s%s<%s%s>", k->isDepth ? "depthcube" : "texturecube", isArray ? "_array" : "", k->type,
+                      use == kReadsAndWrites ? ", access::read_write" : ""];
     NSString *layer = isArray ? @", p.layer" : @"", *first = k->isDepth ? @"" : @".x";
     NSString *read = [NSString stringWithFormat:@"int(float(t.read(at, p.face%@, p.level)%@) * %s)", layer, first, k->isDepth ? "125 + 0.5" : "1"];
-    NSString *sample = samples ? [NSString stringWithFormat:@" + (p.isNever ? int(t.sample(near, float3(at.x, 1, 2)%@, level(0))%@) : 0)", layer, first] : @"";
+    NSString *sample = use == kReadsAndSamples ? [NSString stringWithFormat:@" + (p.isNever ? int(t.sample(near, float3(at.x, 1, 2)%@, level(0))%@) : 0)", layer, first] : @"";
     return [NSString stringWithFormat:
         @"#include <metal_stdlib>\nusing namespace metal;\n"
          "constexpr sampler near(filter::nearest);\n"
@@ -43,11 +53,12 @@ static NSString *source(const Kind *k, BOOL isArray, BOOL samples) {
          "                      uint2 at [[thread_position_in_grid]]) { out[at.y * p.size + at.x] = texel(t, at, p); }\n", type, read, sample];
 }
 
-static id<MTLTexture> newCubes(const Kind *k, BOOL isArray, int size, id<MTLCommandBuffer> commands) {
+static id<MTLTexture> newCubes(const Kind *k, BOOL isArray, Use use, int size, id<MTLCommandBuffer> commands) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:k->format size:size mipmapped:NO];
     d.textureType = isArray ? MTLTextureTypeCubeArray : MTLTextureTypeCube;
     d.arrayLength = isArray ? kCubes : 1;
     d.mipmapLevelCount = kLevels;
+    if (use == kReadsAndWrites) d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     d.storageMode = MTLStorageModePrivate;
     id<MTLTexture> texture = [dev newTextureWithDescriptor:d];
     id<MTLBlitCommandEncoder> e = [commands blitCommandEncoder];
@@ -111,11 +122,11 @@ static id newPipeline(id<MTLLibrary> library, Stage stage, NSError **error) {
     return [dev newRenderPipelineStateWithDescriptor:d error:error];
 }
 
-static int wrongTexels(const Kind *k, BOOL isArray, id pipeline, Stage stage, int size, int *all) {  // -1: the GPU failed
+static int wrongTexels(const Kind *k, BOOL isArray, Use use, id pipeline, Stage stage, int size, int *all) {  // -1: the GPU failed
     id<MTLCommandBuffer> commands = [queue commandBuffer];
-    id<MTLTexture> texture = newCubes(k, isArray, size, commands);
+    id<MTLTexture> texture = newCubes(k, isArray, use, size, commands);
     NSMutableArray<id<MTLBuffer>> *results = [NSMutableArray array];
-    for (int level = 0; level < kLevels; level++) for (int slice = 0; slice < (isArray ? 6 * kCubes : 6); slice++) {
+    for (int level = 0; level < levelsFor(use); level++) for (int slice = 0; slice < (isArray ? 6 * kCubes : 6); slice++) {
         uint32_t side = size >> level;
         [results addObject:[dev newBufferWithLength:side * side * sizeof(int) options:MTLResourceStorageModeShared]];
         encodeRead(commands, pipeline, stage, texture, results.lastObject, (uint32_t[]){slice % 6, slice / 6, level, side, 0});
@@ -124,7 +135,7 @@ static int wrongTexels(const Kind *k, BOOL isArray, id pipeline, Stage stage, in
     [commands waitUntilCompleted];
     if (commands.error) return -1;
     int wrong = 0, index = 0;
-    for (int level = 0; level < kLevels; level++) for (int slice = 0; slice < (isArray ? 6 * kCubes : 6); slice++) {
+    for (int level = 0; level < levelsFor(use); level++) for (int slice = 0; slice < (isArray ? 6 * kCubes : 6); slice++) {
         const int *got = results[index++].contents, side = size >> level;
         for (int i = 0; i < side * side; i++) wrong += got[i] != valueAt(i % side, i / side, slice, level), (*all)++;
     }
@@ -139,20 +150,21 @@ int main(int argc, char **argv) {
         queue = [dev newCommandQueue];
         NSString *first = nil;
         int wrongReads = 0, reads = 0;
-        for (int kind = 0; kind < kKindCount; kind++) for (int isArray = 0; isArray < 2; isArray++) for (int samples = 0; samples < 2; samples++) @autoreleasepool {
+        for (int kind = 0; kind < kKindCount; kind++) for (int isArray = 0; isArray < 2; isArray++) for (Use use = 0; use < kUses; use++) @autoreleasepool {
             const Kind *k = &kKinds[kind];
+            if (!isPossible(k, use)) continue;
             NSError *error = nil;
-            id<MTLLibrary> library = [dev newLibraryWithSource:[reproUniqueComment() stringByAppendingString:source(k, isArray, samples)] options:nil error:&error];
+            id<MTLLibrary> library = [dev newLibraryWithSource:[reproUniqueComment() stringByAppendingString:source(k, isArray, use)] options:nil error:&error];
             if (!library) return FAIL(bug, "%s: %s", dev.name.UTF8String, error.localizedDescription.UTF8String);
             for (Stage stage = 0; stage < kStages; stage++) {
                 id pipeline = newPipeline(library, stage, &error);
                 for (int size = 0; size < 3; size++) {
-                    int all = 0, wrong = pipeline ? wrongTexels(k, isArray, pipeline, stage, kSizes[size], &all) : -1;
+                    int all = 0, wrong = pipeline ? wrongTexels(k, isArray, use, pipeline, stage, kSizes[size], &all) : -1;
                     reads++;
                     if (!wrong) continue;
                     wrongReads++;
                     NSString *what = [NSString stringWithFormat:@"%s cube%s of %d texels in a %s function%s: %@", k->name, isArray ? " array" : "", kSizes[size],
-                                      kStageNames[stage], samples ? " that samples it too" : "", !pipeline ? @"doesn't compile" : wrong < 0 ? @"the GPU failed"
+                                      kStageNames[stage], kUseNames[use], !pipeline ? @"doesn't compile" : wrong < 0 ? @"the GPU failed"
                                       : [NSString stringWithFormat:@"%d of %d texels wrong", wrong, all]];
                     if (getenv("SHOW")) printf("%s\n", what.UTF8String);
                     if (!first) first = what;
