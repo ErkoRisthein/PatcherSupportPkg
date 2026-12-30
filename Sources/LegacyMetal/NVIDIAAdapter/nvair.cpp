@@ -51,6 +51,31 @@ static std::vector<LLVMValueRef> callsTo(LLVMValueRef f, int argCount = -1) {
     return calls;
 }
 
+struct EntryPoint { LLVMValueRef function; void *node; std::vector<LLVMValueRef> args; };
+// The defined functions an entry-point list (air.kernel, air.fragment, air.vertex) names, with their argument metadata.
+static std::vector<EntryPoint> entryPoints(LLVMModuleRef module, const char *list) {
+    std::vector<EntryPoint> out;
+    std::vector<LLVMValueRef> entries(LLVMGetNamedMetadataNumOperands(module, list));
+    if (entries.empty()) return out;
+    LLVMGetNamedMetadataOperands(module, list, entries.data());
+    for (LLVMValueRef entry : entries) {
+        std::vector<LLVMValueRef> parts = metadataOperands(entry);
+        void *node = metadataOf(entry);
+        if (parts.size() < 3 || !parts[0] || !node || LLVMIsDeclaration(parts[0])) continue;
+        out.push_back({parts[0], node, metadataOperands(parts[2])});
+    }
+    return out;
+}
+// Whether an argument's metadata gives it a name that starts like this
+static bool argumentNamed(const std::vector<LLVMValueRef> &f, const char *start) {
+    for (size_t k = 0; k + 1 < f.size(); k++) {
+        unsigned length = 0;
+        const char *name = isString(f[k], "air.arg_name") && LLVMIsAMDString(f[k + 1]) ? LLVMGetMDString(f[k + 1], &length) : nullptr;
+        if (name && length >= strlen(start) && !strncmp(name, start, strlen(start))) return true;
+    }
+    return false;
+}
+
 // ---- bodies for AIR intrinsics the plugin lacks ---------------------------------------------------------------------
 // AIR intrinsics newer than the plugin stay bare declarations that instruction selection rejects ("Unhandled
 // constant"): the 64-bit integer ones and quad_shuffle_xor get exact bodies, inlined afterwards; SIMD reductions and
@@ -1262,7 +1287,8 @@ static unsigned widenNarrowPrivateArrays(LLVMModuleRef module, Gen &g) {
 // ---- device loads in fragment functions at a negative 32-bit index --------------------------------------------------
 // Kepler faults on a load outside every buffer (a later command buffer fails), and helper lanes of ANGLE's PBO-upload
 // shaders compute wrapped indices: in fragment modules a 32-bit index with its top bit set, beyond any buffer on a 2 GB
-// card, reads element 0 instead. NVAIR_FRAGMENT_LOAD_GUARD. (n07)
+// card, reads element 0 instead. A signed one only from the start of a buffer argument: from a pointer into a buffer
+// (row[x - 1]) a negative index is right. NVAIR_FRAGMENT_LOAD_GUARD. (n07, n77)
 enum { kGuardAnd = 23, kGuardXor = 25, kPointerKind = 12 };  // LLVM-C's LLVMAnd, LLVMXor, LLVMPointerTypeKind
 static bool guardedIndex(LLVMValueRef x) {  // x & ~(x >> 31), as this pass writes it
     if (!LLVMIsAInstruction(x) || LLVMGetInstructionOpcode(x) != kGuardAnd) return false;
@@ -1271,6 +1297,9 @@ static bool guardedIndex(LLVMValueRef x) {  // x & ~(x >> 31), as this pass writ
 }
 static unsigned guardFragmentLoads(LLVMModuleRef module, Gen &g) {
     if (!LLVMGetNamedMetadataNumOperands(module, "air.fragment")) return 0;
+    std::set<LLVMValueRef> arguments;  // the entry points' own: a function's that isn't inlined can point anywhere
+    for (EntryPoint &entry : entryPoints(module, "air.fragment"))
+        for (unsigned i = 0; i < LLVMCountParams(entry.function); i++) arguments.insert(LLVMGetParam(entry.function, i));
     std::vector<LLVMValueRef> loads;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
@@ -1287,13 +1316,13 @@ static unsigned guardFragmentLoads(LLVMModuleRef module, Gen &g) {
         LLVMValueRef index = LLVMGetOperand(gep, n - 1);
         if (!LLVMIsAInstruction(index)) continue;
         unsigned op = LLVMGetInstructionOpcode(index);
-        if (op != LLVMZExt && op != LLVMSExt) continue;
+        if (op != LLVMZExt && (op != LLVMSExt || !arguments.count(LLVMGetOperand(gep, 0)))) continue;
         LLVMValueRef x = LLVMGetOperand(index, 0);
         if (!isInt(LLVMTypeOf(x), 32) || LLVMIsAConstantInt(x) || guardedIndex(x)) continue;
         if (!b) b = LLVMCreateBuilderInContext(g.context);
-        LLVMPositionBuilderBefore(b, index);
-        LLVMValueRef keep = LLVMBuildXor(b, LLVMBuildAShr(b, x, g.c32(31), ""), g.c32(~0u), "");
-        LLVMSetOperand(index, 0, LLVMBuildAnd(b, x, keep, ""));
+        LLVMPositionBuilderBefore(b, gep);  // a cast of its own: the shader can use the other one for more than this address (n77)
+        LLVMValueRef keep = LLVMBuildXor(b, LLVMBuildAShr(b, x, g.c32(31), ""), g.c32(~0u), ""), kept = LLVMBuildAnd(b, x, keep, "");
+        LLVMSetOperand(gep, n - 1, op == LLVMZExt ? LLVMBuildZExt(b, kept, LLVMTypeOf(index), "") : LLVMBuildSExt(b, kept, LLVMTypeOf(index), ""));
         fixed++;
     }
     if (b) LLVMDisposeBuilder(b);
@@ -1538,22 +1567,6 @@ extern "C" void basicBlockInsertInto(void *block, void *function, void *before) 
 // for vertex buffers. LegacyMetalCompat/Kepler.m counts them the same way from the pipeline's reflection.
 enum { kBufferIndexCount = 31, kHighestHiddenBuffer = 30, kLowestVertexHiddenBuffer = 17 };
 static int lowestHiddenBuffer(const char *list) { return !strcmp(list, "air.vertex") ? kLowestVertexHiddenBuffer : 0; }
-
-struct EntryPoint { LLVMValueRef function; void *node; std::vector<LLVMValueRef> args; };
-// The defined functions an entry-point list (air.kernel, air.fragment, air.vertex) names, with their argument metadata.
-static std::vector<EntryPoint> entryPoints(LLVMModuleRef module, const char *list) {
-    std::vector<EntryPoint> out;
-    std::vector<LLVMValueRef> entries(LLVMGetNamedMetadataNumOperands(module, list));
-    if (entries.empty()) return out;
-    LLVMGetNamedMetadataOperands(module, list, entries.data());
-    for (LLVMValueRef entry : entries) {
-        std::vector<LLVMValueRef> parts = metadataOperands(entry);
-        void *node = metadataOf(entry);
-        if (parts.size() < 3 || !parts[0] || !node || LLVMIsDeclaration(parts[0])) continue;
-        out.push_back({parts[0], node, metadataOperands(parts[2])});
-    }
-    return out;
-}
 
 static long metadataFieldAfter(const std::vector<LLVMValueRef> &f, const char *key, unsigned skip = 1) {
     for (size_t k = 0; k + skip < f.size(); k++)
@@ -1966,11 +1979,6 @@ static bool depthTextureArgument(const std::vector<LLVMValueRef> &f) {
             const char *t = LLVMIsAMDString(f[k + 1]) ? LLVMGetMDString(f[k + 1], &length) : nullptr;
             return t && length >= 5 && !strncmp(t, "depth", 5);
         }
-    return false;
-}
-static bool argumentNamed(const std::vector<LLVMValueRef> &f, const char *name) {
-    for (size_t k = 0; k + 1 < f.size(); k++)
-        if (isString(f[k], "air.arg_name") && isString(f[k + 1], name)) return true;
     return false;
 }
 // The 4-channel samples and reads of the given texture arguments (binding, parameter), each with its binding.
