@@ -16,12 +16,18 @@ static NSString *inEveryStage(NSString *work) {
         "    work(uint(at.y) * %d + uint(at.x), in, out);\n}\n", reproUniqueComment(), work, kSide];
 }
 
-static BOOL runInStage(id<MTLCommandQueue> queue, id<MTLLibrary> library, Stage stage, id<MTLBuffer> in, id<MTLBuffer> out, NSError **error) {
-    id<MTLDevice> dev = queue.device;
+static id stagePipeline(id<MTLLibrary> library, Stage stage, NSError **error) {
+    if (stage == kKernel) return [library.device newComputePipelineStateWithFunction:[library newFunctionWithName:@"inKernel"] error:error];
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [library newFunctionWithName:stage == kVertex ? @"inVertex" : @"corner"];
+    if (stage == kFragment) d.fragmentFunction = [library newFunctionWithName:@"inFragment"];
+    d.rasterizationEnabled = stage == kFragment;
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatR8Unorm;
+    return [library.device newRenderPipelineStateWithDescriptor:d error:error];
+}
+static BOOL runStage(id<MTLCommandQueue> queue, id pipeline, Stage stage, id<MTLBuffer> in, id<MTLBuffer> out) {
     id<MTLCommandBuffer> commands = [queue commandBuffer];
     if (stage == kKernel) {
-        id<MTLComputePipelineState> pipeline = [dev newComputePipelineStateWithFunction:[library newFunctionWithName:@"inKernel"] error:error];
-        if (!pipeline) return NO;
         id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
         [e setComputePipelineState:pipeline];
         [e setBuffer:in offset:0 atIndex:0];
@@ -30,18 +36,11 @@ static BOOL runInStage(id<MTLCommandQueue> queue, id<MTLLibrary> library, Stage 
         [e endEncoding];
         return reproRun(commands);
     }
-    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = [library newFunctionWithName:stage == kVertex ? @"inVertex" : @"corner"];
-    if (stage == kFragment) d.fragmentFunction = [library newFunctionWithName:@"inFragment"];
-    d.rasterizationEnabled = stage == kFragment;
-    d.colorAttachments[0].pixelFormat = MTLPixelFormatR8Unorm;
-    id<MTLRenderPipelineState> pipeline = [dev newRenderPipelineStateWithDescriptor:d error:error];
-    if (!pipeline) return NO;
     MTLTextureDescriptor *target = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:kSide height:kSide mipmapped:NO];
     target.usage = MTLTextureUsageRenderTarget;
     target.storageMode = MTLStorageModePrivate;
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture = [dev newTextureWithDescriptor:target];
+    pass.colorAttachments[0].texture = [queue.device newTextureWithDescriptor:target];
     id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
     [e setRenderPipelineState:pipeline];
     if (stage == kVertex) {
@@ -55,4 +54,8 @@ static BOOL runInStage(id<MTLCommandQueue> queue, id<MTLLibrary> library, Stage 
     }
     [e endEncoding];
     return reproRun(commands);
+}
+__attribute__((unused)) static BOOL runInStage(id<MTLCommandQueue> queue, id<MTLLibrary> library, Stage stage, id<MTLBuffer> in, id<MTLBuffer> out, NSError **error) {
+    id pipeline = stagePipeline(library, stage, error);
+    return pipeline && runStage(queue, pipeline, stage, in, out);
 }
