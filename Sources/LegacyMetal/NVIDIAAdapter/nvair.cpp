@@ -421,6 +421,54 @@ static void emitMemoryBarrier(LLVMModuleRef module, LLVMBuilderRef builder, LLVM
     LLVMBuildCall(builder, barrier, nullptr, 0, "");
 }
 
+// ---- 16-bit texture coordinates -------------------------------------------------------------------------------------
+// read(ushort...) is a function of its own in AIR (.i16.). The plugin turns it into the 32-bit one for every kind of texture
+// but texture buffers and multisampled integer textures, whose pipelines then didn't build: done here for these two, before
+// the clone, as the plugin links only library functions it finds a use of. NVAIR_SHORT_COORDINATES. (n87)
+static unsigned widenShortCoordinates(LLVMModuleRef module) {
+    static const char *const kReads[] = {"air.read_texture_buffer_1d.", "air.read_texture_2d_ms."};
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMTypeRef i16 = LLVMInt16TypeInContext(context), i32 = LLVMInt32TypeInContext(context);
+    LLVMBuilderRef b = nullptr;
+    unsigned widened = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        const std::string name = LLVMGetValueName(f);
+        if (!LLVMIsDeclaration(f) || !LLVMGetFirstUse(f)) continue;
+        for (const char *read : kReads) {
+            const size_t length = strlen(read);
+            if (name.compare(0, length, read) || name.compare(length, 4, "i16.")) continue;
+            LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(f));
+            std::vector<LLVMTypeRef> params(LLVMCountParamTypes(type));
+            LLVMGetParamTypes(type, params.data());
+            std::vector<bool> isShort(params.size());
+            for (size_t i = 0; i < params.size(); i++) {
+                const bool vector = LLVMGetTypeKind(params[i]) == LLVMVectorTypeKind;
+                if (!(isShort[i] = (vector ? LLVMGetElementType(params[i]) : params[i]) == i16)) continue;
+                params[i] = vector ? LLVMVectorType(i32, LLVMGetVectorSize(params[i])) : i32;
+            }
+            const std::string wideName = read + name.substr(length + 4);
+            LLVMTypeRef wideType = LLVMFunctionType(LLVMGetReturnType(type), params.data(), (unsigned)params.size(), 0);
+            LLVMValueRef wide = LLVMGetNamedFunction(module, wideName.c_str());
+            if (!wide) wide = LLVMAddFunction(module, wideName.c_str(), wideType);
+            if (LLVMGetElementType(LLVMTypeOf(wide)) != wideType) continue;
+            if (!b) b = LLVMCreateBuilderInContext(context);
+            for (LLVMValueRef call : callsTo(f, (int)params.size())) {
+                LLVMPositionBuilderBefore(b, call);
+                std::vector<LLVMValueRef> args(params.size());
+                for (size_t i = 0; i < args.size(); i++) {
+                    args[i] = LLVMGetOperand(call, (unsigned)i);
+                    if (isShort[i]) args[i] = LLVMBuildZExt(b, args[i], params[i], "");
+                }
+                LLVMReplaceAllUsesWith(call, LLVMBuildCall(b, wide, args.data(), (unsigned)args.size(), ""));
+                LLVMInstructionEraseFromParent(call);
+                widened++;
+            }
+        }
+    }
+    if (b) LLVMDisposeBuilder(b);
+    return widened;
+}
+
 // Inlines the always_inline helpers made here (nvair.*), which the inliner then deletes. Nothing the plugin made is
 // deleted: it collected its AIR declarations before this run and deletes them after it (LLVMDeleteFunction), so
 // deleting one here left it a dangling pointer (a crash in the compiler service); the declarations stay, unused.
@@ -3954,6 +4002,9 @@ static void *hookedClone(void *result, LLVMModuleRef module) {
     if (module && !disabled("NVAIR_COHERENT_FIX"))
         if (unsigned count = coherent::lowerAccesses(module, emitMemoryBarrier); count && logging())
             fprintf(stderr, "[nvair] %u coherent access(es) and fence(s) lowered\n", count);
+    if (module && !disabled("NVAIR_SHORT_COORDINATES"))
+        if (unsigned count = widenShortCoordinates(module); count && logging())
+            fprintf(stderr, "[nvair] %u texture read(s) with 16-bit coordinates widened\n", count);
     return cloneModule(result, module);
 }
 
