@@ -1,6 +1,7 @@
 // i117-intel-kernel-gradient-levels: in a compute kernel, gradient samples rounded the level to a whole one, so the blend of two mip levels was
 // lost, and on cubes of integers they crashed the compiler service. Fix: IntelTextureAtomics INTEL_KERNEL_GRADIENT_FIX.
-// Checks: every mip level holds its own number, so a sample gives the level it was taken at. Argument: GPU name.
+// Checks: every mip level holds its own number, so a sample gives the level it was taken at. Integers can't be blended: Intel takes the nearest
+// level, NVIDIA the lower one, for level() too. Argument: GPU name.
 #import "repro.h"
 #include <math.h>
 
@@ -92,7 +93,8 @@ int main(int argc, char **argv) {
             if (!reproRun(commands)) return FAIL(bug, "%s: command buffer failed", device.name.UTF8String);
             const float *levels = out.contents;
             for (int k = 0; k < kSampleCount; k++) {
-                const float want = isInteger(k) ? roundf(kWanted[i]) : kWanted[i], room = isInteger(k) ? 0 : 0.1f;
+                const bool isNVIDIA = [device.name containsString:@"NVIDIA"];
+                const float want = !isInteger(k) ? kWanted[i] : isNVIDIA ? floorf(kWanted[i]) : roundf(kWanted[i]), room = isInteger(k) ? 0 : 0.1f;
                 const bool isRight = isInteger(k) && kWanted[i] == 1.5f ? levels[k] == 1 || levels[k] == 2 : fabsf(levels[k] - want) <= room;
                 if (!isRight) return FAIL(bug, "%s: %s: sampled at level %g, want %g", device.name.UTF8String, kNames[k], levels[k], want);
             }
