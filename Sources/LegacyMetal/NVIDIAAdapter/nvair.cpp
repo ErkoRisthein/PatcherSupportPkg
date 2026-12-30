@@ -27,6 +27,7 @@
 #include "LLVM38.h"
 #include "PluginFile.h"
 #include "CoherentAccesses.h"
+#include "MemoryLimit.h"
 
 enum { LLVMIntEQ = 32, LLVMIntNE, LLVMIntUGT, LLVMIntUGE, LLVMIntULT, LLVMIntULE, LLVMIntSGT, LLVMIntSGE, LLVMIntSLT, LLVMIntSLE };
 enum { LLVMInternalLinkage = 8 };
@@ -4392,6 +4393,7 @@ static void installIntoPlugin() {
 
 __attribute__((constructor)) static void installFromConstructor() {
     if (const char *log = getenv("NVAIR_LOG"); log && log[0] == '/') freopen(log, "a", stderr);
+    watchMemoryLimit();
     installIntoPlugin();
 }
 
