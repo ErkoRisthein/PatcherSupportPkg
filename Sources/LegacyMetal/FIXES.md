@@ -40,6 +40,7 @@ Weak-loaded by AMDSharedOriginal.dylib (`12.7.6-GCN-Extended-22` and `-23`: GCN 
 | a40 | In shaders with several loops, loops lose their exit: the loop structurizer's clean-up takes "a constant other than 0, then leave if 0" for the test of a `while (true)` and removes both, even when they use different registers. naga (wgpu, Bevy, Vello) writes every `for` with a flag set right before the test, so these ran on or hung the GPU. | An instruction that prints nothing (`KILL`) goes between the two before that pass runs. | `AMD_LOOP_TEST_FIX=0` |
 | a41 | `tanh` of a half is NaN from \|x\| = 44 on (`precise::tanh` is right). | The argument is kept within ±10, where a half's tanh already is ±1. | `AMD_HALF_TANH_FIX=0` |
 | a43, i122 | Setting a lane of a `long` or `ulong` vector by a number only known at run time (`wide[i] = x`), or picking one of a vector the shader computed, crashes the compiler service. | Each lane is compared with the number. | `AMD_WIDE_LANE_FIX=0` |
+| i115, i117, i119 | Cube samples with gradients take their level from the direction's change instead of the change on the face (up to 4 levels off), and depth comparisons with gradients don't compile ("There is a call to an undefined label"). | Both become samples at the level the gradients select, which the shader computes. An anisotropic sampler takes one sample there. | `AMD_GRADIENT_FIX=0` |
 | a34 | libAMDIL902's 64-bit multiply gets `mulhi(ulong, ulong)` wrong when a high half is a large power of two (likely a32's bug too). | Every scalar unsigned 64-bit `mul_hi` is built from 32-bit `mul` / `mul_hi` of the halves, with carries. | `AMD_WIDE_MULHI_FIX=0` |
 | a14 | SC turns an unsigned `addsat` / `subsat` whose second operand it knows is 0 into a float clamp, so `subsat(x, 0)` gave 0 or 0x3f800000 for large x. | Every unsigned `addsat` / `subsat` becomes an add or subtract, a compare and a select. | `AMD_SATURATE_FIX=0` |
 | i108 | A signed 8- or 16-bit `addsat` / `subsat` widened to 64 bits has zeros above bit 31: `long(addsat(char(-28), char(0)))` gave 0xffffffe4. | Such a sum is made without saturation, and where it overflows the limit on the first value's side is taken. | `AMD_SIGNED_SATURATE_FIX=0` |
@@ -73,7 +74,7 @@ GCN 1.0 (Southern Islands) only; other GPU families are left alone:
 | a03 | A read right after a write to the same address can return stale data from SI's vector L1: black blocks behind glass and water in EEVEE. | Loads from buffers and images the shader also writes bypass L1. The test needs Blender. | `AMD_SI_L1_FIX=0` |
 | a04, r01 | libAMDIL902 adds the constant-data base to a threadgroup pointer's address, so loads through it miss (EEVEE's depth of field). | Compute shaders that declare LDS use the plain LDS offset. r01 guards the fix. | `AMD_LDS_BASE_FIX=0` |
 
-## 2. libAMDIL902 patches 1-6
+## 2. libAMDIL902 patches 1-8
 
 Binary patches to the AMD compiler library, made by `libAMDIL902/make_parser_fix.py` from the stock file; new code goes in the header padding. The off switches are for that script, at build time.
 
@@ -84,6 +85,8 @@ Binary patches to the AMD compiler library, made by `libAMDIL902/make_parser_fix
 | c03 | The IL GEP Select pass reads small private arrays before earlier stores (corrupted EEVEE materials). | Patch 4: the pass moves its builder to each load. | `PARSERFIX_SKIP_GEP_SELECT=1` |
 | c04 | `~AIRStructTypeInfo` can remove another object's entry from a global map, leaving its own pointing at freed memory, and a later compile crashes the compiler service (reachable once patch 1 is in). | Patch 5: it removes its own entry. | `PARSERFIX_SKIP_STRUCT_MAP=1` |
 | c05 | The bit-field-extract combine reads an operand of a node the DAG has folded into a constant, and the compiler service crashes. | Patch 6: the combine gives up there. The AMD adapter's list of known libAMDIL902 builds includes the patched ones. | `PARSERFIX_SKIP_BFE_GUARD=1` |
+| i115 | A texel offset calculated in the shader is ignored in a sample with explicit gradients (always -1, -1) or with a minimum level (mostly 0, 0); constant offsets are right. | Patch 7: the computed offset is found with the same count of arguments as a constant one. | `PARSERFIX_SKIP_COMPUTED_OFFSET=1` |
+| i115 | Trilinear samplers written in a shader blend only in the middle between two mip levels, as the app's did before s19. | Patch 8: the shortcut (`PERF_MIP`) stays off. | `PARSERFIX_SKIP_EXACT_TRILINEAR=1` |
 
 riptidewave93 ported and tested patches 2-4 on a Mac Pro 6,1.
 

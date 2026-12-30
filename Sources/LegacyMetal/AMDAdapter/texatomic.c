@@ -66,24 +66,28 @@ static const unsigned char kProviderUUIDs[][16] = {
 static const unsigned char kProviderTextHashes[][32] = {{
     0x50, 0x56, 0x8d, 0x67, 0x34, 0x16, 0xa4, 0xeb, 0x65, 0x13, 0xf5, 0x0d, 0xe0, 0x9c, 0x43, 0x2e,
     0x75, 0x3a, 0x0a, 0x00, 0xd0, 0x3c, 0x23, 0x75, 0x11, 0xf4, 0x28, 0x44, 0xab, 0x8f, 0x84, 0x74}, {
-    0x69, 0x50, 0x30, 0xb4, 0x21, 0xd0, 0xaf, 0x3e, 0x3a, 0x80, 0x7c, 0x78, 0xc9, 0x59, 0xdf, 0x1e,
-    0x66, 0x8a, 0xe6, 0xa5, 0x10, 0x7c, 0x75, 0xf4, 0x79, 0x31, 0x00, 0x2b, 0xaa, 0xe5, 0xa7, 0x1f}, {
-    0xa0, 0x33, 0xe8, 0x61, 0x1e, 0x7f, 0x45, 0x71, 0x85, 0x90, 0x2f, 0xc4, 0xf3, 0x43, 0x54, 0x2f,
-    0x2c, 0x53, 0xa4, 0x8e, 0xe4, 0x8a, 0x97, 0x95, 0x81, 0x80, 0xb7, 0x8b, 0xdf, 0xe9, 0xb6, 0xfa}, {
-    0x73, 0xed, 0x92, 0xba, 0xa3, 0x68, 0xd8, 0x12, 0x7c, 0x2d, 0x6d, 0x25, 0x31, 0x86, 0x76, 0x97,
-    0x64, 0x01, 0xa4, 0x6c, 0x92, 0x8c, 0xea, 0x1f, 0xa2, 0x47, 0xd6, 0x59, 0x83, 0x7f, 0x06, 0x3a}, {
-    0xaf, 0xd0, 0x59, 0x3b, 0x7b, 0x13, 0x91, 0xaa, 0x70, 0xdd, 0xa8, 0x6e, 0x4a, 0xb1, 0x62, 0x34,
-    0x8d, 0x17, 0xbd, 0xa9, 0x13, 0xe5, 0xa5, 0x1d, 0x00, 0x4e, 0xdb, 0x09, 0x91, 0x21, 0xad, 0x25}, {
+    0xa1, 0xaf, 0x87, 0x92, 0xe7, 0xa8, 0x6b, 0x85, 0xbc, 0x4e, 0x2b, 0xf0, 0x16, 0xa4, 0x89, 0x1a,
+    0xb8, 0x8c, 0x40, 0xe4, 0x03, 0xce, 0x9f, 0x38, 0xf3, 0x07, 0x2e, 0xad, 0x6a, 0x6d, 0xf5, 0x8a}, {
+    0x9c, 0xb2, 0xc7, 0xe0, 0xa8, 0x73, 0x86, 0x3d, 0x21, 0x15, 0xe9, 0x5c, 0xb9, 0xdc, 0x3a, 0x00,
+    0x9c, 0xf0, 0xa2, 0xa8, 0xa3, 0x78, 0xb0, 0xb3, 0x0f, 0x3e, 0xbf, 0x2c, 0xc1, 0xc8, 0x3a, 0x0e}, {
+    0x6e, 0x92, 0xba, 0x9a, 0xde, 0xfb, 0xc2, 0xac, 0xa5, 0x7d, 0x9d, 0x44, 0xad, 0xa4, 0xf9, 0x75,
+    0x7d, 0x7d, 0x52, 0x30, 0x80, 0x26, 0x5d, 0xda, 0xd4, 0x40, 0xee, 0x04, 0xd3, 0x52, 0xd3, 0xba}, {
+    0x6b, 0xf3, 0x63, 0xfe, 0xea, 0xcf, 0xf4, 0xec, 0xba, 0x38, 0x52, 0x27, 0xfa, 0x02, 0x8d, 0x92,
+    0xa3, 0x04, 0xb2, 0xd1, 0x04, 0xe4, 0xb9, 0xa5, 0x84, 0x6b, 0xde, 0x65, 0x3b, 0x01, 0xf4, 0xff}, {
+    0xa4, 0x3d, 0x2c, 0x72, 0x79, 0x20, 0x58, 0x12, 0x26, 0x61, 0xbe, 0x4c, 0xb2, 0xf8, 0xec, 0xc6,
+    0x7f, 0x54, 0xdd, 0xfb, 0x8a, 0xb5, 0x7c, 0xd9, 0xe2, 0x7b, 0x39, 0x40, 0xf0, 0x4d, 0x19, 0xb8}, {
+    0x69, 0xab, 0x44, 0x9e, 0xd4, 0xa1, 0xa7, 0x09, 0xc5, 0xa0, 0x07, 0x2b, 0x72, 0xd7, 0xcd, 0xf2,
+    0x08, 0x9d, 0x51, 0x71, 0xe9, 0xf7, 0x87, 0x8d, 0x43, 0x84, 0xd6, 0x91, 0x81, 0xb1, 0xa3, 0x55}, {
     0xe4, 0x38, 0x93, 0xcb, 0x0b, 0x79, 0xed, 0x81, 0x99, 0xad, 0x29, 0x80, 0x13, 0xb2, 0xe1, 0xcc,
     0xc3, 0x7c, 0xa5, 0x51, 0x03, 0x46, 0x90, 0x06, 0x40, 0x6c, 0xbb, 0xb1, 0xa2, 0x76, 0x9c, 0x49}, {
-    0x51, 0x08, 0x94, 0x9f, 0xee, 0xd6, 0x37, 0x9c, 0xfa, 0x19, 0xf8, 0x44, 0x22, 0xb8, 0xd8, 0x77,
-    0x27, 0x3e, 0x75, 0x67, 0xfa, 0xa4, 0x42, 0x31, 0x46, 0xd2, 0xd8, 0x39, 0x84, 0x3c, 0x58, 0x88}, {
+    0x6a, 0xa9, 0xa0, 0xd1, 0x29, 0x3a, 0xba, 0xed, 0x38, 0xc9, 0x34, 0xc6, 0x85, 0xed, 0xa9, 0x9a,
+    0xdf, 0xa6, 0xcd, 0xa5, 0x32, 0x57, 0x48, 0x10, 0xce, 0x48, 0xfc, 0x3c, 0x03, 0x1c, 0x28, 0x40}, {
     0x56, 0xdf, 0x17, 0x9a, 0x64, 0x0a, 0x63, 0x55, 0xd7, 0x6f, 0xd8, 0x90, 0x65, 0xb5, 0x7e, 0x5e,
     0x35, 0x19, 0xa7, 0x1e, 0x11, 0xd3, 0x46, 0x93, 0xf5, 0xdb, 0x32, 0x73, 0x5f, 0xfc, 0x36, 0x2a}, {
-    0x81, 0x5d, 0xcb, 0xa0, 0x45, 0xcd, 0x4b, 0xd1, 0x52, 0x2d, 0x9c, 0xdb, 0xab, 0x71, 0x74, 0x4a,
-    0xa1, 0x67, 0xf9, 0x2f, 0xaf, 0x35, 0x57, 0xe2, 0x9e, 0x9f, 0xea, 0xb1, 0x9d, 0x3e, 0x61, 0x08}};
-// 12.7.6-GCN-Extended: stock; patches 1-6; and without patch 4, 5 or 6 (the tests' "without the fix"). 12.5: stock, patches 1-6.
-// 12.5-25 and 12.5-GCN-25: stock, patches 2-6 (OCLP's own stub stands in for patch 1).
+    0xc3, 0xda, 0x20, 0xae, 0x57, 0x35, 0x5d, 0x94, 0x3d, 0xe6, 0xdf, 0xe7, 0x51, 0x0c, 0xb8, 0xc0,
+    0xbd, 0xf1, 0x96, 0x0f, 0xb5, 0xb6, 0x7e, 0x8e, 0x9d, 0xbe, 0xa9, 0x49, 0x51, 0x58, 0xcd, 0x38}};
+// 12.7.6-GCN-Extended: stock; patches 1-8; and without patch 4, 5, 6, 7 or 8 (the tests' "without the fix"). 12.5: stock, patches 1-8.
+// 12.5-25 and 12.5-GCN-25: stock, patches 2-8 (OCLP's own stub stands in for patch 1).
 
 static bool isProviderUUID(const unsigned char *uuid) {
     for (size_t k = 0; k < sizeof kProviderUUIDs / sizeof kProviderUUIDs[0]; k++)
@@ -1037,6 +1041,136 @@ static unsigned cubeIntegerGathers(void *module) {
                     api.replaceAllUsesWith(user, result);
             }
             rewritten++;
+        }
+    }
+    return rewritten;
+}
+
+// A cube sample with gradients took its level from the change of the direction instead of the change of the place on the face, up to 4 levels off
+// (i117), and libAMDIL902 has no depth comparisons with gradients at all ("There is a call to an undefined label", i115). Both become samples at the
+// level the gradients select: log2 of the longer one in texels of level 0. An anisotropic sampler takes one sample there.
+typedef struct {
+    char type[32], plainName[64];  // "depth_cube_array", and the name of the form that takes a level
+    unsigned coord, gradients;     // which arguments
+    bool isCube;
+} GradientSample;
+static GradientSample parsedGradientSample(const char *name) {  // "air.sample_[compare_]<type>_grad.<result>"
+    static const char kSample[] = "air.sample_", kCompare[] = "air.sample_compare_", kGradient[] = "_grad";
+    const bool compares = !strncmp(name, kCompare, strlen(kCompare));
+    const char *type = name + strlen(compares ? kCompare : kSample), *end = strstr(type, kGradient);
+    GradientSample sample = {.isCube = strstr(type, "cube") != NULL};
+    snprintf(sample.type, sizeof sample.type, "%.*s", (int)(end - type), type);
+    snprintf(sample.plainName, sizeof sample.plainName, "%.*s%s", (int)(end - name), name, end + strlen(kGradient));
+    sample.coord = strncmp(type, "depth", strlen("depth")) ? 2 : 3;
+    sample.gradients = sample.coord + 1 + (strstr(sample.type, "_array") != NULL) + compares;
+    return sample;
+}
+
+static void *cgLane(CubeEmit *e, void *vector, unsigned lane) { return cgGet(e, vector, api.constantIntGet(e->i32, lane, false)); }
+static void *cgSquare(CubeEmit *e, void *value) { return cgOp(e, kCubeFMul, value, value); }
+static void *cgLibraryCall(CubeEmit *e, void *module, const char *name, void *result, void **args, unsigned count) {
+    void *params[4];
+    for (unsigned k = 0; k < count; k++) params[k] = typeOf(args[k]);
+    void *type = api.functionTypeGet(result, params, count, false), *function = api.getOrInsertFunction(module, name, strlen(name), type);
+    return function && subclassID(function) == kValueFunction ? cgCall(e, function, type, args, count) : NULL;  // else a declaration of another type
+}
+static void *cgFloatCall(CubeEmit *e, void *module, const char *name, void *value) { return cgLibraryCall(e, module, name, e->f32, &value, 1); }
+static void *sizeOfLevelZero(CubeEmit *e, void *module, void *texture, const char *type, const char *side) {
+    char name[64];
+    snprintf(name, sizeof name, "air.get_%s_%s", side, type);
+    void *args[2] = {texture, api.constantIntGet(e->i32, 0, false)}, *size = cgLibraryCall(e, module, name, e->i32, args, 2);
+    return size ? api.castCreate(kOpcodeUIToFP, size, e->f32, &kNoName, e->before) : NULL;
+}
+
+// The squared length of a gradient of normalized coordinates, in texels
+static void *flatTexelsSquared(CubeEmit *e, void *gradient, void *width, void *height) {
+    return cgOp(e, kOpcodeFAdd, cgSquare(e, cgOp(e, kCubeFMul, cgLane(e, gradient, 0), width)), cgSquare(e, cgOp(e, kCubeFMul, cgLane(e, gradient, 1), height)));
+}
+// The same for a gradient of a cube's direction: the place on the face is other / (2 * major), so its change is
+// (other' * major - other * major') / (2 * major^2).
+static void *cubeTexelsSquared(CubeEmit *e, void *module, void *direction, void *gradient, void *width) {
+    void *lanes[3], *changes[3], *lengths[3];
+    for (unsigned k = 0; k < 3; k++) {
+        lanes[k] = cgLane(e, direction, k), changes[k] = cgLane(e, gradient, k);
+        if (!(lengths[k] = cgFloatCall(e, module, "air.fabs.f32", lanes[k]))) return NULL;
+    }
+    void *isX = cgOp(e, kOpcodeAndBits, cgCmp(e, kPredicateOGE, lengths[0], lengths[1]), cgCmp(e, kPredicateOGE, lengths[0], lengths[2]));
+    void *isYBeforeZ = cgCmp(e, kPredicateOGE, lengths[1], lengths[2]);
+#define MAJOR(v) cgSelect(e, isX, v[0], cgSelect(e, isYBeforeZ, v[1], v[2]))
+#define FIRST_OTHER(v) cgSelect(e, isX, v[1], v[0])
+#define SECOND_OTHER(v) cgSelect(e, isX, v[2], cgSelect(e, isYBeforeZ, v[2], v[1]))
+    void *major = MAJOR(lanes), *majorChange = MAJOR(changes), *twiceMajorSquared = cgOp(e, kCubeFMul, cgF(e, 2), cgSquare(e, major));
+    void *others[2] = {FIRST_OTHER(lanes), SECOND_OTHER(lanes)}, *otherChanges[2] = {FIRST_OTHER(changes), SECOND_OTHER(changes)}, *squares[2];
+#undef MAJOR
+#undef FIRST_OTHER
+#undef SECOND_OTHER
+    for (unsigned k = 0; k < 2; k++) {
+        void *change = cgOp(e, kOpcodeFSub, cgOp(e, kCubeFMul, otherChanges[k], major), cgOp(e, kCubeFMul, others[k], majorChange));
+        squares[k] = cgSquare(e, cgOp(e, kCubeFMul, cgOp(e, kOpcodeFDiv, change, twiceMajorSquared), width));
+    }
+    return cgOp(e, kOpcodeFAdd, squares[0], squares[1]);
+}
+
+static void *selectedLevel(CubeEmit *e, void *module, void *call, const GradientSample *sample) {
+    void *texture = operand(call, 0), *lengths[2];
+    void *width = sizeOfLevelZero(e, module, texture, sample->type, "width");
+    void *height = sample->isCube ? width : sizeOfLevelZero(e, module, texture, sample->type, "height");
+    if (!width || !height) return NULL;
+    for (unsigned k = 0; k < 2; k++) {
+        void *gradient = operand(call, sample->gradients + k);
+        lengths[k] = sample->isCube ? cubeTexelsSquared(e, module, operand(call, sample->coord), gradient, width) : flatTexelsSquared(e, gradient, width, height);
+        if (!lengths[k]) return NULL;
+    }
+    void *longer = cgSelect(e, cgCmp(e, kPredicateOGT, lengths[0], lengths[1]), lengths[0], lengths[1]);
+    void *log = cgFloatCall(e, module, "air.fast_log2.f32", longer), *lowest = operand(call, sample->gradients + 2);
+    if (!log) return NULL;
+    void *level = cgOp(e, kCubeFMul, log, cgF(e, 0.5));
+    return cgSelect(e, cgCmp(e, kPredicateOGT, lowest, level), lowest, level);
+}
+
+// (<up to the gradients>, dPdx, dPdy, float lowest, [i1 has offset, int2 offset,] i32) becomes
+// (<up to the gradients>, [i1 has offset, int2 offset,] i1 true, float level, float lowest, i32).
+static bool sampleAtSelectedLevel(void *module, void *call, const GradientSample *sample, CubeEmit *e) {
+    e->before = call;
+    void *level = selectedLevel(e, module, call, sample), *args[16];
+    if (!level) return false;
+    unsigned count = 0;
+    const unsigned lowest = sample->gradients + 2, access = numOperands(call) - 2;
+    for (unsigned k = 0; k < sample->gradients; k++) args[count++] = operand(call, k);
+    for (unsigned k = lowest + 1; k < access; k++) args[count++] = operand(call, k);
+    args[count++] = api.constantIntGet(e->i1, 1, false), args[count++] = level, args[count++] = cgF(e, 0), args[count++] = operand(call, access);
+    void *params[16];
+    for (unsigned k = 0; k < count; k++) params[k] = typeOf(args[k]);
+    void *type = api.functionTypeGet(typeOf(call), params, count, false);
+    void *function = api.getOrInsertFunction(module, sample->plainName, strlen(sample->plainName), type);
+    if (!function || subclassID(function) != kValueFunction) return false;
+    api.replaceAllUsesWith(call, cgCall(e, function, type, args, count));
+    api.eraseFromParent(call);
+    return true;
+}
+
+static unsigned gradientSamplesAtLevel(void *module) {
+    if (disabled("AMD_GRADIENT_FIX") || !api.getFloatTy || !api.getInt1Ty || !api.binaryCreate || !api.castCreate || !api.constantFP || !api.selectInit)
+        return 0;
+    static const char *const kForms[] = {
+        "air.sample_texture_cube_grad.v4f32", "air.sample_texture_cube_array_grad.v4f32", "air.sample_texture_cube_grad.v4f16",
+        "air.sample_texture_cube_array_grad.v4f16", "air.sample_texture_cube_grad.s.v4i32", "air.sample_texture_cube_array_grad.s.v4i32",
+        "air.sample_texture_cube_grad.u.v4i32", "air.sample_texture_cube_array_grad.u.v4i32", "air.sample_texture_cube_grad.s.v4i16",
+        "air.sample_texture_cube_array_grad.s.v4i16", "air.sample_texture_cube_grad.u.v4i16", "air.sample_texture_cube_array_grad.u.v4i16",
+        "air.sample_depth_cube_grad.f32", "air.sample_depth_cube_array_grad.f32", "air.sample_compare_depth_2d_grad.f32",
+        "air.sample_compare_depth_2d_array_grad.f32", "air.sample_compare_depth_cube_grad.f32", "air.sample_compare_depth_cube_array_grad.f32"};
+    unsigned rewritten = 0;
+    for (size_t k = 0; k < sizeof kForms / sizeof kForms[0]; k++) {
+        void *function = api.getFunction(module, kForms[k], strlen(kForms[k])), *next;
+        if (!function) continue;
+        const GradientSample sample = parsedGradientSample(kForms[k]);
+        const unsigned operands = sample.gradients + (sample.isCube ? 5 : 7);  // two gradients, the lowest level, [an offset,] access and the function
+        void *context = api.getContext(function);
+        CubeEmit e = {NULL, api.getFloatTy(context), api.getInt32Ty(context), api.getInt1Ty(context)};
+        for (void *use = firstUse(function); use; use = next) {
+            next = nextUse(use);
+            void *call = api.getUser(use);
+            if (isCall(call, function, operands)) rewritten += sampleAtSelectedLevel(module, call, &sample, &e);
         }
     }
     return rewritten;
@@ -3149,6 +3283,7 @@ static const ModuleFix kModuleFixes[] = {
     {ldexpHalfAsFloat, "%u half ldexp call(s) computed as float"},
     {shiftIntegerGatherCoords, "%u integer gather(s): coordinates shifted half a texel"},
     {cubeIntegerGathers, "%u integer cube gather(s): 4 samples each"},
+    {gradientSamplesAtLevel, "%u cube sample(s) or depth comparison(s) with gradients taken at the level they select"},
     {clampCubeArrayIndices, "%u cube array index(es) clamped"},
     {loadThreadgroupBoolsAsBytes, "%u threadgroup bool load(s) done as bytes"},
     {twoWordSamplerStates, "%u constexpr sampler(s) rewritten in the one-word form"},

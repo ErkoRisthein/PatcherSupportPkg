@@ -37,6 +37,14 @@ the selection DAG, ILTargetLowering::AnalyzeBFECombine matches shift and mask pa
 0 of a node it takes for an operation. When the DAG has folded that node into a constant, which has no operands, the
 read goes through a null operand list and the compiler service crashes ("Compiler encountered an internal error").
 Fix: the combine returns false there (no BFE node; the caller drops what it had collected).
+7. The wrong argument as a computed texel offset (Tests/i115): in a sample call the offset comes after
+the gradients, and after the minimum level when there are gradients too. ILTargetLowering::getTexAddr counts that way for
+constant offsets, but LowerINTRINSIC_W_CHAIN, which passes on a computed one, leaves out the gradients' part of the test: it
+took the "has an offset" flag (-1, -1) for a sample with gradients, and the argument after the offset for one with a minimum
+level and no gradients. Fix: the same count as getTexAddr's.
+8. Samplers written in a shader blend mip levels only in the middle between them (Tests/i115): GenerateHwSamplerFromAIREncoding sets
+SQ_IMG_SAMP_WORD1.PERF_MIP to 6 + the anisotropy, as the driver does for the app's samplers (s19, fixed in AMDBronzeCompat).
+Fix: PERF_MIP stays 0.
 
 The input is the stock 12.5 file or the 12.5-GCN-25 one (Tahoe), which is the stock file with OCLP's stub at the
 start of initializeIABArgTypeSet (0x7dbbc: return 0). The GCN-25 output keeps that stub and leaves out patch 1.
@@ -45,6 +53,8 @@ usage: python3 make_parser_fix.py <stock 12.5 or 12.5-GCN-25 libAMDIL902.dylib> 
        PARSERFIX_SKIP_GEP_SELECT=1: without patch 4 (the tests' "without the fix" build for c03)
        PARSERFIX_SKIP_STRUCT_MAP=1: without patch 5 (the same for c04)
        PARSERFIX_SKIP_BFE_GUARD=1: without patch 6 (the same for c05)
+       PARSERFIX_SKIP_COMPUTED_OFFSET=1: without patch 7 (the same for i115)
+       PARSERFIX_SKIP_EXACT_TRILINEAR=1: without patch 8
 """
 
 import hashlib
@@ -258,6 +268,31 @@ if os.environ.get("PARSERFIX_SKIP_BFE_GUARD") != "1":
     assert data[CAVE6 - BASE : CAVE6 - BASE + len(bfe) + 16] == bytes(len(bfe) + 16), "cave 6 is not free"
     data[CAVE6 - BASE : CAVE6 - BASE + len(bfe)] = bfe
     data[off : off + 7] = b"\xe9" + struct.pack("<i", CAVE6 - (BFE_SITE + 5)) + b"\x90" * 2
+# Patch 7: ILTargetLowering::LowerINTRINSIC_W_CHAIN, where it finds the operand of a computed offset: operand 6 + the
+# coordinate's extra ones (flags >> 17) + 1 for an array (flags bit 4) + 1 for a minimum level (r15 bit 7). That last one becomes
+# "gradients (flags bit 2) and a minimum level argument (r15 bit 6)", as in the call of getTexAddr. Same length, no jumps into it.
+OFFSET_SITE = 0x4FFA0D3B71FD
+OFFSET_SITE_BYTES = bytes.fromhex(
+    "8b85b0fdffff" "89c1" "c1e911" "83e10f" "c1e804" "83e001"  # eax = flags ; ecx = extra coordinates ; eax = array
+    "4489fa" "c1ea07" "83e201"  # edx = r15 bit 7
+    "4801ca" "4801c2" "488d0492" "498b0c24" "488d34c1" "4881c6f0000000"  # rsi = &operands[6 + rdx + rcx + rax]
+)
+OFFSET_FIXED_BYTES = bytes.fromhex(
+    "8b85b0fdffff" "4489fa" "c1ea04" "21c2" "c1ea02" "83e201"  # eax = flags ; edx = r15 bit 6 and flags bit 2
+    "89c1" "c1e911" "83e10f" "c1e804" "83e001"  # ecx = extra coordinates ; eax = array
+    "01ca" "01c2" "488d0492" "498b0c24" "488db4c1f0000000"  # rsi = &operands[6 + rdx + rcx + rax]
+)
+assert len(OFFSET_FIXED_BYTES) == len(OFFSET_SITE_BYTES)
+if os.environ.get("PARSERFIX_SKIP_COMPUTED_OFFSET") != "1":
+    off = OFFSET_SITE - BASE
+    assert data[off : off + len(OFFSET_SITE_BYTES)] == OFFSET_SITE_BYTES
+    data[off : off + len(OFFSET_FIXED_BYTES)] = OFFSET_FIXED_BYTES
+# Patch 8: GenerateHwSamplerFromAIREncoding, second word: shll $24,%r15d ; addl %r15d,%eax ; addl $0x6000000,%eax -> nothing.
+TRILINEAR_SITE, TRILINEAR_SITE_BYTES = 0x4FFA0D40FC70, bytes.fromhex("41c1e718" "4401f8" "0500000006")
+if os.environ.get("PARSERFIX_SKIP_EXACT_TRILINEAR") != "1":
+    off = TRILINEAR_SITE - BASE
+    assert data[off : off + len(TRILINEAR_SITE_BYTES)] == TRILINEAR_SITE_BYTES
+    data[off : off + len(TRILINEAR_SITE_BYTES)] = b"\x90" * len(TRILINEAR_SITE_BYTES)
 open(sys.argv[2], "wb").write(data)
 patch1 = "OCLP's stub kept instead of patch 1" if gcn25 else f"cave {len(code)} bytes at {hex(cave)}"
 print(f"{patch1}; text pin {text_pin(data)[1]} (re-sign the output: its signature is stale)")
