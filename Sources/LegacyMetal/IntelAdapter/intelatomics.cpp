@@ -785,9 +785,11 @@ static unsigned sampleLodOperands(std::string &s) {
 // ---- cube-array comparisons at a level ----------------------------------------------------------------------------------
 // iCBE takes a cube array's SAMPLE_LC level from rC.w, the array index, so layer n compared at level n (i79). The
 // projective SAMPLE_PLC takes the level as an operand but divides coordinates and reference by rC.w, so they are first
-// multiplied by max(index, 2^-8); the reference can come back one ulp off (FIXES.md, known limitations).
+// multiplied by max(index, 2^-8); the reference can come back one ulp off (FIXES.md, known limitations). In vertex functions
+// it doesn't divide the reference, so nothing is multiplied there.
 static unsigned cubeArrayCompareLevels(std::string &s) {
     if (disabled("INTEL_CUBE_ARRAY_LEVEL_FIX") || s.find(", CUBEARRAY;") == std::string::npos) return 0;
+    const bool divides = s.find("\tVERTEXSHADER ") == std::string::npos;
     size_t decl = s.find("\tDCL_TEMPS r0..r");
     unsigned last = 0;
     int declLen = 0;
@@ -811,9 +813,10 @@ static unsigned cubeArrayCompareLevels(std::string &s) {
                 std::string offsets = tail.substr(0, close), resources = tail.substr(close + 3, refStart - (close + 3));
                 std::string ref = tail.substr(refStart + 2, refEnd - (refStart + 2));
                 auto r = [](unsigned k) { return "r" + std::to_string(k); };
-                std::string rest = "\tFMAX " + r(a) + ".w, " + r(c) + ".wwww, 0x3B800000;\n\tFMUL " + r(a) + ".xyz, " + r(c) + ".xyzx, " + r(a) +
-                                   ".wwww;\n\tFMUL " + r(b) + ".x, " + ref + ", " + r(a) + ".w;\n\tSAMPLE_PLC " + r(d) + ", " + r(a) + "(" + offsets +
-                                   "), " + resources + ", " + r(d) + ".w, " + r(b) + ".x, CUBEARRAY;";
+                std::string scaled = "\tFMAX " + r(a) + ".w, " + r(c) + ".wwww, 0x3B800000;\n\tFMUL " + r(a) + ".xyz, " + r(c) + ".xyzx, " + r(a) +
+                                     ".wwww;\n\tFMUL " + r(b) + ".x, " + ref + ", " + r(a) + ".w;\n";
+                std::string rest = (divides ? scaled : "") + "\tSAMPLE_PLC " + r(d) + ", " + r(divides ? a : c) + "(" + offsets + "), " + resources + ", " +
+                                   r(d) + ".w, " + (divides ? r(b) + ".x" : ref) + ", CUBEARRAY;";
                 s.replace(pos, eol - pos, rest);
                 eol = s.find('\n', pos + rest.size() - 1);
                 if (eol == std::string::npos) eol = s.size();
