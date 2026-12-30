@@ -3244,6 +3244,21 @@ static LLVMValueRef buildMulHi(LLVMBuilderRef b, LLVMTypeRef i32, LLVMValueRef x
     return LLVMBuildSub(b, LLVMBuildSub(b, hi, fromX, ""), fromY, "");
 }
 
+// Signed x * y + addend limited to the word's range, from the product's two words
+static LLVMValueRef signedMadSat(LLVMBuilderRef b, LLVMValueRef low, LLVMValueRef high, LLVMValueRef addend) {
+    enum { kIntEQ = 32, kIntULT = 36, kIntSLT = 40 };
+    LLVMTypeRef word = LLVMTypeOf(low);
+    const unsigned bits = LLVMGetIntTypeWidth(word);
+    const unsigned long long least = 1ull << (bits - 1);
+    LLVMValueRef signBit = LLVMConstInt(word, bits - 1, false), sum = LLVMBuildAdd(b, low, addend, "");
+    LLVMValueRef carry = LLVMBuildZExt(b, LLVMBuildICmp(b, kIntULT, sum, low, ""), word, "");
+    LLVMValueRef top = LLVMBuildAdd(b, LLVMBuildAdd(b, high, LLVMBuildAShr(b, addend, signBit, ""), ""), carry, "");
+    LLVMValueRef fits = LLVMBuildICmp(b, kIntEQ, top, LLVMBuildAShr(b, sum, signBit, ""), "");
+    LLVMValueRef isNegative = LLVMBuildICmp(b, kIntSLT, top, LLVMConstInt(word, 0, false), "");
+    LLVMValueRef limit = LLVMBuildSelect(b, isNegative, LLVMConstInt(word, least, false), LLVMConstInt(word, least - 1, false), "");
+    return LLVMBuildSelect(b, fits, sum, limit, "");
+}
+
 static unsigned exactMadSat(LLVMModuleRef module) {
     if (disabled("INTEL_MAD_SAT_FIX") || runtimeNamesBound(module)) return 0;
     LLVMContextRef context = LLVMGetModuleContext(module);
@@ -3283,20 +3298,13 @@ static unsigned exactMadSat(LLVMModuleRef module) {
                     continue;
                 }
                 LLVMValueRef lo = LLVMBuildMul(b, v[0], v[1], "");
-                LLVMValueRef sum = LLVMBuildAdd(b, lo, v[2], "");
-                LLVMValueRef carry = LLVMBuildICmp(b, 36 /* ULT */, sum, lo, "");
                 LLVMValueRef r;
-                if (!sign) {
+                if (sign) {
+                    r = signedMadSat(b, lo, hi, v[2]);
+                } else {
+                    LLVMValueRef sum = LLVMBuildAdd(b, lo, v[2], ""), carry = LLVMBuildICmp(b, 36 /* ULT */, sum, lo, "");
                     LLVMValueRef saturate = LLVMBuildOr(b, LLVMBuildICmp(b, 33 /* NE */, hi, zero, ""), carry, "");
                     r = LLVMBuildSelect(b, saturate, all, sum, "");
-                } else {
-                    LLVMValueRef thirtyOne = LLVMConstInt(i32, 31, false);
-                    LLVMValueRef high = LLVMBuildAdd(b, LLVMBuildAdd(b, hi, LLVMBuildAShr(b, v[2], thirtyOne, ""), ""),
-                                                     LLVMBuildZExt(b, carry, i32, ""), "");
-                    LLVMValueRef fits = LLVMBuildICmp(b, 32 /* EQ */, high, LLVMBuildAShr(b, sum, thirtyOne, ""), "");
-                    LLVMValueRef bound = LLVMBuildSelect(b, LLVMBuildICmp(b, 40 /* SLT */, high, zero, ""), LLVMConstInt(i32, 0x80000000u, false),
-                                                         LLVMConstInt(i32, 0x7fffffffu, false), "");
-                    r = LLVMBuildSelect(b, fits, sum, bound, "");
                 }
                 result = n ? LLVMBuildInsertElement(b, result, r, LLVMConstInt(i32, lane, false), "") : r;
             }
@@ -4149,10 +4157,13 @@ static unsigned expandSaturation(LLVMModuleRef module) {
     return fixed;
 }
 
-// ---- functions the plugin's library lacks -----------------------------------------------------------------------------
+// ---- functions the plugin's library lacks or has wrong ------------------------------------------------------------------
 // It has no reverse_bits, extract_bits or insert_bits of 64-bit values, nor rotate in vertex and fragment functions: the compiler service
 // ended on the undefined reference. Nor does it have addsat and subsat of 8- and 16-bit values there: they came out as plain sums and
-// differences, or didn't compile. (i108)
+// differences, or didn't compile. (i108) Its signed 64-bit madsat takes a sum's low word for its sign, and its rhadd of the largest ulong
+// with itself loses the carry. In vertex and fragment functions
+// madsat of 8- and 16-bit values doesn't saturate either, their clz, ctz and popcount count 32 bits, hadd and rhadd of an int lose the
+// sign, and subsat of a uint isn't saturated. (i110)
 namespace missing {
 struct Word64 {  // on scalar 64-bit values
     LLVMBuilderRef b;
@@ -4182,33 +4193,98 @@ struct Word64 {  // on scalar 64-bit values
         LLVMValueRef kept = LLVMBuildAnd(b, base, LLVMBuildNot(b, LLVMBuildShl(b, mask, by, ""), ""), "");
         return LLVMBuildOr(b, kept, LLVMBuildShl(b, LLVMBuildAnd(b, field, mask, ""), by, ""), "");
     }
+    LLVMValueRef mulAddSaturated(LLVMValueRef x, LLVMValueRef y, LLVMValueRef addend) const {  // signed
+        LLVMTypeRef both[2] = {i64, i64};
+        LLVMValueRef mulHi = LLVMGetNamedFunction(module, "air.mul_hi.s.i64"), args[2] = {x, y};
+        if (!mulHi) mulHi = LLVMAddFunction(module, "air.mul_hi.s.i64", LLVMFunctionType(i64, both, 2, 0));
+        return signedMadSat(b, LLVMBuildMul(b, x, y, ""), LLVMBuildCall(b, mulHi, args, 2, ""), addend);
+    }
+    LLVMValueRef roundedHalfSum(LLVMValueRef x, LLVMValueRef y) const {  // unsigned
+        LLVMValueRef one = constant(1), halves = LLVMBuildAdd(b, LLVMBuildLShr(b, x, one, ""), LLVMBuildLShr(b, y, one, ""), "");
+        return LLVMBuildAdd(b, halves, LLVMBuildAnd(b, LLVMBuildOr(b, x, y, ""), one, ""), "");
+    }
     LLVMValueRef rotate(LLVMValueRef x, LLVMValueRef by) const {
         return LLVMBuildOr(b, LLVMBuildShl(b, x, shiftCount(by), ""), LLVMBuildLShr(b, x, from64(shiftCount(by)), ""), "");
     }
 };
-enum Function { kNone, kReverse, kExtract, kInsert, kRotate, kAddSaturated, kSubtractSaturated };
+struct Word32 {  // on scalar 8-, 16- and 32-bit values
+    LLVMBuilderRef b;
+    LLVMModuleRef module;
+    LLVMTypeRef i32;
+    bool isSigned;
+
+    LLVMValueRef constant(long long value) const { return LLVMConstInt(i32, (unsigned long long)value, true); }
+    LLVMValueRef widened(LLVMValueRef v) const { return isSigned ? LLVMBuildSExt(b, v, i32, "") : LLVMBuildZExt(b, v, i32, ""); }
+    LLVMValueRef limited(LLVMValueRef sum, LLVMTypeRef type) const {  // a sum of narrow values to their type's range
+        enum { kIntSGT = 38, kIntSLT = 40 };
+        const int values = 1 << LLVMGetIntTypeWidth(type), least = isSigned ? -values / 2 : 0, most = least + values - 1;
+        LLVMValueRef raised = LLVMBuildSelect(b, LLVMBuildICmp(b, kIntSLT, sum, constant(least), ""), constant(least), sum, "");
+        return LLVMBuildTrunc(b, LLVMBuildSelect(b, LLVMBuildICmp(b, kIntSGT, raised, constant(most), ""), constant(most), raised, ""), type, "");
+    }
+    LLVMValueRef addSaturated(LLVMValueRef x, LLVMValueRef y) const { return limited(LLVMBuildAdd(b, widened(x), widened(y), ""), LLVMTypeOf(x)); }
+    LLVMValueRef subtractSaturated(LLVMValueRef x, LLVMValueRef y) const {
+        enum { kIntUGT = 34 };
+        if (LLVMTypeOf(x) != i32) return limited(LLVMBuildSub(b, widened(x), widened(y), ""), LLVMTypeOf(x));
+        return LLVMBuildSelect(b, LLVMBuildICmp(b, kIntUGT, x, y, ""), LLVMBuildSub(b, x, y, ""), constant(0), "");  // unsigned
+    }
+    LLVMValueRef mulAddSaturated(LLVMValueRef x, LLVMValueRef y, LLVMValueRef addend) const {
+        enum { kIntUGT = 34 };
+        LLVMTypeRef type = LLVMTypeOf(x);
+        LLVMValueRef sum = LLVMBuildAdd(b, LLVMBuildMul(b, widened(x), widened(y), ""), widened(addend), "");
+        if (isSigned) return limited(sum, type);
+        LLVMValueRef most = constant((1 << LLVMGetIntTypeWidth(type)) - 1);  // the sum needs all 32 bits
+        return LLVMBuildTrunc(b, LLVMBuildSelect(b, LLVMBuildICmp(b, kIntUGT, sum, most, ""), most, sum, ""), type, "");
+    }
+    LLVMValueRef halfSum(LLVMValueRef x, LLVMValueRef y, bool roundsUp) const {
+        LLVMValueRef one = constant(1), halves = LLVMBuildAdd(b, LLVMBuildAShr(b, x, one, ""), LLVMBuildAShr(b, y, one, ""), "");
+        LLVMValueRef lastBits = roundsUp ? LLVMBuildOr(b, x, y, "") : LLVMBuildAnd(b, x, y, "");
+        return LLVMBuildAdd(b, halves, LLVMBuildAnd(b, lastBits, one, ""), "");
+    }
+    LLVMValueRef unsignedWord(LLVMValueRef x) const { return LLVMBuildZExt(b, x, i32, ""); }
+    LLVMValueRef zeros(const char *name, LLVMValueRef word) const {  // air.clz.i32 or air.ctz.i32
+        LLVMTypeRef i1 = LLVMInt1TypeInContext(LLVMGetModuleContext(module)), params[2] = {i32, i1};
+        LLVMValueRef f = LLVMGetNamedFunction(module, name), args[2] = {word, LLVMConstInt(i1, 0, false)};
+        if (!f) f = LLVMAddFunction(module, name, LLVMFunctionType(i32, params, 2, 0));
+        return LLVMBuildCall(b, f, args, 2, "");
+    }
+    LLVMValueRef leadingZeros(LLVMValueRef x) const {
+        const unsigned unused = 32 - LLVMGetIntTypeWidth(LLVMTypeOf(x));
+        return LLVMBuildTrunc(b, LLVMBuildSub(b, zeros("air.clz.i32", unsignedWord(x)), constant(unused), ""), LLVMTypeOf(x), "");
+    }
+    LLVMValueRef trailingZeros(LLVMValueRef x) const {  // of 0: up to the bit above
+        LLVMValueRef above = constant(1ll << LLVMGetIntTypeWidth(LLVMTypeOf(x)));
+        return LLVMBuildTrunc(b, zeros("air.ctz.i32", LLVMBuildOr(b, unsignedWord(x), above, "")), LLVMTypeOf(x), "");
+    }
+    LLVMValueRef ones(LLVMValueRef x) const {
+        LLVMValueRef word = unsignedWord(x);
+        return LLVMBuildTrunc(b, LLVMBuildCall(b, declared(module, "air.popcount.i32", i32, i32), &word, 1, ""), LLVMTypeOf(x), "");
+    }
+};
+enum Function { kNone, kReverse, kExtract, kInsert, kRotate, kAddSaturated, kSubtractSaturated, kMulAddSaturated, kHalfSum, kRoundedHalfSum, kLeadingZeros, kTrailingZeros, kOnes };
 static Function function(const char *name) {
-    return !strncmp(name, "air.reverse_bits.", 17) ? kReverse : !strncmp(name, "air.extract_bits.", 17) ? kExtract :
-           !strncmp(name, "air.insert_bits.", 16) ? kInsert : !strncmp(name, "air.rotate.", 11) ? kRotate :
-           !strncmp(name, "air.add_sat.", 12) ? kAddSaturated : !strncmp(name, "air.sub_sat.", 12) ? kSubtractSaturated : kNone;
+    static const struct { const char *prefix; Function function; } kFunctions[] = {
+        {"air.reverse_bits.", kReverse}, {"air.extract_bits.", kExtract}, {"air.insert_bits.", kInsert}, {"air.rotate.", kRotate},
+        {"air.add_sat.", kAddSaturated}, {"air.sub_sat.", kSubtractSaturated}, {"air.mad_sat.", kMulAddSaturated}, {"air.hadd.", kHalfSum},
+        {"air.rhadd.", kRoundedHalfSum}, {"air.clz.", kLeadingZeros}, {"air.ctz.", kTrailingZeros}, {"air.popcount.", kOnes}};
+    for (const auto &known : kFunctions)
+        if (!strncmp(name, known.prefix, strlen(known.prefix))) return known.function;
+    return kNone;
 }
+static bool isSigned(LLVMValueRef call) { return strstr(LLVMGetValueName(LLVMGetOperand(call, LLVMGetNumOperands(call) - 1)), ".s."); }
 static bool isMissing(LLVMModuleRef module, Function function, LLVMValueRef call) {
-    LLVMTypeRef scalar = scalarOf(LLVMTypeOf(call));
+    LLVMTypeRef type = LLVMTypeOf(call), scalar = scalarOf(type);
     const unsigned bits = LLVMGetTypeKind(scalar) == kTypeKindInteger ? LLVMGetIntTypeWidth(scalar) : 0;
-    const bool saturates = function == kAddSaturated || function == kSubtractSaturated;
-    if ((saturates || function == kRotate) && kernelOnly(module, callerOf(call))) return false;
-    return saturates ? bits == 8 || bits == 16 : bits == 64;
-}
-static LLVMValueRef saturated(LLVMBuilderRef b, LLVMTypeRef i32, Function function, LLVMValueRef x, LLVMValueRef y, bool isSigned) {
-    enum { kIntSLT = 40, kIntSGT = 38 };
-    LLVMTypeRef type = LLVMTypeOf(x);
-    const int values = 1 << LLVMGetIntTypeWidth(type), least = isSigned ? -values / 2 : 0;
-    auto word = [&](LLVMValueRef v) { return isSigned ? LLVMBuildSExt(b, v, i32, "") : LLVMBuildZExt(b, v, i32, ""); };
-    auto constant = [&](int value) { return LLVMConstInt(i32, (unsigned long long)value, true); };
-    LLVMValueRef r = function == kAddSaturated ? LLVMBuildAdd(b, word(x), word(y), "") : LLVMBuildSub(b, word(x), word(y), "");
-    r = LLVMBuildSelect(b, LLVMBuildICmp(b, kIntSLT, r, constant(least), ""), constant(least), r, "");
-    r = LLVMBuildSelect(b, LLVMBuildICmp(b, kIntSGT, r, constant(least + values - 1), ""), constant(least + values - 1), r, "");
-    return LLVMBuildTrunc(b, r, type, "");
+    const bool isNarrow = bits == 8 || bits == 16;
+    if (function == kReverse || function == kExtract || function == kInsert) return bits == 64;
+    if (function == kMulAddSaturated && bits == 64) return isSigned(call);
+    if (function == kRoundedHalfSum && bits == 64) return !isSigned(call);
+    if (kernelOnly(module, callerOf(call))) return false;
+    switch (function) {
+        case kRotate: return bits == 64;
+        case kSubtractSaturated: return isNarrow || (bits == 32 && !isSigned(call));
+        case kHalfSum: case kRoundedHalfSum: return bits == 32 && isSigned(call) && !lanes(type);  // those of vectors are right
+        default: return isNarrow;
+    }
 }
 }  // namespace missing
 
@@ -4233,7 +4309,7 @@ static unsigned addMissingFunctions(LLVMModuleRef module) {
         LLVMValueRef call = entry.first;
         const missing::Function function = entry.second;
         LLVMPositionBuilderBefore(b, call);
-        const bool isSigned = strstr(LLVMGetValueName(LLVMGetOperand(call, LLVMGetNumOperands(call) - 1)), ".s.");
+        const missing::Word32 word = {b, module, i32, missing::isSigned(call)};
         LLVMTypeRef type = LLVMTypeOf(call);
         const unsigned n = lanes(type);
         LLVMValueRef result = n ? LLVMGetUndef(type) : nullptr;
@@ -4243,12 +4319,24 @@ static unsigned addMissingFunctions(LLVMModuleRef module) {
                 LLVMValueRef v = LLVMGetOperand(call, k);
                 return lanes(LLVMTypeOf(v)) ? LLVMBuildExtractElement(b, v, index, "") : v;
             };
-            LLVMValueRef x = operand(0);
-            LLVMValueRef r = function == missing::kReverse ? wide.reverse(x)
-                           : function == missing::kExtract ? wide.extract(x, wide.widened(operand(1)), wide.widened(operand(2)), isSigned)
-                           : function == missing::kInsert  ? wide.insert(x, operand(1), wide.widened(operand(2)), wide.widened(operand(3)))
-                           : function == missing::kRotate  ? wide.rotate(x, operand(1))
-                                                           : missing::saturated(b, i32, function, x, operand(1), isSigned);
+            LLVMValueRef x = operand(0), r = nullptr;
+            switch (function) {
+                case missing::kReverse: r = wide.reverse(x); break;
+                case missing::kExtract: r = wide.extract(x, wide.widened(operand(1)), wide.widened(operand(2)), word.isSigned); break;
+                case missing::kInsert: r = wide.insert(x, operand(1), wide.widened(operand(2)), wide.widened(operand(3))); break;
+                case missing::kRotate: r = wide.rotate(x, operand(1)); break;
+                case missing::kAddSaturated: r = word.addSaturated(x, operand(1)); break;
+                case missing::kSubtractSaturated: r = word.subtractSaturated(x, operand(1)); break;
+                case missing::kMulAddSaturated:
+                    r = LLVMTypeOf(x) == wide.i64 ? wide.mulAddSaturated(x, operand(1), operand(2)) : word.mulAddSaturated(x, operand(1), operand(2));
+                    break;
+                case missing::kHalfSum: r = word.halfSum(x, operand(1), false); break;
+                case missing::kRoundedHalfSum: r = LLVMTypeOf(x) == wide.i64 ? wide.roundedHalfSum(x, operand(1)) : word.halfSum(x, operand(1), true); break;
+                case missing::kLeadingZeros: r = word.leadingZeros(x); break;
+                case missing::kTrailingZeros: r = word.trailingZeros(x); break;
+                case missing::kOnes: r = word.ones(x); break;
+                case missing::kNone: break;
+            }
             result = n ? LLVMBuildInsertElement(b, result, r, index, "") : r;
         }
         LLVMReplaceAllUsesWith(call, result);
@@ -7798,7 +7886,7 @@ static const ModuleFix kModuleFixes[] = {
     {widenNarrowMinMax, "%u 8/16-bit min / max / clamp call(s) done on 32-bit lanes"},
     {foldConstantSaturation, "%u addsat / subsat of constants folded"},
     {expandSaturation, "%u 32-bit addsat / signed subsat written out as add, compares and selects"},  // after the fold: what's left may still become constant in the plugin's passes
-    {addMissingFunctions, "%u call(s) of functions that the plugin's library lacks written out"},
+    {addMissingFunctions, "%u call(s) of functions that the plugin's library lacks or has wrong written out"},
     {exactMadSat, "%u madsat / mulhi / madhi call(s) done with 32-bit operations"},
     {exact64BitMultiplies, "%u 64-bit multiply / mulhi / madhi call(s) built from 32-bit limbs"},
     {cubeReads, "%u cube read(s) in vertex/fragment functions given the hardware's coordinates"},
