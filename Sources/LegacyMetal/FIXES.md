@@ -512,6 +512,7 @@ The rest of `LegacyMetalCompat/`: one file per subject, weak-loaded by the GPU's
 | Ivy Bridge | A single-sample Stencil8 texture attached as stencil only loses the stencil of draws whose fragment function writes `[[sample_mask]]`, since s67's fix needs a depth attachment. | s67, s40; WebGL doesn't hit it |
 | Haswell | An integer cube texture sampled with a nearest sampler that has a border reads 0 in the last corner texel of every face. | s34 and i99 fix it for all other nearest samplers. WebGL and WebGPU have no borders |
 | Intel | Shaders that pick a texture with a select (`cond ? &t[1] : &t[0]`) fail to compile, as on native macOS 12. | ANGLE doesn't generate that shape |
+| Haswell, GCN 1-3 | A shader with a function table ends the compiler service, so the app gets no reason and waits for Metal's retries. | n90 fails, with plain OCLP 3.0.0 too |
 | Ivy Bridge, Haswell, GCN 1-3 | The quad-group functions beyond the few the compilers know fail to compile. | n81 fails, with plain OCLP 3.0.0 too |
 | Ivy Bridge, Haswell, GCN 1-3 | Shaders that read a texture buffer or a multisampled integer texture at 16-bit coordinates (`read(ushort)`, `read(ushort2, ushort)`) don't build. | n87 fails |
 | Ivy Bridge, Haswell | A `read()` of a `read_write` texture at a level above 0 reads level 0. | n89 fails |
