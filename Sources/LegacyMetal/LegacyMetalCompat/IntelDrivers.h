@@ -62,6 +62,7 @@ void installIntelBlitEnds(void);
 void rewriteCopied(id<MTLBlitCommandEncoder> blit, Place to, MTLSize size, MTLBlitOption options);
 BOOL copiesFaceTooEarly(Place from);
 void copyAfterEmptyPass(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> cube, void (^copy)(id<MTLBlitCommandEncoder> encoder));
+void emptyPassOnFirstSlice(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture);
 void settleDepth(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture);
 void keepingDeeperDepth(id<MTLBlitCommandEncoder> blit, Place to, BOOL writesStencil, dispatch_block_t copy);
 // IntelSwizzledViews.m: called for each texture written, so that swizzled copies of it follow

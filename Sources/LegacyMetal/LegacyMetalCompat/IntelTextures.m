@@ -52,11 +52,24 @@ static void dropHiZ(id<MTLTexture> texture) {
 BOOL losesHiZ(id<MTLTexture> texture, NSUInteger level) {
     return hasHiZFlags && level && texture.mipmapLevelCount > 1 && isDepth(texture.pixelFormat) && hasHiZ(texture);
 }
+// The driver prepares a texture's HiZ in the first pass encoded on it. Passes encoded later but run before that one lost their depth, and
+// writing the HiZ out put old depth over theirs. So both run now, before everything that isn't committed yet. (s107)
+// Not for textures in heaps: another texture may still use their memory.
+static void runNow(id<MTLTexture> texture, id<MTLCommandBuffer> before, void (^encode)(id<MTLCommandBuffer>)) {
+    id<MTLCommandQueue> queue = madeOnce(@"HiZ queue", ^id { return [texture.device newCommandQueueWithMaxCommandBufferCount:512]; });
+    if (texture.heap || before.commandQueue == queue) return;
+    id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
+    encode(commandBuffer);
+    [commandBuffer commit];
+    report("HiZ of a depth texture prepared or written out ahead of the passes not committed yet");
+}
 void prepareDepthLevel(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level) {
-    if (!hasHiZFlags || !isDepth(texture.pixelFormat) || (!texture.parentTexture && texture.mipmapLevelCount == 1)) return;
+    if (!hasHiZFlags || !isDepth(texture.pixelFormat)) return;
     NSUInteger slice = 0;
     id<MTLTexture> root = rootTexture(texture, &level, &slice);
+    if (*infoBits(root, kFlags) & kNeedsHiZInit) runNow(root, commandBuffer, ^(id<MTLCommandBuffer> now) { emptyPassOnFirstSlice(now, root); });
     if (losesHiZ(root, level)) {
+        runNow(root, commandBuffer, ^(id<MTLCommandBuffer> now) { settleDepth(now, root); });
         settleDepth(commandBuffer, root);
         dropHiZ(root);
     }
