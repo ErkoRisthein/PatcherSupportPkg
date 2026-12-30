@@ -21,14 +21,14 @@ static float compare(int function, float ref, float d) {
 int main(void) { @autoreleasepool {
     id<MTLDevice> dev = nil;
     for (id<MTLDevice> x in MTLCopyAllDevices()) if ([x.name containsString:@"GeForce"] || [x.name containsString:@"NVIDIA"]) dev = x;
-    if (!dev) { printf("SKIP: no NVIDIA GPU\n"); return 0; }
+    if (!dev) { printf("SKIP n76-kepler-gradient-compare-computed-offset: no NVIDIA GPU\n"); return 0; }
     NSError *error = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:kSource options:nil error:&error];
-    if (!lib) { printf("FAIL: %s\n", error.localizedDescription.UTF8String); return 1; }
+    if (!lib) { printf("FAIL n76-kepler-gradient-compare-computed-offset: %s\n", error.localizedDescription.UTF8String); return 1; }
     id<MTLComputePipelineState> pipelines[2];
     for (int layered = 0; layered < 2; layered++) {
         pipelines[layered] = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:layered ? @"layered" : @"flat"] error:&error];
-        if (!pipelines[layered]) { printf("FAIL: the %s kernel doesn't compile on %s: %s\n", layered ? "2D-array" : "2D", dev.name.UTF8String, error.localizedDescription.UTF8String); return 1; }
+        if (!pipelines[layered]) { printf("FAIL n76-kepler-gradient-compare-computed-offset: the %s kernel doesn't compile on %s: %s\n", layered ? "2D-array" : "2D", dev.name.UTF8String, error.localizedDescription.UTF8String); return 1; }
     }
     id<MTLCommandQueue> queue = [dev newCommandQueue];
     id<MTLBuffer> in = [dev newBufferWithLength:N * sizeof(Case) options:MTLResourceStorageModeShared], out = [dev newBufferWithLength:N * 4 options:MTLResourceStorageModeShared];
@@ -77,7 +77,7 @@ int main(void) { @autoreleasepool {
                 }
         }
     }
-    if (wrong) { printf("FAIL: %d of %d depth comparisons with gradients and a computed texel offset differ from the CPU's on %s\n", wrong, checked, dev.name.UTF8String); return 1; }
-    printf("PASS: %d depth comparisons with gradients and a computed texel offset match the CPU's on %s (2D and 2D array, two formats, 8 functions, nearest and linear)\n", checked, dev.name.UTF8String);
+    if (wrong) { printf("FAIL n76-kepler-gradient-compare-computed-offset: %d of %d depth comparisons with gradients and a computed texel offset differ from the CPU's on %s\n", wrong, checked, dev.name.UTF8String); return 1; }
+    printf("PASS n76-kepler-gradient-compare-computed-offset: %d depth comparisons with gradients and a computed texel offset match the CPU's on %s (2D and 2D array, two formats, 8 functions, nearest and linear)\n", checked, dev.name.UTF8String);
     return 0;
 } }
