@@ -1,9 +1,30 @@
 // n83-kepler-narrow-join: where branches join, the plugin makes a 16-bit value out of extended 8/16-bit values and
 // constants; its copies write half a register and the code after them takes the other half for 0, so a division read
 // whatever the register had held. Fix: GeForceAIRCompat NVAIR_NARROW_JOIN_FIX. Checks: a reduced fuzz fragment function
-// (seed 3927), one pixel per thread, against cpuref.py, after draws that leave ones in the registers. Argument: GPU
-// name (default: NVIDIA).
+// (seed 3927), one pixel per thread, against cpuref.py, after draws that leave ones in the registers; and 6 shaders in
+// which several cases of a switch jump to the same join, as a kernel and as a fragment function, against the same code on
+// the CPU (each join needs one value for them, or the compiler aborts). Argument: GPU name (default: NVIDIA).
 #import "repro.h"
+
+// C and Metal: CASE(name, body), s, c and h loaded from 8- and 16-bit buffers, r the result
+#define SWITCHES \
+    CASE(large, uint r = s; switch (x & 7u) { case 1: r = 5u; break; case 2: case 3: break; case 4: r = 70000u; break; default: r = s + 1u; break; } r = r / d;) \
+    CASE(five, uint r = s; switch (x & 15u) { case 1: r = 5u; break; case 2: case 3: case 6: case 9: case 12: break; case 4: r = 7u; break; case 5: r = 11u; break; default: r = 3u; break; } r = r / d;) \
+    CASE(negative, uint r = uint(int(h)); switch (x & 7u) { case 1: r = 5u; break; case 2: case 3: case 5: break; case 4: r = 9u; break; default: r = 1u; break; } r = r % d;) \
+    CASE(two, uint r = c; uint q = s; switch (x & 7u) { case 1: r = 5u; q = 2u; break; case 2: case 3: case 6: break; case 4: r = 200u; break; default: q = 40000u; break; } r = r / d + q % d;) \
+    CASE(mixed, uint r = s; switch (x % 11u) { case 0: r = y; break; case 2: case 3: case 7: case 8: break; case 4: r = y / 3u; break; case 5: r = c; break; default: r = s; break; } r = r / d;) \
+    CASE(loop, uint r = 0u; for (uint n = 0u; n < (x & 3u) + 1u; n++) { uint t = s; switch ((x >> n) & 7u) { case 1: t = 5u; break; case 2: case 3: case 6: break; case 4: t = y; break; default: t = 12u; break; } r += t / (d + n); })
+typedef uint32_t uint;
+#define uint(value) ((uint32_t)(value))
+#define int(value) ((int)(value))
+#define CASE(name, ...) static uint name(uint16_t s, uint8_t c, int16_t h, uint x, uint y, uint d) { (void)c, (void)h, (void)y; __VA_ARGS__ return r; }
+SWITCHES
+#undef CASE
+#undef uint
+#undef int
+#define CASE(name, ...) {#name, #__VA_ARGS__, name},
+static const struct { const char *name, *body; uint (*want)(uint16_t s, uint8_t c, int16_t h, uint x, uint y, uint d); } kSwitches[] = {SWITCHES};
+#undef CASE
 
 static NSString *const src = @
     "#include <metal_stdlib>\n"
@@ -134,6 +155,64 @@ static const uint32_t want[256] = {
     0x618c3df5u, 0x1a8a850bu, 0x153302a4u, 0x813b3a64u, 0x7300125du, 0x3886214du, 0xb0b2b491u, 0x055718ebu,
 };
 
+// The switch shaders; NULL, or the first that is wrong
+static NSString *wrongSwitch(id<MTLDevice> dev) {
+    enum { kCount = 1024 };
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    id<MTLBuffer> in = [dev newBufferWithLength:kCount * 16 options:0], out = [dev newBufferWithLength:kCount * 4 options:0];
+    uint32_t *v = in.contents, z = 12345;
+    for (int i = 0; i < kCount * 4; i++) { z ^= z << 13; z ^= z >> 17; z ^= z << 5; v[i] = i % 4 == 3 ? z % 300 + 1 : z; }
+    for (size_t n = 0; n < sizeof kSwitches / sizeof *kSwitches * 2; n++) @autoreleasepool {
+        const bool isKernel = n & 1;
+        const char *name = kSwitches[n / 2].name, *kind = isKernel ? "kernel" : "fragment function";
+        NSString *source = [NSString stringWithFormat:@"%@#include <metal_stdlib>\nusing namespace metal;\n"
+            "vertex float4 v(uint i [[vertex_id]]) { return float4(float2((i << 1) & 2, i & 2) * 2 - 1, 0, 1); }\n"
+            "%s void k(device const uint4 *in [[buffer(0)]], device const ushort *in16 [[buffer(1)]], device const uchar *in8 [[buffer(2)]],\n"
+            "    device const short *inSigned [[buffer(3)]], device uint *out [[buffer(4)]], %s) {\n"
+            "    ushort s = in16[i * 8]; uchar c = in8[i * 16 + 2]; short h = inSigned[i * 8 + 1]; uint x = in[i].y, y = in[i].z, d = in[i].w;\n    %s\n    out[i] = r;\n}\n",
+            reproUniqueComment(), isKernel ? "kernel" : "fragment", isKernel ? "uint i [[thread_position_in_grid]]" : "float4 at [[position]]", kSwitches[n / 2].body];
+        if (!isKernel) source = [source stringByReplacingOccurrencesOfString:@"{\n    ushort s" withString:@"{\n    uint i = uint(at.x); ushort s"];
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:source options:nil error:&err];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        memset(out.contents, 0xcd, out.length);
+        if (isKernel) {
+            id<MTLComputePipelineState> ps = lib ? [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k"] error:&err] : nil;
+            if (!ps) return [NSString stringWithFormat:@"the switch \"%s\" in a %s: %@", name, kind, err.localizedDescription];
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            [e setComputePipelineState:ps];
+            for (NSUInteger k = 0; k < 5; k++) [e setBuffer:k < 4 ? in : out offset:0 atIndex:k];
+            [e dispatchThreadgroups:MTLSizeMake(kCount / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [e endEncoding];
+        } else {
+            MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+            rd.vertexFunction = [lib newFunctionWithName:@"v"];
+            rd.fragmentFunction = [lib newFunctionWithName:@"k"];
+            rd.colorAttachments[0].pixelFormat = MTLPixelFormatR8Unorm;
+            id<MTLRenderPipelineState> ps = lib ? [dev newRenderPipelineStateWithDescriptor:rd error:&err] : nil;
+            if (!ps) return [NSString stringWithFormat:@"the switch \"%s\" in a %s: %@", name, kind, err.localizedDescription];
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:kCount height:1 mipmapped:NO];
+            td.usage = MTLTextureUsageRenderTarget;
+            td.storageMode = MTLStorageModePrivate;
+            MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = [dev newTextureWithDescriptor:td];
+            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass];
+            [e setRenderPipelineState:ps];
+            for (NSUInteger k = 0; k < 5; k++) [e setFragmentBuffer:k < 4 ? in : out offset:0 atIndex:k];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [e endEncoding];
+        }
+        if (!reproRun(cb)) return [NSString stringWithFormat:@"the switch \"%s\" in a %s: command buffer failed", name, kind];
+        for (int i = 0; i < kCount; i++) {
+            const uint32_t *a = v + i * 4, got = ((const uint32_t *)out.contents)[i];
+            uint32_t want = kSwitches[n / 2].want((uint16_t)a[0], (uint8_t)(a[0] >> 16), (int16_t)(a[0] >> 16), a[1], a[2], a[3]);
+            if (got != want) return [NSString stringWithFormat:@"the switch \"%s\" in a %s: value %d is %u, want %u", name, kind, i, got, want];
+        }
+    }
+    return nil;
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     const char *bug = "n83-kepler-narrow-join";
     id<MTLDevice> dev = reproDevice(argc, argv, "NVIDIA");
@@ -191,5 +270,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         if (h != want[t % T]) { wrong++; if (first < 0) first = t % T; }
     }
     if (wrong) return FAIL(bug, "%s: %d of %d pixels differ from the CPU reference (first: pixel %d)", name, wrong, T * ROUNDS, first);
-    return PASS(bug, "%s: extended 16-bit values that meet constants where branches join are whole", name);
+    NSString *wrongOne = wrongSwitch(dev);
+    if (wrongOne) return FAIL(bug, "%s: %s", name, wrongOne.UTF8String);
+    return PASS(bug, "%s: extended 8- and 16-bit values that meet constants where branches join are whole", name);
 }}
