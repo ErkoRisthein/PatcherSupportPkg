@@ -80,8 +80,9 @@ static bool argumentNamed(const std::vector<LLVMValueRef> &f, const char *start)
 
 // ---- bodies for AIR intrinsics the plugin lacks ---------------------------------------------------------------------
 // AIR intrinsics newer than the plugin stay bare declarations that instruction selection rejects ("Unhandled
-// constant"): the 64-bit integer ones, their conversions and quad_shuffle_xor get exact bodies, inlined afterwards; the SIMD-group
-// and quad-group functions that need a vote have theirs further down (buildGroupFunctions). NVAIR_INTRINSICS. (a21, a22, a34, i27, i49, n84)
+// constant"): the 64-bit integer ones and their conversions, min3, max3 and median3 of half and float, and quad_shuffle_xor get
+// exact bodies, inlined afterwards; the SIMD-group and quad-group functions that need a vote have theirs further down
+// (buildGroupFunctions). NVAIR_INTRINSICS. (a21, a22, a34, i27, i49, n84, n85)
 struct Gen {
     LLVMModuleRef module;
     LLVMContextRef context;
@@ -143,171 +144,237 @@ struct Gen {
 
 static bool isInt(LLVMTypeRef t, unsigned width) { return LLVMGetTypeKind(t) == LLVMIntegerTypeKind && LLVMGetIntTypeWidth(t) == width; }
 
-// Checks the declaration's type: returns int width `ret`, `count` parameters of the widths given (0: any type).
-static bool shape(LLVMValueRef f, unsigned ret, unsigned count, const unsigned *widths) {
-    LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(f));
-    if ((ret && !isInt(LLVMGetReturnType(type), ret)) || LLVMCountParamTypes(type) != count || count > 4) return false;
-    LLVMTypeRef params[4];
-    LLVMGetParamTypes(type, params);
-    for (unsigned i = 0; i < count; i++)
-        if (widths[i] && !isInt(params[i], widths[i])) return false;
-    return true;
-}
-
-enum IntrinsicKind { kMin, kMax, kClamp, kPopcount, kClz, kCtz, kMulHi, kMadHi, kQuadXor, kReverse, kAbs, kConvert };
-enum NameMatch { kExactName, kNamePrefix, kSignedI64Prefix };  // kSignedI64Prefix: the prefix, then u.i64 or s.i64
-static const struct { const char *name; NameMatch match; IntrinsicKind kind; unsigned arity; } kMissingIntrinsics[] = {
-    {"air.min.", kSignedI64Prefix, kMin, 2}, {"air.max.", kSignedI64Prefix, kMax, 2}, {"air.clamp.", kSignedI64Prefix, kClamp, 3},
-    {"air.mul_hi.", kSignedI64Prefix, kMulHi, 2}, {"air.mad_hi.", kSignedI64Prefix, kMadHi, 3},
-    {"air.popcount.i64", kExactName, kPopcount, 1}, {"air.clz.i64", kExactName, kClz, 2}, {"air.ctz.i64", kExactName, kCtz, 2},
-    {"air.reverse_bits.i64", kExactName, kReverse, 1}, {"air.abs.s.i64", kExactName, kAbs, 1},
-    {"air.quad_shuffle_xor.", kNamePrefix, kQuadXor, 2}, {"air.convert.", kNamePrefix, kConvert, 1},
+// The functions the library lacks, by name without "air."; hasSign: "s" or "u" follows it. A parameter is v (of the result's
+// type), i (i32) or b (i1). Vectors are done lane by lane. The library's own versions (of 32 bits, say) are never declarations.
+enum IntrinsicKind {
+    kMin, kMax, kMin3, kMax3, kMedian3, kClamp, kAbs, kAbsDiff, kAddSat, kSubSat, kMadSat, kHadd, kRhadd, kMulHi, kMadHi, kRotate,
+    kPopcount, kClz, kCtz, kReverse, kExtractBits, kInsertBits, kFloatMin3, kFloatMax3, kFloatMedian3, kConvert, kQuadXor
 };
+struct Intrinsic { const char *name; IntrinsicKind kind; bool hasSign; const char *params; };
+static const Intrinsic kWideIntrinsics[] = {  // for i64
+    {"min", kMin, true, "vv"}, {"max", kMax, true, "vv"}, {"min3", kMin3, true, "vvv"}, {"max3", kMax3, true, "vvv"},
+    {"median3", kMedian3, true, "vvv"}, {"clamp", kClamp, true, "vvv"}, {"abs", kAbs, true, "v"}, {"abs_diff", kAbsDiff, true, "vv"},
+    {"add_sat", kAddSat, true, "vv"}, {"sub_sat", kSubSat, true, "vv"}, {"mad_sat", kMadSat, true, "vvv"}, {"hadd", kHadd, true, "vv"},
+    {"rhadd", kRhadd, true, "vv"}, {"mul_hi", kMulHi, true, "vv"}, {"mad_hi", kMadHi, true, "vvv"}, {"rotate", kRotate, false, "vv"},
+    {"popcount", kPopcount, false, "v"}, {"clz", kClz, false, "vb"}, {"ctz", kCtz, false, "vb"}, {"reverse_bits", kReverse, false, "v"},
+    {"extract_bits", kExtractBits, true, "vii"}, {"insert_bits", kInsertBits, true, "vvii"},
+}, kFloatIntrinsics[] = {  // for half and float
+    {"fmin3", kFloatMin3, false, "vvv"}, {"fmax3", kFloatMax3, false, "vvv"}, {"fmedian3", kFloatMedian3, false, "vvv"},
+    {"fast_fmin3", kFloatMin3, false, "vvv"}, {"fast_fmax3", kFloatMax3, false, "vvv"}, {"fast_fmedian3", kFloatMedian3, false, "vvv"},
+};
+struct MissingIntrinsic { IntrinsicKind kind; bool isSigned, fromSigned; LLVMTypeRef lane, fromLane; unsigned lanes; };  // lanes: 0 for a scalar
 
+static LLVMTypeRef laneType(LLVMTypeRef type, unsigned &lanes) {
+    bool vector = LLVMGetTypeKind(type) == LLVMVectorTypeKind;
+    lanes = vector ? LLVMGetVectorSize(type) : 0;
+    return vector ? LLVMGetElementType(type) : type;
+}
 // air.convert.<kind>.<type>.<kind>.<type>, the result's first; a kind is f, s or u. The library has none between vectors of
 // 64-bit and other integers, nor between half and 64-bit integers.
-struct Conversion { LLVMTypeRef to, from; unsigned lanes; bool toSigned, fromSigned; };  // the types of a lane; lanes is 0 for a scalar
-static bool wideConversion(LLVMValueRef f, const char *name, Conversion &c) {
-    LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(f));
+static bool isWideConversion(const char *name, LLVMTypeRef *params, unsigned count, MissingIntrinsic &m) {
     const char *to = name + strlen("air.convert."), *from = to[0] && to[1] == '.' ? strchr(to + 2, '.') : nullptr;
-    if (LLVMCountParamTypes(type) != 1 || !from || !from[1] || from[2] != '.' || strchr(from + 3, '.')) return false;
-    c.to = LLVMGetReturnType(type), c.lanes = 0, c.toSigned = to[0] == 's', c.fromSigned = from[1] == 's';
-    LLVMGetParamTypes(type, &c.from);
-    bool vectors = LLVMGetTypeKind(c.to) == LLVMVectorTypeKind;
-    if (vectors != (LLVMGetTypeKind(c.from) == LLVMVectorTypeKind)) return false;
-    if (vectors) {
-        c.lanes = LLVMGetVectorSize(c.to);
-        if (LLVMGetVectorSize(c.from) != c.lanes) return false;
-        c.to = LLVMGetElementType(c.to), c.from = LLVMGetElementType(c.from);
+    if (count != 1 || !from || !from[1] || from[2] != '.' || strchr(from + 3, '.')) return false;
+    unsigned lanes;
+    m.kind = kConvert, m.isSigned = to[0] == 's', m.fromSigned = from[1] == 's', m.fromLane = laneType(params[0], lanes);
+    LLVMTypeRef other = isInt(m.lane, 64) ? m.fromLane : isInt(m.fromLane, 64) ? m.lane : nullptr;
+    return lanes == m.lanes && other && (LLVMGetTypeKind(other) == LLVMIntegerTypeKind || LLVMGetTypeKind(other) == LLVMHalfTypeKind);
+}
+static bool isMissing(Gen &g, LLVMValueRef f, const char *name, MissingIntrinsic &m) {
+    LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(f)), result = LLVMGetReturnType(type), params[4];
+    unsigned count = LLVMCountParamTypes(type);
+    if (!count || count > 4) return false;
+    LLVMGetParamTypes(type, params);
+    m.lane = laneType(result, m.lanes), m.isSigned = m.fromSigned = false, m.fromLane = nullptr;
+    if (startsWith(name, "air.convert.")) return isWideConversion(name, params, count, m);
+    if (startsWith(name, "air.quad_shuffle_xor.")) return m.kind = kQuadXor, count == 2 && params[0] == result && params[1] == g.i16;
+    const bool isWide = isInt(m.lane, 64), isHalf = LLVMGetTypeKind(m.lane) == LLVMHalfTypeKind;
+    if (!isWide && !isHalf && LLVMGetTypeKind(m.lane) != LLVMFloatTypeKind) return false;
+    char typeName[16] = "";
+    if (m.lanes) snprintf(typeName, sizeof typeName, "v%u", m.lanes);
+    strlcat(typeName, isWide ? "i64" : isHalf ? "f16" : "f32", sizeof typeName);
+    const Intrinsic *table = isWide ? kWideIntrinsics : kFloatIntrinsics;
+    for (size_t i = 0; i < (isWide ? sizeof kWideIntrinsics : sizeof kFloatIntrinsics) / sizeof *table; i++) {
+        const size_t length = strlen(table[i].name);
+        const char *rest = name + strlen("air.") + length;
+        if (strncmp(name + strlen("air."), table[i].name, length) || *rest++ != '.') continue;  // another name
+        if (table[i].hasSign) {
+            if ((*rest != 's' && *rest != 'u') || rest[1] != '.') return false;
+            m.isSigned = *rest == 's', rest += 2;
+        }
+        bool same = !strcmp(rest, typeName) && strlen(table[i].params) == count;
+        for (unsigned k = 0; same && k < count; k++) same = params[k] == (table[i].params[k] == 'v' ? result : table[i].params[k] == 'i' ? g.i32 : g.i1);
+        m.kind = table[i].kind;
+        return same;
     }
-    LLVMTypeRef other = isInt(c.to, 64) ? c.from : isInt(c.from, 64) ? c.to : nullptr;
-    return other && (LLVMGetTypeKind(other) == LLVMIntegerTypeKind || LLVMGetTypeKind(other) == LLVMHalfTypeKind);
+    return false;
 }
 
-// The entry of kMissingIntrinsics a declaration's name and type match, or -1.
-static int missingIntrinsic(LLVMValueRef f, const char *name, bool &isSigned) {
-    static const unsigned kWide[3] = {64, 64, 64}, kCountWidths[2] = {64, 1}, kShuffleWidths[2] = {0, 16};
-    int entry = -1;
-    for (int i = 0; i < (int)(sizeof kMissingIntrinsics / sizeof *kMissingIntrinsics) && entry < 0; i++) {
-        const auto &m = kMissingIntrinsics[i];
-        if (m.match == kExactName ? !strcmp(name, m.name) : startsWith(name, m.name)) entry = i;
-    }
-    if (entry < 0) return -1;
-    const auto &m = kMissingIntrinsics[entry];
-    if (m.match == kSignedI64Prefix) {
-        const char *rest = name + strlen(m.name);
-        if (strcmp(rest, "u.i64") && strcmp(rest, "s.i64")) return -1;
-        isSigned = rest[0] == 's';
-    }
-    switch (m.kind) {
-        case kClz: case kCtz: return shape(f, 64, 2, kCountWidths) ? entry : -1;
-        case kQuadXor: {  // (T value, i16 lane mask) -> T
-            LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(f)), params[2];
-            if (!shape(f, 0, 2, kShuffleWidths)) return -1;
-            LLVMGetParamTypes(type, params);
-            return LLVMGetReturnType(type) == params[0] ? entry : -1;
-        }
-        case kConvert: {
-            Conversion c;
-            return wideConversion(f, name, c) ? entry : -1;
-        }
-        default: return shape(f, 64, m.arity, kWide) ? entry : -1;
-    }
-}
+static LLVMValueRef shiftLane(Gen &g, LLVMBuilderRef b, int op, LLVMValueRef x, LLVMValueRef amount);  // further down
 
-// One lane of a conversion to or from 64 bits. half goes through float, which holds every integer half has; NaN becomes 0.
-static LLVMValueRef convertLane(Gen &g, const Conversion &c, LLVMValueRef v) {
-    LLVMBuilderRef b = g.b;
-    LLVMTypeRef f32 = LLVMFloatTypeInContext(g.context);
-    if (LLVMGetTypeKind(c.to) == LLVMHalfTypeKind) {
-        LLVMValueRef convert = g.intrinsic(c.fromSigned ? "llvm.nvvm.cvt.f.f32.s.i64.rte" : "llvm.nvvm.cvt.f.f32.u.i64.rte", f32, &g.i64, 1);
-        return LLVMBuildFPTrunc(b, g.call(convert, &v, 1), c.to, "");
+// What the bodies of one lane are made of. A 64-bit choice that involves a constant is made in two halves: the optimizer makes
+// a sum or an "or" with a widened i1 of it, which the plugin gets wrong.
+struct LaneBuilder {
+    Gen &g;
+    LLVMBuilderRef b;
+    bool isSigned;
+    LLVMValueRef select(LLVMValueRef c, LLVMValueRef x, LLVMValueRef y) { return LLVMBuildSelect(b, c, x, y, ""); }
+    LLVMValueRef halves(LLVMValueRef low, LLVMValueRef high) { return LLVMBuildOr(b, LLVMBuildShl(b, g.wide(high), g.c64(32), ""), g.wide(low), ""); }
+    LLVMValueRef pick(LLVMValueRef c, LLVMValueRef x, LLVMValueRef y) { return halves(select(c, g.lo(x), g.lo(y)), select(c, g.hi(x), g.hi(y))); }
+    LLVMValueRef isLess(LLVMValueRef x, LLVMValueRef y) { return LLVMBuildICmp(b, isSigned ? LLVMIntSLT : LLVMIntULT, x, y, ""); }
+    LLVMValueRef isBelow(LLVMValueRef x, LLVMValueRef y) { return LLVMBuildICmp(b, LLVMIntULT, x, y, ""); }
+    LLVMValueRef isNegative(LLVMValueRef x) { return LLVMBuildICmp(b, LLVMIntSLT, x, g.c64(0), ""); }
+    LLVMValueRef min(LLVMValueRef x, LLVMValueRef y) { return select(isLess(x, y), x, y); }
+    LLVMValueRef max(LLVMValueRef x, LLVMValueRef y) { return select(isLess(y, x), x, y); }
+    // the largest value of x's sign, or for negative x the smallest
+    LLVMValueRef limit(LLVMValueRef x) { return halves(select(isNegative(x), g.c32(0), g.c32(~0u)), select(isNegative(x), g.c32(0x80000000u), g.c32(0x7fffffffu))); }
+    LLVMValueRef shiftRight(LLVMValueRef x, LLVMValueRef amount) { return shiftLane(g, b, isSigned ? LLVMAShr : LLVMLShr, x, g.wide(amount)); }
+    LLVMValueRef halfOf(LLVMValueRef x) { return isSigned ? LLVMBuildAShr(b, x, g.c64(1), "") : LLVMBuildLShr(b, x, g.c64(1), ""); }
+    LLVMValueRef addSaturated(LLVMValueRef x, LLVMValueRef y) {
+        LLVMValueRef sum = LLVMBuildAdd(b, x, y, "");
+        if (!isSigned) return pick(isBelow(sum, x), g.c64(~0ull), sum);
+        LLVMValueRef changed = LLVMBuildAnd(b, LLVMBuildXor(b, x, sum, ""), LLVMBuildXor(b, y, sum, ""), "");  // both signs differ from the sum's
+        return pick(isNegative(changed), limit(x), sum);
     }
-    if (LLVMGetTypeKind(c.from) == LLVMHalfTypeKind) {
-        LLVMValueRef convert = g.intrinsic(c.toSigned ? "llvm.nvvm.cvt.s.i64.f.f32.rtz" : "llvm.nvvm.cvt.u.i64.f.f32.rtz", g.i64, &f32, 1);
-        LLVMValueRef magnitude = LLVMBuildAnd(b, LLVMBuildBitCast(b, v, g.i16, ""), LLVMConstInt(g.i16, 0x7fff, 0), "");
-        LLVMValueRef isNaN = LLVMBuildICmp(b, LLVMIntUGT, magnitude, LLVMConstInt(g.i16, 0x7c00, 0), ""), wide = LLVMBuildFPExt(b, v, f32, "");
-        return LLVMBuildSelect(b, isNaN, g.c64(0), g.call(convert, &wide, 1), "");
+    LLVMValueRef subtractSaturated(LLVMValueRef x, LLVMValueRef y) {
+        LLVMValueRef difference = LLVMBuildSub(b, x, y, "");
+        if (!isSigned) return pick(isBelow(x, y), g.c64(0), difference);
+        LLVMValueRef changed = LLVMBuildAnd(b, LLVMBuildXor(b, x, y, ""), LLVMBuildXor(b, x, difference, ""), "");
+        return pick(isNegative(changed), limit(x), difference);
     }
-    if (isInt(c.to, 1)) return LLVMBuildICmp(b, LLVMIntNE, v, g.c64(0), "");
-    if (isInt(c.from, 1)) return g.bool64(b, v);
-    if (c.to == c.from) return v;
-    if (isInt(c.from, 64)) return LLVMBuildTrunc(b, v, c.to, "");
-    return c.fromSigned ? LLVMBuildSExt(b, v, c.to, "") : LLVMBuildZExt(b, v, c.to, "");
-}
-
-// The body of the intrinsic `kind` in helper f, whose entry block the builder is at; returns the result.
-static LLVMValueRef buildIntrinsicBody(Gen &g, IntrinsicKind kind, bool isSigned, unsigned arity, LLVMValueRef f, const char *name) {
-    LLVMBuilderRef b = g.b;
-    LLVMValueRef p0 = LLVMGetParam(f, 0), p1 = arity > 1 ? LLVMGetParam(f, 1) : nullptr;
-    switch (kind) {
-        case kMin: case kMax: {
-            int pred = kind == kMin ? (isSigned ? LLVMIntSLT : LLVMIntULT) : (isSigned ? LLVMIntSGT : LLVMIntUGT);
-            return LLVMBuildSelect(b, LLVMBuildICmp(b, pred, p0, p1, ""), p0, p1, "");
+    LLVMValueRef multiplyAddSaturated(LLVMValueRef x, LLVMValueRef y, LLVMValueRef z) {  // from the 128-bit x * y + z
+        LLVMValueRef low = LLVMBuildAdd(b, LLVMBuildMul(b, x, y, ""), z, ""), carry = g.bool64(b, isBelow(low, z));
+        LLVMValueRef high = LLVMBuildAdd(b, g.mulHi(x, y, isSigned), carry, "");
+        if (!isSigned) return pick(LLVMBuildICmp(b, LLVMIntNE, high, g.c64(0), ""), g.c64(~0ull), low);
+        high = LLVMBuildSub(b, high, g.bool64(b, isNegative(z)), "");
+        LLVMValueRef fits = LLVMBuildICmp(b, LLVMIntEQ, high, LLVMBuildAShr(b, low, g.c64(63), ""), "");
+        return pick(fits, low, limit(high));
+    }
+    LLVMValueRef rotate(LLVMValueRef x, LLVMValueRef amount) {
+        LLVMValueRef left = LLVMBuildAnd(b, g.lo(amount), g.c32(63), ""), right = LLVMBuildAnd(b, LLVMBuildSub(b, g.c32(0), left, ""), g.c32(63), "");
+        return LLVMBuildOr(b, shiftLane(g, b, LLVMShl, x, g.wide(left)), shiftLane(g, b, LLVMLShr, x, g.wide(right)), "");
+    }
+    LLVMValueRef isZero(LLVMValueRef count) { return LLVMBuildICmp(b, LLVMIntEQ, count, g.c32(0), ""); }
+    LLVMValueRef extractBits(LLVMValueRef x, LLVMValueRef offset, LLVMValueRef count) {  // the bits moved to the top, then down
+        LLVMValueRef unused = LLVMBuildSub(b, g.c32(64), count, "");
+        LLVMValueRef top = shiftLane(g, b, LLVMShl, x, g.wide(LLVMBuildSub(b, unused, offset, "")));
+        return pick(isZero(count), g.c64(0), shiftRight(top, unused));
+    }
+    LLVMValueRef insertBits(LLVMValueRef base, LLVMValueRef bits, LLVMValueRef offset, LLVMValueRef count) {
+        LLVMValueRef ones = shiftLane(g, b, LLVMLShr, g.c64(~0ull), g.wide(LLVMBuildSub(b, g.c32(64), count, "")));
+        LLVMValueRef mask = shiftLane(g, b, LLVMShl, ones, g.wide(offset)), moved = shiftLane(g, b, LLVMShl, bits, g.wide(offset));
+        LLVMValueRef merged = LLVMBuildOr(b, LLVMBuildAnd(b, base, LLVMBuildNot(b, mask, ""), ""), LLVMBuildAnd(b, moved, mask, ""), "");
+        return select(isZero(count), base, merged);
+    }
+    // NVIDIA's own minimum and maximum, as in the library's min and max: the other value for a NaN; half through float
+    LLVMValueRef floatPick(bool larger, LLVMValueRef x, LLVMValueRef y) {
+        LLVMTypeRef f32 = LLVMFloatTypeInContext(g.context), params[2] = {f32, f32};
+        LLVMValueRef args[2] = {x, y};
+        return g.call(g.intrinsic(larger ? "llvm.nvvm.fmax.f" : "llvm.nvvm.fmin.f", f32, params, 2), args, 2);
+    }
+    LLVMValueRef floatPick3(IntrinsicKind kind, LLVMTypeRef type, LLVMValueRef *a) {
+        const bool isHalf = LLVMGetTypeKind(type) == LLVMHalfTypeKind;
+        LLVMValueRef x[3], result;
+        for (int i = 0; i < 3; i++) x[i] = isHalf ? LLVMBuildFPExt(b, a[i], LLVMFloatTypeInContext(g.context), "") : a[i];
+        if (kind == kFloatMedian3) result = floatPick(true, floatPick(false, x[0], x[1]), floatPick(false, floatPick(true, x[0], x[1]), x[2]));
+        else result = floatPick(kind == kFloatMax3, x[0], floatPick(kind == kFloatMax3, x[1], x[2]));
+        return isHalf ? LLVMBuildFPTrunc(b, result, type, "") : result;
+    }
+    // half goes through float, which holds every integer half has; NaN becomes 0
+    LLVMValueRef convert(const MissingIntrinsic &m, LLVMValueRef v) {
+        LLVMTypeRef f32 = LLVMFloatTypeInContext(g.context);
+        if (LLVMGetTypeKind(m.lane) == LLVMHalfTypeKind) {
+            LLVMValueRef convert = g.intrinsic(m.fromSigned ? "llvm.nvvm.cvt.f.f32.s.i64.rte" : "llvm.nvvm.cvt.f.f32.u.i64.rte", f32, &g.i64, 1);
+            return LLVMBuildFPTrunc(b, g.call(convert, &v, 1), m.lane, "");
         }
-        case kClamp: {  // clamp(x, lo, hi) = min(max(x, lo), hi)
-            LLVMValueRef p2 = LLVMGetParam(f, 2);
-            LLVMValueRef m = LLVMBuildSelect(b, LLVMBuildICmp(b, isSigned ? LLVMIntSGT : LLVMIntUGT, p0, p1, ""), p0, p1, "");
-            return LLVMBuildSelect(b, LLVMBuildICmp(b, isSigned ? LLVMIntSLT : LLVMIntULT, m, p2, ""), m, p2, "");
+        if (LLVMGetTypeKind(m.fromLane) == LLVMHalfTypeKind) {
+            LLVMValueRef convert = g.intrinsic(m.isSigned ? "llvm.nvvm.cvt.s.i64.f.f32.rtz" : "llvm.nvvm.cvt.u.i64.f.f32.rtz", g.i64, &f32, 1);
+            LLVMValueRef magnitude = LLVMBuildAnd(b, LLVMBuildBitCast(b, v, g.i16, ""), LLVMConstInt(g.i16, 0x7fff, 0), "");
+            LLVMValueRef isNaN = LLVMBuildICmp(b, LLVMIntUGT, magnitude, LLVMConstInt(g.i16, 0x7c00, 0), ""), x = LLVMBuildFPExt(b, v, f32, "");
+            return select(isNaN, g.c64(0), g.call(convert, &x, 1));
         }
-        case kPopcount:
-            return g.wide(LLVMBuildAdd(b, g.count32("ctpop", g.lo(p0)), g.count32("ctpop", g.hi(p0)), ""));
-        case kReverse: {  // each half reversed by the plugin's own llvm.nvvm.reverse_bits, and the halves swapped
-            LLVMTypeRef params[1] = {g.i32};
-            LLVMValueRef reverse = g.intrinsic("llvm.nvvm.reverse_bits", g.i32, params, 1), lo[1] = {g.lo(p0)}, hi[1] = {g.hi(p0)};
-            LLVMValueRef top = LLVMBuildShl(b, g.wide(g.call(reverse, lo, 1)), g.c64(32), "");
-            return LLVMBuildOr(b, top, g.wide(g.call(reverse, hi, 1)), "");
-        }
-        case kAbs:
-            return LLVMBuildSelect(b, LLVMBuildICmp(b, LLVMIntSLT, p0, g.c64(0), ""), LLVMBuildSub(b, g.c64(0), p0, ""), p0, "");
-        case kClz: {  // the high half's count, or 32 + the low half's when the high half is 0
-            LLVMValueRef h = g.hi(p0), isZero = LLVMBuildICmp(b, LLVMIntEQ, h, g.c32(0), "");
-            LLVMValueRef low = LLVMBuildAdd(b, g.count32("ctlz", g.lo(p0)), g.c32(32), "");
-            return g.wide(LLVMBuildSelect(b, isZero, low, g.count32("ctlz", h), ""));
-        }
-        case kCtz: {  // the low half's count, or 32 + the high half's when the low half is 0
-            LLVMValueRef l = g.lo(p0), isZero = LLVMBuildICmp(b, LLVMIntEQ, l, g.c32(0), "");
-            LLVMValueRef high = LLVMBuildAdd(b, g.count32("cttz", g.hi(p0)), g.c32(32), "");
-            return g.wide(LLVMBuildSelect(b, isZero, high, g.count32("cttz", l), ""));
-        }
-        case kMulHi: return g.mulHi(p0, p1, isSigned);
-        case kMadHi: return LLVMBuildAdd(b, g.mulHi(p0, p1, isSigned), LLVMGetParam(f, 2), "");
-        case kQuadXor: {  // the SIMD-group shuffle within the quad: lane mask & 3
-            char simd[128];
-            snprintf(simd, sizeof simd, "air.simd_shuffle_xor.%s", name + strlen("air.quad_shuffle_xor."));
-            LLVMValueRef shuffle = LLVMGetNamedFunction(g.module, simd);
-            if (!shuffle) shuffle = LLVMAddFunction(g.module, simd, LLVMGetElementType(LLVMTypeOf(f)));
-            LLVMValueRef args[2] = {p0, LLVMBuildAnd(b, p1, LLVMConstInt(g.i16, 3, 0), "")};
-            return g.call(shuffle, args, 2);
-        }
-        case kConvert: {
-            Conversion c;
-            if (!wideConversion(f, name, c)) return nullptr;
-            if (!c.lanes) return convertLane(g, c, p0);
-            LLVMValueRef result = LLVMGetUndef(LLVMVectorType(c.to, c.lanes));
-            for (unsigned i = 0; i < c.lanes; i++) {
-                LLVMValueRef lane = convertLane(g, c, LLVMBuildExtractElement(b, p0, g.c32(i), ""));
-                result = LLVMBuildInsertElement(b, result, lane, g.c32(i), "");
+        if (isInt(m.lane, 1)) return LLVMBuildICmp(b, LLVMIntNE, v, g.c64(0), "");
+        if (isInt(m.fromLane, 1)) return g.bool64(b, v);
+        if (m.lane == m.fromLane) return v;
+        if (isInt(m.fromLane, 64)) return LLVMBuildTrunc(b, v, m.lane, "");
+        return m.fromSigned ? LLVMBuildSExt(b, v, m.lane, "") : LLVMBuildZExt(b, v, m.lane, "");
+    }
+    LLVMValueRef build(const MissingIntrinsic &m, LLVMValueRef *a) {
+        switch (m.kind) {
+            case kMin: return min(a[0], a[1]);
+            case kMax: return max(a[0], a[1]);
+            case kMin3: return min(a[0], min(a[1], a[2]));
+            case kMax3: return max(a[0], max(a[1], a[2]));
+            case kMedian3: return max(min(a[0], a[1]), min(max(a[0], a[1]), a[2]));
+            case kClamp: return min(max(a[0], a[1]), a[2]);
+            case kAbs: return isSigned ? select(isNegative(a[0]), LLVMBuildSub(b, g.c64(0), a[0], ""), a[0]) : a[0];
+            case kAbsDiff: return select(isLess(a[0], a[1]), LLVMBuildSub(b, a[1], a[0], ""), LLVMBuildSub(b, a[0], a[1], ""));
+            case kAddSat: return addSaturated(a[0], a[1]);
+            case kSubSat: return subtractSaturated(a[0], a[1]);
+            case kMadSat: return multiplyAddSaturated(a[0], a[1], a[2]);
+            case kHadd: return LLVMBuildAdd(b, LLVMBuildAnd(b, a[0], a[1], ""), halfOf(LLVMBuildXor(b, a[0], a[1], "")), "");
+            case kRhadd: return LLVMBuildSub(b, LLVMBuildOr(b, a[0], a[1], ""), halfOf(LLVMBuildXor(b, a[0], a[1], "")), "");
+            case kMulHi: return g.mulHi(a[0], a[1], isSigned);
+            case kMadHi: return LLVMBuildAdd(b, g.mulHi(a[0], a[1], isSigned), a[2], "");
+            case kRotate: return rotate(a[0], a[1]);
+            case kPopcount: return g.wide(LLVMBuildAdd(b, g.count32("ctpop", g.lo(a[0])), g.count32("ctpop", g.hi(a[0])), ""));
+            case kClz: {  // the high half's count, or 32 + the low half's when the high half is 0
+                LLVMValueRef high = g.hi(a[0]), low = LLVMBuildAdd(b, g.count32("ctlz", g.lo(a[0])), g.c32(32), "");
+                return g.wide(select(isZero(high), low, g.count32("ctlz", high)));
             }
-            return result;
+            case kCtz: {  // the low half's count, or 32 + the high half's when the low half is 0
+                LLVMValueRef low = g.lo(a[0]), high = LLVMBuildAdd(b, g.count32("cttz", g.hi(a[0])), g.c32(32), "");
+                return g.wide(select(isZero(low), high, g.count32("cttz", low)));
+            }
+            case kReverse: {  // each half reversed by the plugin's own llvm.nvvm.reverse_bits, and the halves swapped
+                LLVMValueRef reverse = g.intrinsic("llvm.nvvm.reverse_bits", g.i32, &g.i32, 1), low = g.lo(a[0]), high = g.hi(a[0]);
+                return halves(g.call(reverse, &high, 1), g.call(reverse, &low, 1));
+            }
+            case kExtractBits: return extractBits(a[0], a[1], a[2]);
+            case kInsertBits: return insertBits(a[0], a[1], a[2], a[3]);
+            case kFloatMin3: case kFloatMax3: case kFloatMedian3: return floatPick3(m.kind, m.lane, a);
+            case kConvert: return convert(m, a[0]);
+            case kQuadXor: break;
         }
+        return nullptr;
     }
-    return nullptr;
+};
+
+// quad_shuffle_xor: the SIMD-group shuffle within the quad, with lane mask & 3
+static LLVMValueRef quadShuffleXor(Gen &g, LLVMValueRef f, const char *name) {
+    char simd[128];
+    snprintf(simd, sizeof simd, "air.simd_shuffle_xor.%s", name + strlen("air.quad_shuffle_xor."));
+    LLVMValueRef shuffle = LLVMGetNamedFunction(g.module, simd);
+    if (!shuffle) shuffle = LLVMAddFunction(g.module, simd, LLVMGetElementType(LLVMTypeOf(f)));
+    LLVMValueRef args[2] = {LLVMGetParam(f, 0), LLVMBuildAnd(g.b, LLVMGetParam(f, 1), LLVMConstInt(g.i16, 3, 0), "")};
+    return g.call(shuffle, args, 2);
 }
 
 // Builds a body for the bare declaration f if its name and type are one this file provides; true if it did. The body
 // goes into an internal always-inline helper (nvair.impl.<name>) and the calls are pointed at it: the plugin keeps its
 // declaration (it deletes the declarations it collected after the run), and the always-inliner deletes the helper.
 static bool define(Gen &g, LLVMValueRef f, const char *name) {
-    bool isSigned = false;
-    int entry = missingIntrinsic(f, name, isSigned);
-    if (entry < 0) return false;
+    MissingIntrinsic m;
+    if (!isMissing(g, f, name, m)) return false;
     char helperName[160];
     snprintf(helperName, sizeof helperName, "nvair.impl.%s", name);
-    LLVMValueRef helper = LLVMAddFunction(g.module, helperName, LLVMGetElementType(LLVMTypeOf(f)));
+    LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(f));
+    LLVMValueRef helper = LLVMAddFunction(g.module, helperName, type), result;
     LLVMPositionBuilderAtEnd(g.b, LLVMAppendBasicBlockInContext(g.context, helper, "entry"));
-    const auto &m = kMissingIntrinsics[entry];
-    LLVMBuildRet(g.b, buildIntrinsicBody(g, m.kind, isSigned, m.arity, helper, name));
+    if (m.kind == kQuadXor) result = quadShuffleXor(g, helper, name);
+    else {
+        LaneBuilder builder = {g, g.b, m.isSigned};
+        result = LLVMGetUndef(LLVMGetReturnType(type));
+        for (unsigned lane = 0; lane < (m.lanes ? m.lanes : 1); lane++) {
+            LLVMValueRef a[4];
+            for (unsigned i = 0; i < LLVMCountParams(helper); i++) {
+                a[i] = LLVMGetParam(helper, i);
+                if (LLVMGetTypeKind(LLVMTypeOf(a[i])) == LLVMVectorTypeKind) a[i] = LLVMBuildExtractElement(g.b, a[i], g.c32(lane), "");
+            }
+            LLVMValueRef value = builder.build(m, a);
+            result = m.lanes ? LLVMBuildInsertElement(g.b, result, value, g.c32(lane), "") : value;
+        }
+    }
+    LLVMBuildRet(g.b, result);
     LLVMSetLinkage(helper, LLVMInternalLinkage);
     static const unsigned alwaysInline = LLVMGetEnumAttributeKindForName("alwaysinline", 12),
                           noInline = LLVMGetEnumAttributeKindForName("noinline", 8);
