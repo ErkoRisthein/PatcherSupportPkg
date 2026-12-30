@@ -7,8 +7,9 @@
 enum { kSize = 4, kCubes = 3, kFaces = 6, kReads = 8 };
 static NSString *const src = @"#include <metal_stdlib>\nusing namespace metal;\n"
     "kernel void k(texturecube_array<float> t [[texture(0)]], depthcube_array<float> d [[texture(1)]], texturecube_array<uint> u [[texture(2)]],\n"
-    "              device float *o [[buffer(0)]], constant int &i [[buffer(1)]], constant float3 &p [[buffer(2)]]) {\n"
+    "              device float *o [[buffer(0)]], constant int &__ArgumentBuffer_1 [[buffer(1)]], constant float3 &p [[buffer(2)]]) {\n"
     "  constexpr sampler s(filter::nearest), c(filter::nearest, compare_func::greater);\n"
+    "  int i = __ArgumentBuffer_1;\n"  // WebKit's name for it: only its layers are signed (n52)
     "  o[0] = t.sample(s, p, i, level(0.0)).x;\n"
     "  o[1] = t.sample(s, p, i, gradientcube(float3(0), float3(0))).x;\n"
     "  o[2] = t.gather(s, p, i).x;\n"
