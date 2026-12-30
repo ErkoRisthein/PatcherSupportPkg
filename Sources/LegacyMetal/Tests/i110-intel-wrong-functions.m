@@ -55,6 +55,7 @@ static const Function kFunctions[] = {
     {"popcount", "short", "popcount(x)", uint16_tPopcount}, {"popcount", "ushort", "popcount(x)", uint16_tPopcount},
     {"hadd", "int", "hadd(x, y)", halfSum}, {"rhadd", "int", "rhadd(x, y)", roundedHalfSum}, {"subsat", "uint", "subsat(x, y)", uintSubsat},
     {"rhadd", "ulong", "rhadd(x | (0 - (z & 1)), y | (0 - (z & 1)))", roundedHalfSumOfUlongs},
+    // the last two: not in every macOS's Metal (Sequoia 15.8's doesn't have them)
     {"pack_float_to_snorm10a2", "uint", "pack_float_to_snorm10a2(" BYTES " / 63)", packedFloats, 1},
     {"pack_half_to_snorm10a2", "uint", "pack_half_to_snorm10a2(" THIRDS " / 3)", packedHalves, 1},
 };
@@ -63,6 +64,11 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         const char *const bug = "i110-intel-wrong-functions";
         id<MTLDevice> dev = reproDevice(argc, argv, "Intel");
-        return dev ? checkFunctions(bug, dev, kFunctions, sizeof kFunctions / sizeof *kFunctions) : SKIP(bug, "no such GPU");
+        if (!dev) return SKIP(bug, "no such GPU");
+        size_t count = sizeof kFunctions / sizeof *kFunctions;
+        NSString *const source = @"#include <metal_stdlib>\nusing namespace metal;\nuint packed(float4 v) { return pack_float_to_snorm10a2(v); }\n";
+        NSError *error = nil;
+        if (![dev newLibraryWithSource:source options:nil error:&error] && [error.localizedDescription containsString:@"undeclared identifier"]) count -= 2;
+        return checkFunctions(bug, dev, kFunctions, count);
     }
 }
