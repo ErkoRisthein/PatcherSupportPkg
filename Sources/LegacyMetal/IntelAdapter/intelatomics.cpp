@@ -6727,6 +6727,8 @@ static unsigned bitTestCompares(LLVMModuleRef module) {
 // fragment functions (i67; compute functions are right). In such modules, outside functions only kernels call, each is
 // done on 32-bit halves: shifts as 32-bit shifts and a select on s & 32, division as 64 shift-and-subtract steps (a
 // 65-bit remainder, so divisors above 2^63 are right). Division by zero gives all ones and the dividend.
+// Conversions from float and half to 64-bit integers crash it too, since the plugin's library shifts by a variable in them (i122).
+// They are done in halves as well: upper = |x| / 2^32, lower = |x| - upper * 2^32, both exact.
 namespace int64 {
 enum { kUDiv = 14, kSDiv = 15, kURem = 17, kSRem = 18, kShl = 20, kLShr = 21, kAShr = 22,
        kIntEQ = 32, kIntNE = 33, kIntUGT = 34, kIntUGE = 35, kIntULT = 36 };
@@ -6790,6 +6792,25 @@ struct Builder {
         LLVMValueRef lo = bitOr(lshr(x.lo, t), shl(shl(x.hi, c(1)), back));
         LLVMValueRef hi = op == kAShr ? ashr(x.hi, t) : lshr(x.hi, t), fill = op == kAShr ? ashr(x.hi, c(31)) : c(0);
         return {sel(far, hi, lo), sel(far, fill, hi)};
+    }
+    LLVMValueRef floatToWord(LLVMValueRef x) {  // lane by lane: the plugin has no such conversion of vectors
+        if (!n) return LLVMBuildFPToUI(b, x, i32, "");
+        LLVMValueRef words = LLVMGetUndef(type);
+        for (unsigned k = 0; k < n; k++) {
+            LLVMValueRef index = LLVMConstInt(i32, k, false);
+            words = LLVMBuildInsertElement(b, words, LLVMBuildFPToUI(b, LLVMBuildExtractElement(b, x, index, ""), i32, ""), index, "");
+        }
+        return words;
+    }
+    Halves converted(LLVMValueRef x, bool isSigned) {  // x: a float, half or vector of them
+        LLVMTypeRef floats = shaped(LLVMFloatTypeInContext(context), n);
+        if (LLVMTypeOf(x) != floats) x = LLVMBuildFPExt(b, x, floats, "");
+        LLVMValueRef bits = LLVMBuildBitCast(b, x, type, ""), size = LLVMBuildBitCast(b, LLVMBuildAnd(b, bits, c(0x7fffffff), ""), floats, "");
+        auto number = [&](double v) { return splat(LLVMConstReal(LLVMFloatTypeInContext(context), v), n); };
+        LLVMValueRef hi = floatToWord(LLVMBuildFMul(b, size, number(0x1p-32), ""));
+        LLVMValueRef rest = LLVMBuildFSub(b, size, LLVMBuildFMul(b, LLVMBuildUIToFP(b, hi, floats, ""), number(0x1p32), ""), "");
+        const Halves result = {floatToWord(rest), hi};
+        return isSigned ? negatedWhere(result, ashr(bits, c(31))) : result;
     }
     // x / y and x % y by 64 shift-and-subtract steps, in a loop between the end of `bb` (left without a terminator)
     // and `tail`
@@ -7310,6 +7331,9 @@ static unsigned splitRenderVectors(LLVMModuleRef module) {
     return (unsigned)found.size();
 }
 
+static bool isFloatToInt64(LLVMValueRef inst) {  // "air.convert.<s|u>.[v<N>]i64.f.<type>"
+    return LLVMIsACallInst(inst) && coherent::hasPrefix(calledName(inst), "air.convert.") && calledName(inst).find("i64.f.") != std::string::npos;
+}
 static unsigned expandRenderInt64(LLVMModuleRef module) {
     using namespace int64;
     if (disabled("INTEL_RENDER_INT64_FIX")) return 0;
@@ -7324,7 +7348,7 @@ static unsigned expandRenderInt64(LLVMModuleRef module) {
                 LLVMTypeRef scalar = scalarOf(LLVMTypeOf(inst));
                 if (LLVMGetTypeKind(scalar) != kTypeKindInteger || LLVMGetIntTypeWidth(scalar) != 64) continue;
                 if (op == kUDiv || op == kSDiv || op == kURem || op == kSRem ||
-                    (op >= kShl && op <= kAShr && !LLVMIsAConstant(LLVMGetOperand(inst, 1))))
+                    (op >= kShl && op <= kAShr && !LLVMIsAConstant(LLVMGetOperand(inst, 1))) || isFloatToInt64(inst))
                     found.push_back(inst);
             }
     }
@@ -7337,6 +7361,12 @@ static unsigned expandRenderInt64(LLVMModuleRef module) {
         LLVMTypeRef wide = LLVMTypeOf(inst);
         g.n = lanes(wide), g.type = shaped(g.i32, g.n);
         LLVMPositionBuilderBefore(g.b, inst);
+        if (isFloatToInt64(inst)) {
+            const bool isSigned = coherent::hasPrefix(calledName(inst), "air.convert.s.");
+            LLVMReplaceAllUsesWith(inst, g.join(g.converted(LLVMGetOperand(inst, 0), isSigned), wide));
+            LLVMInstructionEraseFromParent(inst);
+            continue;
+        }
         Halves x = g.split(LLVMGetOperand(inst, 0)), y = g.split(LLVMGetOperand(inst, 1)), result;
         if (op >= kShl && op <= kAShr) {
             result = g.shifted(op, x, y.lo);
@@ -8341,7 +8371,7 @@ static const ModuleFix kModuleFixes[] = {
     {keepForkingLoopsRolled, "%u loop(s) whose rounds fork kept from unrolling"},
     {bitTestCompares, "%u compare(s) of a 0/1 value with 1 in a vertex/fragment module done as a compare with 0"},
     {splitRenderVectors, "%u vector load(s)/store(s) in a vertex/fragment function done lane by lane"},
-    {expandRenderInt64, "%u 64-bit division(s) / variable shift(s) in a vertex/fragment function done on 32-bit halves"},
+    {expandRenderInt64, "%u 64-bit division(s) / variable shift(s) / conversion(s) in a vertex/fragment function done on 32-bit halves"},
     {widenNarrowVectorCompares, "%u compare(s), select(s) and operation(s) on byte / halfword vectors in a vertex/fragment module done on 32-bit lanes"},
     {splitHalfwordBytes, "%u bitcast(s) of halfwords to bytes in a vertex/fragment module done lane by lane"},  // after the rewrites above, which see the module as before
     {packByteHalfwords, "%u bitcast(s) of bytes to halfwords put together lane by lane (Ivy Bridge)"},
