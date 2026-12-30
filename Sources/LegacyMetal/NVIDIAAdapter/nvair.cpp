@@ -1341,43 +1341,87 @@ static bool needsHelpers(const char *name) {
     return startsWith(name, "air.dfdx") || startsWith(name, "air.dfdy") || startsWith(name, "air.fwidth") ||
            startsWith(name, "air.sample_texture") || startsWith(name, "air.quad_") || startsWith(name, "air.simd_");
 }
+static bool pointsTo(LLVMTypeRef type, unsigned addressSpace) {
+    return LLVMGetTypeKind(type) == kPointerKind && LLVMGetPointerAddressSpace(type) == addressSpace;
+}
 static bool sideEffect(LLVMValueRef inst) {
-    if (LLVMIsAStoreInst(inst)) {
-        LLVMTypeRef pt = LLVMTypeOf(LLVMGetOperand(inst, 1));
-        return LLVMGetTypeKind(pt) == kPointerKind && LLVMGetPointerAddressSpace(pt) == 1 && !LLVMGetVolatile(inst);
-    }
+    if (LLVMIsAStoreInst(inst)) return pointsTo(LLVMTypeOf(LLVMGetOperand(inst, 1)), 1);
     if (!LLVMIsACallInst(inst)) return false;
     LLVMValueRef f = calledFunction(inst);
     const char *name = f ? LLVMGetValueName(f) : "";
-    return (startsWith(name, "air.atomic.") && !strstr(name, "fence")) || startsWith(name, "air.write_texture");
+    if (startsWith(name, "llvm.mem")) return pointsTo(LLVMTypeOf(LLVMGetOperand(inst, 0)), 1);  // a struct written whole (n78)
+    return (startsWith(name, "air.atomic.") && !strstr(name, "fence")) || startsWith(name, "air.write_texture") ||
+           startsWith(name, "llvm.nvvm.atomic.");  // on a texture, by now
 }
-// Whether code that needs the quad's other lanes (helpersNeeded) can run after this discard: the rest of its block and
-// every block reachable from there.
-static bool helpersAfter(LLVMValueRef discardCall) {
+// The shader's own functions that write, themselves or through another one
+static std::set<LLVMValueRef> writingFunctions(LLVMModuleRef module) {
+    std::set<LLVMValueRef> found;
+    for (size_t before = ~(size_t)0; before != found.size();) {  // callees come first in Metal's modules: mostly two rounds
+        before = found.size();
+        for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+            if (LLVMIsDeclaration(f) || startsWith(LLVMGetValueName(f), "air.") || startsWith(LLVMGetValueName(f), "nvair.") || found.count(f)) continue;
+            bool writes = false;
+            for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb && !writes; bb = LLVMGetNextBasicBlock(bb))
+                for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst && !writes; inst = LLVMGetNextInstruction(inst))
+                    writes = sideEffect(inst) || (LLVMIsACallInst(inst) && found.count(calledFunction(inst)));
+            if (writes) found.insert(f);
+        }
+    }
+    return found;
+}
+// Whether a call of it can be left out: it gives nothing back, by value or through a private pointer
+static bool onlyWrites(LLVMValueRef call) {
+    bool only = LLVMGetTypeKind(LLVMTypeOf(call)) == 0;  // LLVMVoidTypeKind
+    for (unsigned i = 0; i < LLVMGetNumArgOperands(call); i++) only &= !pointsTo(LLVMTypeOf(LLVMGetOperand(call, i)), 0);
+    return only;
+}
+// A function's blocks by number, for the question which ones can run after an instruction's
+struct Flow {
+    std::map<LLVMBasicBlockRef, unsigned> number;
+    std::vector<std::vector<unsigned>> next;
+    explicit Flow(LLVMValueRef f) {
+        unsigned count = 0;
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb)) number[bb] = count++;
+        next.resize(count);
+        for (auto &entry : number)
+            if (LLVMValueRef term = LLVMGetBasicBlockTerminator(entry.first))
+                for (unsigned i = 0, n = LLVMGetNumSuccessors(term); i < n; i++) next[entry.second].push_back(number[LLVMGetSuccessor(term, i)]);
+    }
+    unsigned of(LLVMValueRef inst) const { return number.at(LLVMGetInstructionParent(inst)); }
+    std::vector<bool> after(LLVMValueRef inst) const {  // its own block too when that one is in a loop
+        std::vector<bool> reached(next.size());
+        std::vector<unsigned> work(1, of(inst));
+        while (!work.empty()) {
+            unsigned block = work.back();
+            work.pop_back();
+            for (unsigned to : next[block])
+                if (!reached[to]) reached[to] = true, work.push_back(to);
+        }
+        return reached;
+    }
+};
+// Whether demoting these discards helps and can't hurt: something after one of them needs the quad's other lanes, and no
+// discarded lane can be kept in a loop, by a discard that was its way out or by the result of a write that it skips (n78).
+static bool worthDemoting(LLVMValueRef f, const std::vector<LLVMValueRef> &discards, const std::vector<LLVMValueRef> &effects) {
     auto needs = [](LLVMValueRef inst) {
-        if (!LLVMIsACallInst(inst)) return false;
-        LLVMValueRef callee = calledFunction(inst);
+        LLVMValueRef callee = LLVMIsACallInst(inst) ? calledFunction(inst) : nullptr;
         return callee && needsHelpers(LLVMGetValueName(callee));
     };
-    for (LLVMValueRef inst = LLVMGetNextInstruction(discardCall); inst; inst = LLVMGetNextInstruction(inst))
-        if (needs(inst)) return true;
-    std::vector<LLVMBasicBlockRef> work, seen;
-    auto push = [&](LLVMBasicBlockRef bb) {
-        if (LLVMValueRef term = LLVMGetBasicBlockTerminator(bb))
-            for (unsigned i = 0, n = LLVMGetNumSuccessors(term); i < n; i++) {
-                LLVMBasicBlockRef next = LLVMGetSuccessor(term, i);
-                if (std::find(seen.begin(), seen.end(), next) == seen.end()) seen.push_back(next), work.push_back(next);
-            }
-    };
-    push(LLVMGetInstructionParent(discardCall));
-    while (!work.empty()) {
-        LLVMBasicBlockRef bb = work.back();
-        work.pop_back();
-        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst))
-            if (needs(inst)) return true;
-        push(bb);
+    const Flow flow(f);
+    std::vector<bool> needing(flow.next.size()), later(flow.next.size());
+    for (auto &entry : flow.number)
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(entry.first); inst && !needing[entry.second]; inst = LLVMGetNextInstruction(inst))
+            needing[entry.second] = needs(inst);
+    bool helpers = false;
+    for (LLVMValueRef d : discards) {
+        const std::vector<bool> after = flow.after(d);
+        if (after[flow.of(d)]) return false;
+        for (LLVMValueRef inst = LLVMGetNextInstruction(d); inst && !helpers; inst = LLVMGetNextInstruction(inst)) helpers = needs(inst);
+        for (size_t i = 0; i < after.size(); i++) helpers = helpers || (after[i] && needing[i]), later[i] = later[i] || after[i];
     }
-    return false;
+    for (LLVMValueRef e : effects)
+        if (helpers && later[flow.of(e)] && LLVMGetFirstUse(e) && flow.after(e)[flow.of(e)]) return false;
+    return helpers;
 }
 // nvair.guard(i1 demoted, operands...): the store or call when demoted is false (undef / nothing otherwise)
 static void guardInstruction(Gen &g, LLVMBuilderRef b, LLVMValueRef inst, LLVMValueRef flag) {
@@ -1401,10 +1445,12 @@ static void guardInstruction(Gen &g, LLVMBuilderRef b, LLVMValueRef inst, LLVMVa
     if (store) {
         LLVMValueRef st = LLVMBuildStore(fb, LLVMGetParam(f, 1), LLVMGetParam(f, 2));
         if (unsigned align = LLVMGetAlignment(inst)) LLVMSetAlignment(st, align);
+        LLVMSetVolatile(st, LLVMGetVolatile(inst));
         LLVMBuildRetVoid(fb);
     } else {
         std::vector<LLVMValueRef> params;
-        for (unsigned i = 0; i < n; i++) params.push_back(LLVMGetParam(f, i + 1));
+        for (unsigned i = 0; i < n; i++)  // constants as they are: memcpy's alignment must be one
+            params.push_back(LLVMIsAConstantInt(LLVMGetOperand(inst, i)) ? LLVMGetOperand(inst, i) : LLVMGetParam(f, i + 1));
         LLVMValueRef r = LLVMBuildCall(fb, LLVMGetCalledValue(inst), params.data(), n, "");
         if (isVoid) LLVMBuildRetVoid(fb); else LLVMBuildRet(fb, r);
     }
@@ -1420,10 +1466,12 @@ static unsigned demoteDiscards(LLVMModuleRef module, Gen &g) {
     if (!discard || !LLVMGetNamedMetadataNumOperands(module, "air.fragment")) return 0;
     unsigned demoted = 0;
     LLVMValueRef exitHelper = nullptr;
+    const std::set<LLVMValueRef> writing = writingFunctions(module);
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
         const char *fname = LLVMGetValueName(f);
         if (LLVMIsDeclaration(f) || startsWith(fname, "air.") || startsWith(fname, "nvair.")) continue;
         std::vector<LLVMValueRef> discards, effects, returns;
+        bool unsure = false;  // calls a function that writes and gives something back: left as it is
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
             for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
                 if (LLVMIsAReturnInst(inst)) returns.push_back(inst);
@@ -1431,16 +1479,16 @@ static unsigned demoteDiscards(LLVMModuleRef module, Gen &g) {
                 else if (LLVMIsACallInst(inst)) {
                     LLVMValueRef callee = calledFunction(inst);
                     if (callee == discard) discards.push_back(inst);
+                    else if (writing.count(callee)) onlyWrites(inst) ? effects.push_back(inst) : (void)(unsure = true);
                 }
             }
-        if (discards.empty() || returns.empty()) continue;
-        bool helpers = false, killing = false;  // killing: a front end that ends the lane itself (unreachable after the call)
+        if (discards.empty() || returns.empty() || unsure) continue;
+        bool killing = false;  // a front end that ends the lane itself (unreachable after the call)
         for (LLVMValueRef d : discards) {
             LLVMValueRef next = LLVMGetNextInstruction(d);
             killing |= next && LLVMIsAUnreachableInst(next);
-            helpers = helpers || helpersAfter(d);
         }
-        if (!helpers || killing) continue;
+        if (killing || !worthDemoting(f, discards, effects)) continue;
         if (!exitHelper) {  // nvair.demote_exit(i1 demoted): discard_fragment (the lane ends) when demoted
             LLVMTypeRef params[1] = {g.i1};
             exitHelper = LLVMAddFunction(module, "nvair.demote_exit", LLVMFunctionType(LLVMVoidTypeInContext(g.context), params, 1, 0));
