@@ -1,6 +1,6 @@
 // i79-intel-cube-array-compare-level: depth comparisons at an explicit level on a cube array must use that level; iCBE
 // took the level from the array index. Fix: IntelTextureAtomics INTEL_CUBE_ARRAY_LEVEL_FIX.
-// Checks: every level and layer, compute and fragment; exact ties on layers 0-2, 4; SKIP on Kepler. Argument: GPU name.
+// Checks: every level and layer in kernels, fragment and vertex functions; exact ties on layers 0-2, 4; SKIP on Kepler. Argument: GPU name.
 #import "repro.h"
 #include <math.h>
 
@@ -23,7 +23,13 @@ static NSString *const src = @
     "fragment float fs(V in [[stage_in]], depthcube_array<float> t [[texture(0)]], sampler s [[sampler(0)]], device const float *ref [[buffer(0)]]) {\n"
     "    uint i = uint(in.p.x); uint layer = i / 12u, lv = (i / 4u) % 3u;\n"
     "    return t.sample_compare(s, dir, layer, ref[i], level(float(lv)));\n"
-    "}\n";
+    "}\n"
+    "struct P { float4 p [[position]]; float size [[point_size]]; float r; };\n"  // a point per case, in the target's second row
+    "vertex P compareVertex(uint i [[vertex_id]], depthcube_array<float> t [[texture(0)]], sampler s [[sampler(0)]], device const float *ref [[buffer(0)]]) {\n"
+    "    uint layer = i / 12u, lv = (i / 4u) % 3u;\n"
+    "    return {float4((i + 0.5) / 48 - 1, -0.5, 0, 1), 1, t.sample_compare(s, dir, layer, ref[i], level(float(lv)))};\n"
+    "}\n"
+    "fragment float pass(P in [[stage_in]]) { return in.r; }\n";
 
 static float texel(int level, int layer, int face) { return (float)(0.1 + 0.1 * level + 0.01 * layer + 0.001 * face + 0.00013); }
 
@@ -45,6 +51,10 @@ int main(int argc, char **argv) { @autoreleasepool {
     rpd.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
     id<MTLRenderPipelineState> rps = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
     if (!rps) return FAIL(bug, "%s: render pipeline: %s", name, err.localizedDescription.UTF8String);
+    rpd.vertexFunction = [lib newFunctionWithName:@"compareVertex"];
+    rpd.fragmentFunction = [lib newFunctionWithName:@"pass"];
+    id<MTLRenderPipelineState> points = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
+    if (!points) return FAIL(bug, "%s: pipeline with the comparison in the vertex function: %s", name, err.localizedDescription.UTF8String);
     id<MTLCommandQueue> queue = [dev newCommandQueue];
 
     MTLTextureDescriptor *td = [MTLTextureDescriptor new];
@@ -85,7 +95,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLSamplerState> sampler = [dev newSamplerStateWithDescriptor:sd];
     id<MTLBuffer> out = [dev newBufferWithLength:(CASES + CONSTANTS) * 4 options:MTLResourceStorageModeShared];
     memset(out.contents, 0xff, (CASES + CONSTANTS) * 4);
-    MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:CASES height:1 mipmapped:NO];
+    MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:CASES height:2 mipmapped:NO];
     od.usage = MTLTextureUsageRenderTarget;
     od.storageMode = MTLStorageModeManaged;
     id<MTLTexture> target = [dev newTextureWithDescriptor:od];
@@ -110,6 +120,11 @@ int main(int argc, char **argv) { @autoreleasepool {
     [re setFragmentSamplerState:sampler atIndex:0];
     [re setFragmentBuffer:refs offset:0 atIndex:0];
     [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [re setRenderPipelineState:points];
+    [re setVertexTexture:tex atIndex:0];
+    [re setVertexSamplerState:sampler atIndex:0];
+    [re setVertexBuffer:refs offset:0 atIndex:0];
+    [re drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:CASES];
     [re endEncoding];
     id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
     [be synchronizeResource:target];
@@ -118,17 +133,17 @@ int main(int argc, char **argv) { @autoreleasepool {
 
     const char *kinds[KINDS] = {"just below", "equal to", "one ulp above", "just above"};
     const float *o = out.contents;
-    float frag[CASES];
-    [target getBytes:frag bytesPerRow:CASES * 4 fromRegion:MTLRegionMake2D(0, 0, CASES, 1) mipmapLevel:0];
-    for (int pass = 0; pass < 3; pass++)
+    float drawn[2][CASES];
+    [target getBytes:drawn bytesPerRow:CASES * 4 fromRegion:MTLRegionMake2D(0, 0, CASES, 2) mipmapLevel:0];
+    for (int pass = 0; pass < 4; pass++)
         for (int i = 0; i < (pass == 1 ? CONSTANTS : CASES); i++) {
             int layer = pass == 1 ? (i < 12 ? 0 : 5) : i / 12, level = (i / 4) % 3, kind = i % 4;
-            float got = pass == 0 ? o[i] : pass == 1 ? o[CASES + i] : frag[i], want = kind < 2;
+            float got = pass == 0 ? o[i] : pass == 1 ? o[CASES + i] : drawn[pass - 2][i], want = kind < 2;
             bool exact = layer == 0 || (layer & (layer - 1)) == 0;  // a power of two: the reference comes back exactly
             if (got != want && (exact || kind == 0 || kind == 3))
                 return FAIL(bug, "%s: %s, layer %d (%s), level %d, reference %s the texel: %g, want %g", name,
-                            pass == 2 ? "fragment shader" : "compute kernel", layer, pass == 1 ? "constant" : "from a buffer", level,
+                            pass == 3 ? "vertex function" : pass == 2 ? "fragment function" : "compute kernel", layer, pass == 1 ? "constant" : "from a buffer", level,
                             kinds[kind], got, want);
         }
-    return PASS(bug, "%s: cube-array comparisons at levels 0-2 of layers 0-7 read their level and layer (compute and fragment; exact at ties on layers 0, 1, 2, 4)", name);
+    return PASS(bug, "%s: cube-array comparisons at levels 0-2 of layers 0-7 read their level and layer (in kernels, fragment and vertex functions; exact at ties on layers 0, 1, 2, 4)", name);
 }}
