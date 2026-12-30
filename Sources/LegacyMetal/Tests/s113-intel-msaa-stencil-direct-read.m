@@ -39,6 +39,7 @@ static id<MTLRenderPipelineState> renderPipeline(id<MTLLibrary> library, NSStrin
     descriptor.fragmentFunction = fragmentName ? [library newFunctionWithName:fragmentName] : nil;
     descriptor.rasterizationEnabled = fragmentName != nil;
     if (intoStencil) descriptor.stencilAttachmentPixelFormat = MTLPixelFormatStencil8, descriptor.rasterSampleCount = kSamples;
+    else descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatR8Unorm;  // written by none; plain rc.6 wants a target
     NSError *error = nil;
     id<MTLRenderPipelineState> state = [library.device newRenderPipelineStateWithDescriptor:descriptor error:&error];
     if (!state) fprintf(stderr, "%s: %s\n", vertexName.UTF8String, error.localizedDescription.UTF8String);
@@ -134,9 +135,11 @@ int main(int argc, char **argv) {
                     [encoder endEncoding];
                 } else {
                     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-                    pass.renderTargetWidth = size.width;
-                    pass.renderTargetHeight = size.height;
-                    pass.defaultRasterSampleCount = 1;
+                    MTLTextureDescriptor *target = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:size.width height:size.height mipmapped:NO];
+                    target.usage = MTLTextureUsageRenderTarget;
+                    target.storageMode = MTLStorageModePrivate;
+                    pass.colorAttachments[0].texture = [device newTextureWithDescriptor:target];
+                    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
                     id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
                     [encoder setRenderPipelineState:reader == Vertex ? inVertex : inFragment];
                     [encoder setVertexTexture:texture atIndex:0];
