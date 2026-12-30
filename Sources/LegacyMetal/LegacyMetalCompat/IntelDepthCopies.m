@@ -16,14 +16,6 @@ static NSString *const kSource =
     "fragment void writeStencilBit(float4 p [[position]], constant Region &r [[buffer(0)]], device const uchar *s [[buffer(1)]],\n"
     "                              constant uint &bit [[buffer(2)]]) {\n"
     "    if (bit && !(s[row(p, r) + uint(p.x) - r.x] & bit)) discard_fragment();\n"
-    "}\n"
-    "kernel void readDepth4(depth2d_array<float> t [[texture(0)]], constant Region &r [[buffer(0)]], device uchar *d [[buffer(1)]],\n"
-    "                       uint2 g [[thread_position_in_grid]]) {\n"
-    "    ((device float *)(d + r.offset + g.y * r.bytesPerRow))[g.x] = t.read(g + uint2(r.x, r.y), r.slice, r.level);\n"
-    "}\n"
-    "kernel void readDepth2(depth2d_array<float> t [[texture(0)]], constant Region &r [[buffer(0)]], device uchar *d [[buffer(1)]],\n"
-    "                       uint2 g [[thread_position_in_grid]]) {\n"
-    "    ((device ushort *)(d + r.offset + g.y * r.bytesPerRow))[g.x] = ushort(rint(t.read(g + uint2(r.x, r.y), r.slice, r.level) * 65535.0f));\n"
     "}\n";
 typedef struct { uint32_t x, y, slice, level, offset, bytesPerRow; } Region;
 static Region region(Place place, Rows rows) {
@@ -144,61 +136,37 @@ void rewriteCopied(id<MTLBlitCommandEncoder> encoder, Place to, MTLSize size, MT
     });
 }
 
-// On Ivy Bridge a copy at level 1+ of a mipmapped depth array or cube reads wrong texels, or leaves other slices wrong. These are read
-// by a kernel and written by a pass instead, after the blit encoder's end. (s70)
-BOOL copiesDepthLevelWrong(Place place, MTLSize size, MTLBlitOption options) {
-    id<MTLTexture> texture = place.texture;
-    MTLPixelFormat format = texture.pixelFormat;
-    MTLTextureType type = texture.textureType;
-    return place.level && size.width && size.height && size.depth == 1 && isIvyBridgeDriver() && !texture.parentTexture &&
-           (type == MTLTextureType2DArray || type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray) &&
-           (format == MTLPixelFormatDepth16Unorm || format == MTLPixelFormatDepth32Float ||
-            (format == MTLPixelFormatDepth32Float_Stencil8 && (options & MTLBlitOptionDepthFromDepthStencil)));
-}
 // On Ivy Bridge the driver brings a cube's depth up to date for a copy only when its first face was drawn since the last time: a face drawn
 // alone is copied as it was before. An empty pass on the first face helps. (s104)
 BOOL copiesFaceTooEarly(Place from) {
     id<MTLTexture> texture = from.texture;
-    return from.slice && !from.level && (texture.textureType == MTLTextureTypeCube || texture.textureType == MTLTextureTypeCubeArray) &&
-           isIvyBridgeDriver() && texture.pixelFormat != MTLPixelFormatStencil8 && (texture.usage & MTLTextureUsageRenderTarget) && !texture.parentTexture;
+    return from.slice && isCube(texture) && isIvyBridgeDriver() && hasHiZ(texture) && texture.pixelFormat != MTLPixelFormatStencil8 &&
+           (texture.usage & MTLTextureUsageRenderTarget) && !texture.parentTexture;
 }
-void copyAfterEmptyPass(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> cube, void (^copy)(id<MTLBlitCommandEncoder> encoder)) {
+static void emptyPassOnFirstFace(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> cube) {
     MTLRenderPassDescriptor *empty = [MTLRenderPassDescriptor renderPassDescriptor];
     empty.depthAttachment.texture = cube;
     empty.depthAttachment.loadAction = MTLLoadActionLoad;
     empty.depthAttachment.storeAction = MTLStoreActionStore;
     [[commandBuffer renderCommandEncoderWithDescriptor:empty] endEncoding];
+}
+void copyAfterEmptyPass(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> cube, void (^copy)(id<MTLBlitCommandEncoder> encoder)) {
+    emptyPassOnFirstFace(commandBuffer, cube);
     blit(commandBuffer, copy);
     report("empty pass on a depth cube's first face before a copy of another");
 }
-void readDepth(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize size, Rows to) {
-    id<MTLTexture> texture = from.texture;
-    MTLPixelFormat format = texture.pixelFormat;
-    if (!copiesDepthLevelWrong(from, size, depthOnly(format)))
-        return blit(commandBuffer, ^(id<MTLBlitCommandEncoder> encoder) { copyToBuffer(encoder, from, size, to, depthOnly(format)); });
-    id<MTLDevice> device = commandBuffer.device;
-    NSString *name = depthBytes(format) == 2 ? @"readDepth2" : @"readDepth4";
-    id<MTLComputePipelineState> pipeline = madeOnce(name, ^id { return [device newComputePipelineStateWithFunction:function(device, name) error:nil]; });
-    NSUInteger slices = texture.arrayLength * (texture.textureType == MTLTextureType2DArray ? 1 : 6);
-    id<MTLTexture> array = texture.textureType == MTLTextureType2DArray ? texture
-        : [texture newTextureViewWithPixelFormat:format textureType:MTLTextureType2DArray levels:NSMakeRange(0, texture.mipmapLevelCount) slices:NSMakeRange(0, slices)];
-    if (!pipeline || !array) return;
-    const Region where = region(from, to);
-    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
-    [encoder setComputePipelineState:pipeline];
-    [encoder setTexture:array atIndex:0];
-    [encoder setBytes:&where length:sizeof where atIndex:0];
-    [encoder setBuffer:to.buffer offset:0 atIndex:1];
-    [encoder dispatchThreads:MTLSizeMake(size.width, size.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-    [encoder endEncoding];
-    report("depth of level %lu copied out by a kernel", (unsigned long)from.level);
-}
-void writeDepth(id<MTLCommandBuffer> commandBuffer, Rows from, MTLSize size, Place to) {
-    MTLPixelFormat format = to.texture.pixelFormat;
-    if (!copiesDepthLevelWrong(to, size, depthOnly(format)))
-        return blit(commandBuffer, ^(id<MTLBlitCommandEncoder> encoder) { copyToTexture(encoder, from, size, to, depthOnly(format)); });
-    drawDepth(commandBuffer, from, size, to);
-    report("depth copied into level %lu by a pass", (unsigned long)to.level);
+
+// Before the next copy or compute read of a texture the kernel driver writes what passes left in the HiZ out, over all levels: a copy of
+// one texel makes it do that now.
+void settleDepth(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture) {
+    if (isCube(texture)) emptyPassOnFirstFace(commandBuffer, texture);
+    id<MTLBuffer> scratch = madeOnce(@"settled depth", ^id {
+        return [texture.device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
+    });
+    const Place corner = {texture, 0, 0, MTLOriginMake(0, 0, 0)};
+    blit(commandBuffer, ^(id<MTLBlitCommandEncoder> encoder) {
+        copyToBuffer(encoder, corner, MTLSizeMake(1, 1, 1), (Rows){scratch, 0, 16, 16}, depthOnly(texture.pixelFormat));
+    });
 }
 
 // On Ivy Bridge stencil copied into level 1 of a Depth32Float_Stencil8 texture can zero the depth of every deeper level, so that is

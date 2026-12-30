@@ -14,12 +14,12 @@ static BOOL knowsLayout(Ivar info, Ivar arrayLength) {
     BOOL sizes = strstr(encoding, "{MTLIGAccelTextureInfo=\"hwSurfaceState\"{SGfxSurfaceState") == encoding &&
                  strstr(encoding, "}\"hwSurfaceStateTarget\"{SGfxSurfaceState") && strstr(encoding, "\"SurfaceHorizontalAlignment\"b1");
     return sizes && strstr(encoding, "\"relativeLevel\"S\"relativeLevelRange\"S\"relativeSlice\"S") && arrayLength &&
+           strstr(encoding, "\"resourceOffset\"Q\"\"{?=\"mcsValid\"b1\"hasHiZ\"b1") &&
            !strcmp(ivar_getTypeEncoding(arrayLength), "Q");
 }
 
 // Copies don't keep the driver's HiZ up to date with the depth of levels and slices above 0. Haswell's driver makes a texture without
-// HiZ while its device's bHizDisable is set, so depth textures that have such levels or slices are made that way. Ivy Bridge's driver
-// has no such switch: see IntelDepthCopies.m. (s22, s42)
+// HiZ while its device's bHizDisable is set, so depth textures that have such levels or slices are made that way. (s22, s42)
 static ptrdiff_t hizDisableOffset;  // 0: no such switch
 static BOOL isDepth(MTLPixelFormat format) {
     return format == MTLPixelFormatDepth16Unorm || format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth24Unorm_Stencil8 ||
@@ -28,8 +28,39 @@ static BOOL isDepth(MTLPixelFormat format) {
 static BOOL hasMoreThanOnePlane(MTLTextureType type, NSUInteger levels, NSUInteger slices) {
     return levels > 1 || slices > 1 || (type != MTLTextureType2D && type != MTLTextureType2DMultisample);
 }
+
+// Ivy Bridge's driver has no such switch, but flags in each texture. With HiZ it loses clears, draws and copies in levels above 0, and
+// level 0 after a pass on another. It writes depth out of the HiZ at the end of each pass, so a texture can lose its HiZ at any time: it
+// keeps it, for drawing up to 4 times faster, until a level above 0 is first used. (s70, s71, s72, s105) For slices see IntelDepthCopies.m.
+static BOOL hasHiZFlags;
+enum { kDepthState = 0x44, kClearRequirements = 0x5c, kFlags = 0x118 };                       // in m_Info
+enum { kEnablesHiZ = 1 << 22, kClearsHiZ = 1 << 6, kHasHiZ = 1 << 1, kNeedsHiZInit = 1 << 18 };  // in these
+static _Atomic uint32_t *infoBits(id<MTLTexture> texture, ptrdiff_t field) {
+    return (_Atomic uint32_t *)((char *)(__bridge void *)texture + infoOffset + field);
+}
 BOOL hasHiZ(id<MTLTexture> texture) {
+    if (hasHiZFlags) return (*infoBits(texture, kFlags) & kHasHiZ) != 0;
     return !hizDisableOffset || !hasMoreThanOnePlane(texture.textureType, texture.mipmapLevelCount, texture.arrayLength);
+}
+static void dropHiZ(id<MTLTexture> texture) {
+    if (!hasHiZ(texture)) return;
+    *infoBits(texture, kFlags) &= ~(uint32_t)(kHasHiZ | kNeedsHiZInit);
+    *infoBits(texture, kDepthState) &= ~(uint32_t)kEnablesHiZ;
+    *infoBits(texture, kClearRequirements) &= ~(uint32_t)kClearsHiZ;
+    report("depth texture with several levels goes on without HiZ");
+}
+BOOL losesHiZ(id<MTLTexture> texture, NSUInteger level) {
+    return hasHiZFlags && level && texture.mipmapLevelCount > 1 && isDepth(texture.pixelFormat) && hasHiZ(texture);
+}
+void prepareDepthLevel(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level) {
+    if (!hasHiZFlags || !isDepth(texture.pixelFormat) || (!texture.parentTexture && texture.mipmapLevelCount == 1)) return;
+    NSUInteger slice = 0;
+    id<MTLTexture> root = rootTexture(texture, &level, &slice);
+    if (losesHiZ(root, level)) {
+        settleDepth(commandBuffer, root);
+        dropHiZ(root);
+    }
+    if (!hasHiZ(root)) dropHiZ(texture);  // a view has the flags its texture had when it was made
 }
 static id makingWithoutHiZ(id<MTLDevice> device, MTLTextureDescriptor *descriptor, id (^make)(void)) NS_RETURNS_RETAINED;
 static id makingWithoutHiZ(id<MTLDevice> device, MTLTextureDescriptor *descriptor, id (^make)(void)) {
@@ -135,4 +166,5 @@ void installIntelTextures(void) {
     arrayLengthOffset = ivar_getOffset(arrayLength);
     originalInitView = (void *)replaceMethod(kTexture, "initWithTexture:pixelFormat:textureType:levels:slices:", (IMP)initView);
     originalSurfaceState = (void *)replaceMethod(kTexture, "initializeHWSurfaceState", (IMP)surfaceState);
+    hasHiZFlags = isIvyBridgeDriver() && !switchedOff("LEGACY_METAL_INTEL_DEPTH_LEVELS");
 }

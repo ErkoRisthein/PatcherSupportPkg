@@ -12,10 +12,9 @@ static id<MTLLibrary> library(id<MTLDevice> device) {
     return madeOnce(@"depth targets", ^id { return [device newLibraryWithSource:kSource options:nil error:nil]; });
 }
 
-// On Ivy Bridge a clear of a level or slice above 0 of a mipmapped or cube depth texture is lost once that subresource was written, and
-// both drivers clear Depth32Float with about 16 bits of mantissa (Haswell: 2D textures with one level). Draws are right, so such a pass
-// starts with a full-screen draw of the clear depth. (s71)
-static BOOL isCube(id<MTLTexture> texture) { return texture.textureType == MTLTextureTypeCube || texture.textureType == MTLTextureTypeCubeArray; }
+// With HiZ both drivers clear Depth32Float with about 16 bits of mantissa, and Ivy Bridge's loses a clear of a slice above 0: of a cube
+// once that was written, of a mipmapped array when a later pass is encoded before it. Draws are right, so such a pass starts with a
+// full-screen draw of the clear depth. (s71)
 static BOOL needsMoreMantissa(double depth) {
     float value = (float)depth;
     uint32_t bits;
@@ -29,11 +28,9 @@ static BOOL clearGoesWrong(MTLRenderPassDescriptor *pass) {
     id<MTLTexture> target = rootTexture(depth.texture, &level, &slice);
     MTLPixelFormat format = target.pixelFormat;
     BOOL isFloat = format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth32Float_Stencil8;
-    if (!isFloat && format != MTLPixelFormatDepth16Unorm) return NO;
-    if (isIvyBridgeDriver() && (level || slice) && (target.mipmapLevelCount > 1 || isCube(target))) return YES;
-    if (!isFloat || !needsMoreMantissa(depth.clearDepth)) return NO;
-    BOOL plain = target.textureType == MTLTextureType2D || target.textureType == MTLTextureType2DMultisample;
-    return isIvyBridgeDriver() || (target.mipmapLevelCount == 1 && plain);
+    if ((!isFloat && format != MTLPixelFormatDepth16Unorm) || !hasHiZ(target)) return NO;
+    BOOL losesClear = isIvyBridgeDriver() && slice && (isCube(target) || target.mipmapLevelCount > 1);
+    return losesClear || (isFloat && needsMoreMantissa(depth.clearDepth));
 }
 
 static id<MTLRenderPipelineState> clearPipeline(id<MTLDevice> device, MTLRenderPassDescriptor *pass) {
@@ -78,28 +75,6 @@ void clearDepthWithDraw(IntelPass *pass, id<MTLRenderCommandEncoder> encoder) {
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [encoder setDepthStencilState:depthState(encoder.device, NO)];  // what a new encoder has
     report("depth cleared to %.9g with a draw", value);
-}
-
-// On Ivy Bridge, after a pass on level 1+ of a mipmapped depth array or cube, functions that sample level 0 read parts of other slices
-// wrong. An empty pass on level 0 repairs it. (s72)
-void repairDepthLevels(IntelPass *pass) {
-    MTLRenderPassDepthAttachmentDescriptor *depth = currentPass(pass).depthAttachment;
-    if (!depth.texture || !isIvyBridgeDriver()) return;
-    NSUInteger level = depth.level, slice = depth.slice;
-    id<MTLTexture> target = rootTexture(depth.texture, &level, &slice);
-    MTLPixelFormat format = target.pixelFormat;
-    if (!level || target.sampleCount > 1 || (target.textureType != MTLTextureType2DArray && !isCube(target)) ||
-        (format != MTLPixelFormatDepth16Unorm && format != MTLPixelFormatDepth32Float))
-        return;
-    id<MTLCommandBuffer> commandBuffer = pass->commandBuffer;
-    afterPass(pass, ^{
-        MTLRenderPassDescriptor *empty = [MTLRenderPassDescriptor renderPassDescriptor];
-        empty.depthAttachment.texture = target;
-        empty.depthAttachment.loadAction = MTLLoadActionLoad;
-        empty.depthAttachment.storeAction = MTLStoreActionStore;
-        [[commandBuffer renderCommandEncoderWithDescriptor:empty] endEncoding];
-        report("empty pass on level 0 after a depth pass on level %lu", (unsigned long)level);
-    });
 }
 
 // Ivy Bridge's driver takes a view's first level and slice for the texture's, and clears it the fast way that works only there: the clear

@@ -7,6 +7,11 @@ static const char kEncoder[] = "MTLIGAccelBlitCommandEncoder";
 #define TEXTURE_TO_BUFFER "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"
 #define TEXTURE_TO_TEXTURE "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"
 
+@protocol CopyWithOptions  // not in the public headers
+- (void)copyFromTexture:(id)from sourceSlice:(NSUInteger)fromSlice sourceLevel:(NSUInteger)fromLevel sourceOrigin:(MTLOrigin)fromOrigin
+             sourceSize:(MTLSize)size toTexture:(id)to destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
+      destinationOrigin:(MTLOrigin)origin options:(MTLBlitOption)options;
+@end
 void copyToTexture(id<MTLBlitCommandEncoder> blit, Rows from, MTLSize size, Place to, MTLBlitOption options) {
     [blit copyFromBuffer:from.buffer sourceOffset:from.offset sourceBytesPerRow:from.bytesPerRow sourceBytesPerImage:from.bytesPerImage sourceSize:size
                toTexture:to.texture destinationSlice:to.slice destinationLevel:to.level destinationOrigin:to.origin options:options];
@@ -59,6 +64,14 @@ static Place placeInTexture(id<MTLTexture> texture, NSUInteger slice, NSUInteger
     return (Place){texture, slice, level, origin};
 }
 
+// The first copy in a level above 0 of a mipmapped depth texture takes its HiZ. That needs encoders of its own, so the copies from this one
+// on wait for the encoder's end.
+static BOOL waitsForHiZ(id self, Place place) {
+    if (!losesHiZ(place.texture, place.level)) return NO;
+    afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) { prepareDepthLevel(commandBuffer, place.texture, place.level); });
+    return YES;
+}
+
 // Stencil copied between a buffer and a level or slice above 0 gets a neighbour's texels, or none, unless both the offset and the bytes per
 // row are a multiple of 256: it goes through a temporary texture, filled first to keep a depth-stencil texture's depth. (s41, s55)
 static id<MTLTexture> stencilTemporary(Place place, MTLSize size, Rows rows, MTLBlitOption options) {
@@ -82,14 +95,13 @@ static void toTexture(id self, SEL _cmd, id buffer, NSUInteger offset, NSUIntege
         driverToTexture(self, from, size, to, options);
         return textureWrittenByBlit(self, to.texture);
     }
+    if (waitsForHiZ(self, to)) return copyToTexture(self, from, size, to, options);
     id<MTLTexture> temporary = stencilTemporary(to, size, from, options);
     if (temporary) {
         copyBetween(self, to, size, startOf(temporary));
         copyToTexture(self, from, size, startOf(temporary), options);  // not driverToTexture: the copy before may have to wait
         return copyBetween(self, startOf(temporary), size, to);
     }
-    if (copiesDepthLevelWrong(to, size, options))
-        return afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) { writeDepth(commandBuffer, from, size, to); });
     BOOL writesStencil = (options & MTLBlitOptionStencilFromDepthStencil) != 0;
     keepingDeeperDepth(self, to, writesStencil, ^{ driverToTexture(self, from, size, to, options); });
     rewriteCopied(self, to, size, options);
@@ -110,13 +122,12 @@ static void toBuffer(id self, SEL _cmd, id texture, NSUInteger slice, NSUInteger
     Place from = placeInTexture(texture, slice, level, origin);
     Rows to = {buffer, offset, bytesPerRow, bytesPerImage};
     if (!holdsDepthOrStencil(from.texture.pixelFormat)) return driverToBuffer(self, from, size, to, options);
+    if (waitsForHiZ(self, from)) return copyToBuffer(self, from, size, to, options);
     id<MTLTexture> temporary = stencilTemporary(from, size, to, options);
     if (temporary) {
         copyBetween(self, from, size, startOf(temporary));
         return copyToBuffer(self, startOf(temporary), size, to, options);
     }
-    if (copiesDepthLevelWrong(from, size, options))
-        return afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) { readDepth(commandBuffer, from, size, to); });
     if (copiesFaceTooEarly(from))
         return afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) {
             copyAfterEmptyPass(commandBuffer, from.texture, ^(id<MTLBlitCommandEncoder> encoder) { toBufferByRow(encoder, from, size, to, options); });
@@ -176,13 +187,17 @@ static void between(id self, SEL _cmd, id source, NSUInteger sourceSlice, NSUInt
         driverBetween(self, from, size, to, options);
         return textureWrittenByBlit(self, to.texture);
     }
-    if (copiesDepthLevelWrong(from, size, options) || copiesDepthLevelWrong(to, size, options))
-        return afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) {
-            NSUInteger bytesPerRow = size.width * depthBytes(from.texture.pixelFormat), bytes = bytesPerRow * size.height;
-            Rows rows = {[from.texture.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate], 0, bytesPerRow, bytes};
-            readDepth(commandBuffer, from, size, rows);
-            writeDepth(commandBuffer, rows, size, to);
-        });
+    if (waitsForHiZ(self, from) || waitsForHiZ(self, to))
+        return [(id<CopyWithOptions>)self copyFromTexture:from.texture
+                                              sourceSlice:from.slice
+                                              sourceLevel:from.level
+                                             sourceOrigin:from.origin
+                                               sourceSize:size
+                                                toTexture:to.texture
+                                         destinationSlice:to.slice
+                                         destinationLevel:to.level
+                                        destinationOrigin:to.origin
+                                                  options:options];
     BOOL writesStencil = !(options & MTLBlitOptionDepthFromDepthStencil);
     void (^copy)(id<MTLBlitCommandEncoder>) = ^(id<MTLBlitCommandEncoder> encoder) {
         keepingDeeperDepth(encoder, to, writesStencil, ^{ driverBetween(encoder, from, size, to, options); });

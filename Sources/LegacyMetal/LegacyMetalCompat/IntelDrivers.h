@@ -46,20 +46,23 @@ static inline BOOL holdsStencil(MTLPixelFormat format, MTLBlitOption options) { 
 static inline BOOL holdsDepthOrStencil(MTLPixelFormat format) {
     return format >= MTLPixelFormatDepth16Unorm && format <= MTLPixelFormatX24_Stencil8;
 }
+static inline BOOL isCube(id<MTLTexture> texture) {
+    return texture.textureType == MTLTextureTypeCube || texture.textureType == MTLTextureTypeCubeArray;
+}
 static inline NSUInteger depthBytes(MTLPixelFormat format) { return format == MTLPixelFormatDepth16Unorm ? 2 : 4; }
 
 // IntelTextures.m: whether the texture's depth has the driver's HiZ, which copies don't keep up to date.
 BOOL hasHiZ(id<MTLTexture> texture);
+BOOL losesHiZ(id<MTLTexture> texture, NSUInteger level);  // whether using the level takes the HiZ from the texture, which isn't a view
+void prepareDepthLevel(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level);  // before each pass on it
 // IntelBlitEnds.m: work after a blit encoder's end, in order. With `wait` the encoder's later commands run after it too.
 void afterBlit(id<MTLBlitCommandEncoder> blit, BOOL wait, void (^work)(id<MTLCommandBuffer> commandBuffer));
 void installIntelBlitEnds(void);
 // IntelDepthCopies.m
 void rewriteCopied(id<MTLBlitCommandEncoder> blit, Place to, MTLSize size, MTLBlitOption options);
-BOOL copiesDepthLevelWrong(Place place, MTLSize size, MTLBlitOption options);
 BOOL copiesFaceTooEarly(Place from);
 void copyAfterEmptyPass(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> cube, void (^copy)(id<MTLBlitCommandEncoder> encoder));
-void readDepth(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize size, Rows to);
-void writeDepth(id<MTLCommandBuffer> commandBuffer, Rows from, MTLSize size, Place to);
+void settleDepth(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture);
 void keepingDeeperDepth(id<MTLBlitCommandEncoder> blit, Place to, BOOL writesStencil, dispatch_block_t copy);
 // IntelSwizzledViews.m: called for each texture written, so that swizzled copies of it follow
 void textureWrittenByBlit(id<MTLBlitCommandEncoder> blit, id<MTLTexture> texture);
@@ -76,5 +79,4 @@ void installIntelStencilTargets(void);
 // IntelDepthTargets.m
 void clearDepthWithDraw(IntelPass *pass, id<MTLRenderCommandEncoder> encoder);
 void attachOwnersOfViews(IntelPass *pass);
-void repairDepthLevels(IntelPass *pass);
 void resolveClearedDepth(IntelPass *pass);

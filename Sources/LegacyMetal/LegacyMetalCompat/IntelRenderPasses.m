@@ -112,8 +112,10 @@ static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) 
     render3DLevelsThroughTemporaries(&pass);
     if (pass.hasDepth || pass.hasStencil) renderStencilThroughTemporary(&pass);
     BOOL depthAdded = pass.hasStencil && !pass.hasDepth && attachDepthWithStencil(&pass);
-    if (pass.hasDepth) repairDepthLevels(&pass);
-    if (pass.hasDepth || depthAdded) attachOwnersOfViews(&pass);
+    if (pass.hasDepth || depthAdded) {
+        attachOwnersOfViews(&pass);
+        prepareDepthLevel(self, currentPass(&pass).depthAttachment.texture, currentPass(&pass).depthAttachment.level);
+    }
     id<MTLRenderCommandEncoder> encoder = originalEncoder(self, _cmd, currentPass(&pass));
     if (!encoder) return nil;
     if (depthAdded) keepDepthOutOfStencilPass(encoder);
