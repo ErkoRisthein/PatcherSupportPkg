@@ -55,12 +55,23 @@ BOOL losesHiZ(id<MTLTexture> texture, NSUInteger level) {
 }
 // The driver prepares a texture's HiZ in the first pass encoded on it. Passes encoded later but run before that one lost their depth, and
 // writing the HiZ out put old depth over theirs. So both run now, before everything that isn't committed yet. (s107)
-// Metal hands each queue's buffers to the GPU in the background, where the app's next one could overtake ours: its commit waits for them.
+// Metal hands each queue's buffers to the GPU in the background, where the app's next one could overtake ours: its commit waits for them. And
+// ours could overtake the app's last ones: writing out waits for those.
 static void (*originalCommit)(id, SEL);
-static dispatch_group_t notScheduled;
-static void commitAfterHiZ(id self, SEL _cmd) {
+static dispatch_group_t oursNotScheduled, appsNotScheduled;
+static _Atomic BOOL anyDepthLevels;  // most apps never have any: their commits aren't counted
+static void commitCounted(id<MTLCommandBuffer> commandBuffer, dispatch_group_t notScheduled) {
+    dispatch_group_enter(notScheduled);
+    [commandBuffer addScheduledHandler:^(id<MTLCommandBuffer> scheduled) { dispatch_group_leave(notScheduled); }];
+    originalCommit(commandBuffer, @selector(commit));
+}
+static void waitForAll(dispatch_group_t notScheduled) {
     if (dispatch_group_wait(notScheduled, DISPATCH_TIME_NOW))
         dispatch_group_wait(notScheduled, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC));  // a limit, so that it can never hang an app
+}
+static void commitAfterHiZ(id self, SEL _cmd) {
+    waitForAll(oursNotScheduled);
+    if (anyDepthLevels) return commitCounted(self, appsNotScheduled);
     originalCommit(self, _cmd);
 }
 // Not for textures in heaps: another texture may still use their memory.
@@ -69,9 +80,7 @@ static void runNow(id<MTLTexture> texture, id<MTLCommandBuffer> before, void (^e
     if (texture.heap || before.commandQueue == queue) return;
     id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
     encode(commandBuffer);
-    dispatch_group_enter(notScheduled);
-    [commandBuffer addScheduledHandler:^(id<MTLCommandBuffer> scheduled) { dispatch_group_leave(notScheduled); }];
-    originalCommit(commandBuffer, @selector(commit));
+    commitCounted(commandBuffer, oursNotScheduled);
     report("HiZ of a depth texture prepared or written out ahead of the passes not committed yet");
 }
 void prepareDepthLevel(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level) {
@@ -80,6 +89,7 @@ void prepareDepthLevel(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> textur
     id<MTLTexture> root = rootTexture(texture, &level, &slice);
     if (*infoBits(root, kFlags) & kNeedsHiZInit) runNow(root, commandBuffer, ^(id<MTLCommandBuffer> now) { emptyPassOnFirstSlice(now, root); });
     if (losesHiZ(root, level)) {
+        waitForAll(appsNotScheduled);
         runNow(root, commandBuffer, ^(id<MTLCommandBuffer> now) { settleDepth(now, root); });
         settleDepth(commandBuffer, root);
         dropHiZ(root);
@@ -118,6 +128,7 @@ static void showStencilToShaders(id<MTLTexture> texture) {
 }
 static id newTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) NS_RETURNS_RETAINED;
 static id newTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
+    if (isDepth(descriptor.pixelFormat) && descriptor.mipmapLevelCount > 1) anyDepthLevels = YES;
     if (descriptor.pixelFormat != MTLPixelFormatStencil8 || descriptor.sampleCount <= 1)
         return makingWithoutHiZ(self, descriptor, ^{ return originalNewTexture(self, _cmd, descriptor); });
     MTLTextureDescriptor *changed = [descriptor copy];
@@ -219,7 +230,8 @@ void installIntelTextures(void) {
     originalInitView = (void *)replaceMethod(kTexture, "initWithTexture:pixelFormat:textureType:levels:slices:", (IMP)initView);
     originalSurfaceState = (void *)replaceMethod(kTexture, "initializeHWSurfaceState", (IMP)surfaceState);
     if (!isIvyBridgeDriver() || switchedOff("LEGACY_METAL_INTEL_DEPTH_LEVELS")) return;
-    notScheduled = dispatch_group_create();
+    oursNotScheduled = dispatch_group_create();
+    appsNotScheduled = dispatch_group_create();
     originalCommit = (void *)replaceMethod("MTLIGAccelCommandBuffer", "commit", (IMP)commitAfterHiZ);
     hasHiZFlags = originalCommit != NULL;
 }
