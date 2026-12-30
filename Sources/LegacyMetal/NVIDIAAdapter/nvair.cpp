@@ -3086,10 +3086,15 @@ static unsigned hideNarrowJoins(LLVMModuleRef module, Gen &g) {
             }
     if (uses.empty()) return 0;
     LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    std::map<std::pair<LLVMValueRef, LLVMBasicBlockRef>, LLVMValueRef> hidden;  // a switch's cases that jump to the same join must bring the same value
     for (auto &u : uses) {
-        LLVMValueRef v = LLVMGetIncomingValue(u.first, u.second);
-        LLVMPositionBuilderBefore(b, LLVMGetBasicBlockTerminator(LLVMGetIncomingBlock(u.first, u.second)));
-        LLVMSetOperand(u.first, u.second, g.opaqueMin(b, v, g.c32(~0u)));
+        LLVMBasicBlockRef from = LLVMGetIncomingBlock(u.first, u.second);
+        LLVMValueRef &value = hidden[{u.first, from}];
+        if (!value) {
+            LLVMPositionBuilderBefore(b, LLVMGetBasicBlockTerminator(from));
+            value = g.opaqueMin(b, LLVMGetIncomingValue(u.first, u.second), g.c32(~0u));
+        }
+        LLVMSetOperand(u.first, u.second, value);
     }
     LLVMDisposeBuilder(b);
     return (unsigned)uses.size();
