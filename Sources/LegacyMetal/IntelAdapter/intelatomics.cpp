@@ -8002,8 +8002,9 @@ static unsigned fixGradientCompares(LLVMModuleRef module) {
 }
 
 // In compute kernels the back end rounds the level of a gradient sample to a whole one, so textures lost the blend of two mip levels, and it
-// crashes on cubes of integers (i117). These samples are taken at the level the gradients select, which the shader computes: the exact one,
-// or the nearest for integers. lowerIntegerGradients has done the other integer textures.
+// crashes on cubes of integers (i117). In vertex functions cubes are sampled at the wrong level, in fragment functions cubes of integers. These
+// samples are taken at the level the gradients select, which the shader computes: the exact one, or the nearest for integers.
+// lowerIntegerGradients has done the other integer textures.
 struct GradientSample {
     std::string type, plainName;  // "texture_2d_array", and the name of the form that takes a level
     unsigned coord, dPdx, dimensions;
@@ -8044,8 +8045,8 @@ static unsigned kernelGradientSamples(LLVMModuleRef module) {
         for (LLVMUseRef use = LLVMGetFirstUse(f); use; use = LLVMGetNextUse(use)) {
             LLVMValueRef call = LLVMGetUser(use);
             const unsigned count = sample.dPdx + (sample.isCube ? 3 : 5);  // with the gradients and what follows them
-            if (LLVMIsACallInst(call) && LLVMGetCalledValue(call) == f && LLVMGetNumArgOperands(call) == count && kernelOnly(module, callerOf(call)))
-                samples.push_back({call, sample});
+            if (!LLVMIsACallInst(call) || LLVMGetCalledValue(call) != f || LLVMGetNumArgOperands(call) != count) continue;
+            if (kernelOnly(module, callerOf(call)) || (sample.isCube && (sample.isInteger || onlyIn(module, "air.vertex", callerOf(call))))) samples.push_back({call, sample});
         }
     }
     if (samples.empty()) return 0;
@@ -8583,7 +8584,7 @@ static const ModuleFix kModuleFixes[] = {
     {dropSampleCompareBias, "%u depth comparison(s) with an LOD bias: bias dropped"},
     {clampSampleBias, "%u sample bias(es) clamped to [-16, 15.99]"},  // after dropSampleCompareBias, whose biases are gone
     {lowerIntegerGradients, "%u integer gradient sample(s) done at the level the gradients select"},
-    {kernelGradientSamples, "%u gradient sample(s) in kernels done at the level the gradients select"},
+    {kernelGradientSamples, "%u gradient sample(s) in kernels, or of cubes in vertex functions, done at the level the gradients select"},
     {widenNarrowDivisions, "%u 8/16-bit division(s) done on 32-bit lanes"},  // before signedDivisionNegations, which then sees the 32-bit divides
     {signedDivisionNegations, "%u signed division(s) of a negated value done on the value"},
     {selectWideDivisionLanes, "%u vector lane(s) picked by a 64-bit quotient done with selects"},
