@@ -69,13 +69,31 @@ static BOOL writesColor(MTLRenderPipelineDescriptor *descriptor) {
     return NO;
 }
 
+// 66. Where a pass or one before it has cleared a compressed color target, Kepler loses samples from the count of a draw of up to 16x16 pixels
+// or so that writes no color and has no depth or stencil attachment. Such a draw counts right once it writes through the same blend. Only
+// for formats in which that keeps every bit: in a float one it can flush denormals and change a NaN's bits. (n16)
+static BOOL keptByBlend(MTLPixelFormat format) {
+    switch (format) {
+    case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Snorm: case MTLPixelFormatR16Unorm: case MTLPixelFormatR16Snorm:
+    case MTLPixelFormatRG8Unorm: case MTLPixelFormatRG8Snorm: case MTLPixelFormatRG16Unorm: case MTLPixelFormatRG16Snorm:
+    case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatRGBA8Snorm: case MTLPixelFormatBGRA8Unorm:
+    case MTLPixelFormatBGRA8Unorm_sRGB: case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatBGR10A2Unorm: case MTLPixelFormatRGBA16Unorm:
+    case MTLPixelFormatRGBA16Snorm:
+        return YES;
+    default:
+        return NO;
+    }
+}
 MTLRenderPipelineDescriptor *pipelineWritingCoverage(id<MTLDevice> device, MTLRenderPipelineDescriptor *descriptor) {
-    if (!descriptor.fragmentFunction || !descriptor.rasterizationEnabled || !isIntel(device) || switchedOff("LEGACY_METAL_COVERAGE") ||
+    const BOOL intel = isIntel(device), kepler = !intel && [device isKindOfClass:objc_getClass("NVMTLDevice")];
+    if (!descriptor.fragmentFunction || !descriptor.rasterizationEnabled || (!intel && !kepler) ||
+        switchedOff(intel ? "LEGACY_METAL_COVERAGE" : "LEGACY_METAL_KEPLER_MASKED_DRAWS") ||
         descriptor.depthAttachmentPixelFormat != MTLPixelFormatInvalid || descriptor.stencilAttachmentPixelFormat != MTLPixelFormatInvalid ||
-        (descriptor.rasterSampleCount <= 1 && !descriptor.alphaToCoverageEnabled) || writesColor(descriptor))
+        (intel && descriptor.rasterSampleCount <= 1 && !descriptor.alphaToCoverageEnabled) || writesColor(descriptor))
         return descriptor;
+    BOOL (*const usable)(MTLPixelFormat) = intel ? blendable : keptByBlend;
     NSUInteger target = 0;
-    while (target < kColorAttachments && !blendable(descriptor.colorAttachments[target].pixelFormat)) target++;
+    while (target < kColorAttachments && !usable(descriptor.colorAttachments[target].pixelFormat)) target++;
     if (target == kColorAttachments) return descriptor;
     MTLRenderPipelineDescriptor *changed = [descriptor copy];
     MTLRenderPipelineColorAttachmentDescriptor *attachment = changed.colorAttachments[target];
