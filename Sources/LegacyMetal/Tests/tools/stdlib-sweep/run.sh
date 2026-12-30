@@ -1,10 +1,13 @@
 #!/bin/bash
 # run.sh <GPU name> [kernel|vertex|fragment] [command to start the program with...]: compiles every function of Metal's standard library
-# for a GPU, four parts at a time, and lists those that fail. Results: build/stdlib-<kind>/. After a crash of the compiler service macOS
+# for a GPU, four parts at a time, and lists those that fail. Results: build/stdlib-<kind>/. With VALUES=1 it also
+# runs them on the same arguments in every kind and compares the results with the CPU's (wrong.txt). After a crash of the compiler service macOS
 # can wait 30 seconds before the next compile, so many crashes take long; with the plugin loaded into the process they don't.
 gpu=${1:?GPU name}; kind=${2:-kernel}; shift; shift; cd "$(dirname "$0")" && mkdir -p build || exit 2
 [ build/compile -nt compile.m ] || clang -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -O1 -Wall -Wextra -framework Foundation -framework Metal -framework CoreGraphics -o build/compile compile.m || exit 2
-o=$PWD/build/stdlib-$kind; python3 gen.py "$kind" "$o" 4 || exit 2
+o=$PWD/build/stdlib-$kind
+python3 gen.py "$kind" "$o" 4 || exit 2
+rm -f "$o"/[0-3].in; [ -n "$VALUES" ] && { python3 values.py make "$o" || exit 2; }
 part() {
     local line=0 begun; : > "$o/$1.log"
     while :; do
@@ -24,6 +27,7 @@ again() {
     done
 }
 for p in 0 1 2 3; do { part $p "$@"; again $p "$@"; } & done; wait
-for p in 0 1 2 3; do awk -F'\t' 'NR == FNR {n = $2 " " $3 "("; for (i = 4; i <= NF; i++) n = n (i > 4 ? ", " : "") $i; name[$1] = n ")"; next}
+for p in 0 1 2 3; do awk -F'\t' 'NR == FNR {n = $2 " " $3; for (i = 4; i <= NF; i++) n = n (i > 4 ? ", " : "(") $i; name[$1] = n (NF > 3 ? ")" : ""); next}
     {split($0, w, " ")} w[1] == "BAD" || w[1] == "CRASH" || w[1] == "FRONTEND" {f = w[2]; r = $0; sub(/^[A-Z]+ [^ ]+ ?/, "", r); print w[1] "\t" name[f] "\t" r}' "$o/$p.tsv" "$o/$p.log"; done | LC_ALL=C sort > "$o/failed.txt"
 cat "$o"/?.log | grep -aE '^(OK|BAD|CRASH|FRONTEND|NOLIB) ' | cut -d' ' -f1 | sort | uniq -c; echo "the ones that failed: $o/failed.txt"
+[ -z "$VALUES" ] || python3 values.py check "$o"

@@ -2,7 +2,7 @@
 # gen.py <kernel|vertex|fragment> <output folder> [parts]: one shader function for each function of Metal's standard library (integer,
 # math, common, relational, geometric and pack), for scalars and 2 to 4 lanes, from the headers of this Mac's Metal compiler.
 # Writes <part>.metal, one shader function per line, and <part>.tsv: shader function, result type, name, argument types ("&": a result
-# too). Argument n is read from in + n with the index i, the result goes to out, and a result argument n to out + 1 + n.
+# too). Argument n is read from in + 128 n with the index i, up to 63; the result goes to out, and the result arguments behind it to out + 128, ...
 import glob, os, re, sys
 
 kind, folder, parts = sys.argv[1], sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 4
@@ -14,10 +14,10 @@ TYPE = re.compile('(' + '|'.join(scalars) + ')([234]?)')  # no double, bfloat, o
 def memory(t):  # a bool is kept in a uchar
     return 'uchar' + t[4:] if t.startswith('bool') else t
 def load(t, n):
-    value = f'((device const {memory(t)} *)(in + {n}))[i]'
+    value = f'((device const {memory(t)} *)(in + {n * 128}))[i]'
     return f'{t}({value} & 1)' if t.startswith('bool') else value
 def store(t, value, n):
-    return f'((device {memory(t)} *)(out + {n}))[i] = {memory(t)}({value});'
+    return f'((device {memory(t)} *)(out + {n * 128}))[i] = {memory(t)}({value});'
 
 found = {}
 for header in 'metal_integer metal_math metal_common metal_relational metal_geometric metal_pack'.split():
@@ -39,7 +39,8 @@ for n, (name, result, arguments) in enumerate(found):
     body = 'uint i = uint(at.x); ' if kind == 'fragment' else ''
     body += ''.join(f'{t} a{k} = {load(t, k)}; ' for k, (t, _) in enumerate(arguments))
     body += f'{result} r = metal::{name}({", ".join(f"a{k}" for k in range(len(arguments)))}); ' + store(result, 'r', 0)
-    body += ''.join(' ' + store(t, f'a{k}', k + 1) for k, (t, isResult) in enumerate(arguments) if isResult)
+    results = [(t, k) for k, (t, isResult) in enumerate(arguments) if isResult]
+    body += ''.join(' ' + store(t, f'a{k}', n + 1) for n, (t, k) in enumerate(results))
     shaders, names = files[n % parts]
     shaders.append(f'{kind} void f{n}(device const uint4 *in [[buffer(0)]], device uint4 *out [[buffer(1)]], {index}) {{ {body} }}')
     names.append('\t'.join([f'f{n}', result, name] + [t + ('&' if isResult else '') for t, isResult in arguments]))
