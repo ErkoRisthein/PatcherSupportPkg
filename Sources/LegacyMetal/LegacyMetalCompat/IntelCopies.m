@@ -53,9 +53,10 @@ static void driverBetween(id blit, Place from, MTLSize size, Place to, MTLBlitOp
                     to.slice, to.level, to.origin, options);
 }
 
-// On Ivy Bridge a copy from or into a view ignores where the view starts in its texture. (s65)
+// On Ivy Bridge a copy from or into a view ignores where the view starts in its texture. (s65) On both, what a copy of depth or stencil needs
+// here depends on the texture: ANGLE copies into views only. (s32)
 static Place placeInTexture(id<MTLTexture> texture, NSUInteger slice, NSUInteger level, MTLOrigin origin) {
-    if (isIvyBridgeDriver()) texture = rootTexture(texture, &level, &slice);
+    if (isIvyBridgeDriver() || holdsDepthOrStencil(texture.pixelFormat)) texture = rootTexture(texture, &level, &slice);
     return (Place){texture, slice, level, origin};
 }
 
