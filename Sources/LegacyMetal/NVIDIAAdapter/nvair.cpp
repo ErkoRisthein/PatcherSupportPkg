@@ -3829,7 +3829,7 @@ static unsigned renameQuadArguments(LLVMModuleRef module, Gen &g) {
 }
 
 // ---- SIMD-group functions from the hardware's vote --------------------------------------------------------------------
-// The plugin has no SIMD-group reduction, ballot, vote or broadcast_first, though GK104 has VOTE: which lanes are here.
+// The plugin has no SIMD-group reduction, ballot, vote or broadcast_first, though Kepler has VOTE: which lanes are here.
 // Its back end can't be asked for one, so a vote is written as a shuffle no shader gets from the plugin (lane kVoteLane,
 // lane mask kVoteMask) and made VOTE.ANY in the finished code (swapVotes). Each has a number of its own: two equal ones
 // in both branches of an if would be merged before it. The rest is built from the mask and shuffles. Without the way
@@ -4030,20 +4030,24 @@ static unsigned buildGroupFunctions(LLVMModuleRef module, Gen &g) {
 
 // SHFL.IDX $d, $s, kVoteLane, kVoteMask -> VOTE.ANY $d (of the predicate that is always true), and S2R $d, SR_CTAid.Z ->
 // S2R $d, SR_THREAD_KILL: the join flag, the condition and the destination stay where they are, and each writes one 32-bit
-// register. GK104's encodings.
-static const uint64_t kKeptFields = 1ull << 4 | 15ull << 10 | 63ull << 14, kShuffleSource = 63ull << 20;
-static const struct Swap { uint64_t ignored, from, to; } kVoteSwap = {kKeptFields | kShuffleSource, 0x8c287c0054000365, 0x49c0000000700024},
-                                                         kHelperSwap = {kKeptFields, 0x2c0000009c000004, 0x2c0000004c000004};
-static unsigned swapInstructions(uint8_t *code, size_t size, const Swap &swap) {
+// register. The driver tells the plugin which code to make (target data, second word): 0x300 for GK104, GK106 and GK107,
+// 0x350 for GK110 and GK208, whose encodings are nouveau's (nv50_ir_emit_gk110.cpp); a piece of code has only one of them.
+struct Swap { uint64_t kept, source, from, to; };
+static const uint64_t kKept30 = 1ull << 4 | 15ull << 10 | 63ull << 14, kKept35 = 255ull << 2 | 15ull << 18 | 1ull << 22;
+static const Swap kVoteSwaps[] = {{kKept30, 63ull << 20, 0x8c287c0054000365, 0x49c0000000700024}, {kKept35, 255ull << 10, 0x78b943e18a800002, 0x86cf1c0000000002}},
+                  kHelperSwaps[] = {{kKept30, 0, 0x2c0000009c000004, 0x2c0000004c000004}, {kKept35, 0, 0x8640000013800002, 0x8640000009800002}};
+static unsigned swapInstructions(uint8_t *code, size_t size, const Swap (&swaps)[2]) {
     unsigned swapped = 0;
-    for (size_t at = 0; at + 8 <= size; at += 8) {
-        uint64_t word;
-        memcpy(&word, code + at, 8);
-        if ((word & ~swap.ignored) != swap.from) continue;
-        word = swap.to | (word & kKeptFields);
-        memcpy(code + at, &word, 8);
-        swapped++;
-    }
+    for (size_t at = 0; at + 8 <= size; at += 8)
+        for (const Swap &swap : swaps) {
+            uint64_t word;
+            memcpy(&word, code + at, 8);
+            if ((word & ~(swap.kept | swap.source)) != swap.from) continue;
+            word = swap.to | (word & swap.kept);
+            memcpy(code + at, &word, 8);
+            swapped++;
+            break;
+        }
     return swapped;
 }
 
@@ -4053,7 +4057,7 @@ static int hookedBuildRequest(void *compiler, void *request, void *module, unsig
     votesMade = helperReads = 0;
     int error = buildRequest(compiler, request, module, options, p, reply, size, o2, o3, o4, o5);
     if (!error && reply && *reply && size) {
-        unsigned votes = votesMade ? swapInstructions(*reply, *size, kVoteSwap) : 0, reads = helperReads ? swapInstructions(*reply, *size, kHelperSwap) : 0;
+        unsigned votes = votesMade ? swapInstructions(*reply, *size, kVoteSwaps) : 0, reads = helperReads ? swapInstructions(*reply, *size, kHelperSwaps) : 0;
         if (logging() && (votesMade || helperReads)) fprintf(stderr, "[nvair] %u of %u vote(s) and %u of %u helper register read(s) put into the finished code\n", votes, votesMade, reads, helperReads);
     }
     return error;
