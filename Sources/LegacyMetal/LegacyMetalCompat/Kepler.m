@@ -62,7 +62,8 @@ static void addMethods(Class c, const char *what, const MethodEntry *methods, si
 // with the same hook and returns the _A original. A hook calls its original through NVO(orig) (NVOR(orig, receiver) for
 // another receiver), which is the _B twin's for a _B encoder.
 typedef struct { IMP a, b; } NVTwin;
-static NVTwin nvTwins[64];
+enum { kNVTwins = 128 };  // 66 used
+static NVTwin nvTwins[kNVTwins];
 static int nvTwinCount;
 static Class nvTwinClasses[8];
 static int nvTwinClassCount;
@@ -71,7 +72,11 @@ static IMP keplerSwizzle(const char *cls, const char *sel, IMP imp) {
     IMP a = replaceMethod(cls, sel, imp);
     size_t length = strlen(cls);
     char twin[128];
-    if (!a || length < 2 || length >= sizeof twin || strcmp(cls + length - 2, "_A") || nvTwinCount == 64) return a;
+    if (!a || length < 2 || length >= sizeof twin || strcmp(cls + length - 2, "_A")) return a;
+    if (nvTwinCount == kNVTwins) {
+        report("no room for the _B twin of -[%s %s]: not hooked on GK110 and GK208", cls, sel);
+        return a;
+    }
     memcpy(twin, cls, length + 1);
     twin[length - 1] = 'B';
     if (!definesMethod(twin, sel)) return a;
@@ -192,20 +197,21 @@ static const void *kPendingResolveCopies = &kPendingResolveCopies;
 
 typedef id (*RenderEncoderIMP)(id, SEL, MTLRenderPassDescriptor *);
 
-// The texture a view renders into, with the view's level/slice added (same pixel format only).
-static id<MTLTexture> rootTexture(id<MTLTexture> texture, NSUInteger *level, NSUInteger *slice) {
-    while (texture.parentTexture && texture.parentTexture.pixelFormat == texture.pixelFormat) {
+// The texture behind a view (whose format can be another), with the view's levels and slices added
+static id<MTLTexture> viewedTexture(id<MTLTexture> texture, NSUInteger *level, NSUInteger *slice) {
+    for (; texture.parentTexture; texture = texture.parentTexture) {
         *level += texture.parentRelativeLevel;
         *slice += texture.parentRelativeSlice;
-        texture = texture.parentTexture;
     }
     return texture;
 }
 
-// Copies each {temporary, destination, level, slice, depth plane} of an encoder's pending list to its destination (item 55).
+// Copies each {temporary, destination, level, slice, depth plane, attachment} of an encoder's pending list to its destination, but for
+// the attachments in its third part, which don't resolve (item 55).
 static void copyOutOfTemporaries(NSArray *pending) {
     id<MTLBlitCommandEncoder> blit = [(id<MTLCommandBuffer>)pending[0] blitCommandEncoder];
     for (NSArray *copy in pending[1]) {
+        if ([(NSIndexSet *)pending[2] containsIndex:[copy[5] unsignedIntegerValue]]) continue;
         id<MTLTexture> temporary = copy[0], target = copy[1];
         NSUInteger level = [copy[2] unsignedIntegerValue], slice = [copy[3] unsignedIntegerValue], plane = [copy[4] unsignedIntegerValue];
         [blit copyFromTexture:temporary sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
@@ -215,58 +221,103 @@ static void copyOutOfTemporaries(NSArray *pending) {
     [blit endEncoding];
 }
 
-// 55. On the Kepler driver an MSAA resolve into mip level 1+ never arrives after a pass that draws (clear-only passes
-// and level 0 are right). It resolves into a temporary 2D texture that a blit copies to the level
-// when the encoder ends. Test: s25 on the GTX 770.
-static RenderEncoderIMP origNVRenderEncoder;
-static EndEncodingIMP origNVRenderEndEncoding;
+// 55. On the Kepler driver an MSAA resolve into mip level 1+ takes one sample instead of their average after a pass that draws
+// (clear-only passes and level 0 are right). It resolves into a temporary 2D texture that a blit copies to the level when the encoder
+// ends; with a store action that comes later (MTLStoreActionUnknown), only if that one resolves. Test: s25, n61 on the GTX 770.
+static RenderEncoderIMP origNVRenderEncoder, origNVParallelEncoder;
+static EndEncodingIMP origNVRenderEndEncoding, origNVParallelEndEncoding;
+typedef void (*NVColorStoreIMP)(id, SEL, MTLStoreAction, NSUInteger);
+static NVColorStoreIMP origNVColorStore, origNVParallelColorStore;
 static BOOL nvResolveLevels;  // item 55 on
-static id nvRenderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+static BOOL nvResolves(MTLStoreAction action) {
+    return action == MTLStoreActionMultisampleResolve || action == MTLStoreActionStoreAndMultisampleResolve;
+}
+// `encode` makes the encoder with the descriptor it's given
+static id nvEncoderWithResolves(id<MTLCommandBuffer> commandBuffer, MTLRenderPassDescriptor *descriptor, id (^encode)(MTLRenderPassDescriptor *)) {
     MTLRenderPassDescriptor *redirected = nil;
-    NSMutableArray *copies = nil;  // {temporary, destination, level, slice, depth plane}
+    NSMutableArray *copies = nil;  // {temporary, destination, level, slice, depth plane, attachment}
+    NSMutableIndexSet *unresolved = nil;  // attachments without a resolving store action so far
     MTLRenderPassColorAttachmentDescriptorArray *attachments = nvResolveLevels ? descriptor.colorAttachments : nil;
     for (NSUInteger i = 0; attachments && i < 8; i++) {
         MTLRenderPassColorAttachmentDescriptor *a = attachments[i];
         id<MTLTexture> resolve = a.resolveTexture;
-        if (!resolve || (a.storeAction != MTLStoreActionMultisampleResolve && a.storeAction != MTLStoreActionStoreAndMultisampleResolve))
-            continue;
+        if (!resolve || (!nvResolves(a.storeAction) && a.storeAction != MTLStoreActionUnknown)) continue;
         NSUInteger level = a.resolveLevel, slice = a.resolveSlice;
-        id<MTLTexture> target = rootTexture(resolve, &level, &slice);
+        id<MTLTexture> target = viewedTexture(resolve, &level, &slice);
         if (!level) continue;
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:resolve.pixelFormat
+        BOOL otherFormat = target.pixelFormat != resolve.pixelFormat;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target.pixelFormat
             width:MAX(target.width >> level, 1) height:MAX(target.height >> level, 1) mipmapped:NO];
-        td.usage = MTLTextureUsageRenderTarget;
+        td.usage = MTLTextureUsageRenderTarget | (otherFormat ? MTLTextureUsagePixelFormatView : 0);
         td.storageMode = MTLStorageModePrivate;
-        id<MTLTexture> temporary = [((id<MTLCommandBuffer>)self).device newTextureWithDescriptor:td];
-        if (!temporary) continue;
+        id<MTLTexture> temporary = [commandBuffer.device newTextureWithDescriptor:td];
+        id<MTLTexture> resolved = otherFormat ? [temporary newTextureViewWithPixelFormat:resolve.pixelFormat] : temporary;
+        if (!resolved) continue;
         if (!redirected) {
             redirected = [descriptor copy];
             copies = [NSMutableArray array];
+            unresolved = [NSMutableIndexSet indexSet];
         }
         MTLRenderPassColorAttachmentDescriptor *r = redirected.colorAttachments[i];
-        r.resolveTexture = temporary;
+        r.resolveTexture = resolved;
         r.resolveLevel = r.resolveSlice = r.resolveDepthPlane = 0;
-        [copies addObject:@[temporary, target, @(level), @(slice), @(a.resolveDepthPlane)]];
+        if (!nvResolves(a.storeAction)) [unresolved addIndex:i];
+        [copies addObject:@[temporary, target, @(level), @(slice), @(a.resolveDepthPlane), @(i)]];
         report("resolve into level %lu slice %lu through a temporary texture", (unsigned long)level, (unsigned long)slice);
     }
-    id encoder = origNVRenderEncoder(self, _cmd, redirected ?: descriptor);
-    if (encoder && copies.count) objc_setAssociatedObject(encoder, kPendingResolveCopies, @[self, copies], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    id encoder = encode(redirected ?: descriptor);
+    if (encoder && copies.count)
+        objc_setAssociatedObject(encoder, kPendingResolveCopies, @[commandBuffer, copies, unresolved], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return encoder;
 }
-static void nvRenderEndEncoding(id self, SEL _cmd) {
-    NSArray *pending = objc_getAssociatedObject(self, kPendingResolveCopies);
-    NVO(origNVRenderEndEncoding)(self, _cmd);
+static id nvRenderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+    return nvEncoderWithResolves(self, descriptor, ^id(MTLRenderPassDescriptor *d) { return origNVRenderEncoder(self, _cmd, d); });
+}
+static id nvParallelEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+    return nvEncoderWithResolves(self, descriptor, ^id(MTLRenderPassDescriptor *d) { return origNVParallelEncoder(self, _cmd, d); });
+}
+static void nvStoreActionSet(id encoder, MTLStoreAction action, NSUInteger index) {
+    NSMutableIndexSet *unresolved = ((NSArray *)objc_getAssociatedObject(encoder, kPendingResolveCopies))[2];
+    if (nvResolves(action)) [unresolved removeIndex:index];
+    else [unresolved addIndex:index];
+}
+static void nvColorStore(id self, SEL _cmd, MTLStoreAction action, NSUInteger index) {
+    NVO(origNVColorStore)(self, _cmd, action, index);
+    nvStoreActionSet(self, action, index);
+}
+static void nvParallelColorStore(id self, SEL _cmd, MTLStoreAction action, NSUInteger index) {
+    NVO(origNVParallelColorStore)(self, _cmd, action, index);
+    nvStoreActionSet(self, action, index);
+}
+static void nvCopyResolves(id encoder) {  // after its endEncoding
+    NSArray *pending = objc_getAssociatedObject(encoder, kPendingResolveCopies);
     if (!pending) return;
-    objc_setAssociatedObject(self, kPendingResolveCopies, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(encoder, kPendingResolveCopies, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     copyOutOfTemporaries(pending);
 }
+static void nvRenderEndEncoding(id self, SEL _cmd) {
+    NVO(origNVRenderEndEncoding)(self, _cmd);
+    nvCopyResolves(self);
+}
+static void nvParallelEndEncoding(id self, SEL _cmd) {
+    NVO(origNVParallelEndEncoding)(self, _cmd);
+    nvCopyResolves(self);
+}
 static void keplerResolveLevels(void) {
-    static const char *const kBuffer = "NVMTLCommandBuffer", *const kEncoder = "NVMTLRenderCommandEncoder_KEPLER_A";
+    static const char *const kBuffer = "NVMTLCommandBuffer", *const kEncoder = "NVMTLRenderCommandEncoder_KEPLER_A",
+                      *const kParallel = "NVMTLParallelRenderCommandEncoder_KEPLER_A", *const kStore = "setColorStoreAction:atIndex:";
     if (origNVRenderEncoder || !definesMethod(kBuffer, "renderCommandEncoderWithDescriptor:") || !definesMethod(kEncoder, "endEncoding"))
         return;
     nvResolveLevels = !switchedOff("LEGACY_METAL_KEPLER_RESOLVE_LEVEL");  // when off, the hooks below only pass through
+    if (definesMethod(kEncoder, kStore)) origNVColorStore = (NVColorStoreIMP)keplerSwizzle(kEncoder, kStore, (IMP)nvColorStore);
     origNVRenderEndEncoding = (EndEncodingIMP)keplerSwizzle(kEncoder, "endEncoding", (IMP)nvRenderEndEncoding);
     origNVRenderEncoder = (RenderEncoderIMP)replaceMethod(kBuffer, "renderCommandEncoderWithDescriptor:", (IMP)nvRenderEncoder);
+    if (!definesMethod(kBuffer, "parallelRenderCommandEncoderWithDescriptor:") || !definesMethod(kParallel, "endEncoding") ||
+        !definesMethod(kParallel, kStore))
+        return;
+    origNVParallelColorStore = (NVColorStoreIMP)keplerSwizzle(kParallel, kStore, (IMP)nvParallelColorStore);
+    origNVParallelEndEncoding = (EndEncodingIMP)keplerSwizzle(kParallel, "endEncoding", (IMP)nvParallelEndEncoding);
+    origNVParallelEncoder = (RenderEncoderIMP)replaceMethod(kBuffer, "parallelRenderCommandEncoderWithDescriptor:", (IMP)nvParallelEncoder);
 }
 
 typedef void (^BlitCommand)(id<MTLBlitCommandEncoder>);
@@ -605,13 +656,6 @@ static void keplerMissingMethods(void) {
 // WebGPU's stencil8 through such views): a view of a view is made from the root texture with the offsets added, as
 // Metal defines it. The method that takes only a format dropped the level and took the distance between slices from the
 // view's levels (ANGLE's stencil view of one level: WebGL's blitFramebuffer copied the wrong stencil). Test: s46, n59.
-static id<MTLTexture> viewedTexture(id<MTLTexture> texture, NSUInteger *level, NSUInteger *slice) {  // rootTexture, through views in other formats too
-    for (; texture.parentTexture; texture = texture.parentTexture) {
-        *level += texture.parentRelativeLevel;
-        *slice += texture.parentRelativeSlice;
-    }
-    return texture;
-}
 static NewViewRangeIMP origNVNewViewRange;
 static id nvNewViewRange(id self, SEL _cmd, MTLPixelFormat format, MTLTextureType type, NSRange levels, NSRange slices) RETURNS_RETAINED;
 static id nvNewViewRange(id self, SEL _cmd, MTLPixelFormat format, MTLTextureType type, NSRange levels, NSRange slices) {
