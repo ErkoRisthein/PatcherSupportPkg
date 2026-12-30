@@ -1487,6 +1487,49 @@ static unsigned plainSaturatingAddSub(void *module) {
     return rewritten;
 }
 
+// SC widens a signed 8- or 16-bit add_sat / sub_sat to 64 bits with zeros above bit 31: long(addsat(char(-28), char(0))) came out
+// 0xffffffe4 (i108). The sum is made without it, and where it overflows the limit on a's side is taken, SMAX ^ (a >> (width - 1)).
+enum { kOpcodeXor = 28, kPredicateSLT = 40 };
+static unsigned plainSignedSaturation(void *module) {
+    if (disabled("AMD_SIGNED_SATURATE_FIX") || !api.binaryCreate || !api.selectInit || !api.splat) return 0;
+    static const char *const kOps[] = {"add", "sub"}, *const kWidths[] = {"", "v2", "v3", "v4"};
+    unsigned rewritten = 0;
+    for (int subtracts = 0; subtracts < 2; subtracts++)
+        for (int w = 0; w < 4; w++)
+            for (unsigned bits = 8; bits <= 16; bits += 8) {
+                char name[48];
+                snprintf(name, sizeof name, "air.%s_sat.s.%si%u", kOps[subtracts], kWidths[w], bits);
+                void *function = api.getFunction(module, name, strlen(name));
+                if (!function) continue;
+                for (void *use = firstUse(function); use;) {
+                    void *call = api.getUser(use);
+                    use = nextUse(use);
+                    if (!isCall(call, function, 3)) continue;
+                    void *a = operand(call, 0), *b = operand(call, 1), *type = typeOf(a);
+                    if (typeOf(b) != type || typeOf(call) != type) continue;
+                    bool vector = typeID(type) == kTypeVector;
+                    void *element = vector ? elementType(type) : type;
+                    if (typeID(element) != kTypeInteger) continue;
+                    unsigned lanes = vector ? (unsigned)arrayLength(type) : 1;
+                    void *zero = api.constantIntGet(element, 0, false), *highest = api.constantIntGet(element, (1ull << (bits - 1)) - 1, false),
+                         *signBit = api.constantIntGet(element, bits - 1, false);
+                    if (vector) zero = api.splat(lanes, zero), highest = api.splat(lanes, highest), signBit = api.splat(lanes, signBit);
+                    void *plain = api.binaryCreate(subtracts ? kOpcodeSub : kOpcodeAdd, a, b, &kNoName, call);
+                    // An overflow: the result's sign isn't a's, though b pulls the other way (a sum of equal signs, a difference of unequal ones)
+                    void *changed = api.binaryCreate(kOpcodeXor, a, plain, &kNoName, call);
+                    void *other = api.binaryCreate(kOpcodeXor, b, subtracts ? a : plain, &kNoName, call);
+                    void *overflow = api.cmpCreate(kOpcodeICmp, kPredicateSLT, api.binaryCreate(kOpcodeAnd, changed, other, &kNoName, call), zero, &kNoName, call);
+                    void *limit = api.binaryCreate(kOpcodeXor, api.binaryCreate(kOpcodeAShr, a, signBit, &kNoName, call), highest, &kNoName, call);
+                    char *result = api.userNew(96, 3);
+                    api.selectInit(result, overflow, limit, plain, &kNoName, call);
+                    api.replaceAllUsesWith(call, result);
+                    api.eraseFromParent(call);
+                    rewritten++;
+                }
+            }
+    return rewritten;
+}
+
 // libAMDIL902 computes the tanh of a half in a way that overflows from |x| = 44 on: NaN instead of 1 (a41). In halves tanh is 1
 // from 5 on, so the argument is kept within a limit well between the two.
 static const double kTanhLimit = 10;
@@ -2072,7 +2115,7 @@ static unsigned narrowUnsignedConstants(void *module) {
 
 // libAMDIL902's setcc on i64 operands has an i64 result, which no select or brcond pattern takes ("Cannot select")
 // when the result is sign-extended or branched on (a20). Every i64 comparison is done on the 32-bit halves.
-enum { kWideXor = 28, kPredicateUGE = 35, kPredicateSGE = 39, kPredicateSLT = 40 };
+enum { kWideXor = 28, kPredicateUGE = 35, kPredicateSGE = 39 };
 static unsigned wideCompares(void *module) {
     if (disabled("AMD_WIDE_COMPARE_FIX") || !api.binaryCreate || !api.castCreate || !api.getInt64Ty) return 0;
     enum { kMax = 512 };
@@ -2929,6 +2972,7 @@ static const ModuleFix kModuleFixes[] = {
     {narrowUnsignedConstants, "%u narrow division(s), shift(s) or comparison(s) done in 32 bits"},
     {singleBitTests, "%u single-bit test(s) done as bit-field extracts"},
     {plainSaturatingAddSub, "%u unsigned saturating add/sub call(s) done as arithmetic"},
+    {plainSignedSaturation, "%u signed 8- and 16-bit saturating add/sub call(s) done as arithmetic"},
     {rotatesAsShifts, "%u rotate call(s) done as shifts"},
     {halfTanhsInRange, "%u tanh call(s) on halves kept in range"},
     {privateArrayIndexedStores, "%u variable-index private array store(s) done per element"},
