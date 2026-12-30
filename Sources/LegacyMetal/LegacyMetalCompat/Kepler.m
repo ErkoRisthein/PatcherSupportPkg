@@ -603,20 +603,38 @@ static void keplerMissingMethods(void) {
 
 // 56. On the Kepler driver a view of a texture view of levels or slices 1+ dropped the first view's offset (Dawn reads
 // WebGPU's stencil8 through such views): a view of a view is made from the root texture with the offsets added, as
-// Metal defines it. Test: s46 on the GTX 770.
+// Metal defines it. The method that takes only a format dropped the level and took the distance between slices from the
+// view's levels (ANGLE's stencil view of one level: WebGL's blitFramebuffer copied the wrong stencil). Test: s46, n59.
+static id<MTLTexture> viewedTexture(id<MTLTexture> texture, NSUInteger *level, NSUInteger *slice) {  // rootTexture, through views in other formats too
+    for (; texture.parentTexture; texture = texture.parentTexture) {
+        *level += texture.parentRelativeLevel;
+        *slice += texture.parentRelativeSlice;
+    }
+    return texture;
+}
 static NewViewRangeIMP origNVNewViewRange;
 static id nvNewViewRange(id self, SEL _cmd, MTLPixelFormat format, MTLTextureType type, NSRange levels, NSRange slices) RETURNS_RETAINED;
 static id nvNewViewRange(id self, SEL _cmd, MTLPixelFormat format, MTLTextureType type, NSRange levels, NSRange slices) {
-    if (!((id<MTLTexture>)self).parentTexture) return origNVNewViewRange(self, _cmd, format, type, levels, slices);
     NSUInteger level = levels.location, slice = slices.location;
-    id<MTLTexture> root = rootTexture(self, &level, &slice);
-    report("view of a view made from the root texture (level %lu, slice %lu)", (unsigned long)level, (unsigned long)slice);
+    id<MTLTexture> root = viewedTexture(self, &level, &slice);
+    if (root != self) report("view of a view made from the root texture (level %lu, slice %lu)", (unsigned long)level, (unsigned long)slice);
     return origNVNewViewRange(root, _cmd, format, type, NSMakeRange(level, levels.length), NSMakeRange(slice, slices.length));
 }
+static id (*origNVNewView)(id, SEL, MTLPixelFormat) RETURNS_RETAINED;
+static id nvNewView(id self, SEL _cmd, MTLPixelFormat format) RETURNS_RETAINED;
+static id nvNewView(id self, SEL _cmd, MTLPixelFormat format) {
+    id<MTLTexture> view = self;
+    if (!view.parentTexture) return origNVNewView(self, _cmd, format);
+    BOOL cube = view.textureType == MTLTextureTypeCube || view.textureType == MTLTextureTypeCubeArray;
+    return nvNewViewRange(self, @selector(newTextureViewWithPixelFormat:textureType:levels:slices:), format, view.textureType,
+                          NSMakeRange(0, view.mipmapLevelCount), NSMakeRange(0, view.arrayLength * (cube ? 6 : 1)));
+}
 static void keplerViewsOfViews(void) {
-    static const char *const kTexture = "NVMTLTexture", *const kView = "newTextureViewWithPixelFormat:textureType:levels:slices:";
+    static const char *const kTexture = "NVMTLTexture", *const kFormatView = "newTextureViewWithPixelFormat:",
+                      *const kView = "newTextureViewWithPixelFormat:textureType:levels:slices:";
     if (origNVNewViewRange || switchedOff("LEGACY_METAL_KEPLER_VIEW_OF_VIEW") || !definesMethod(kTexture, kView)) return;
     origNVNewViewRange = (NewViewRangeIMP)replaceMethod(kTexture, kView, (IMP)nvNewViewRange);
+    if (definesMethod(kTexture, kFormatView)) origNVNewView = (void *)replaceMethod(kTexture, kFormatView, (IMP)nvNewView);
 }
 
 // 58. Texture atomics on Kepler, which GeForceAIRPlugin can't compile (a01; Blender assumes them on macOS 14+), are
