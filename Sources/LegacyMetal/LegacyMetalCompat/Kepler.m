@@ -1855,6 +1855,49 @@ static void keplerVisibilitySums(void) {
     report("Kepler visibility results: per-draw slots summed at the end of each pass");
 }
 
+// 90. Kepler's driver keeps one ZCULL region (the GPU's coarse depth test) for a depth texture with all its levels and
+// views, so a pass that loads a level depth was drawn into before another level, or a layer before another one through a
+// view, is tested against the other's values: pixels drawn or missing where they shouldn't be. The driver's texture object
+// has a flag to start each pass with an empty region, set only for views of cube faces. A pass sets it for its depth
+// texture if that, or the texture it's a view of, has levels, layers or faces, after finding the driver's test of the flag
+// (testb $4, 0x371(%rax); je; mov 0x2d8(%rax), %r15). LEGACY_METAL_KEPLER_DEPTH_LEVELS=0 leaves the driver's. Tests: s105, n63.
+static RenderEncoderIMP origNVDepthEncoder, origNVDepthParallelEncoder;
+static void nvEmptyDepthRegion(id<MTLTexture> texture) {
+    id<MTLTexture> root = texture;
+    while (root.parentTexture) root = root.parentTexture;
+    if (root.mipmapLevelCount < 2 && root.arrayLength < 2 && root.textureType != MTLTextureTypeCube && root.textureType != MTLTextureTypeCubeArray) return;
+    uint8_t *object = [texture isKindOfClass:objc_getClass("NVMTLTexture")] ? (uint8_t *)nvDriverObject(texture) : NULL;
+    if (object && !(__atomic_load_n(object + 0x371, __ATOMIC_RELAXED) & 4)) __atomic_fetch_or(object + 0x371, 4, __ATOMIC_RELAXED);
+}
+static void nvEmptyDepthRegions(MTLRenderPassDescriptor *pass) {
+    nvEmptyDepthRegion(pass.depthAttachment.texture);
+    nvEmptyDepthRegion(pass.stencilAttachment.texture);
+}
+static id nvDepthEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *pass) {
+    nvEmptyDepthRegions(pass);
+    return origNVDepthEncoder(self, _cmd, pass);
+}
+static id nvDepthParallelEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *pass) {
+    nvEmptyDepthRegions(pass);
+    return origNVDepthParallelEncoder(self, _cmd, pass);
+}
+static void keplerDepthLevels(void) {
+    static const char *const kBuffer = "NVMTLCommandBuffer", *const kOne = "renderCommandEncoderWithDescriptor:",
+                      *const kParallel = "parallelRenderCommandEncoderWithDescriptor:";
+    static const unsigned char kTest[8] = {0xf6, 0x80, 0x71, 0x03, 0x00, 0x00, 0x04, 0x74}, kRegion[7] = {0x4c, 0x8b, 0xb8, 0xd8, 0x02, 0x00, 0x00};
+    Dl_info driver;
+    if (origNVDepthEncoder || nvResourceOffset < 0 || switchedOff("LEGACY_METAL_KEPLER_DEPTH_LEVELS") || !definesMethod(kBuffer, kOne) ||
+        !dladdr((__bridge const void *)objc_getClass("NVMTLTexture"), &driver))
+        return;
+    unsigned long size = 0;
+    const unsigned char *text = getsectiondata((const struct mach_header_64 *)driver.dli_fbase, "__TEXT", "__text", &size), *at = text;
+    while (at && (at = memmem(at, (size_t)(text + size - at), kTest, sizeof kTest)) && (text + size - at < 16 || memcmp(at + 9, kRegion, sizeof kRegion))) at++;
+    if (!at) return;
+    origNVDepthEncoder = (RenderEncoderIMP)replaceMethod(kBuffer, kOne, (IMP)nvDepthEncoder);
+    if (definesMethod(kBuffer, kParallel)) origNVDepthParallelEncoder = (RenderEncoderIMP)replaceMethod(kBuffer, kParallel, (IMP)nvDepthParallelEncoder);
+    report("Kepler depth textures with levels or layers: passes start with an empty ZCULL region");
+}
+
 // 89. Kepler binds a buffer in the constant address space at offsets in 256-byte steps (the driver rounds an offset
 // down), as Metal's macOS rule allows, but its argument encoder reported 8-byte alignment. MoltenVK 1.4 packs its
 // descriptor sets (Metal argument buffers, its default) at that alignment in one buffer and binds each at its offset, so
@@ -1990,6 +2033,7 @@ void installKeplerFixes(void) {
         keplerViewsOfViews();
         keplerTextureAtomics();
         keplerVisibilitySums();
+        keplerDepthLevels();
         keplerZeroBuffers();
         keplerModifiedRetain();
         keplerArgumentAlignment();
