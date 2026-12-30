@@ -2866,10 +2866,16 @@ static LLVMValueRef clampedLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMVal
     rounded = LLVMBuildSelect(b, LLVMBuildFCmp(b, 4 /* OLT */, rounded, top, ""), rounded, top, "");
     return LLVMBuildFPToSI(b, rounded, i32, "");
 }
-// The level gradients dPdx and dPdy (normalized coordinates) select with a nearest mip filter, plus bias (or null):
-// 0.5 * log2(max(|dPdx * size|^2, |dPdy * size|^2)) + bias, the size level 0's, rounded and clamped; an i32
-static LLVMValueRef selectedLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef texture, const char *type, unsigned dims,
-                                  LLVMValueRef dPdx, LLVMValueRef dPdy, LLVMValueRef bias) {
+// The level of the longer of two gradients, whose squared lengths in texels of level 0 are given: 0.5 * log2(the larger one), a float
+static LLVMValueRef levelOfLonger(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef rho[2]) {
+    LLVMTypeRef f32 = LLVMFloatTypeInContext(LLVMGetModuleContext(module));
+    LLVMValueRef longer = LLVMBuildSelect(b, LLVMBuildFCmp(b, 2 /* OGT */, rho[0], rho[1], ""), rho[0], rho[1], "");
+    LLVMValueRef log = LLVMBuildCall(b, declared(module, "air.fast_log2.f32", f32, f32), &longer, 1, "");
+    return LLVMBuildFMul(b, log, LLVMConstReal(f32, 0.5), "");
+}
+// The level between two mip levels that gradients dPdx and dPdy (normalized coordinates) select: 0.5 * log2(max(|dPdx * size|^2,
+// |dPdy * size|^2)), the size level 0's; a float
+static LLVMValueRef exactLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef texture, const char *type, unsigned dims, LLVMValueRef dPdx, LLVMValueRef dPdy) {
     LLVMContextRef context = LLVMGetModuleContext(module);
     LLVMTypeRef i32 = LLVMInt32TypeInContext(context), f32 = LLVMFloatTypeInContext(context);
     LLVMValueRef rho[2] = {LLVMConstReal(f32, 0.0), LLVMConstReal(f32, 0.0)};
@@ -2880,9 +2886,13 @@ static LLVMValueRef selectedLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMVa
             rho[k] = LLVMBuildFAdd(b, rho[k], LLVMBuildFMul(b, texels, texels, ""), "");
         }
     }
-    LLVMValueRef longer = LLVMBuildSelect(b, LLVMBuildFCmp(b, 2 /* OGT */, rho[0], rho[1], ""), rho[0], rho[1], "");
-    LLVMValueRef log = LLVMBuildCall(b, declared(module, "air.fast_log2.f32", f32, f32), &longer, 1, "");
-    LLVMValueRef rounded = LLVMBuildFAdd(b, LLVMBuildFMul(b, log, LLVMConstReal(f32, 0.5), ""), LLVMConstReal(f32, 0.5), "");
+    return levelOfLonger(b, module, rho);
+}
+// The level they select with a nearest mip filter, plus bias (or null), clamped; an i32
+static LLVMValueRef selectedLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef texture, const char *type, unsigned dims,
+                                  LLVMValueRef dPdx, LLVMValueRef dPdy, LLVMValueRef bias) {
+    LLVMValueRef half = LLVMConstReal(LLVMFloatTypeInContext(LLVMGetModuleContext(module)), 0.5);
+    LLVMValueRef rounded = LLVMBuildFAdd(b, exactLevel(b, module, texture, type, dims, dPdx, dPdy), half, "");
     if (bias) rounded = LLVMBuildFAdd(b, rounded, bias, "");
     return clampedLevel(b, module, texture, type, rounded);
 }
@@ -7246,9 +7256,9 @@ static unsigned foldHalfVectorBitcasts(LLVMModuleRef module) {
 // Each becomes the level form of the same comparison, which the plugin compiles (i24), at the level the gradients
 // select with a nearest mip filter: 2D levels as for integer textures (selectedLevel), cube levels from the derivatives
 // of the major axis's face coordinates, as GeForceAIRCompat's gradient samples. The 3802 runtime compiler's forms only.
-// The level a cube gradient selects (nearest mip filter), an i32: 0.5 * log2(max over dPdx, dPdy of |d(face s, t)|^2 *
-// size^2) + 0.5, clamped; a zero major axis gives NaN, which clampedLevel makes 0.
-static LLVMValueRef cubeSelectedLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef texture, const char *type, LLVMValueRef coord,
+// The level between two mip levels that a cube gradient selects, a float: 0.5 * log2(max over dPdx, dPdy of |d(face s, t)|^2 * size^2);
+// a zero major axis gives NaN.
+static LLVMValueRef exactCubeLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef texture, const char *type, LLVMValueRef coord,
                                       LLVMValueRef dPdx, LLVMValueRef dPdy) {
     LLVMContextRef context = LLVMGetModuleContext(module);
     LLVMTypeRef i32 = LLVMInt32TypeInContext(context), f32 = LLVMFloatTypeInContext(context);
@@ -7273,9 +7283,13 @@ static LLVMValueRef cubeSelectedLevel(LLVMBuilderRef b, LLVMModuleRef module, LL
         LLVMValueRef ss = LLVMBuildFMul(b, ds, size, ""), tt = LLVMBuildFMul(b, dt, size, "");
         rho[k] = LLVMBuildFAdd(b, LLVMBuildFMul(b, ss, ss, ""), LLVMBuildFMul(b, tt, tt, ""), "");
     }
-    LLVMValueRef longer = LLVMBuildSelect(b, LLVMBuildFCmp(b, 2 /* OGT */, rho[0], rho[1], ""), rho[0], rho[1], "");
-    LLVMValueRef log = LLVMBuildCall(b, declared(module, "air.fast_log2.f32", f32, f32), &longer, 1, "");
-    return clampedLevel(b, module, texture, type, LLVMBuildFAdd(b, LLVMBuildFMul(b, log, LLVMConstReal(f32, 0.5), ""), LLVMConstReal(f32, 0.5), ""));
+    return levelOfLonger(b, module, rho);
+}
+// The level it selects with a nearest mip filter, clamped (NaN: 0); an i32
+static LLVMValueRef cubeSelectedLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef texture, const char *type, LLVMValueRef coord,
+                                      LLVMValueRef dPdx, LLVMValueRef dPdy) {
+    LLVMValueRef half = LLVMConstReal(LLVMFloatTypeInContext(LLVMGetModuleContext(module)), 0.5);
+    return clampedLevel(b, module, texture, type, LLVMBuildFAdd(b, exactCubeLevel(b, module, texture, type, coord, dPdx, dPdy), half, ""));
 }
 static unsigned fixGradientCompares(LLVMModuleRef module) {
     if (disabled("INTEL_COMPARE_GRADIENT_FIX")) return 0;
@@ -7336,6 +7350,68 @@ static unsigned fixGradientCompares(LLVMModuleRef module) {
     }
     if (b) LLVMDisposeBuilder(b);
     return fixed;
+}
+
+// In compute kernels the back end rounds the level of a gradient sample to a whole one, so textures lost the blend of two mip levels, and it
+// crashes on cubes of integers (i117). These samples are taken at the level the gradients select, which the shader computes: the exact one,
+// or the nearest for integers. lowerIntegerGradients has done the other integer textures.
+struct GradientSample {
+    std::string type, plainName;  // "texture_2d_array", and the name of the form that takes a level
+    unsigned coord, dPdx, dimensions;
+    bool isCube, isInteger;
+};
+static bool parseGradientSample(const std::string &name, GradientSample &sample) {  // "air.sample_<type>_grad.<result>"
+    static const std::string kSample = "air.sample_", kGradient = "_grad.";
+    const size_t end = name.find(kGradient);
+    if (name.compare(0, kSample.size(), kSample) || end == std::string::npos) return false;
+    sample.type = name.substr(kSample.size(), end - kSample.size());
+    const bool isDepth = !sample.type.compare(0, 6, "depth_");
+    if (!isDepth && sample.type.compare(0, 8, "texture_")) return false;  // sample_compare_depth_*: fixGradientCompares
+    sample.plainName = kSample + sample.type + "." + name.substr(end + kGradient.size());
+    sample.isCube = sample.type.find("_cube") != std::string::npos;
+    sample.isInteger = integerResult(name.c_str(), name.size());
+    sample.dimensions = sample.isCube || sample.type.find("_3d") != std::string::npos ? 3 : 2;
+    sample.coord = isDepth ? 3 : 2;  // texture, sampler, [i32,] coordinates, [i32 layer,] dPdx, dPdy, [i1, offset,] i32
+    sample.dPdx = sample.coord + (sample.type.find("_array") != std::string::npos ? 2 : 1);
+    return true;
+}
+static LLVMValueRef sampledLevel(LLVMBuilderRef b, LLVMModuleRef module, const GradientSample &sample, const std::vector<LLVMValueRef> &arguments) {
+    LLVMTypeRef f32 = LLVMFloatTypeInContext(LLVMGetModuleContext(module));
+    LLVMValueRef texture = arguments[0], coord = arguments[sample.coord], dPdx = arguments[sample.dPdx], dPdy = arguments[sample.dPdx + 1];
+    const char *type = sample.type.c_str();
+    if (sample.isInteger) return LLVMBuildSIToFP(b, cubeSelectedLevel(b, module, texture, type, coord, dPdx, dPdy), f32, "");
+    LLVMValueRef level = sample.isCube ? exactCubeLevel(b, module, texture, type, coord, dPdx, dPdy)
+                                       : exactLevel(b, module, texture, type, sample.dimensions, dPdx, dPdy);
+    LLVMValueRef zero = LLVMConstReal(f32, 0.0);
+    return LLVMBuildSelect(b, LLVMBuildFCmp(b, 2 /* OGT */, level, zero, ""), level, zero, "");  // no gradient: log2(0); NaN: 0
+}
+static unsigned kernelGradientSamples(LLVMModuleRef module) {
+    if (disabled("INTEL_KERNEL_GRADIENT_FIX") || runtimeNamesBound(module)) return 0;
+    LLVMValueRef isExplicit = LLVMConstInt(LLVMInt1TypeInContext(LLVMGetModuleContext(module)), 1, false);
+    std::vector<std::pair<LLVMValueRef, GradientSample>> samples;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        GradientSample sample;
+        if (!parseGradientSample(LLVMGetValueName(f), sample) || (sample.isInteger && !sample.isCube)) continue;
+        for (LLVMUseRef use = LLVMGetFirstUse(f); use; use = LLVMGetNextUse(use)) {
+            LLVMValueRef call = LLVMGetUser(use);
+            const unsigned count = sample.dPdx + (sample.isCube ? 3 : 5);  // with the gradients and what follows them
+            if (LLVMIsACallInst(call) && LLVMGetCalledValue(call) == f && LLVMGetNumArgOperands(call) == count && kernelOnly(module, callerOf(call)))
+                samples.push_back({call, sample});
+        }
+    }
+    if (samples.empty()) return 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
+    for (const auto &[call, sample] : samples) {
+        LLVMPositionBuilderBefore(b, call);
+        const std::vector<LLVMValueRef> arguments = argumentsOf(call);
+        std::vector<LLVMValueRef> atLevel(arguments.begin(), arguments.begin() + sample.dPdx);
+        atLevel.insert(atLevel.end(), arguments.begin() + sample.dPdx + 2, arguments.end() - 1);  // the offset, if any
+        atLevel.insert(atLevel.end(), {isExplicit, sampledLevel(b, module, sample, arguments), arguments.back()});
+        LLVMReplaceAllUsesWith(call, callNamed(b, module, sample.plainName, LLVMTypeOf(call), atLevel));
+        LLVMInstructionEraseFromParent(call);
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)samples.size();
 }
 
 // Struct copies (llvm.memcpy of a constant length): the back end moves a copy's loads above an earlier store that may
@@ -7635,6 +7711,7 @@ static const ModuleFix kModuleFixes[] = {
     {dropSampleCompareBias, "%u depth comparison(s) with an LOD bias: bias dropped"},
     {clampSampleBias, "%u sample bias(es) clamped to [-16, 15.99]"},  // after dropSampleCompareBias, whose biases are gone
     {lowerIntegerGradients, "%u integer gradient sample(s) done at the level the gradients select"},
+    {kernelGradientSamples, "%u gradient sample(s) in kernels done at the level the gradients select"},
     {widenNarrowDivisions, "%u 8/16-bit division(s) done on 32-bit lanes"},  // before signedDivisionNegations, which then sees the 32-bit divides
     {signedDivisionNegations, "%u signed division(s) of a negated value done on the value"},
     {selectWideDivisionLanes, "%u vector lane(s) picked by a 64-bit quotient done with selects"},
