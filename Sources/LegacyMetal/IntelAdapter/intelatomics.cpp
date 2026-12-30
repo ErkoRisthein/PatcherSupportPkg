@@ -359,6 +359,92 @@ static long definition(const std::vector<std::string> &lines, size_t before, con
     return -1;
 }
 
+// ---- device and constant reads at one address -------------------------------------------------------------------------
+// In a vertex shader iCBE takes LD_RAW rB, address, C0 for a repetition of LD_RAW rA, address, u0 and gives both the device
+// buffer's data: a[i] and c[i] of a constant c (i104). Such constant reads get an address of their own, of the same value.
+// What each register lane holds, as an expression of what doesn't change; equal expressions are equal values.
+class LaneValues {
+public:
+    std::string of(const std::string &token) const {
+        size_t start = token.find_first_not_of(" -");
+        if (start == std::string::npos) return token;
+        std::string reg = operandRegister(token.substr(start)), lane = token.substr(start);
+        auto held = lanes.find(lane);
+        std::string value = reg.empty() ? lane : held != lanes.end() ? held->second : whole(reg) + lane.substr(reg.size());
+        return token.find('-') < start ? "-" + value : value;
+    }
+    void execute(const std::string &opcode, const std::vector<std::string> &ops) {
+        std::string reg = operandRegister(ops[0]);
+        if (reg.empty()) return;
+        std::vector<std::string> sources;
+        for (size_t k = 1; k < ops.size(); k++) sources.push_back(of(ops[k]));
+        std::string target = ops[0].substr(ops[0].find_first_not_of(' '));
+        bool oneLane = target.size() == reg.size() + 2;
+        if (opcode == "MOV" && oneLane && sources.size() == 1) {
+            lanes[target] = sources[0];
+            return;
+        }
+        std::string expression = opcode;
+        for (const std::string &source : sources) expression += "," + source;
+        if (oneLane) {
+            lanes[target] = named(expression);
+            return;
+        }
+        std::string before = target == reg ? "" : "|" + target + "|" + whole(reg);  // some lanes keep their values
+        for (const char *lane : {".x", ".y", ".z", ".w"}) lanes.erase(reg + lane);
+        registers[reg] = named(expression + before);
+        if (opcode == "MOV_SWZ" && target == reg && sources.size() == 4)
+            for (int k = 0; k < 4; k++) lanes[reg + "." + "xyzw"[k]] = sources[k];
+    }
+
+private:
+    std::map<std::string, std::string> lanes, registers;
+    std::map<std::string, size_t> names;
+    std::string whole(const std::string &reg) const {
+        auto held = registers.find(reg);
+        return held == registers.end() ? reg : held->second;
+    }
+    std::string named(const std::string &expression) { return "#" + std::to_string(names.emplace(expression, names.size()).first->second); }
+};
+static unsigned separateConstantReads(std::string &s) {
+    if (disabled("INTEL_VERTEX_BUFFER_READ_FIX") || s.find("VERTEXSHADER") == std::string::npos) return 0;
+    if (s.find("DCL_UAVRAW") == std::string::npos || s.find("DCL_CONSTANTBUFFER") == std::string::npos) return 0;
+    std::vector<std::string> lines = splitLines(s), out;
+    LaneValues values;
+    std::set<std::string> deviceAddresses;
+    std::map<size_t, std::string> constantReads;  // by line: the address's value
+    for (size_t i = 0; i < lines.size(); i++) {
+        std::string opcode;
+        std::vector<std::string> ops = instructionOperands(lines[i], &opcode);
+        if (ops.empty() || !opcode.compare(0, 4, "DCL_")) continue;
+        if (opcode == "LD_RAW" && ops.size() == 3 && !operandRegister(ops[1]).empty()) {
+            if (!ops[2].compare(0, 2, " u")) deviceAddresses.insert(values.of(ops[1]));
+            if (!ops[2].compare(0, 2, " C")) constantReads[i] = values.of(ops[1]);
+        }
+        values.execute(opcode, ops);
+    }
+    unsigned long last = 0;
+    if (sscanf(s.c_str() + std::min(s.find("DCL_TEMPS r0..r"), s.size()), "DCL_TEMPS r0..r%lu", &last) != 1) return 0;
+    unsigned separated = 0;
+    for (size_t i = 0; i < lines.size(); i++) {
+        auto read = constantReads.find(i);
+        if (read == constantReads.end() || !deviceAddresses.count(read->second)) {
+            out.push_back(lines[i]);
+            continue;
+        }
+        std::vector<std::string> ops = instructionOperands(lines[i], nullptr);
+        std::string flipped = "r" + std::to_string(++last) + ".x", address = "r" + std::to_string(++last) + ".x";
+        out.push_back("\tXOR " + flipped + "," + ops[1] + ", 1431655765;");
+        out.push_back("\tXOR " + address + ", " + flipped + ", 1431655765;");
+        out.push_back("\tLD_RAW " + ops[0].substr(ops[0].find_first_not_of(' ')) + ", " + address + "," + ops[2] + ";");
+        separated++;
+    }
+    if (!separated) return 0;
+    s = joinLines(out);
+    declareTemporariesUpTo(s, last);
+    return separated;
+}
+
 // ---- immediates assembled into vectors with per-pixel values ---------------------------------------------------------
 // In a long fragment function iCBE gets the immediate lanes of a MOV_SWZ that mixes immediates and per-pixel values
 // right in only one pixel of eight (i11). FMAX(FMIN(p, -inf), c) is c for any per-pixel p, so those lanes are computed
@@ -1203,6 +1289,7 @@ static const IGILTextFix kIGILTextFixes[] = {
     {signExtensions, "%u STOI / BTOI done as shift pairs"},
     {sampleLodOperands, "%u explicit-LOD sample(s) given the register holding the LOD"},
     {cubeArrayCompareLevels, "%u cube-array comparison(s) at a level made projective"},
+    {separateConstantReads, "%u constant read(s) at a device read's address given one of their own"},
 };
 
 extern "C" void intelatomicsFixIGIL(std::string *text) {
