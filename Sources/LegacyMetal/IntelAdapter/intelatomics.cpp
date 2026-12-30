@@ -1363,7 +1363,7 @@ static unsigned narrowMasksThroughCopies(std::string &s) {
 // In a SIMD16 pixel kernel iCBE can read stale values it moved into a branch with an integer divide (i77; the IR, the
 // IGIL text and the SIMD8 kernel are right; Gen7 splits each divide in two there). Pixel shaders with a divide in an IF,
 // a LOOP or anywhere with subroutines are compiled SIMD8 only, as INTEL_SIMD8_PIXEL=1 does for all.
-static thread_local bool pixelDivideInBranch;
+static thread_local bool eightPixelsAtATime;
 static bool divideInBranch(const std::string &s) {
     if (s.find("PIXELSHADER") == std::string::npos || disabled("INTEL_PIXEL_DIVIDE_SIMD8_FIX")) return false;
     bool calls = s.find("\tCALL") != std::string::npos;
@@ -1381,6 +1381,22 @@ static bool divideInBranch(const std::string &s) {
     }
     return false;
 }
+
+// ---- shaders that ask which lanes are active -------------------------------------------------------------------------
+// iCBE makes a SIMD32 kernel of two halves of 16 lanes, and ACTIVECHANNELMASK there tells a half's own lanes, or the lower
+// half's, never all 32. Such a kernel skips the SIMD32 try, which iCBE makes first for Metal, and starts at SIMD16.
+// ACTIVECHANNELMASK also puts the lanes into the flag register and copies that to the result. A result only a branch reads
+// had its copy moved into the branch (USC::CPassCodeSinkingOpt), after the other side had asked too and overwritten the flag.
+// In such a shader the copies stay where they are.
+// A SIMD16 pixel kernel numbers its lanes 0 to 15, but has SIMD_SIZE 8 and only the lower 8 lanes in ACTIVECHANNELMASK: pixel
+// shaders with any of the group instructions are compiled SIMD8 only.
+static bool asksForItsGroup(const std::string &s) {
+    if (s.find("PIXELSHADER") == std::string::npos || disabled("INTEL_SIMD_GROUP_FIX")) return false;
+    for (const char *instruction : {"\tSIMD_SIZE ", "\tSIMD_ID ", "\tSIMD_SHUFFLE", "\tACTIVECHANNELMASK "})
+        if (s.find(instruction) != std::string::npos) return true;
+    return false;
+}
+static thread_local bool asksForActiveLanes;
 
 static thread_local std::string lastIGILForDump;  // INTELTEX_DUMP_KERNELS: the IGIL text iCBE compiles next on this thread
 // ---- image atomics -------------------------------------------------------------------------------------------------
@@ -1488,8 +1504,9 @@ extern "C" void intelatomicsFixIGIL(std::string *text) {
     if (declareBaseVertex(s) && logging()) fprintf(stderr, "[inteltex] vertex shader reads VERTEXID: BASE_VERTEX_ID declared\n");
     for (const IGILTextFix &fix : kIGILTextFixes)
         if (unsigned n = fix.apply(s); n && logging()) logCount(fix.logFormat, n);
-    pixelDivideInBranch = divideInBranch(s);
-    if (pixelDivideInBranch && logging()) fprintf(stderr, "[inteltex] pixel shader with an integer divide in a branch: SIMD8 only\n");
+    eightPixelsAtATime = divideInBranch(s) || asksForItsGroup(s);
+    if (eightPixelsAtATime && logging()) fprintf(stderr, "[inteltex] pixel shader with an integer divide in a branch or group instructions: SIMD8 only\n");
+    asksForActiveLanes = s.find("\tACTIVECHANNELMASK ") != std::string::npos;
     dumpText("INTELTEX_DUMP", "igil-after", false, ".txt", s);
     bindImageAtomics(s);
 }
@@ -2259,6 +2276,30 @@ static bool inlineArgumentBufferCallees(LLVMModuleRef module) {
     return inlined != 0;
 }
 
+// A function with more parameters after its own. The name, the attributes and the body move there; the old function is left empty.
+static LLVMValueRef withMoreParameters(LLVMModuleRef module, LLVMValueRef function, const std::vector<LLVMTypeRef> &more) {
+    LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(function));
+    const unsigned own = LLVMCountParamTypes(type);
+    std::vector<LLVMTypeRef> types(own);
+    LLVMGetParamTypes(type, types.data());
+    types.insert(types.end(), more.begin(), more.end());
+    const std::string name = LLVMGetValueName(function);
+    LLVMSetValueName(function, (name + ".before").c_str());
+    LLVMValueRef longer = LLVMAddFunction(module, name.c_str(),
+        LLVMFunctionType(LLVMGetReturnType(type), types.data(), (unsigned)types.size(), LLVMIsFunctionVarArg(type)));
+    LLVMSetLinkage(longer, LLVMGetLinkage(function));
+    functionCopyAttributesFrom(longer, function);  // the attribute set by position: the old parameters keep theirs
+    for (unsigned p = 0; p < own; p++) {
+        LLVMSetValueName(LLVMGetParam(longer, p), LLVMGetValueName(LLVMGetParam(function, p)));
+        LLVMReplaceAllUsesWith(LLVMGetParam(function, p), LLVMGetParam(longer, p));
+    }
+    while (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(function)) {
+        LLVMRemoveBasicBlockFromParent(block);
+        basicBlockInsertInto(block, longer, nullptr);
+    }
+    return longer;
+}
+
 static unsigned ivbArgumentBuffers(LLVMModuleRef module) {
     if (disabled("INTEL_IVB_ARGUMENT_BUFFER_FIX")) return 0;
     inlineArgumentBufferCallees(module);
@@ -2357,26 +2398,12 @@ static unsigned ivbArgumentBuffers(LLVMModuleRef module) {
         for (auto &l : loads)
             if (std::find(hidden.begin(), hidden.end(), l.second) == hidden.end()) hidden.push_back(l.second);
         // the new function: the old parameters, then one per loaded slot; the body moves over
-        LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(function));
-        std::vector<LLVMTypeRef> types(LLVMCountParamTypes(type));
-        LLVMGetParamTypes(type, types.data());
+        std::vector<LLVMTypeRef> hiddenTypes;
         for (ArgumentBufferSlot *s : hidden)
             for (auto &l : loads)
-                if (l.second == s) { types.push_back(s->type ? s->type : LLVMTypeOf(l.first)); break; }
-        std::string name = LLVMGetValueName(function);
-        LLVMSetValueName(function, (name + ".ivbab").c_str());
-        LLVMValueRef rewrittenFn = LLVMAddFunction(module, name.c_str(),
-            LLVMFunctionType(LLVMGetReturnType(type), types.data(), (unsigned)types.size(), LLVMIsFunctionVarArg(type)));
-        LLVMSetLinkage(rewrittenFn, LLVMGetLinkage(function));
-        functionCopyAttributesFrom(rewrittenFn, function);  // the attribute set by position: the old parameters keep theirs
-        for (unsigned p = 0; p < params; p++) {
-            LLVMSetValueName(LLVMGetParam(rewrittenFn, p), LLVMGetValueName(LLVMGetParam(function, p)));
-            LLVMReplaceAllUsesWith(LLVMGetParam(function, p), LLVMGetParam(rewrittenFn, p));
-        }
-        while (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(function)) {
-            LLVMRemoveBasicBlockFromParent(block);
-            basicBlockInsertInto(block, rewrittenFn, nullptr);
-        }
+                if (l.second == s) { hiddenTypes.push_back(s->type ? s->type : LLVMTypeOf(l.first)); break; }
+        const std::string name = LLVMGetValueName(function);
+        LLVMValueRef rewrittenFn = withMoreParameters(module, function, hiddenTypes);
         std::vector<LLVMValueRef> newArgs = args;
         for (size_t h = 0; h < hidden.size(); h++) {
             ArgumentBufferSlot *s = hidden[h];
@@ -7364,8 +7391,8 @@ static void dumpPixelKernels(void *output, const char *tag) {
 static long hookedCompilePixelShader(void *compiler, int platform, void *a3, int optimizer, int simd, void *input, void *a7,
                                      void *output, void *platformInfo) {
     if (getenv("INTEL_SIMD8_PIXEL") && !disabled("INTEL_SIMD8_PIXEL")) simd = 1;
-    if (pixelDivideInBranch) simd = 1;  // set by intelatomicsFixIGIL for the IGIL text this compiles
-    pixelDivideInBranch = false;
+    if (eightPixelsAtATime) simd = 1;  // set by intelatomicsFixIGIL for the IGIL text this compiles
+    eightPixelsAtATime = false;
     long result = originalCompilePixelShader(compiler, platform, a3, optimizer, simd, input, a7, output, platformInfo);
     if (!result || simd == 1 || !output || disabled("INTEL_SIMD16_CLOBBER_FIX")) return dumpPixelKernels(output, ""), result;
     const uint8_t *block = *(uint8_t **)output, *kernel16 = nullptr;
@@ -7395,8 +7422,8 @@ static CompilePixelShaderFn originalCompilePixelShaderIVB;
 static long hookedCompilePixelShaderIVB(void *compiler, int platform, void *a3, int optimizer, int simd, void *input, void *a7,
                                         void *output, void *platformInfo) {
     if (getenv("INTEL_SIMD8_PIXEL") && !disabled("INTEL_SIMD8_PIXEL")) simd = 1;
-    if (pixelDivideInBranch) simd = 1;  // set by intelatomicsFixIGIL for the IGIL text this compiles
-    pixelDivideInBranch = false;
+    if (eightPixelsAtATime) simd = 1;  // set by intelatomicsFixIGIL for the IGIL text this compiles
+    eightPixelsAtATime = false;
     return originalCompilePixelShaderIVB(compiler, platform, a3, optimizer, simd, input, a7, output, platformInfo);
 }
 // Out of registers, iCBE's allocator displaces values: it moves one to another register and goes on with it there (USC::CTreeScanColorPool::
@@ -7441,6 +7468,35 @@ static void fixRegisterAllocator(void *iCBE) {
     hookDisplace(iCBE);
     keepEverySave(iCBE);
 }
+static void (*originalSelectWidths)(void *kernel, unsigned, unsigned, bool *simd8, bool *simd16, bool *simd32);
+static void selectWidths(void *kernel, unsigned instructions, unsigned instructions16, bool *simd8, bool *simd16, bool *simd32) {
+    originalSelectWidths(kernel, instructions, instructions16, simd8, simd16, simd32);
+    if (!asksForActiveLanes || !*simd32) return;
+    *simd32 = false;
+    *simd16 = true;
+    if (logging()) fprintf(stderr, "[inteltex] kernel asks which lanes are active: SIMD16 instead of SIMD32\n");
+}
+static void hookSelectWidths(void *iCBE) {
+    unsigned char *entry = (unsigned char *)dlsym(iCBE, "_ZN3USC31CGen7ComputeShaderKernelProgram26SelectSimdCompilationSizesEjjRbS1_S1_");
+    if (entry) originalSelectWidths = (decltype(originalSelectWidths))hookFunction(entry, (void *)selectWidths);
+    if (logging()) fprintf(stderr, "[inteltex] iCBE SelectSimdCompilationSizes %s\n", originalSelectWidths ? "hooked" : "NOT hooked");
+}
+// USC::CGen4LIRInstruction::CanBeSinked passes on to a virtual function: push rbp; mov rbp, rsp; mov rax, [rdi]; pop rbp;
+// jmp [rax + offset]. An instruction has its opcode at 0x18; iCBE's names for these three: FLAGTOREG, FLAGBITSTOREG, ANDFLAGBITSTOREG.
+enum { kInstructionOpcode = 0x18, kFirstCopyOfFlag = 0x14, kLastCopyOfFlag = 0x16 };
+static bool (*originalMayMove)(const char *instruction);
+static bool mayMove(const char *instruction) {
+    int opcode;
+    memcpy(&opcode, instruction + kInstructionOpcode, sizeof opcode);
+    return !(asksForActiveLanes && opcode >= kFirstCopyOfFlag && opcode <= kLastCopyOfFlag) && originalMayMove(instruction);
+}
+static void hookMayMove(void *iCBE) {
+    unsigned char *entry = (unsigned char *)dlsym(iCBE, "_ZNK3USC19CGen4LIRInstruction11CanBeSinkedEv");
+    unsigned char prologue[] = {0x55, 0x48, 0x89, 0xe5, 0x48, 0x8b, 0x07, 0x5d, 0xff, 0xa0, 0, 0, 0, 0};
+    if (entry) memcpy(prologue + 10, entry + 10, 2);  // the offset: any table of up to 64 KB
+    if (entry) originalMayMove = (decltype(originalMayMove))hookFunction(entry, (void *)mayMove, prologue, sizeof prologue);
+    if (logging()) fprintf(stderr, "[inteltex] iCBE CanBeSinked %s\n", originalMayMove ? "hooked" : "NOT hooked");
+}
 static void installICBEHook() {
     static bool done;
     if (done) return;
@@ -7450,7 +7506,7 @@ static void installICBEHook() {
         void *h = dlopen(path, RTLD_NOLOAD | RTLD_LAZY);
         if (!h) h = dlopen(path, RTLD_LAZY);
         unsigned char *entry = h ? (unsigned char *)dlsym(h, "CompilePixelShaderOpenGL") : nullptr;
-        if (h) fixRegisterAllocator(h);
+        if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h);
         if (entry) originalCompilePixelShaderIVB = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShaderIVB);
         if (logging()) fprintf(stderr, "[inteltex] Ivy Bridge iCBE CompilePixelShaderOpenGL %s\n", originalCompilePixelShaderIVB ? "hooked" : "NOT hooked");
         return;
@@ -7460,7 +7516,7 @@ static void installICBEHook() {
     for (const char *path : kICBEPaths) if ((h = dlopen(path, RTLD_NOLOAD | RTLD_LAZY))) break;
     for (const char *path : kICBEPaths) if (!h && (h = dlopen(path, RTLD_LAZY))) break;  // the plugin loads it on demand
     unsigned char *entry = h ? (unsigned char *)dlsym(h, "CompilePixelShaderOpenGL") : nullptr;
-    if (h) fixRegisterAllocator(h);
+    if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h);
     if (entry) originalCompilePixelShader = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShader);
     if (logging()) fprintf(stderr, "[inteltex] iCBE CompilePixelShaderOpenGL %s\n", originalCompilePixelShader ? "hooked" : "NOT hooked");
 }
@@ -8113,114 +8169,472 @@ static unsigned keepForkingLoopsRolled(LLVMModuleRef module) {
     return kept;
 }
 
-// ---- SIMD groups of one ----------------------------------------------------------------------------------------------
-// The plugin builds five SIMD-group functions, the broadcast and shuffles by index, and crashes on the rest. MoltenVK 1.4.0 and
-// 1.4.1 offer Vulkan's subgroups even so, and Godot's Forward+ renderer takes them. In a module that uses one of the others, every
-// thread becomes a group of its own: each function then has a simple answer, and all of them agree. (i94)
+// ---- SIMD groups and quad groups --------------------------------------------------------------------------------------
+// Of these functions the plugin builds only simd_shuffle with its _up, _down and _xor forms and simd_broadcast. It crashes on the
+// others, on all quad-group functions and on the quad-group attributes. Its back end can tell which lanes of the SIMD group are
+// active, though, and the rest is made of that mask and of shuffles. A quad is four lanes, 4k to 4k + 3: in a fragment function 2 x 2
+// pixels in Metal's order. Helper threads are the ones whose pixel isn't covered. (i94, i112)
 namespace groups {
-enum { kICmpNE = 33 };
-enum Answer { kOwnValue, kZero, kOne, kOwnBit, kLastBitSet, kAnyBitSet, kFilledUnlessStill };
-struct Rule { const char *prefix; Answer answer; bool built = false; };  // built: by the plugin itself
-static const Rule kRules[] = {  // the first that fits
-    {"air.simd_is_first", kOne},
-    {"air.simd_is_helper_thread", kZero},  // the plugin keeps helper threads from writing by itself
-    {"air.simd_active_threads_mask.", kOne},
-    {"air.get_simdgroup_size.", kOne},
-    {"air.simd_ballot.", kOwnBit},
-    {"air.simd_vote_all.", kLastBitSet},
-    {"air.simd_vote_any.", kAnyBitSet},
-    {"air.simd_prefix_exclusive_sum.", kZero},
-    {"air.simd_prefix_exclusive_product.", kOne},
-    {"air.simd_shuffle_and_fill_", kFilledUnlessStill},
-    {"air.simd_shuffle_rotate_", kOwnValue},
-    {"air.simd_shuffle", kOwnValue, true},
-    {"air.simd_broadcast.", kOwnValue, true},
-    {"air.simd_", kOwnValue},  // simd_broadcast_first, all, any, sum, product, min, max, and, or, xor, prefix_inclusive_...
+enum { kIntEQ = 32, kIntNE = 33, kIntUGE = 35, kIntULT = 36, kIntULE = 37, kIntSGT = 38, kIntSLT = 40, kIntUGT = 34, kRealOGT = 2, kRealOLT = 4 };
+
+struct Group {
+    LLVMBuilderRef b;
+    LLVMModuleRef module;
+    LLVMValueRef body;  // the function that is being built
+    bool isQuad;
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(context), f32 = LLVMFloatTypeInContext(context);
+
+    LLVMValueRef number(unsigned n) const { return LLVMConstInt(i32, n, false); }
+    LLVMValueRef ask(const char *intrinsic, std::vector<LLVMValueRef> arguments = {}) const {
+        const unsigned id = igil.lookupName(igil.object, intrinsic, (unsigned)strlen(intrinsic));
+        return LLVMBuildCall(b, igil.getDeclaration(igil.object, module, id, nullptr, 0), arguments.data(), (unsigned)arguments.size(), "");
+    }
+    LLVMValueRef lane() const { return ask("llvm.igil.get.simd.id"); }
+    LLVMValueRef size() const { return isQuad ? number(4) : ask("llvm.igil.get.simd.size"); }
+    LLVMValueRef first() const { return isQuad ? LLVMBuildAnd(b, lane(), number(~3u), "") : number(0); }
+    LLVMValueRef place() const { return isQuad ? LLVMBuildAnd(b, lane(), number(3), "") : lane(); }
+    LLVMValueRef everyPlace() const { return isQuad ? number(15) : LLVMBuildLShr(b, number(~0u), LLVMBuildSub(b, number(32), size(), ""), ""); }
+    LLVMValueRef lowest(LLVMValueRef places) const { return missing::Word32{b, module, i32, false}.zeros("air.ctz.i32", places); }
+    LLVMValueRef from(LLVMValueRef word, LLVMValueRef place) const {
+        return ask("llvm.igil.simd.shuffle", {word, isQuad ? LLVMBuildOr(b, first(), place, "") : place});
+    }
+    LLVMValueRef active() const {
+        LLVMValueRef mask = ask("llvm.igil.active.channel.mask");
+        staysWhereItIs(mask);
+        return isQuad ? LLVMBuildAnd(b, LLVMBuildLShr(b, mask, first(), ""), number(15), "") : mask;
+    }
+    LLVMValueRef ballot(LLVMValueRef condition, LLVMValueRef everyone) const {  // each side sees its own threads
+        LLVMBasicBlockRef yes = block(), no = block(), after = block();
+        LLVMBuildCondBr(b, condition, yes, no);
+        LLVMPositionBuilderAtEnd(b, yes);
+        LLVMValueRef with = active();
+        LLVMBuildBr(b, after);
+        LLVMPositionBuilderAtEnd(b, no);
+        LLVMValueRef without = LLVMBuildXor(b, everyone, active(), "");
+        LLVMBuildBr(b, after);
+        LLVMPositionBuilderAtEnd(b, after);
+        LLVMValueRef votes = LLVMBuildPhi(b, i32, ""), values[] = {with, without};
+        LLVMBasicBlockRef blocks[] = {yes, no};
+        LLVMAddIncoming(votes, values, blocks, 2);
+        return votes;
+    }
+    LLVMBasicBlockRef block() const { return LLVMAppendBasicBlockInContext(context, body, ""); }
+
+private:
+    // Two masks are different values, even with the same call in both branches of an if: LLVM may neither merge, move nor double them.
+    void staysWhereItIs(LLVMValueRef mask) const {
+        static std::atomic<unsigned> made;
+        const std::string number = std::to_string(made++);
+        LLVMAddCallSiteAttribute(mask, ~0u, LLVMCreateStringAttribute(context, "mask", 4, number.data(), (unsigned)number.size()));
+        for (const char *kind : {"convergent", "noduplicate"})
+            LLVMAddCallSiteAttribute(mask, ~0u, LLVMCreateEnumAttribute(context, LLVMGetEnumAttributeKindForName(kind, strlen(kind)), 0));
+    }
 };
 
-static const Rule *ruleFor(LLVMValueRef function) {
-    for (const Rule &rule : kRules)
-        if (coherent::hasPrefix(LLVMGetValueName(function), rule.prefix)) return &rule;
-    return nullptr;
+// Values travel between lanes as 32-bit words.
+static LLVMValueRef toWord(const Group &g, LLVMValueRef value) {
+    LLVMTypeRef type = LLVMTypeOf(value);
+    if (LLVMGetTypeKind(type) == kTypeKindFloat) return LLVMBuildBitCast(g.b, value, g.i32, "");
+    if (LLVMGetTypeKind(type) == kTypeKindHalf) value = LLVMBuildBitCast(g.b, value, LLVMIntTypeInContext(g.context, 16), "");
+    return type == g.i32 ? value : LLVMBuildZExt(g.b, value, g.i32, "");
+}
+static LLVMValueRef fromWord(const Group &g, LLVMValueRef word, LLVMTypeRef type) {
+    if (type == g.i32) return word;
+    if (LLVMGetTypeKind(type) == kTypeKindFloat) return LLVMBuildBitCast(g.b, word, type, "");
+    if (LLVMGetTypeKind(type) != kTypeKindHalf) return LLVMBuildTrunc(g.b, word, type, "");
+    return LLVMBuildBitCast(g.b, LLVMBuildTrunc(g.b, word, LLVMIntTypeInContext(g.context, 16), ""), type, "");
 }
 
-static LLVMValueRef one(LLVMTypeRef type) {
-    LLVMTypeRef scalar = scalarOf(type);
-    return splat(LLVMGetTypeKind(scalar) == kTypeKindInteger ? LLVMConstInt(scalar, 1, 0) : LLVMConstReal(scalar, 1), lanes(type));
-}
+enum Operation { kSum, kProduct, kMinimum, kMaximum, kAnd, kOr, kXor };
+enum Range { kAllThreads, kUpToThisThread, kBeforeThisThread };
+struct Reduction { const char *name; Operation operation; Range range = kAllThreads; };
+static const Reduction kReductions[] = {
+    {"sum.", kSum}, {"product.", kProduct}, {"min.", kMinimum}, {"max.", kMaximum}, {"and.", kAnd}, {"or.", kOr}, {"xor.", kXor},
+    {"prefix_inclusive_sum.", kSum, kUpToThisThread}, {"prefix_inclusive_product.", kProduct, kUpToThisThread},
+    {"prefix_exclusive_sum.", kSum, kBeforeThisThread}, {"prefix_exclusive_product.", kProduct, kBeforeThisThread},
+};
 
-static LLVMValueRef answerTo(LLVMValueRef call, Answer answer, LLVMBuilderRef b) {
-    LLVMTypeRef type = LLVMTypeOf(call);
-    LLVMValueRef first = LLVMGetOperand(call, 0);
-    LLVMValueRef none = LLVMConstNull(LLVMTypeOf(first));
-    switch (answer) {
-        case kOwnValue: return first;
-        case kZero: return LLVMConstNull(type);
-        case kOne: return one(type);
-        case kOwnBit: return LLVMBuildZExt(b, first, type, "");
-        case kLastBitSet: return LLVMBuildICmp(b, kICmpNE, LLVMBuildAnd(b, first, one(LLVMTypeOf(first)), ""), none, "");
-        case kAnyBitSet: return LLVMBuildICmp(b, kICmpNE, first, none, "");
-        case kFilledUnlessStill: {  // (data, filling, distance, modulo)
-            LLVMValueRef distance = LLVMGetOperand(call, 2);
-            LLVMValueRef still = LLVMBuildICmp(b, kICmpEQ, distance, LLVMConstNull(LLVMTypeOf(distance)), "");
-            return LLVMBuildSelect(b, still, first, LLVMGetOperand(call, 1), "");
+// Numbers of up to 32 bits as float or int
+struct Arithmetic {
+    const Group &g;
+    Operation operation;
+    bool isFloat, isSigned;
+
+    LLVMTypeRef type() const { return isFloat ? g.f32 : g.i32; }
+    LLVMValueRef widened(LLVMValueRef x) const {
+        if (LLVMTypeOf(x) == type()) return x;
+        return isFloat ? LLVMBuildFPExt(g.b, x, g.f32, "") : isSigned ? LLVMBuildSExt(g.b, x, g.i32, "") : LLVMBuildZExt(g.b, x, g.i32, "");
+    }
+    LLVMValueRef narrowed(LLVMValueRef x, LLVMTypeRef to) const {
+        return LLVMTypeOf(x) == to ? x : isFloat ? LLVMBuildFPTrunc(g.b, x, to, "") : LLVMBuildTrunc(g.b, x, to, "");
+    }
+    LLVMValueRef neutral() const {
+        switch (operation) {
+            case kProduct: return one(type());
+            case kMinimum: return isFloat ? LLVMConstReal(g.f32, INFINITY) : g.number(isSigned ? 0x7fffffff : ~0u);
+            case kMaximum: return isFloat ? LLVMConstReal(g.f32, -INFINITY) : g.number(isSigned ? 0x80000000 : 0);
+            case kAnd: return g.number(~0u);
+            default: return LLVMConstNull(type());
         }
     }
+    LLVMValueRef combined(LLVMValueRef x, LLVMValueRef y) const {
+        switch (operation) {
+            case kSum: return isFloat ? LLVMBuildFAdd(g.b, x, y, "") : LLVMBuildAdd(g.b, x, y, "");
+            case kProduct: return isFloat ? LLVMBuildFMul(g.b, x, y, "") : LLVMBuildMul(g.b, x, y, "");
+            case kMinimum: return LLVMBuildSelect(g.b, isFloat ? LLVMBuildFCmp(g.b, kRealOLT, y, x, "") : LLVMBuildICmp(g.b, isSigned ? kIntSLT : kIntULT, y, x, ""), y, x, "");
+            case kMaximum: return LLVMBuildSelect(g.b, isFloat ? LLVMBuildFCmp(g.b, kRealOGT, y, x, "") : LLVMBuildICmp(g.b, isSigned ? kIntSGT : kIntUGT, y, x, ""), y, x, "");
+            case kAnd: return LLVMBuildAnd(g.b, x, y, "");
+            case kOr: return LLVMBuildOr(g.b, x, y, "");
+            case kXor: return LLVMBuildXor(g.b, x, y, "");
+        }
+        return nullptr;
+    }
+
+private:
+    static LLVMValueRef one(LLVMTypeRef type) { return LLVMGetTypeKind(type) == kTypeKindFloat ? LLVMConstReal(type, 1) : LLVMConstInt(type, 1, false); }
+};
+
+// A loop over the active places, with the same turns in every lane
+static LLVMValueRef reduced(const Group &g, LLVMValueRef x, LLVMValueRef active, const Reduction &reduction, bool isSigned) {
+    const int kind = LLVMGetTypeKind(LLVMTypeOf(x));
+    const Arithmetic numbers = {g, reduction.operation, kind == kTypeKindHalf || kind == kTypeKindFloat, isSigned};
+    LLVMValueRef word = toWord(g, numbers.widened(x)), self = g.place();
+    LLVMBasicBlockRef before = LLVMGetInsertBlock(g.b), loop = g.block(), after = g.block();
+    LLVMBuildBr(g.b, loop);
+    LLVMPositionBuilderAtEnd(g.b, loop);
+    LLVMValueRef left = LLVMBuildPhi(g.b, g.i32, ""), result = LLVMBuildPhi(g.b, numbers.type(), ""), start = numbers.neutral();
+    LLVMAddIncoming(left, &active, &before, 1), LLVMAddIncoming(result, &start, &before, 1);
+    LLVMValueRef place = g.lowest(left), next = numbers.combined(result, fromWord(g, g.from(word, place), numbers.type()));
+    if (reduction.range != kAllThreads)
+        next = LLVMBuildSelect(g.b, LLVMBuildICmp(g.b, reduction.range == kUpToThisThread ? kIntULE : kIntULT, place, self, ""), next, result, "");
+    LLVMValueRef rest = LLVMBuildAnd(g.b, left, LLVMBuildSub(g.b, left, g.number(1), ""), "");
+    LLVMAddIncoming(left, &rest, &loop, 1), LLVMAddIncoming(result, &next, &loop, 1);
+    LLVMBuildCondBr(g.b, LLVMBuildICmp(g.b, kIntNE, rest, g.number(0), ""), loop, after);
+    LLVMPositionBuilderAtEnd(g.b, after);
+    return numbers.narrowed(next, LLVMTypeOf(x));
+}
+
+enum Way { kPick, kPickXor, kShift, kRotate, kFill };
+struct Move { const char *name; Way way; bool isUp = false, isForQuadsOnly = true; };  // the plugin has the SIMD-group form of the others
+static const Move kMoves[] = {
+    {"broadcast.", kPick}, {"shuffle.", kPick}, {"shuffle_xor.", kPickXor}, {"shuffle_up.", kShift, true}, {"shuffle_down.", kShift},
+    {"shuffle_rotate_up.", kRotate, true, false}, {"shuffle_rotate_down.", kRotate, false, false},
+    {"shuffle_and_fill_up.", kFill, true, false}, {"shuffle_and_fill_down.", kFill, false, false},
+};
+
+// The arguments: data, [filling,] number or distance[, modulo]
+static LLVMValueRef moved(const Group &g, const Move &move, const std::vector<LLVMValueRef> &arguments) {
+    const bool fills = move.way == kFill;
+    LLVMValueRef data = toWord(g, arguments[0]), distance = LLVMBuildZExt(g.b, arguments[fills ? 2 : 1], g.i32, "");
+    if (move.way == kPick) return g.from(data, LLVMBuildAnd(g.b, distance, g.number(3), ""));
+    if (move.way == kPickXor) return g.from(data, LLVMBuildXor(g.b, g.place(), LLVMBuildAnd(g.b, distance, g.number(3), ""), ""));
+    // A filling goes round in rows of `modulo` places, the others in the whole group.
+    LLVMValueRef row = fills ? LLVMBuildZExt(g.b, arguments[3], g.i32, "") : g.size();
+    LLVMValueRef self = g.place(), inRow = LLVMBuildURem(g.b, self, row, ""), steps = LLVMBuildURem(g.b, distance, row, "");
+    LLVMValueRef target = LLVMBuildAdd(g.b, inRow, move.isUp ? LLVMBuildSub(g.b, row, steps, "") : steps, "");
+    LLVMValueRef isPastRow = LLVMBuildICmp(g.b, kIntUGE, target, row, "");
+    target = LLVMBuildSelect(g.b, isPastRow, LLVMBuildSub(g.b, target, row, ""), target, "");
+    LLVMValueRef source = LLVMBuildAdd(g.b, LLVMBuildSub(g.b, self, inRow, ""), target, ""), value = g.from(data, source);
+    if (move.way == kRotate) return value;
+    LLVMValueRef instead = fills ? g.from(toWord(g, arguments[1]), source) : data;  // a shift past the end keeps the thread's own value
+    return LLVMBuildSelect(g.b, isPastRow, move.isUp ? value : instead, move.isUp ? instead : value, "");
+}
+
+static bool isMovable(LLVMTypeRef type) {
+    const int kind = LLVMGetTypeKind(scalarOf(type));
+    return kind == kTypeKindFloat || kind == kTypeKindHalf || (kind == kTypeKindInteger && LLVMGetIntTypeWidth(scalarOf(type)) > 1 && LLVMGetIntTypeWidth(scalarOf(type)) <= 32);
+}
+template <typename Answer> static LLVMValueRef forEachLane(const Group &g, const std::vector<LLVMValueRef> &arguments, Answer answer) {
+    LLVMTypeRef type = LLVMTypeOf(arguments[0]);
+    if (!lanes(type)) return answer(arguments);
+    LLVMValueRef result = LLVMGetUndef(type);
+    for (unsigned k = 0; k < lanes(type); k++) {
+        std::vector<LLVMValueRef> ofLane = arguments;
+        for (LLVMValueRef &argument : ofLane)
+            if (LLVMTypeOf(argument) == type) argument = LLVMBuildExtractElement(g.b, argument, g.number(k), "");
+        result = LLVMBuildInsertElement(g.b, result, answer(ofLane), g.number(k), "");
+    }
+    return result;
+}
+
+// The result of the function `name`, without its air.simd_ or air.quad_, or null: the plugin has it, or nobody.
+static LLVMValueRef answer(const Group &g, const std::string &name, const std::vector<LLVMValueRef> &arguments, LLVMTypeRef result) {
+    auto is = [&](const char *function) { return coherent::hasPrefix(name, function); };
+    auto isTrue = [&](LLVMValueRef v) { return LLVMBuildICmp(g.b, kIntNE, v, g.number(0), ""); };
+    auto asVote = [&](LLVMValueRef v) { return LLVMGetIntTypeWidth(result) > 32 ? LLVMBuildZExt(g.b, v, result, "") : LLVMBuildTrunc(g.b, v, result, ""); };
+    if (is("active_threads_mask")) return asVote(g.active());
+    if (is("is_first")) return LLVMBuildICmp(g.b, kIntEQ, g.place(), g.lowest(g.active()), "");
+    if (is("is_helper_thread")) return LLVMConstNull(result);  // in a kernel; see answerHelpers
+    if (arguments.empty()) return nullptr;
+    LLVMValueRef x = arguments[0];
+    if (is("ballot")) return asVote(g.ballot(x, g.active()));
+    if (is("vote_any") || is("vote_all")) {
+        LLVMValueRef word = LLVMGetIntTypeWidth(LLVMTypeOf(x)) > 32 ? LLVMBuildTrunc(g.b, x, g.i32, "") : LLVMBuildZExt(g.b, x, g.i32, ""), every = g.everyPlace();
+        LLVMValueRef votes = LLVMBuildAnd(g.b, word, every, "");
+        return is("vote_any") ? isTrue(votes) : LLVMBuildICmp(g.b, kIntEQ, votes, every, "");
+    }
+    if (name == "any") return isTrue(g.ballot(x, g.active()));
+    if (name == "all") {
+        LLVMValueRef everyone = g.active();
+        return LLVMBuildICmp(g.b, kIntEQ, g.ballot(x, everyone), everyone, "");
+    }
+    if (!isMovable(LLVMTypeOf(x)) || LLVMTypeOf(x) != result) return nullptr;
+    if (is("broadcast_first.")) {
+        LLVMValueRef first = g.lowest(g.active());
+        return forEachLane(g, arguments, [&](const std::vector<LLVMValueRef> &of) { return fromWord(g, g.from(toWord(g, of[0]), first), LLVMTypeOf(of[0])); });
+    }
+    for (const Reduction &reduction : kReductions) {
+        if (!is(reduction.name)) continue;
+        LLVMValueRef everyone = g.active();
+        const bool isSigned = name[strlen(reduction.name)] == 's';
+        return forEachLane(g, arguments, [&](const std::vector<LLVMValueRef> &of) { return reduced(g, of[0], everyone, reduction, isSigned); });
+    }
+    for (const Move &move : kMoves)
+        if (is(move.name) && (g.isQuad || !move.isForQuadsOnly) && arguments.size() == (move.way == kFill ? 4 : 2))
+            return forEachLane(g, arguments, [&](const std::vector<LLVMValueRef> &of) { return fromWord(g, moved(g, move, of), LLVMTypeOf(of[0])); });
     return nullptr;
 }
 
-static bool needed(LLVMModuleRef module) {
-    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
-        if (const Rule *rule = ruleFor(f); rule && !rule->built && LLVMGetFirstUse(f)) return true;
+// Gives every call a function of its own that works the result out, inlined at the end.
+static unsigned answerCalls(LLVMModuleRef module) {
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    std::vector<LLVMValueRef> functions, bodies;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        const std::string name = LLVMGetValueName(f);
+        if (LLVMIsDeclaration(f) && (coherent::hasPrefix(name, "air.simd_") || coherent::hasPrefix(name, "air.quad_"))) functions.push_back(f);
+    }
+    unsigned answered = 0;
+    LLVMAttributeRef inlined = LLVMCreateEnumAttribute(context, LLVMGetEnumAttributeKindForName("alwaysinline", 12), 0);
+    for (LLVMValueRef f : functions)
+        for (LLVMValueRef call : coherent::callsOf(f)) {
+            LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(f));
+            LLVMValueRef body = LLVMAddFunction(module, "inteltex.group", type);
+            Group g = {LLVMCreateBuilderInContext(context), module, body, coherent::hasPrefix(LLVMGetValueName(f), "air.quad_")};
+            LLVMPositionBuilderAtEnd(g.b, g.block());
+            std::vector<LLVMValueRef> arguments;
+            for (unsigned k = 0; k < LLVMCountParams(body); k++) arguments.push_back(LLVMGetParam(body, k));
+            LLVMValueRef result = answer(g, LLVMGetValueName(f) + strlen("air.simd_"), arguments, LLVMGetReturnType(type));
+            if (result) LLVMBuildRet(g.b, result);
+            LLVMDisposeBuilder(g.b);
+            if (!result) { LLVMDeleteFunction(body); break; }
+            LLVMAddAttributeAtIndex(body, ~0u, inlined);
+            LLVMSetOperand(call, LLVMGetNumOperands(call) - 1, body);
+            bodies.push_back(body);
+            answered++;
+        }
+    if (!answered) return 0;
+    LLVMPassManagerRef passes = LLVMCreatePassManager();
+    LLVMAddAlwaysInlinerPass(passes);
+    LLVMRunPassManager(passes, module);
+    LLVMDisposePassManager(passes);
+    for (LLVMValueRef body : bodies) if (!LLVMGetFirstUse(body)) LLVMDeleteFunction(body);
+    return answered;
+}
+
+// ---- group functions on the way out of a loop
+// `if (mine) { sum = simd_sum(x); break; }`: the threads that leave together sum up. To LLVM such a block is no part of the
+// loop, so the back end puts it behind the loop's end, where all threads are together again. A way back to the loop's start,
+// which no thread takes (one that gets there is active), makes the block a part of the loop. The block where all ways out of the
+// loop meet stays outside: the code after a loop is for all threads.
+static bool asksWhoIsActive(LLVMBasicBlockRef block) {
+    for (LLVMValueRef i = LLVMGetFirstInstruction(block); i; i = LLVMGetNextInstruction(i)) {
+        LLVMValueRef callee = LLVMIsACallInst(i) ? LLVMGetCalledValue(i) : nullptr;
+        const std::string name = callee && LLVMIsAFunction(callee) ? LLVMGetValueName(callee) : "";
+        for (const char *prefix : {"air.simd_", "air.quad_"})
+            if (coherent::hasPrefix(name, prefix) && !coherent::hasPrefix(name.substr(strlen(prefix)), "shuffle") &&
+                !coherent::hasPrefix(name.substr(strlen(prefix)), "is_helper")) return true;
+    }
     return false;
 }
-
-// How many groups a threadgroup has: with groups of one that is its size, which the function may not know.
-static bool countsGroups(LLVMModuleRef module) {
-    bool counts = false;
-    rewriteEachArgument(module, [&](LLVMValueRef function, const std::vector<LLVMValueRef> &description) {
-        long param = description.size() < 2 ? -1 : metadataInt(description[0]);
-        if (function && param >= 0 && (unsigned long)param < LLVMCountParams(function) && LLVMGetFirstUse(LLVMGetParam(function, (unsigned)param)))
-            counts |= isString(description[1], "air.simdgroups_per_threadgroup") || isString(description[1], "air.dispatch_simdgroups_per_threadgroup");
-        return std::vector<LLVMValueRef>();  // unchanged
-    });
-    return counts;
+static std::vector<rolled::Loop> innerLoopsFirst(const escapes::Graph &g, const escapes::DominatorTree &idom) {
+    std::vector<rolled::Loop> loops = rolled::loopsOf(g, idom);
+    auto size = [](const rolled::Loop &loop) { return std::count(loop.has.begin(), loop.has.end(), 1); };
+    std::stable_sort(loops.begin(), loops.end(), [&](const rolled::Loop &a, const rolled::Loop &b) { return size(a) < size(b); });
+    return loops;
+}
+// `from` goes on to its successor `k`, or, where no thread is active, back to `header`
+static void addWayBack(LLVMModuleRef module, LLVMValueRef function, LLVMBasicBlockRef from, unsigned k, LLVMBasicBlockRef header) {
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMValueRef end = LLVMGetBasicBlockTerminator(from);
+    Group g = {LLVMCreateBuilderInContext(context), module, function, false};
+    LLVMBasicBlockRef next;
+    if (!LLVMGetNumSuccessors(end)) {  // a return of its own
+        next = g.block();
+        LLVMPositionBuilderAtEnd(g.b, next);
+        LLVMValueRef result = LLVMGetNumOperands(end) ? LLVMGetOperand(end, 0) : nullptr;
+        result ? LLVMBuildRet(g.b, result) : LLVMBuildRetVoid(g.b);
+    } else {
+        next = LLVMGetSuccessor(end, k);
+        if (LLVMGetNumSuccessors(end) > 1) {  // on the edge
+            LLVMBasicBlockRef edge = g.block();
+            flatten::retargetPhis(g.b, next, from, edge, [](LLVMValueRef, LLVMValueRef, LLVMValueRef leaving) { return leaving; });
+            LLVMSetSuccessor(end, k, edge);
+            from = edge, end = nullptr;
+        }
+    }
+    if (end) LLVMInstructionEraseFromParent(end);
+    LLVMPositionBuilderAtEnd(g.b, from);
+    LLVMBuildCondBr(g.b, LLVMBuildICmp(g.b, kIntNE, g.active(), g.number(0), ""), next, header);
+    for (LLVMValueRef phi = LLVMGetFirstInstruction(header); phi && LLVMIsAPHINode(phi); phi = LLVMGetNextInstruction(phi)) {
+        LLVMValueRef nothing = LLVMGetUndef(LLVMTypeOf(phi));
+        LLVMAddIncoming(phi, &nothing, &from, 1);
+    }
+    LLVMDisposeBuilder(g.b);
+}
+static bool keepOneWayOutInItsLoop(LLVMModuleRef module, LLVMValueRef function) {
+    const escapes::Graph g = escapes::graphOf(function);
+    const escapes::DominatorTree idom(g.successors, g.predecessors, 0), ipdom(g.predecessors, g.successors, g.exit);
+    for (const rolled::Loop &loop : innerLoopsFirst(g, idom)) {
+        int meeting = loop.start;
+        while (meeting >= 0 && meeting != g.exit && loop.has[meeting]) meeting = ipdom[meeting];
+        for (int inside = 0; inside < g.exit; inside++) {
+            if (!loop.has[inside]) continue;
+            for (int out : g.successors[inside]) {
+                if (loop.has[out] || out == meeting || out == g.exit) continue;
+                std::vector<std::pair<int, unsigned>> ends;  // where the blocks that only this way out leads to go on elsewhere
+                bool asks = false;
+                for (int block = 0; block < g.exit; block++) {
+                    if (!idom.dominates(out, block) || (meeting >= 0 && meeting != g.exit && idom.dominates(meeting, block))) continue;
+                    asks |= asksWhoIsActive(g.blocks[block]);
+                    for (unsigned k = 0; k < g.successors[block].size(); k++) {
+                        const int next = g.successors[block][k];
+                        if (next == g.exit || next == meeting || !idom.dominates(out, next)) ends.push_back({block, k});
+                    }
+                }
+                if (!asks || ends.empty()) continue;
+                for (const auto &[block, k] : ends) addWayBack(module, function, g.blocks[block], k, g.blocks[loop.start]);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+static unsigned keepWaysOutInTheirLoops(LLVMModuleRef module) {
+    enum { kMostWaysOut = 256 };
+    unsigned kept = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        bool asks = false;
+        for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(f); block && !asks; block = LLVMGetNextBasicBlock(block)) asks = asksWhoIsActive(block);
+        while (asks && kept < kMostWaysOut && keepOneWayOutInItsLoop(module, f)) kept++;
+    }
+    return kept;
 }
 
-// A thread's place in its group and in the threadgroup
-static void answerArguments(LLVMModuleRef module) {
+// The argument with the pixel's coverage, [[sample_mask]]: a parameter more where the function has none
+static LLVMValueRef coverageArgument(LLVMModuleRef module, const EntryPoint &entry) {
+    static const char kCoverage[] = "air.sample_mask_in";
     LLVMContextRef context = LLVMGetModuleContext(module);
-    rewriteEachArgument(module, [&](LLVMValueRef function, std::vector<LLVMValueRef> description) {
-        const std::vector<LLVMValueRef> unchanged;
-        long param = description.size() < 2 ? -1 : metadataInt(description[0]);
-        if (!function || param < 0 || (unsigned long)param >= LLVMCountParams(function)) return unchanged;
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(context);
+    std::vector<LLVMValueRef> arguments = metadataOperands(entry.operands[2]);
+    for (LLVMValueRef argument : arguments) {
+        std::vector<LLVMValueRef> description = metadataOperands(argument);
+        if (description.size() > 1 && isString(description[1], kCoverage)) return LLVMGetParam(entry.function(), (unsigned)metadataInt(description[0]));
+    }
+    LLVMValueRef function = withMoreParameters(module, entry.function(), {i32});
+    const unsigned last = LLVMCountParams(function) - 1;
+    auto text = [&](const char *s) { return LLVMMDStringInContext(context, s, (unsigned)strlen(s)); };
+    std::vector<LLVMValueRef> description = {LLVMConstInt(i32, last, false), text(kCoverage), text("air.arg_type_name"), text("uint"), text("air.arg_name"), text("coverage")};
+    arguments.push_back(LLVMMDNodeInContext(context, description.data(), (unsigned)description.size()));
+    replaceOperandWithNode(context, entry.node, 2, arguments);
+    mdNodeReplaceOperand(metadataOf(entry.node), 0, valueAsMetadataGet(function));
+    LLVMDeleteFunction(entry.function());
+    return LLVMGetParam(function, last);
+}
+
+// simd_is_helper_thread and quad_is_helper_thread in fragment functions: threads whose pixel isn't covered.
+static std::vector<LLVMValueRef> helperCalls(LLVMModuleRef module) {
+    std::vector<LLVMValueRef> calls;
+    for (const char *name : {"air.simd_is_helper_thread", "air.quad_is_helper_thread"})
+        if (LLVMValueRef f = LLVMGetNamedFunction(module, name))
+            for (LLVMValueRef call : coherent::callsOf(f)) calls.push_back(call);
+    return calls;
+}
+static unsigned answerHelpers(LLVMModuleRef module) {
+    if (helperCalls(module).empty()) return 0;
+    std::vector<LLVMValueRef> entries;
+    forEachEntryPoint(module, [&](const EntryPoint &entry) { if (!strcmp(entry.list, "air.fragment") && entry.function()) entries.push_back(entry.function()); });
+    inlineCallees(module, entries);  // the coverage is an argument of the entry point
+    unsigned answered = 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
+    forEachEntryPoint(module, [&](const EntryPoint &entry) {
+        if (strcmp(entry.list, "air.fragment") || !entry.function() || entry.operands.size() < 3) return;
+        std::vector<LLVMValueRef> calls = helperCalls(module);
+        calls.erase(std::remove_if(calls.begin(), calls.end(), [&](LLVMValueRef call) { return callerOf(call) != entry.function(); }), calls.end());
+        if (calls.empty()) return;
+        LLVMValueRef coverage = coverageArgument(module, entry);
+        for (LLVMValueRef call : calls) {
+            LLVMPositionBuilderBefore(b, call);
+            LLVMReplaceAllUsesWith(call, LLVMBuildICmp(b, kIntEQ, coverage, LLVMConstNull(LLVMTypeOf(coverage)), ""));
+            LLVMInstructionEraseFromParent(call);
+            answered++;
+        }
+    });
+    LLVMDisposeBuilder(b);
+    return answered;
+}
+
+// What each quad-group attribute, which the plugin doesn't know, is worked out from
+enum Attribute { kThreadInQuad, kQuadInThreadgroup, kQuadsInThreadgroup, kQuadsInFullThreadgroup };
+static const struct { const char *name; Attribute attribute; const char *known; } kAttributes[] = {
+    {"air.thread_index_in_quadgroup", kThreadInQuad, "air.thread_index_in_simdgroup"},
+    {"air.quadgroup_index_in_threadgroup", kQuadInThreadgroup, "air.simdgroup_index_in_threadgroup"},
+    {"air.quadgroups_per_threadgroup", kQuadsInThreadgroup, "air.thread_index_in_simdgroup"},
+    {"air.dispatch_quadgroups_per_threadgroup", kQuadsInFullThreadgroup, "air.thread_index_in_simdgroup"},
+};
+static LLVMValueRef valueOf(const Group &g, Attribute attribute, LLVMValueRef known) {
+    LLVMValueRef two = g.number(2);
+    if (attribute == kThreadInQuad) return LLVMBuildAnd(g.b, known, g.number(3), "");
+    if (attribute == kQuadInThreadgroup)
+        return LLVMBuildAdd(g.b, LLVMBuildMul(g.b, known, LLVMBuildLShr(g.b, g.size(), two, ""), ""), LLVMBuildLShr(g.b, g.lane(), two, ""), "");
+    const char *size = attribute == kQuadsInThreadgroup ? "llvm.igil.get.local.size" : "llvm.igil.get.enqueued.local.size";
+    LLVMValueRef threads = g.number(1);
+    for (unsigned axis = 0; axis < 3; axis++) threads = LLVMBuildMul(g.b, threads, g.ask(size, {g.number(axis)}), "");
+    return LLVMBuildLShr(g.b, LLVMBuildAdd(g.b, threads, g.number(3), ""), two, "");
+}
+static unsigned answerAttributes(LLVMModuleRef module) {
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    return rewriteEachArgument(module, [&](LLVMValueRef function, std::vector<LLVMValueRef> description) {
+        const long param = description.size() < 2 ? -1 : metadataInt(description[0]);
+        const auto *quad = std::find_if(std::begin(kAttributes), std::end(kAttributes), [&](const auto &a) { return param >= 0 && isString(description[1], a.name); });
+        if (quad == std::end(kAttributes) || !function || (unsigned long)param >= LLVMCountParams(function)) return std::vector<LLVMValueRef>();
         LLVMValueRef argument = LLVMGetParam(function, (unsigned)param);
-        if (isString(description[1], "air.thread_index_in_simdgroup")) LLVMReplaceAllUsesWith(argument, LLVMConstNull(LLVMTypeOf(argument)));
-        if (isString(description[1], "air.threads_per_simdgroup")) LLVMReplaceAllUsesWith(argument, one(LLVMTypeOf(argument)));
-        if (!isString(description[1], "air.simdgroup_index_in_threadgroup")) return unchanged;
-        static const char kThread[] = "air.thread_index_in_threadgroup";
-        description[1] = LLVMMDStringInContext(context, kThread, strlen(kThread));
+        std::vector<LLVMValueRef> users;
+        for (LLVMUseRef use = LLVMGetFirstUse(argument); use; use = LLVMGetNextUse(use)) users.push_back(LLVMGetUser(use));
+        Group g = {LLVMCreateBuilderInContext(context), module, function, false};
+        LLVMPositionBuilderBefore(g.b, LLVMGetFirstInstruction(LLVMGetFirstBasicBlock(function)));
+        LLVMTypeRef type = LLVMTypeOf(argument);
+        LLVMValueRef value = valueOf(g, quad->attribute, type == g.i32 ? argument : LLVMBuildZExt(g.b, argument, g.i32, ""));
+        if (type != g.i32) value = LLVMBuildTrunc(g.b, value, type, "");
+        LLVMDisposeBuilder(g.b);
+        for (LLVMValueRef user : users)
+            for (int k = 0; k < LLVMGetNumOperands(user); k++) if (LLVMGetOperand(user, k) == argument) LLVMSetOperand(user, k, value);
+        description[1] = LLVMMDStringInContext(context, quad->known, (unsigned)strlen(quad->known));
         return description;
     });
 }
 
-static unsigned makeGroupsOfOne(LLVMModuleRef module) {
-    if (disabled("INTEL_SIMD_GROUP_FIX") || !needed(module) || countsGroups(module)) return 0;  // else it fails to compile, as before
+static unsigned answerSizes(LLVMModuleRef module) {  // threads_per_simdgroup as a function: where a filling's rows are the whole group
     unsigned answered = 0;
-    LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
-    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
-        const Rule *rule = ruleFor(f);
-        if (!rule) continue;
-        for (LLVMValueRef call : coherent::callsOf(f)) {
-            LLVMPositionBuilderBefore(b, call);
-            LLVMReplaceAllUsesWith(call, answerTo(call, rule->answer, b));
-            LLVMInstructionEraseFromParent(call);
-            answered++;
-        }
-    }
-    LLVMDisposeBuilder(b);
-    answerArguments(module);
+    for (const char *name : {"air.get_simdgroup_size.i16", "air.get_simdgroup_size.i32"})
+        if (LLVMValueRef f = LLVMGetNamedFunction(module, name))
+            for (LLVMValueRef call : coherent::callsOf(f)) {
+                Group g = {LLVMCreateBuilderInContext(LLVMGetModuleContext(module)), module, nullptr, false};
+                LLVMPositionBuilderBefore(g.b, call);
+                LLVMReplaceAllUsesWith(call, LLVMTypeOf(call) == g.i32 ? g.size() : LLVMBuildTrunc(g.b, g.size(), LLVMTypeOf(call), ""));
+                LLVMInstructionEraseFromParent(call);
+                LLVMDisposeBuilder(g.b);
+                answered++;
+            }
     return answered;
+}
+
+static unsigned answerGroups(LLVMModuleRef module) {
+    if (disabled("INTEL_SIMD_GROUP_FIX") || !resolveIGIL()) return 0;
+    if (const unsigned kept = keepWaysOutInTheirLoops(module); kept && logging())
+        fprintf(stderr, "[inteltex] %u way(s) out of a loop with SIMD-group functions kept in the loop\n", kept);
+    const unsigned attributes = answerAttributes(module), helpers = answerHelpers(module), sizes = answerSizes(module);
+    return attributes + helpers + sizes + answerCalls(module);
 }
 }  // namespace groups
 
@@ -8235,7 +8649,7 @@ struct ModuleFix {
 // In this order: some rewrites prepare the module for later ones.
 static const ModuleFix kModuleFixes[] = {
     {lowerCoherentAccesses, "%u coherent access(es) and fence(s) lowered"},  // first: the others don't know them
-    {groups::makeGroupsOfOne, "%u SIMD-group call(s) answered for groups of one thread"},
+    {groups::answerGroups, "%u SIMD-group and quad-group function(s) and attribute(s) made of the active lanes and shuffles"},
     {ivbInlineConstants, "%u load(s) of program-scope constants read their values", kIvyBridgeOnly},
     {ivbArgumentBuffers, "%u function(s): argument-buffer pointers made hidden buffers", kIvyBridgeOnly},
     {ivbArgumentBufferOffsets, "%u argument-buffer member access(es) in vertex/fragment functions done at byte offsets", kIvyBridgeOnly},
