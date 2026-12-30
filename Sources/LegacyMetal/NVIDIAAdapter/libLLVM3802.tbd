@@ -15,6 +15,7 @@ exports:
                    _LLVMAddTargetDependentFunctionAttr,
                    _LLVMAppendBasicBlockInContext,
                    _LLVMArrayType,
+                   _LLVMBasicBlockAsValue,
                    _LLVMBuildAShr,
                    _LLVMBuildAdd,
                    _LLVMBuildAlloca,
@@ -147,7 +148,11 @@ exports:
                    _LLVMGetVectorSize,
                    _LLVMGetVolatile,
                    _LLVMHalfTypeInContext,
+                   _LLVMInsertBasicBlockInContext,
+                   _LLVMInsertIntoBuilder,
+                   _LLVMInstructionClone,
                    _LLVMInstructionEraseFromParent,
+                   _LLVMInstructionRemoveFromParent,
                    _LLVMInt16TypeInContext,
                    _LLVMInt1TypeInContext,
                    _LLVMInt32TypeInContext,
@@ -213,6 +218,8 @@ exports:
                    _LLVMSetVolatile,
                    _LLVMStructGetTypeAtIndex,
                    _LLVMTypeOf,
+                   _LLVMValueAsBasicBlock,
+                   _LLVMValueIsBasicBlock,
                    _LLVMVectorType,
                    _LLVMVoidTypeInContext ]
 ...

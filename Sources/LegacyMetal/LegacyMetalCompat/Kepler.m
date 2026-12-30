@@ -751,8 +751,9 @@ static const void *kKTABufferKey = &kKTABufferKey, *kKTABindingsKey = &kKTABindi
 typedef struct { uint8_t stage, hidden; uint16_t texture; } KTABinding;  // stage: 0 vertex, 1 fragment, 2 compute
 enum { kKTADepthMask = 0xFFFF,    // KTABinding.texture of item 62's depth / stencil mask
        kKTALevelTable = 0xFF00 };  // and of item 101's table of texture levels, + the highest texture index in it
-enum { kLevelTextures = 64, kLevelWords = 16 };  // as in the Kepler adapter (NVAIR_TEXTURE_LEVELS)
+enum { kLevelTextures = 64, kLevelWords = 16, kTextureUnitWord = kLevelWords - 1 };  // as in the Kepler adapter (NVAIR_TEXTURE_LEVELS)
 static BOOL ktaLevelViews;         // item 101 on
+static BOOL ktaReadFormats;        // and its reads by format
 static BOOL ktaDepthChannels;      // item 62 on
 
 static BOOL ktaDevice(id device) {
@@ -833,6 +834,38 @@ static id ktaNewTexture(id self, SEL _cmd, MTLTextureDescriptor *d) {
 // live until the command buffer is done (a view keeps its texture, so the texture can't keep them). Not covered: textures in
 // argument buffers, arrays of textures, and indices above 63. With LEGACY_METAL_KEPLER_TEXTURE_LEVELS=0 the table has no levels
 // above 0, so nothing is written there. Test: n89.
+// Reads of a read_write texture load the texel's first 32 bits as they are, which is only right for R32Float, R32Uint and
+// R32Sint. The last word of a texture's 16 is 1 for the other formats: the adapter then reads through the texture unit
+// (NVAIR_READ_WRITE_FORMATS; here LEGACY_METAL_KEPLER_READ_WRITE_FORMATS=0). In an argument buffer a texture is its handle and
+// a word with the access (1 read, 2 write, 3 read_write), which the encoder writes and the shader's reads look at: 1 has the
+// same effect, and writes don't look at it. Test: n91.
+static BOOL ktaReadsRaw(id<MTLTexture> texture) {
+    const MTLPixelFormat format = texture.pixelFormat;
+    return format == MTLPixelFormatR32Float || format == MTLPixelFormatR32Uint || format == MTLPixelFormatR32Sint;
+}
+static void (*origNVArgumentTexture)(id, SEL, id, NSUInteger);
+static void (*origNVArgumentTextures)(id, SEL, const id __unsafe_unretained *, NSRange);
+static void nvReadByFormat(id encoder, id<MTLTexture> texture, NSUInteger index) {
+    if (!texture || ktaReadsRaw(texture)) return;
+    uint32_t *slot = [(id<MTLArgumentEncoder>)encoder constantDataAtIndex:index];
+    if (slot && slot[1] == 3) slot[1] = 1;
+}
+static void nvArgumentTexture(id self, SEL _cmd, id texture, NSUInteger index) {
+    origNVArgumentTexture(self, _cmd, texture, index);
+    nvReadByFormat(self, texture, index);
+}
+static void nvArgumentTextures(id self, SEL _cmd, const id __unsafe_unretained *textures, NSRange range) {
+    origNVArgumentTextures(self, _cmd, textures, range);
+    for (NSUInteger i = 0; i < range.length; i++) nvReadByFormat(self, textures[i], range.location + i);
+}
+static void keplerArgumentReadFormats(void) {
+    static const char *const kEncoder = "NVMTLIndirectArgumentEncoder", *const kOne = "setTexture:atIndex:", *const kSeveral = "setTextures:withRange:";
+    if (origNVArgumentTexture || switchedOff("LEGACY_METAL_KEPLER_READ_WRITE_FORMATS") || !definesMethod(kEncoder, kOne) || !definesMethod(kEncoder, kSeveral) ||
+        !definesMethod(kEncoder, "constantDataAtIndex:"))
+        return;
+    origNVArgumentTexture = (void (*)(id, SEL, id, NSUInteger))replaceMethod(kEncoder, kOne, (IMP)nvArgumentTexture);
+    origNVArgumentTextures = (void (*)(id, SEL, const id __unsafe_unretained *, NSRange))replaceMethod(kEncoder, kSeveral, (IMP)nvArgumentTextures);
+}
 static BOOL ktaCodeWrites(id pipeline, uint8_t stage, int index) {  // the driver's list, in its objects
     static ptrdiff_t compute = -1, render = -1;
     static dispatch_once_t once;
@@ -1138,6 +1171,7 @@ static const uint32_t *ktaLevelRecord(__unsafe_unretained id encoder, KTAState s
     const MTLTextureType type = texture.textureType;
     const BOOL isCube = type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray;
     record[0] = 1;
+    record[kTextureUnitWord] = ktaReadFormats && !ktaReadsRaw(texture);
     if (levels < 2 || !ktaLevelViews) return record;
     if (!(type == MTLTextureType2D || type == MTLTextureType2DArray || type == MTLTextureType3D || isCube)) return record;
     NSMutableArray<id<MTLTexture>> *views = [NSMutableArray arrayWithCapacity:levels];
@@ -1340,6 +1374,7 @@ static void keplerTextureAtomics(void) {
         if (ktaOrigComputeFnOptAsync) replaceMethod("_MTLDevice", "newComputePipelineStateWithFunction:completionHandler:", (IMP)abComputeFnAsync);
     }
     ktaOrigNewTexture = (KTANewTextureIMP)replaceMethod(kDevice, "newTextureWithDescriptor:", (IMP)ktaNewTexture);
+    ktaReadFormats = !switchedOff("LEGACY_METAL_KEPLER_READ_WRITE_FORMATS");
     ktaLevelViews = !switchedOff("LEGACY_METAL_KEPLER_TEXTURE_LEVELS") && [objc_getClass("NVMTLTexture") instancesRespondToSelector:@selector(gpuResourceID)];
     ktaOn = YES;
     report("texture atomics on the Kepler GPU: linear textures and hidden bindings installed");
@@ -2342,6 +2377,7 @@ void installKeplerFixes(void) {
         keplerZeroBuffers();
         keplerModifiedRetain();
         keplerArgumentAlignment();
+    keplerArgumentReadFormats();
         keplerResolveResidency();
         keplerReversedDepth();
         keplerGuardBand();
