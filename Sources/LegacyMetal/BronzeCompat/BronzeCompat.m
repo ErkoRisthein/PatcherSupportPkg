@@ -17,13 +17,15 @@
 //      primitives sent to them with [[viewport_array_index]] draw nothing; wgpu's multiview)
 //  14. buffer copies into a texture view of slice 1+ that cover the whole slice (written nowhere)
 //  15. logic operations in OCLP 3.0.0's translation of render pipeline descriptors (Safari's antialiased WebGL: black)
+//  16. multisample textures without FMASK read by shaders (wrong samples, or the GPU hangs and macOS resets it)
 // 1 and 2 come from riptidewave93's bronzefix, found and tested on Tahoe with a MacPro6,1's FirePro D700s.
 // AMD_BRONZE_COMPAT=0 turns everything off for a process, AMD_EXACT_TRILINEAR=0 only item 3,
 // AMD_BRONZE_SRGB_RESOLVE=0 only item 4, AMD_BRONZE_MEMORYLESS=0 only item 8, AMD_BRONZE_DEPTH_MIPS=0 only item 10,
 // AMD_BRONZE_STENCIL_VIEW=0 only item 1's stencil view descriptors, AMD_BRONZE_STENCIL8=0 only item 11,
 // AMD_BRONZE_STENCIL_DEPTH=0 only item 12 (AMD_BRONZE_STENCIL_DEPTH_STATE=0 only its depth/stencil state copies),
 // AMD_BRONZE_VIEWPORTS=0 only item 13, AMD_BRONZE_VIEW_UPLOADS=0 only item 14,
-// AMD_BRONZE_LOGIC_OPERATION=0 only item 15, AMD_BRONZE_PARALLEL=0 only the changes to parallel passes;
+// AMD_BRONZE_LOGIC_OPERATION=0 only item 15, AMD_BRONZE_FMASK=0 only item 16, AMD_BRONZE_PARALLEL=0 only the changes to
+// parallel passes;
 // AMD_BRONZE_VERBOSE=1 logs.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -1171,6 +1173,75 @@ static BOOL installLogicOperationFix(void) {
     return YES;
 }
 
+// ---- 16. Multisample textures without FMASK -------------------------------------------------------------------------
+// Before a shader reads a sample, it looks up in the texture's FMASK where that sample lies. The FMASK's descriptor is in the
+// driver's global table 2, at the texture's resource index, and data format 0 there means that every sample lies in its own
+// place. The driver writes a descriptor only for textures that have an FMASK, and depth and stencil never do. Shaders of the
+// others see whatever is at that index; since the table is only made for its first descriptor, that can be address 0. On the
+// FirePro D300 and D500 such reads reset the GPU (reported by etho-ya and turbogizzmo, whose AMDMTLFix stops it this way:
+// github.com/turbogizzmo/AMDMTLFix). The R9 M370X reads right either way. So the driver's own function writes an empty
+// descriptor for each of these textures. Test: a39.
+static void (*setTableDescriptor)(void *device, unsigned table, unsigned index, unsigned dwords, const void *descriptor, bool locked);
+static ptrdiff_t textureMembers;
+
+static void *describeMissingFmask(void *texture) {
+    enum { kFmaskTable = 2, kFmaskInfo = 0x48, kResourceIndex = 0x50 };
+    static const uint32_t kEmptyDescriptor[8] = {[3] = 8u << 28 /* 1D image */ | 1u << 9 /* alpha 1 */};
+    if (!texture || [(__bridge id<MTLTexture>)texture sampleCount] < 2) return texture;
+    const uint8_t *members = (const uint8_t *)texture + textureMembers;
+    BOOL hasFmask = *(void *const *)(members + kFmaskInfo) != NULL;
+    uint64_t index = *(const uint64_t *)(members + kResourceIndex);
+    if (!hasFmask && index)
+        setTableDescriptor((__bridge void *)[(__bridge id<MTLTexture>)texture device], kFmaskTable, (unsigned)index, 8, kEmptyDescriptor, false);
+    return texture;
+}
+
+// Outside ARC for the same reason as the view init.
+static void *(*origPlainInit)(void *, SEL, void *, void *), *(*origHeapInit)(void *, SEL, void *, void *, uint64_t, uint64_t, void *, void *),
+            *(*origFormatViewInit)(void *, SEL, void *, uint64_t, uint64_t), *(*origSharedInit)(void *, SEL, void *, void *, void *, uint32_t, uint32_t);
+static ViewInitIMP origRangeViewInit;
+static void *plainInit(void *self, SEL _cmd, void *device, void *descriptor) {
+    return describeMissingFmask(origPlainInit(self, _cmd, device, descriptor));
+}
+static void *heapInit(void *self, SEL _cmd, void *heap, void *resource, uint64_t offset, uint64_t length, void *device, void *descriptor) {
+    return describeMissingFmask(origHeapInit(self, _cmd, heap, resource, offset, length, device, descriptor));
+}
+static void *formatViewInit(void *self, SEL _cmd, void *parent, uint64_t format, uint64_t resourceIndex) {
+    return describeMissingFmask(origFormatViewInit(self, _cmd, parent, format, resourceIndex));
+}
+static void *rangeViewInit(void *self, SEL _cmd, void *parent, MTLPixelFormat format, MTLTextureType type, NSRange levels, NSRange slices,
+                           MTLTextureSwizzleChannels swizzleChannels, NSUInteger resourceIndex) {
+    return describeMissingFmask(origRangeViewInit(self, _cmd, parent, format, type, levels, slices, swizzleChannels, resourceIndex));
+}
+static void *sharedInit(void *self, SEL _cmd, void *device, void *descriptor, void *surface, uint32_t plane, uint32_t field) {
+    return describeMissingFmask(origSharedInit(self, _cmd, device, descriptor, surface, plane, field));
+}
+
+// All of the inits or none: a texture that slipped through would still hang the GPU, but nobody would look for it here.
+static BOOL installFmaskFix(const char *driverPath) {
+    const struct { const char *selector, *types; IMP hook; void *original; } inits[] = {
+        {"initInternalWithDevice:descriptor:", "@32@0:8@16@24", (IMP)plainInit, &origPlainInit},
+        {"initWithHeap:resource:offset:length:device:descriptor:", "@64@0:8@16@24Q32Q40@48@56", (IMP)heapInit, &origHeapInit},
+        {"initWithTexture:pixelFormat:resourceIndex:", "@40@0:8@16Q24Q32", (IMP)formatViewInit, &origFormatViewInit},
+        {"initWithTexture:pixelFormat:textureType:levels:slices:swizzle:resourceIndex:",
+         "@84@0:8@16Q24Q32{_NSRange=QQ}40{_NSRange=QQ}56{?=CCCC}72Q76", (IMP)rangeViewInit, &origRangeViewInit},
+        {"initShareableWithDevice:descriptor:iosurface:plane:field:", "@48@0:8@16@24^{__IOSurface=}32I40I44", (IMP)sharedInit, &origSharedInit},
+    };
+    Class texture = objc_getClass("BronzeMtlTexture");
+    Ivar members = texture ? class_getInstanceVariable(texture, "m_members") : NULL;
+    void *driver = dlopen(driverPath, RTLD_LAZY | RTLD_NOLOAD);
+    setTableDescriptor = driver ? dlsym(driver, "_Z30amdMtlBronzeDeviceSetGlobalSRDP15BronzeMtlDevicejjjPKvb") : NULL;
+    if (!members || !setTableDescriptor) return NO;
+    textureMembers = ivar_getOffset(members);
+    for (size_t i = 0; i < sizeof inits / sizeof *inits; i++) {
+        SEL selector = sel_registerName(inits[i].selector);
+        if (!definesMethod(texture, selector) || strcmp(method_getTypeEncoding(class_getInstanceMethod(texture, selector)), inits[i].types)) return NO;
+    }
+    for (size_t i = 0; i < sizeof inits / sizeof *inits; i++)
+        *(IMP *)inits[i].original = swizzle(texture, sel_registerName(inits[i].selector), inits[i].hook);
+    return YES;
+}
+
 // This library is a dependency of the driver, so its initializer runs after the driver is mapped and its classes are
 // registered with the ObjC runtime, but before any driver code runs. No driver loaded: nothing to do.
 __attribute__((constructor)) static void init(void) {
@@ -1193,7 +1264,8 @@ __attribute__((constructor)) static void init(void) {
         if (!disabled("AMD_EXACT_TRILINEAR")) installTrilinearFix(name);
         BOOL coherence = installCoherenceFix();
         BOOL logicOperation = installLogicOperationFix();
-        if (verbose()) fprintf(stderr, "[bronzecompat] logic operations %s\n", logicOperation ? "on" : "off");
+        BOOL fmask = !disabled("AMD_BRONZE_FMASK") && installFmaskFix(name);  // after the view fix, whose init it wraps
+        if (verbose()) fprintf(stderr, "[bronzecompat] logic operations %s, missing FMASK %s\n", logicOperation ? "on" : "off", fmask ? "on" : "off");
         if (verbose()) fprintf(stderr, "[bronzecompat] view fix %s, sRGB mipmaps %s, trilinear %s, sRGB resolve %s, copy pitch %s, memoryless %s, "
                                "device coherence %s, depth mips %s, default viewports %s\n",
                                origViewInit ? "on" : "off", origGenerateMipmaps ? "on" : "off", origSamplerInit ? "on" : "off",
