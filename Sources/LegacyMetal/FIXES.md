@@ -520,10 +520,9 @@ The rest of `LegacyMetalCompat/`: one file per subject, weak-loaded by the GPU's
 | Ivy Bridge | Argument buffers in the functions of tessellated draws aren't bound, and a direct tessellated draw after an indirect draw keeps its base instance (i13). | n60; no worse than OCLP 3.0.0 without these files |
 | Ivy Bridge | A single-sample Stencil8 texture attached as stencil only loses the stencil of draws whose fragment function writes `[[sample_mask]]`, since s67's fix needs a depth attachment. | s67, s40; WebGL doesn't hit it |
 | Haswell | An integer cube texture sampled with a nearest sampler that has a border reads 0 in the last corner texel of every face. | s34 and i99 fix it for all other nearest samplers. WebGL and WebGPU have no borders |
-| Intel | Shaders that pick a texture with a select (`cond ? &t[1] : &t[0]`) fail to compile, as on native macOS 12. | ANGLE doesn't generate that shape |
 | Ivy Bridge, Haswell, GCN 1-3 | A shader with a function table ends the compiler service, so the app gets no reason and waits for Metal's retries. | n90 fails, with plain OCLP 3.0.0 too |
-| Ivy Bridge, Haswell, GCN 1-3 | The quad-group functions beyond the few the compilers know fail to compile. | n81 fails, with plain OCLP 3.0.0 too |
-| Ivy Bridge, Haswell, GCN 1-3 | Shaders that read a texture buffer or a multisampled integer texture at 16-bit coordinates (`read(ushort)`, `read(ushort2, ushort)`) don't build. | n87 fails |
+| GCN 1-3 | The quad-group functions beyond the few the compilers know fail to compile. | n81 fails, with plain OCLP 3.0.0 too |
+| GCN 1-3 | Shaders that read a texture buffer or a multisampled integer texture at 16-bit coordinates (`read(ushort)`, `read(ushort2, ushort)`) don't build. | n87 fails |
 | Ivy Bridge, Haswell | A vertex function's `write()` at a level above 0 goes to level 0, and in fragment functions a `read()` of a `read_write` cube array at one reads level 0. | i118 with `VERTEX_WRITES=1` |
 | Intel | The compiler folds float arithmetic on constant subnormals as normal numbers with exponent -127, so a constant table with subnormals can compute slightly wrong (runtime subnormals flush to zero, which is allowed). | CTS `f32_matrix_vector_multiplication` `vector_matrix_compound` |
 | Ivy Bridge, Haswell | There are no indirect command buffers: `newIndirectCommandBufferWithDescriptor:` returns nil (family 1). | Safari's render bundles: see the render-bundle row |
