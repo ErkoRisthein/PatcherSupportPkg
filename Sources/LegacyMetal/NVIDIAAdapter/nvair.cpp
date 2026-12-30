@@ -1203,7 +1203,7 @@ static unsigned fixDepthCompareLevels(LLVMModuleRef module, Gen &g) {
 // ---- depth comparisons with gradients (no body in the plugin) -------------------------------------------------------
 // Depth comparisons with gradients have no body in the plugin (instruction selection fails): done at level 0 through
 // the library's own level intrinsic, keeping the texel offset (a computed one too: NVAIR_COMPARE_COMPUTED_OFFSET_FIX,
-// n74). NVAIR_COMPARE_GRADIENT_FIX. (i78, n05)
+// n76). NVAIR_COMPARE_GRADIENT_FIX. (i78, n05)
 // Parameters: (texture, sampler, i32, coord, [i32 layer,] float reference, dPdx, dPdy, [float min LOD clamp,]
 // [i1 offset?, int2 offset,] i32); the 3802 runtime compiler's forms have no clamp, the newer front ends' have.
 struct GradientCompareForm { const char *air, *shape; bool cube, array; };
@@ -3714,8 +3714,8 @@ static unsigned scalarizeOddVectors(LLVMModuleRef module, Gen &g) {
 // in the row, going round; past the row's end a fill takes it from the filling data. NVAIR_ROTATE_FIX. (n72)
 enum { kGroupLanes = 32 };  // the plugin's threads_per_simdgroup
 // The quad-group ones, of which the plugin has only quad_shuffle_xor, are the same in a row of the lane's quad (lanes 4k to
-// 4k + 3, in a kernel and in a fragment function: n74): quad_shuffle_up/_down are fills with the thread's own data,
-// quad_shuffle and quad_broadcast the lane of that number in the quad. NVAIR_ROTATE_FIX too. (n74)
+// 4k + 3, in a kernel and in a fragment function: n81): quad_shuffle_up/_down are fills with the thread's own data,
+// quad_shuffle and quad_broadcast the lane of that number in the quad. NVAIR_ROTATE_FIX too. (n81)
 enum LaneMove { kLaneRotate, kLaneFill, kLaneShift, kLanePick };
 static const struct { const char *name; bool up; LaneMove move; bool quad; } kLaneMoves[] = {
     {"air.simd_shuffle_rotate_up.", true, kLaneRotate, false}, {"air.simd_shuffle_rotate_down.", false, kLaneRotate, false},
@@ -3779,7 +3779,7 @@ static unsigned moveLanes(LLVMModuleRef module, Gen &g) {
 // ---- [[thread_index_in_quadgroup]] and [[quadgroup_index_in_threadgroup]] ---------------------------------------------
 // The plugin doesn't know them and crashed. The function works the values out: the lane & 3, and 8 quads for each SIMD
 // group before + the lane / 4. The argument becomes a SIMD-group attribute the plugin has and the function doesn't (two
-// of one crash it too): the group's number where that is needed. NVAIR_QUAD_ARGUMENTS. (n74)
+// of one crash it too): the group's number where that is needed. NVAIR_QUAD_ARGUMENTS. (n81)
 static unsigned renameQuadArguments(LLVMModuleRef module, Gen &g) {
     static const char *const kKnown[] = {"air.simdgroup_index_in_threadgroup", "air.thread_index_in_simdgroup", "air.threads_per_simdgroup",
                                          "air.simdgroups_per_threadgroup", "air.dispatch_simdgroups_per_threadgroup"};
@@ -3837,7 +3837,7 @@ static unsigned renameQuadArguments(LLVMModuleRef module, Gen &g) {
 // in both branches of an if would be merged before it. The rest is built from the mask and shuffles. Without the way
 // into the finished code the functions stay unanswered. simd_is_helper_thread is the register SR_THREAD_KILL, which the
 // plugin can't read either: a fragment function reads ctaid.z in its place, a kernel's register. The quad-group ones are
-// the same with the four lanes of the lane's quad (4k to 4k + 3) and a 16-bit vote. NVAIR_SIMD_GROUPS. (n71, n74)
+// the same with the four lanes of the lane's quad (4k to 4k + 3) and a 16-bit vote. NVAIR_SIMD_GROUPS. (n71, n81)
 enum : unsigned { kVoteLane = 21, kVoteMask = 0x0a1f, kVoteNumber = 0x51070000 };
 static bool votesCanBeSwapped;
 static thread_local unsigned votesMade, helperReads;
