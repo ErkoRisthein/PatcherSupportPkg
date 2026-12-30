@@ -90,7 +90,7 @@ static void toTexture(id self, SEL _cmd, id buffer, NSUInteger offset, NSUIntege
     }
     if (copiesDepthLevelWrong(to, size, options))
         return afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) { writeDepth(commandBuffer, from, size, to); });
-    BOOL writesStencil = options & MTLBlitOptionStencilFromDepthStencil;
+    BOOL writesStencil = (options & MTLBlitOptionStencilFromDepthStencil) != 0;
     keepingDeeperDepth(self, to, writesStencil, ^{ driverToTexture(self, from, size, to, options); });
     rewriteCopied(self, to, size, options);
     textureWrittenByBlit(self, to.texture);
