@@ -1,0 +1,41 @@
+T62 = surface texture 832x256 format 80 usage 5 surface 0x11c00c9dbc0
+B15 = buffer 528384 options 0
+T63 = texture 2048x2048 format 10 samples 1 usage 1 storage 2 
+0x11c01facc00 BLIT
+0x11c01facc00 PASS color T62 level 0 slice 0 load 2 store 1 clear 1,1,1,1 | depth T17 level 0 slice 0 load 2 store 1 clear 1 | stencil -
+   viewport 0 0 832 256 depth 0..1
+   viewport 0 0 832 256 depth 0..1
+   scissor 0 0 832 256
+   depth state D5
+   pipeline P10
+   vertex bytes {length = 64, bytes = 0x00000000 00000000 d9891d3b 000000bc ... 00000000 00000000 } at 30
+   fragment bytes {length = 64, bytes = 0x00000000 00000000 d9891d3b 000000bc ... 00000000 00000000 } at 30
+   DRAW type 4 start 0 vertices 4 instances 1
+   depth state D2
+   pipeline P4
+   fragment texture T63 (of nil) at 0
+   vertex bytes {length = 64, bytes = 0x00000000 00000000 d9891d3b 000000bc ... 00000000 00000000 } at 30
+   fragment bytes {length = 64, bytes = 0x00000000 00000000 d9891d3b 000000bc ... 00000000 00000000 } at 30
+   DRAW type 4 start 0 vertices 4 instances 2 base 1
+   end
+0x11c01facc00 COMMIT
+T64 = surface texture 832x256 format 80 usage 5 surface 0x11c009757a0
+0x11c01fad000 PASS color T64 level 0 slice 0 load 2 store 1 clear 1,1,1,1 | depth T17 level 0 slice 0 load 2 store 1 clear 1 | stencil -
+   viewport 0 0 832 256 depth 0..1
+   viewport 0 0 832 256 depth 0..1
+   scissor 0 0 832 256
+   depth state D5
+   pipeline P10
+   vertex bytes {length = 64, bytes = 0x00000000 00000000 d9891d3b 000000bc ... 00000000 00000000 } at 30
+   fragment bytes {length = 64, bytes = 0x00000000 00000000 d9891d3b 000000bc ... 00000000 00000000 } at 30
+   DRAW type 4 start 0 vertices 4 instances 1
+   depth state D2
+   pipeline P4
+   fragment texture T63 (of nil) at 0
+   vertex bytes {length = 64, bytes = 0x00000000 00000000 d9891d3b 000000bc ... 00000000 00000000 } at 30
+   fragment bytes {length = 64, bytes = 0x00000000 00000000 d9891d3b 000000bc ... 00000000 00000000 } at 30
+   DRAW type 4 start 0 vertices 4 instances 2 base 1
+   end
+0x11c01fad000 COMMIT
+T65 = surface texture 64x64 format 80 usage 5 surface 0x11c02205ce0
+0x11c01fad400 BLIT
