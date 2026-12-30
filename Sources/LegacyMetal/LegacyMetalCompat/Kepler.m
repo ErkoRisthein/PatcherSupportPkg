@@ -1274,6 +1274,7 @@ NAMED_FOR_DRIVER("KeplerVisibilityState")
     NSUInteger appOffset, used;
     NSMutableData *records;  // uint32_t pairs: app slot index, draw slot index (~0: no draw, the app slot just gets 0)
     NSMutableIndexSet *touched, *drawn, *late;  // app slots a mode was set on / that got a draw / one after the draw slots ran out
+    KeplerVisibilityState *pass;  // of a parallel pass's part: the pass's state, whose draw slots the parts share (item 99)
 }
 @end
 @implementation KeplerVisibilityState
@@ -1283,13 +1284,16 @@ static RenderEncoderIMP visOrigEncoder;
 static EndEncodingIMP visOrigEndEncoding;
 typedef void (*VisModeIMP)(id, SEL, MTLVisibilityResultMode, NSUInteger);
 static VisModeIMP visOrigMode;
+static id<MTLBuffer> visNewSlots(id<MTLDevice> device, id<MTLBuffer> app) {
+    NSUInteger length = (kVisSlots + MIN((app.length + 7) / 8, kVisLateSlots)) * 8;  // the draws' slots, then one for each of the app's (visBeforeDraw)
+    return visDriverNewBuffer ? visDriverNewBuffer(device, @selector(newBufferWithLength:options:), length, MTLResourceStorageModePrivate)
+                              : [device newBufferWithLength:length options:MTLResourceStorageModePrivate];
+}
 static id visRenderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
     id<MTLBuffer> app = descriptor.visibilityResultBuffer;
     if (!app) return visOrigEncoder(self, _cmd, descriptor);
     id<MTLDevice> device = ((id<MTLCommandBuffer>)self).device;  // the driver's own method: every slot gets written, no zero fill (item 60)
-    NSUInteger length = (kVisSlots + MIN((app.length + 7) / 8, kVisLateSlots)) * 8;  // the draws' slots, then one for each of the app's (visBeforeDraw)
-    id<MTLBuffer> slots = visDriverNewBuffer ? visDriverNewBuffer(device, @selector(newBufferWithLength:options:), length, MTLResourceStorageModePrivate)
-                                             : [device newBufferWithLength:length options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> slots = visNewSlots(device, app);
     if (!slots) return visOrigEncoder(self, _cmd, descriptor);
     MTLRenderPassDescriptor *redirected = [descriptor copy];
     redirected.visibilityResultBuffer = slots;
@@ -1320,12 +1324,18 @@ static void visSetMode(__unsafe_unretained id self, SEL _cmd, MTLVisibilityResul
 static inline void visBeforeDraw(__unsafe_unretained id self) {
     __unsafe_unretained KeplerVisibilityState *state = visTracking ? nvState(self)->visibility : nil;
     if (!state || state->mode == MTLVisibilityResultModeDisabled) return;
-    NSUInteger appSlot = state->appOffset / 8, slot = state->used < kVisSlots ? state->used++ : kVisSlots + MIN(appSlot, kVisLateSlots - 1);
+    __unsafe_unretained KeplerVisibilityState *owner = state->pass ?: state;  // parts may encode on several threads
+    NSUInteger appSlot = state->appOffset / 8, slot = state->pass ? __atomic_fetch_add(&owner->used, 1, __ATOMIC_RELAXED) : owner->used++;
+    if (slot >= kVisSlots) slot = kVisSlots + MIN(appSlot, kVisLateSlots - 1);
     NVO(visOrigMode)(self, @selector(setVisibilityResultMode:offset:), state->mode, slot * 8);
     if (slot >= kVisSlots) {  // no slots left: of the draws from here on each app slot gets the last one's count, as the driver has it (n79)
-        if (!state->late) state->late = [NSMutableIndexSet indexSet];
-        if ([state->late containsIndex:appSlot]) return;
-        [state->late addIndex:appSlot];
+        BOOL counted;
+        @synchronized(owner) {
+            if (!owner->late) owner->late = [NSMutableIndexSet indexSet];
+            counted = [owner->late containsIndex:appSlot];
+            [owner->late addIndex:appSlot];
+        }
+        if (counted) return;
     }
     uint32_t record[2] = {(uint32_t)appSlot, (uint32_t)slot};
     [state->records appendBytes:record length:sizeof record];
@@ -1380,11 +1390,23 @@ static id<MTLComputePipelineState> visSumPipeline(id<MTLDevice> device) {
     else report("visibility sums: no pipeline (%s)", error.localizedDescription.UTF8String);
     return pipeline;
 }
+static void visWriteSums(KeplerVisibilityState *state);
 static void visEndEncoding(id self, SEL _cmd) {
     KeplerVisibilityState *state = visTracking ? nvState(self)->visibility : nil;
     NVO(visOrigEndEncoding)(self, _cmd);
     if (!state) return;
     nvState(self)->visibility = nil;
+    if (state->pass) {  // a part: the parallel encoder writes the sums when it ends
+        @synchronized(state->pass) {
+            [state->pass->records appendData:state->records];
+            [state->pass->touched addIndexes:state->touched];
+            [state->pass->drawn addIndexes:state->drawn];
+        }
+        return;
+    }
+    visWriteSums(state);
+}
+static void visWriteSums(KeplerVisibilityState *state) {
     [state->touched removeIndexes:state->drawn];
     [state->touched enumerateIndexesUsingBlock:^(NSUInteger appSlot, BOOL *stop) {
         uint32_t record[2] = {(uint32_t)appSlot, 0xffffffffu};
@@ -1406,6 +1428,57 @@ static void visEndEncoding(id self, SEL _cmd) {
     [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
     [encoder endEncoding];
     report("visibility results: %u draw(s) and empty slot(s) written", count);
+}
+// 99. The same in a parallel pass, whose parts the driver makes itself (not through the command buffer's method above), so
+// each draw of a part overwrote the app's slot and the last one's count stayed. The pass gets the private buffer, its parts
+// share the draw slots, and the sums are written when the parallel encoder ends. Test: n74 on the GTX 770.
+static const void *const kVisParallelKey = &kVisParallelKey;
+static RenderEncoderIMP visOrigParallelEncoder;
+static EndEncodingIMP visOrigParallelEnd;
+static id (*visOrigPart)(id, SEL);
+static KeplerVisibilityState *visNewState(id commandBuffer, id<MTLBuffer> app, id<MTLBuffer> slots) {
+    KeplerVisibilityState *state = [KeplerVisibilityState new];
+    state->app = app;
+    state->slots = slots;
+    state->commandBuffer = commandBuffer;
+    state->mode = MTLVisibilityResultModeDisabled;
+    state->records = [NSMutableData data];
+    state->touched = [NSMutableIndexSet indexSet];
+    state->drawn = [NSMutableIndexSet indexSet];
+    return state;
+}
+static id visParallelEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+    id<MTLBuffer> app = descriptor.visibilityResultBuffer;
+    if (!app) return visOrigParallelEncoder(self, _cmd, descriptor);
+    id<MTLDevice> device = ((id<MTLCommandBuffer>)self).device;
+    id<MTLBuffer> slots = visNewSlots(device, app);
+    if (!slots) return visOrigParallelEncoder(self, _cmd, descriptor);
+    MTLRenderPassDescriptor *redirected = [descriptor copy];
+    redirected.visibilityResultBuffer = slots;
+    id encoder = visOrigParallelEncoder(self, _cmd, redirected);
+    if (encoder) {
+        objc_setAssociatedObject(encoder, kVisParallelKey, visNewState(self, app, slots), OBJC_ASSOCIATION_RETAIN);
+        keepUntilCompleted(self, slots);
+    }
+    return encoder;
+}
+static id visPart(id self, SEL _cmd) {
+    id part = NVO(visOrigPart)(self, _cmd);
+    KeplerVisibilityState *pass = part ? objc_getAssociatedObject(self, kVisParallelKey) : nil;
+    if (pass) {
+        KeplerVisibilityState *state = visNewState(nil, nil, nil);
+        state->pass = pass;
+        visTracking = YES;
+        nvState(part)->visibility = state;
+    }
+    return part;
+}
+static void visParallelEnd(id self, SEL _cmd) {
+    KeplerVisibilityState *pass = objc_getAssociatedObject(self, kVisParallelKey);
+    NVO(visOrigParallelEnd)(self, _cmd);
+    if (!pass) return;
+    objc_setAssociatedObject(self, kVisParallelKey, nil, OBJC_ASSOCIATION_RETAIN);
+    @synchronized(pass) { visWriteSums(pass); }
 }
 // 60. The Kepler driver doesn't zero new private buffers (a freed one's memory comes back as it was), nor the GPU copy
 // of new managed ones, though Metal documents newBufferWithLength:options: as clearing and Dawn relies on it. Every
@@ -1853,6 +1926,13 @@ static void keplerVisibilitySums(void) {
     visOrigEndEncoding = (EndEncodingIMP)keplerSwizzle(kRender, "endEncoding", (IMP)visEndEncoding);
     visOrigEncoder = (RenderEncoderIMP)replaceMethod(kBuffer, "renderCommandEncoderWithDescriptor:", (IMP)visRenderEncoder);
     report("Kepler visibility results: per-draw slots summed at the end of each pass");
+    static const char *const kParallel = "NVMTLParallelRenderCommandEncoder_KEPLER_A", *const kMake = "parallelRenderCommandEncoderWithDescriptor:";
+    if (switchedOff("LEGACY_METAL_KEPLER_PARALLEL_VISIBILITY") || !definesMethod(kBuffer, kMake) || !definesMethod(kParallel, "renderCommandEncoder") ||
+        !definesMethod(kParallel, "endEncoding"))
+        return;
+    visOrigPart = (id (*)(id, SEL))keplerSwizzle(kParallel, "renderCommandEncoder", (IMP)visPart);
+    visOrigParallelEnd = (EndEncodingIMP)keplerSwizzle(kParallel, "endEncoding", (IMP)visParallelEnd);
+    visOrigParallelEncoder = (RenderEncoderIMP)replaceMethod(kBuffer, kMake, (IMP)visParallelEncoder);
 }
 
 // 90. Kepler's driver keeps one ZCULL region (the GPU's coarse depth test) for a depth texture with all its levels and
@@ -1960,6 +2040,42 @@ static void keplerParallelClears(void) {
     origNVParallelEnd = (EndEncodingIMP)keplerSwizzle(kParallel, "endEncoding", (IMP)nvParallelEnd);
     origNVPassInit = (NVPassInitIMP)keplerSwizzle(kRender, kInit, (IMP)nvPassInit);
     report("Kepler passes after a parallel one clear their attachments");
+}
+
+// 100. Each part of a parallel pass is encoded into a command buffer of its own, which Metal counts against the queue's
+// limit (64 by default, one of them the pass's own) until the pass's command buffer is gone: the 64th part in one command buffer waited for ever, in
+// the process, for a place only its own command buffer could free. A part's command buffer is never committed by itself,
+// so its place is given back as soon as it is made (Metal's own flag says whether it holds one, and is cleared so that it
+// isn't given back twice). LEGACY_METAL_KEPLER_PARALLEL_PARTS=0 leaves it. Test: n75.
+static id (*origNVPartSlot)(id, SEL);
+static ptrdiff_t nvHoldsSlotOffset = -1, nvQueueSemaphoreOffset = -1;
+static id nvPartSlot(id self, SEL _cmd) {
+    id part = NVO(origNVPartSlot)(self, _cmd);
+    static SEL sel;
+    if (!sel) sel = @selector(commandBuffer);
+    id buffer = [part respondsToSelector:sel] ? ((id (*)(id, SEL))objc_msgSend)(part, sel) : nil;  // the part's own one
+    if (!buffer || ![self respondsToSelector:sel] || buffer == ((id (*)(id, SEL))objc_msgSend)(self, sel) ||
+        ![buffer isKindOfClass:objc_getClass("_MTLCommandBuffer")])
+        return part;
+    id queue = [(id<MTLCommandBuffer>)buffer commandQueue];
+    char *holds = (char *)(__bridge void *)buffer + nvHoldsSlotOffset;
+    if (![queue isKindOfClass:objc_getClass("_MTLCommandQueue")] || !__atomic_exchange_n(holds, 0, __ATOMIC_RELAXED)) return part;
+    dispatch_semaphore_t places = (__bridge dispatch_semaphore_t)*(void **)((char *)(__bridge void *)queue + nvQueueSemaphoreOffset);
+    if (places) dispatch_semaphore_signal(places);
+    else *holds = 1;
+    return part;
+}
+static void keplerParallelParts(void) {
+    static const char *const kParallel = "NVMTLParallelRenderCommandEncoder_KEPLER_A", *const kPart = "renderCommandEncoder";
+    Ivar holds = class_getInstanceVariable(objc_getClass("_MTLCommandBuffer"), "_needsCommandBufferSemaphoreSignal"),
+         places = class_getInstanceVariable(objc_getClass("_MTLCommandQueue"), "_commandBufferSemaphore");
+    if (origNVPartSlot || !holds || !places || strcmp(ivar_getTypeEncoding(holds), "c") || ivar_getTypeEncoding(places)[0] != '@' ||
+        switchedOff("LEGACY_METAL_KEPLER_PARALLEL_PARTS") || !definesMethod(kParallel, kPart))
+        return;
+    nvHoldsSlotOffset = ivar_getOffset(holds);
+    nvQueueSemaphoreOffset = ivar_getOffset(places);
+    origNVPartSlot = (id (*)(id, SEL))keplerSwizzle(kParallel, kPart, (IMP)nvPartSlot);
+    report("Kepler parallel passes: parts don't count as the queue's command buffers");
 }
 
 // 89. Kepler binds a buffer in the constant address space at offsets in 256-byte steps (the driver rounds an offset
@@ -2099,6 +2215,7 @@ void installKeplerFixes(void) {
         keplerVisibilitySums();
         keplerDepthLevels();
         keplerParallelClears();
+        keplerParallelParts();
         keplerZeroBuffers();
         keplerModifiedRetain();
         keplerArgumentAlignment();
