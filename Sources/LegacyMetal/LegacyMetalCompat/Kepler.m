@@ -1038,6 +1038,13 @@ static void ktaSetComputePipeline(__unsafe_unretained id self, SEL _cmd, __unsaf
     if (ktaTracking) ktaRecordPipeline(self, pipeline);
     NVO(ktaOrigSetComputePipeline)(self, _cmd, pipeline);
 }
+// tessellated draws (n60)
+static const char kDrawPatches[] = "drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:",
+    kDrawPatchesIndirect[] = "drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:",
+    kDrawIndexedPatches[] = "drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:"
+                            "controlPointIndexBufferOffset:instanceCount:baseInstance:",
+    kDrawIndexedPatchesIndirect[] = "drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:"
+                                    "controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset:";
 static inline void ktaBeforeDraw(__unsafe_unretained id encoder) {
     if (!ktaTracking) return;
     KTAState s = ktaState(encoder);
@@ -1059,6 +1066,12 @@ KTA_DRAW(XI, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger c,
 KTA_DRAW(XIB, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger c, NSUInteger it, __unsafe_unretained id ib, NSUInteger io, NSUInteger i, NSInteger bv, NSUInteger bi),
          (self, _cmd, t, c, it, ib, io, i, bv, bi))
 KTA_DRAW(XInd, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger it, __unsafe_unretained id ib, NSUInteger io, __unsafe_unretained id indirect, NSUInteger o), (self, _cmd, t, it, ib, io, indirect, o))
+KTA_DRAW(Pa, (__unsafe_unretained id self, SEL _cmd, NSUInteger n, NSUInteger s, NSUInteger c, __unsafe_unretained id pb, NSUInteger po, NSUInteger i, NSUInteger b), (self, _cmd, n, s, c, pb, po, i, b))
+KTA_DRAW(PaInd, (__unsafe_unretained id self, SEL _cmd, NSUInteger n, __unsafe_unretained id pb, NSUInteger po, __unsafe_unretained id indirect, NSUInteger o), (self, _cmd, n, pb, po, indirect, o))
+KTA_DRAW(XPa, (__unsafe_unretained id self, SEL _cmd, NSUInteger n, NSUInteger s, NSUInteger c, __unsafe_unretained id pb, NSUInteger po, __unsafe_unretained id ib, NSUInteger io, NSUInteger i, NSUInteger b),
+         (self, _cmd, n, s, c, pb, po, ib, io, i, b))
+KTA_DRAW(XPaInd, (__unsafe_unretained id self, SEL _cmd, NSUInteger n, __unsafe_unretained id pb, NSUInteger po, __unsafe_unretained id ib, NSUInteger io, __unsafe_unretained id indirect, NSUInteger o),
+         (self, _cmd, n, pb, po, ib, io, indirect, o))
 KTA_DRAW(DG, (__unsafe_unretained id self, SEL _cmd, MTLSize g, MTLSize t), (self, _cmd, g, t))
 KTA_DRAW(DT, (__unsafe_unretained id self, SEL _cmd, MTLSize g, MTLSize t), (self, _cmd, g, t))
 KTA_DRAW(DInd, (__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id indirect, NSUInteger o, MTLSize t), (self, _cmd, indirect, o, t))
@@ -1117,6 +1130,10 @@ static void keplerTextureAtomics(void) {
          (IMP)ktaDrawXIB, (IMP *)&ktaOrigDrawXIB},
         {kRender, "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:", (IMP)ktaDrawXInd,
          (IMP *)&ktaOrigDrawXInd},
+        {kRender, kDrawPatches, (IMP)ktaDrawPa, (IMP *)&ktaOrigDrawPa},
+        {kRender, kDrawPatchesIndirect, (IMP)ktaDrawPaInd, (IMP *)&ktaOrigDrawPaInd},
+        {kRender, kDrawIndexedPatches, (IMP)ktaDrawXPa, (IMP *)&ktaOrigDrawXPa},
+        {kRender, kDrawIndexedPatchesIndirect, (IMP)ktaDrawXPaInd, (IMP *)&ktaOrigDrawXPaInd},
         {kCompute, "dispatchThreadgroups:threadsPerThreadgroup:", (IMP)ktaDrawDG, (IMP *)&ktaOrigDrawDG},
         {kCompute, "dispatchThreads:threadsPerThreadgroup:", (IMP)ktaDrawDT, (IMP *)&ktaOrigDrawDT},
         {kCompute, "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:", (IMP)ktaDrawDInd, (IMP *)&ktaOrigDrawDInd},
@@ -1228,6 +1245,12 @@ VIS_DRAW(XI, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger c,
 VIS_DRAW(XIB, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger c, NSUInteger it, __unsafe_unretained id ib, NSUInteger io, NSUInteger i, NSInteger bv, NSUInteger bi),
          (self, _cmd, t, c, it, ib, io, i, bv, bi))
 VIS_DRAW(XInd, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger it, __unsafe_unretained id ib, NSUInteger io, __unsafe_unretained id indirect, NSUInteger o), (self, _cmd, t, it, ib, io, indirect, o))
+VIS_DRAW(Pa, (__unsafe_unretained id self, SEL _cmd, NSUInteger n, NSUInteger s, NSUInteger c, __unsafe_unretained id pb, NSUInteger po, NSUInteger i, NSUInteger b), (self, _cmd, n, s, c, pb, po, i, b))
+VIS_DRAW(PaInd, (__unsafe_unretained id self, SEL _cmd, NSUInteger n, __unsafe_unretained id pb, NSUInteger po, __unsafe_unretained id indirect, NSUInteger o), (self, _cmd, n, pb, po, indirect, o))
+VIS_DRAW(XPa, (__unsafe_unretained id self, SEL _cmd, NSUInteger n, NSUInteger s, NSUInteger c, __unsafe_unretained id pb, NSUInteger po, __unsafe_unretained id ib, NSUInteger io, NSUInteger i, NSUInteger b),
+         (self, _cmd, n, s, c, pb, po, ib, io, i, b))
+VIS_DRAW(XPaInd, (__unsafe_unretained id self, SEL _cmd, NSUInteger n, __unsafe_unretained id pb, NSUInteger po, __unsafe_unretained id ib, NSUInteger io, __unsafe_unretained id indirect, NSUInteger o),
+         (self, _cmd, n, pb, po, ib, io, indirect, o))
 static NSString *const kVisSumSource = @
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -1643,6 +1666,10 @@ static void keplerVisibilitySums(void) {
         {"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:", (IMP)visDrawXI, (IMP *)&visOrigDrawXI},
         {"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:", (IMP)visDrawXIB, (IMP *)&visOrigDrawXIB},
         {"drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:", (IMP)visDrawXInd, (IMP *)&visOrigDrawXInd},
+        {kDrawPatches, (IMP)visDrawPa, (IMP *)&visOrigDrawPa},
+        {kDrawPatchesIndirect, (IMP)visDrawPaInd, (IMP *)&visOrigDrawPaInd},
+        {kDrawIndexedPatches, (IMP)visDrawXPa, (IMP *)&visOrigDrawXPa},
+        {kDrawIndexedPatchesIndirect, (IMP)visDrawXPaInd, (IMP *)&visOrigDrawXPaInd},
     };
     for (unsigned i = 0; i < sizeof draws / sizeof *draws; i++)
         if (definesMethod(kRender, draws[i].sel)) *draws[i].orig = keplerSwizzle(kRender, draws[i].sel, draws[i].hook);
