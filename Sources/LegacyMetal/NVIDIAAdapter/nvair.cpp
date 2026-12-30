@@ -80,8 +80,8 @@ static bool argumentNamed(const std::vector<LLVMValueRef> &f, const char *start)
 
 // ---- bodies for AIR intrinsics the plugin lacks ---------------------------------------------------------------------
 // AIR intrinsics newer than the plugin stay bare declarations that instruction selection rejects ("Unhandled
-// constant"): the 64-bit integer ones and quad_shuffle_xor get exact bodies, inlined afterwards; the SIMD-group
-// functions that need a vote have theirs further down (buildGroupFunctions). NVAIR_INTRINSICS. (a21, a22, a34, i27, i49)
+// constant"): the 64-bit integer ones and quad_shuffle_xor get exact bodies, inlined afterwards; the SIMD-group and
+// quad-group functions that need a vote have theirs further down (buildGroupFunctions). NVAIR_INTRINSICS. (a21, a22, a34, i27, i49)
 struct Gen {
     LLVMModuleRef module;
     LLVMContextRef context;
@@ -3382,9 +3382,17 @@ static unsigned scalarizeOddVectors(LLVMModuleRef module, Gen &g) {
 // `modulo` lanes (a rotation's row is the whole group), the value is from the place `distance` lower (up) or higher (down)
 // in the row, going round; past the row's end a fill takes it from the filling data. NVAIR_ROTATE_FIX. (n72)
 enum { kGroupLanes = 32 };  // the plugin's threads_per_simdgroup
-static const struct { const char *name; bool up, fills; } kLaneMoves[] = {
-    {"air.simd_shuffle_rotate_up.", true, false}, {"air.simd_shuffle_rotate_down.", false, false},
-    {"air.simd_shuffle_and_fill_up.", true, true}, {"air.simd_shuffle_and_fill_down.", false, true},
+// The quad-group ones, of which the plugin has only quad_shuffle_xor, are the same in a row of the lane's quad (lanes 4k to
+// 4k + 3, in a kernel and in a fragment function: n74): quad_shuffle_up/_down are fills with the thread's own data,
+// quad_shuffle and quad_broadcast the lane of that number in the quad. NVAIR_ROTATE_FIX too. (n74)
+enum LaneMove { kLaneRotate, kLaneFill, kLaneShift, kLanePick };
+static const struct { const char *name; bool up; LaneMove move; bool quad; } kLaneMoves[] = {
+    {"air.simd_shuffle_rotate_up.", true, kLaneRotate, false}, {"air.simd_shuffle_rotate_down.", false, kLaneRotate, false},
+    {"air.simd_shuffle_and_fill_up.", true, kLaneFill, false}, {"air.simd_shuffle_and_fill_down.", false, kLaneFill, false},
+    {"air.quad_shuffle_rotate_up.", true, kLaneRotate, true}, {"air.quad_shuffle_rotate_down.", false, kLaneRotate, true},
+    {"air.quad_shuffle_and_fill_up.", true, kLaneFill, true}, {"air.quad_shuffle_and_fill_down.", false, kLaneFill, true},
+    {"air.quad_shuffle_up.", true, kLaneShift, true}, {"air.quad_shuffle_down.", false, kLaneShift, true},
+    {"air.quad_shuffle.", false, kLanePick, true}, {"air.quad_broadcast.", false, kLanePick, true},
 };
 static unsigned moveLanes(LLVMModuleRef module, Gen &g) {
     if (LLVMValueRef size = LLVMGetNamedFunction(module, "air.get_simdgroup_size.i16"))  // the modulo of a fill without one
@@ -3399,23 +3407,32 @@ static unsigned moveLanes(LLVMModuleRef module, Gen &g) {
             LLVMTypeRef type = LLVMGetReturnType(LLVMGetElementType(LLVMTypeOf(f))), params[2] = {type, g.i16};
             char shuffleName[128];
             snprintf(shuffleName, sizeof shuffleName, "air.simd_shuffle.%s", name + strlen(move.name));
-            for (LLVMValueRef call : callsTo(f, move.fills ? 4 : 2)) {
-                LLVMValueRef data = LLVMGetOperand(call, 0), distance = LLVMGetOperand(call, move.fills ? 2 : 1);
+            bool fills = move.move == kLaneFill;
+            for (LLVMValueRef call : callsTo(f, fills ? 4 : 2)) {
+                LLVMValueRef data = LLVMGetOperand(call, 0), distance = LLVMGetOperand(call, fills ? 2 : 1);
                 if (LLVMTypeOf(data) != type || !isInt(LLVMTypeOf(distance), 16)) break;
                 if (!b) b = LLVMCreateBuilderInContext(g.context);
                 LLVMPositionBuilderBefore(b, call);
                 LLVMValueRef shuffle = g.intrinsic(shuffleName, type, params, 2);
                 LLVMValueRef lane = LLVMBuildCall(b, g.intrinsic("llvm.nvvm.read.sreg.lane.id", g.i32, nullptr, 0), nullptr, 0, "");
-                LLVMValueRef row = move.fills ? LLVMBuildZExt(b, LLVMGetOperand(call, 3), g.i32, "") : g.c32(kGroupLanes);
-                LLVMValueRef place = LLVMBuildURem(b, lane, row, ""), way = LLVMBuildURem(b, LLVMBuildZExt(b, distance, g.i32, ""), row, "");
+                if (move.move == kLanePick) {  // the quad's first lane + the number
+                    LLVMValueRef number = LLVMBuildAnd(b, LLVMBuildZExt(b, distance, g.i32, ""), g.c32(3), "");
+                    LLVMValueRef args[2] = {data, LLVMBuildTrunc(b, LLVMBuildOr(b, LLVMBuildAnd(b, lane, g.c32(~3u), ""), number, ""), g.i16, "")};
+                    LLVMReplaceAllUsesWith(call, LLVMBuildCall(b, shuffle, args, 2, ""));
+                    LLVMInstructionEraseFromParent(call);
+                    moved++;
+                    continue;
+                }
+                LLVMValueRef row = fills ? LLVMBuildZExt(b, LLVMGetOperand(call, 3), g.i32, "") : g.c32(move.quad ? 4 : kGroupLanes);
+                LLVMValueRef place = LLVMBuildURem(b, move.quad ? LLVMBuildAnd(b, lane, g.c32(3), "") : lane, row, ""), way = LLVMBuildURem(b, LLVMBuildZExt(b, distance, g.i32, ""), row, "");
                 LLVMValueRef from = LLVMBuildAdd(b, place, move.up ? LLVMBuildSub(b, row, way, "") : way, "");  // 0 to 2 * row - 1
                 LLVMValueRef roundOnce = LLVMBuildICmp(b, LLVMIntUGE, from, row, "");
                 LLVMValueRef wrapped = LLVMBuildSelect(b, roundOnce, LLVMBuildSub(b, from, row, ""), from, "");
                 LLVMValueRef source = LLVMBuildTrunc(b, LLVMBuildAdd(b, LLVMBuildSub(b, lane, place, ""), wrapped, ""), g.i16, "");
                 LLVMValueRef args[2] = {data, source}, result = LLVMBuildCall(b, shuffle, args, 2, "");
-                if (move.fills) {  // up: not gone round = from the filling; down: gone round
+                if (move.move != kLaneRotate) {  // up: not gone round = from the filling; down: gone round. A shift: its own data
                     args[0] = LLVMGetOperand(call, 1);
-                    LLVMValueRef filling = LLVMBuildCall(b, shuffle, args, 2, "");
+                    LLVMValueRef filling = fills ? LLVMBuildCall(b, shuffle, args, 2, "") : data;
                     result = LLVMBuildSelect(b, roundOnce, move.up ? result : filling, move.up ? filling : result, "");
                 }
                 LLVMReplaceAllUsesWith(call, result);
@@ -3428,13 +3445,68 @@ static unsigned moveLanes(LLVMModuleRef module, Gen &g) {
     return moved;
 }
 
+// ---- [[thread_index_in_quadgroup]] and [[quadgroup_index_in_threadgroup]] ---------------------------------------------
+// The plugin doesn't know them and crashed. The function works the values out: the lane & 3, and 8 quads for each SIMD
+// group before + the lane / 4. The argument becomes a SIMD-group attribute the plugin has and the function doesn't (two
+// of one crash it too): the group's number where that is needed. NVAIR_QUAD_ARGUMENTS. (n74)
+static unsigned renameQuadArguments(LLVMModuleRef module, Gen &g) {
+    static const char *const kKnown[] = {"air.simdgroup_index_in_threadgroup", "air.thread_index_in_simdgroup", "air.threads_per_simdgroup",
+                                         "air.simdgroups_per_threadgroup", "air.dispatch_simdgroups_per_threadgroup"};
+    unsigned renamed = 0;
+    for (const char *list : {"air.kernel", "air.fragment"}) {
+        std::vector<LLVMValueRef> entries(LLVMGetNamedMetadataNumOperands(module, list));
+        if (entries.empty()) continue;
+        LLVMGetNamedMetadataOperands(module, list, entries.data());
+        for (LLVMValueRef entry : entries) {
+            std::vector<LLVMValueRef> parts = metadataOperands(entry);
+            LLVMValueRef f = parts.empty() ? nullptr : parts[0], has[5] = {};  // the parameters with kKnown's attributes
+            if (!f || LLVMIsDeclaration(f) || !LLVMGetFirstBasicBlock(f) || parts.size() < 3) continue;
+            struct Quad { LLVMValueRef arg, param; bool place; };
+            std::vector<Quad> quads;
+            for (LLVMValueRef arg : metadataOperands(parts[2])) {
+                std::vector<LLVMValueRef> fields = metadataOperands(arg);
+                if (fields.size() < 2 || !LLVMIsAConstantInt(fields[0]) || LLVMConstIntGetZExtValue(fields[0]) >= LLVMCountParams(f)) continue;
+                LLVMValueRef param = LLVMGetParam(f, (unsigned)LLVMConstIntGetZExtValue(fields[0]));
+                for (int k = 0; k < 5; k++) if (isString(fields[1], kKnown[k])) has[k] = param;
+                bool place = isString(fields[1], "air.thread_index_in_quadgroup"), ints = isInt(LLVMTypeOf(param), 32) || isInt(LLVMTypeOf(param), 16);
+                if ((place || isString(fields[1], "air.quadgroup_index_in_threadgroup")) && ints && metadataOf(arg)) quads.push_back({arg, param, place});
+            }
+            if (has[0] && !isInt(LLVMTypeOf(has[0]), 32) && !isInt(LLVMTypeOf(has[0]), 16)) continue;
+            for (const Quad &q : quads) {
+                int k = 0;  // the group's number only for a quad's number
+                while (k < 5 && (has[k] || (!k && (q.place || !strcmp(list, "air.fragment"))))) k++;
+                if (k == 5) break;
+                LLVMValueRef group = has[0] ? has[0] : q.param, first = nullptr;
+                mdNodeReplaceOperand(metadataOf(q.arg), 1, llvm38::wrappedMetadata(LLVMMDStringInContext(g.context, kKnown[k], (unsigned)strlen(kKnown[k]))));
+                has[k] = q.param;
+                LLVMTypeRef type = LLVMTypeOf(q.param);
+                LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+                LLVMPositionBuilderBefore(b, LLVMGetFirstInstruction(LLVMGetEntryBasicBlock(f)));
+                LLVMValueRef lane = LLVMBuildCall(b, g.intrinsic("llvm.nvvm.read.sreg.lane.id", g.i32, nullptr, 0), nullptr, 0, "");
+                LLVMValueRef value = q.place ? LLVMBuildAnd(b, lane, g.c32(3), "") : LLVMBuildLShr(b, lane, g.c32(2), "");
+                if (!q.place) {
+                    first = LLVMBuildMul(b, isInt(LLVMTypeOf(group), 32) ? group : LLVMBuildZExt(b, group, g.i32, ""), g.c32(kGroupLanes / 4), "");
+                    value = LLVMBuildAdd(b, first, value, "");
+                    first = isInt(LLVMTypeOf(group), 32) ? first : LLVMGetOperand(first, 0);  // where the group's number goes in
+                }
+                LLVMReplaceAllUsesWith(q.param, isInt(type, 32) ? value : LLVMBuildTrunc(b, value, type, ""));
+                if (first && group == q.param) LLVMSetOperand(first, 0, group);  // which the line above replaced too
+                LLVMDisposeBuilder(b);
+                renamed++;
+            }
+        }
+    }
+    return renamed;
+}
+
 // ---- SIMD-group functions from the hardware's vote --------------------------------------------------------------------
 // The plugin has no SIMD-group reduction, ballot, vote or broadcast_first, though GK104 has VOTE: which lanes are here.
 // Its back end can't be asked for one, so a vote is written as a shuffle no shader gets from the plugin (lane kVoteLane,
 // lane mask kVoteMask) and made VOTE.ANY in the finished code (swapVotes). Each has a number of its own: two equal ones
 // in both branches of an if would be merged before it. The rest is built from the mask and shuffles. Without the way
 // into the finished code the functions stay unanswered. simd_is_helper_thread is the register SR_THREAD_KILL, which the
-// plugin can't read either: a fragment function reads ctaid.z in its place, a kernel's register. NVAIR_SIMD_GROUPS. (n71)
+// plugin can't read either: a fragment function reads ctaid.z in its place, a kernel's register. The quad-group ones are
+// the same with the four lanes of the lane's quad (4k to 4k + 3) and a 16-bit vote. NVAIR_SIMD_GROUPS. (n71, n74)
 enum : unsigned { kVoteLane = 21, kVoteMask = 0x0a1f, kVoteNumber = 0x51070000 };
 static bool votesCanBeSwapped;
 static thread_local unsigned votesMade, helperReads;
@@ -3442,13 +3514,20 @@ static thread_local unsigned votesMade, helperReads;
 struct SimdGroup {
     Gen &g;
     LLVMValueRef f;  // the body being built, at g.b
-    LLVMValueRef lane() { return g.call(g.intrinsic("llvm.nvvm.read.sreg.lane.id", g.i32, nullptr, 0), nullptr, 0); }
+    bool quad;       // a quad-group function: the same in the lane's quad, lanes 4k to 4k + 3, with places and masks of 4
+    LLVMValueRef groupLane() { return g.call(g.intrinsic("llvm.nvvm.read.sreg.lane.id", g.i32, nullptr, 0), nullptr, 0); }
     LLVMValueRef shuffle(LLVMValueRef value, LLVMValueRef from, unsigned mask = 31) {
         LLVMTypeRef params[4] = {g.i32, g.i32, g.i32, g.i32};
         LLVMValueRef args[4] = {g.c32(0), value, from, g.c32(mask)};
         return g.call(g.intrinsic("llvm.nvvm.shfl.i32", g.i32, params, 4), args, 4);
     }
-    LLVMValueRef vote() { return shuffle(LLVMBuildXor(g.b, lane(), g.c32(kVoteNumber + votesMade++), ""), g.c32(kVoteLane), kVoteMask); }
+    LLVMValueRef first() { return LLVMBuildAnd(g.b, groupLane(), g.c32(~3u), ""); }  // of the quad
+    LLVMValueRef lane() { return quad ? LLVMBuildAnd(g.b, groupLane(), g.c32(3), "") : groupLane(); }
+    LLVMValueRef from(LLVMValueRef value, LLVMValueRef place) { return shuffle(value, quad ? LLVMBuildAdd(g.b, first(), place, "") : place); }
+    LLVMValueRef vote() {
+        LLVMValueRef all = shuffle(LLVMBuildXor(g.b, groupLane(), g.c32(kVoteNumber + votesMade++), ""), g.c32(kVoteLane), kVoteMask);
+        return quad ? LLVMBuildAnd(g.b, LLVMBuildLShr(g.b, all, first(), ""), g.c32(15), "") : all;
+    }
     LLVMBasicBlockRef block() { return LLVMAppendBasicBlockInContext(g.context, f, ""); }
     LLVMValueRef phi(LLVMTypeRef type, LLVMValueRef a, LLVMBasicBlockRef fromA, LLVMValueRef b, LLVMBasicBlockRef fromB) {
         LLVMValueRef p = LLVMBuildPhi(g.b, type, ""), values[2] = {a, b};
@@ -3502,7 +3581,7 @@ static LLVMValueRef reduceLanes(SimdGroup &s, LLVMValueRef x, LLVMValueRef activ
     LLVMBuildBr(b, loop);
     LLVMPositionBuilderAtEnd(b, loop);
     LLVMValueRef left = s.phi(g.i32, active, before, nullptr, nullptr), sum = s.phi(wide, start, before, nullptr, nullptr);
-    LLVMValueRef k = g.count32("cttz", left), y = s.shuffle(bits, k), next = nullptr;
+    LLVMValueRef k = g.count32("cttz", left), y = s.from(bits, k), next = nullptr;
     if (isFloat) y = LLVMBuildBitCast(b, y, f32, "");
     int below = isFloat ? (int)kOrderedLess : isSigned ? LLVMIntSLT : LLVMIntULT, above = isFloat ? (int)kOrderedGreater : isSigned ? LLVMIntSGT : LLVMIntUGT;
     auto pick = [&](int predicate) {
@@ -3532,13 +3611,13 @@ static LLVMValueRef firstLanes(SimdGroup &s, LLVMValueRef x, LLVMValueRef active
     LLVMTypeRef type = LLVMTypeOf(x), f32 = LLVMFloatTypeInContext(g.context);
     int kind = LLVMGetTypeKind(type);
     LLVMValueRef first = g.count32("cttz", active);
-    if (kind == LLVMFloatTypeKind) return LLVMBuildBitCast(g.b, s.shuffle(LLVMBuildBitCast(g.b, x, g.i32, ""), first), type, "");
+    if (kind == LLVMFloatTypeKind) return LLVMBuildBitCast(g.b, s.from(LLVMBuildBitCast(g.b, x, g.i32, ""), first), type, "");
     if (kind == LLVMHalfTypeKind) {
-        LLVMValueRef y = s.shuffle(LLVMBuildBitCast(g.b, LLVMBuildFPExt(g.b, x, f32, ""), g.i32, ""), first);
+        LLVMValueRef y = s.from(LLVMBuildBitCast(g.b, LLVMBuildFPExt(g.b, x, f32, ""), g.i32, ""), first);
         return LLVMBuildFPTrunc(g.b, LLVMBuildBitCast(g.b, y, f32, ""), type, "");
     }
-    if (type == g.i32) return s.shuffle(x, first);
-    return LLVMBuildTrunc(g.b, s.shuffle(LLVMBuildZExt(g.b, x, g.i32, ""), first), type, "");
+    if (type == g.i32) return s.from(x, first);
+    return LLVMBuildTrunc(g.b, s.from(LLVMBuildZExt(g.b, x, g.i32, ""), first), type, "");
 }
 
 static bool groupValue(LLVMTypeRef type) {
@@ -3553,28 +3632,37 @@ static LLVMValueRef buildGroupFunction(SimdGroup &s, const char *name, LLVMTypeR
     LLVMBuilderRef b = g.b;
     unsigned count = LLVMCountParams(s.f);
     LLVMValueRef x = count == 1 ? LLVMGetParam(s.f, 0) : nullptr;
-    bool truth = x && isInt(LLVMTypeOf(x), 1), mask = x && isInt(LLVMTypeOf(x), 64);
-    if (!strcmp(name, "air.simd_active_threads_mask.i64") && !count && isInt(result, 64)) return g.wide(s.vote());
-    if (!strcmp(name, "air.simd_is_first") && !count && isInt(result, 1)) return LLVMBuildICmp(b, LLVMIntEQ, s.lane(), g.count32("cttz", s.vote()), "");
-    if (!strcmp(name, "air.simd_is_helper_thread") && !count && isInt(result, 1) && !LLVMGetNamedMetadataNumOperands(g.module, "air.kernel")) {
+    unsigned voteBits = s.quad ? 16 : 64;  // simd_vote's and quad_vote's type; their names: air.simd_ballot.i64, air.quad_ballot
+    bool truth = x && isInt(LLVMTypeOf(x), 1), mask = x && isInt(LLVMTypeOf(x), voteBits), votes = isInt(result, voteBits);
+    auto is = [&](const char *function, bool vote = false) {
+        size_t length = strlen(function);
+        return !strncmp(name + 9, function, length) && !strcmp(name + 9 + length, vote && !s.quad ? ".i64" : "");
+    };
+    auto wide = [&](LLVMValueRef v) { return s.quad ? LLVMBuildTrunc(b, v, g.i16, "") : g.wide(v); };
+    LLVMValueRef all = g.c32(s.quad ? 15 : ~0u);
+    if (is("active_threads_mask", true) && !count && votes) return wide(s.vote());
+    if (is("is_first") && !count && isInt(result, 1)) return LLVMBuildICmp(b, LLVMIntEQ, s.lane(), g.count32("cttz", s.vote()), "");
+    if (is("is_helper_thread") && !count && isInt(result, 1) && !LLVMGetNamedMetadataNumOperands(g.module, "air.kernel")) {
         helperReads++;
         return LLVMBuildICmp(b, LLVMIntNE, g.call(g.intrinsic("llvm.nvvm.read.sreg.ctaid.z", g.i32, nullptr, 0), nullptr, 0), g.c32(0), "");
     }
-    if (!strcmp(name, "air.simd_ballot.i64") && truth && isInt(result, 64)) return g.wide(s.ballot(x, s.vote()));
-    if (!strcmp(name, "air.simd_any") && truth && isInt(result, 1)) return LLVMBuildICmp(b, LLVMIntNE, s.ballot(x, s.vote()), g.c32(0), "");
-    if (!strcmp(name, "air.simd_all") && truth && isInt(result, 1)) {
+    if (is("ballot", true) && truth && votes) return wide(s.ballot(x, s.vote()));
+    if (is("any") && truth && isInt(result, 1)) return LLVMBuildICmp(b, LLVMIntNE, s.ballot(x, s.vote()), g.c32(0), "");
+    if (is("all") && truth && isInt(result, 1)) {
         LLVMValueRef active = s.vote();
         return LLVMBuildICmp(b, LLVMIntEQ, s.ballot(x, active), active, "");
     }
     // simd_vote's any() and all() look at the group's 32 bits, not at which threads are active; the higher bits are undefined
-    if (!strcmp(name, "air.simd_vote_any.i64") && mask && isInt(result, 1)) return LLVMBuildICmp(b, LLVMIntNE, g.lo(x), g.c32(0), "");
-    if (!strcmp(name, "air.simd_vote_all.i64") && mask && isInt(result, 1)) return LLVMBuildICmp(b, LLVMIntEQ, g.lo(x), g.c32(~0u), "");
+    // (quad_vote: the four low bits)
+    LLVMValueRef low = !mask ? nullptr : s.quad ? LLVMBuildAnd(b, LLVMBuildZExt(b, x, g.i32, ""), all, "") : g.lo(x);
+    if (is("vote_any", true) && mask && isInt(result, 1)) return LLVMBuildICmp(b, LLVMIntNE, low, g.c32(0), "");
+    if (is("vote_all", true) && mask && isInt(result, 1)) return LLVMBuildICmp(b, LLVMIntEQ, low, all, "");
     if (!x || LLVMTypeOf(x) != result || !groupValue(result)) return nullptr;
     const char *type = nullptr;
     int reduction = -1;
     for (int i = 0; i < (int)(sizeof kReductions / sizeof *kReductions); i++)
-        if (startsWith(name, kReductions[i].name)) reduction = i, type = name + strlen(kReductions[i].name);
-    if (reduction < 0 && !startsWith(name, "air.simd_broadcast_first.")) return nullptr;
+        if (startsWith(name + 9, kReductions[i].name + 9)) reduction = i, type = name + strlen(kReductions[i].name);
+    if (reduction < 0 && !startsWith(name + 9, "broadcast_first.")) return nullptr;
     bool isSigned = type && type[0] == 's';
     LLVMValueRef active = s.vote();
     auto one = [&](LLVMValueRef v) {
@@ -3590,14 +3678,15 @@ static unsigned buildGroupFunctions(LLVMModuleRef module, Gen &g) {
     if (!votesCanBeSwapped) return 0;
     std::vector<LLVMValueRef> functions;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
-        if (startsWith(LLVMGetValueName(f), "air.simd_") && LLVMIsDeclaration(f) && LLVMGetFirstUse(f)) functions.push_back(f);
+        if ((startsWith(LLVMGetValueName(f), "air.simd_") || startsWith(LLVMGetValueName(f), "air.quad_")) && LLVMIsDeclaration(f) && LLVMGetFirstUse(f))
+            functions.push_back(f);  // both prefixes have 9 characters
     unsigned built = 0;
     for (LLVMValueRef f : functions)
         for (LLVMValueRef call : callsTo(f)) {  // a body for each call: its votes have their own numbers
             LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(f));
             LLVMValueRef body = LLVMAddFunction(module, "nvair.simd", type);
             g.b = LLVMCreateBuilderInContext(g.context);
-            SimdGroup s = {g, body};
+            SimdGroup s = {g, body, startsWith(LLVMGetValueName(f), "air.quad_")};
             LLVMPositionBuilderAtEnd(g.b, s.block());
             LLVMValueRef r = buildGroupFunction(s, LLVMGetValueName(f), LLVMGetReturnType(type));
             if (r) LLVMBuildRet(g.b, r);
@@ -3658,6 +3747,7 @@ struct ModuleFix {
     bool needsInlining;
 };
 static const ModuleFix kModuleFixes[] = {
+    {"NVAIR_QUAD_ARGUMENTS", renameQuadArguments, "[nvair] %u quad-group argument(s) made SIMD-group ones\n", false},
     {"NVAIR_ROTATE_FIX", moveLanes, "[nvair] %u SIMD-group rotation(s) and fill(s) made of shuffles\n", false},
     {"NVAIR_SIMD_GROUPS", buildGroupFunctions, "[nvair] %u SIMD-group function(s) built from votes\n", true},
     {"NVAIR_CALL_CHAIN_LOOP", rollCallChains, "[nvair] %u chain(s) of calls to a large function made loops\n", true},
