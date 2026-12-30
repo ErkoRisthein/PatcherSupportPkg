@@ -3,8 +3,8 @@
 #include <stdatomic.h>
 
 // Browsers draw with ANGLE, which turns its Metal renderer down three times on these Macs: the Mac's model is older than 2016,
-// the GPU is of family 1 only, the GPU is NVIDIA's. The GPUs manage what ANGLE needs when it leaves out what their drivers
-// lack: swizzled views, stencil MSAA resolves, compares with gradients. (s31, s63, s69)
+// the GPU is of family 1 only, the GPU is NVIDIA's. The GPUs of family 1 manage what ANGLE needs when it leaves out what their
+// drivers lack: swizzled views, stencil MSAA resolves, compares with gradients. AMD's are of family 2 and lack none. (s31, s63, s69)
 // ModelCheck.m answers the first one.
 // WebKit's WebGPU offers no adapter on a GPU of family 1 either. It may have one only with ZeroedTextures.m: it counts on new
 // textures being zero, and web pages could read freed GPU memory otherwise.
@@ -37,17 +37,29 @@ static Asker askerAt(const void *address) {
     return (Asker)asker;
 }
 
-static void addToEnvironment(const char *variable, const char *features) {
-    const char *set = getenv(variable);
-    NSString *all = set && *set ? [NSString stringWithFormat:@"%s:%s", set, features] : @(features);
-    setenv(variable, all.UTF8String, 1);
+typedef struct { const char *variable, *features; NSString *setBefore; } FeatureList;
+static void changeEnvironment(const FeatureList *list, BOOL addOurs) {
+    NSString *before = list->setBefore, *ours = @(list->features);
+    NSString *value = !addOurs ? before : before.length ? [NSString stringWithFormat:@"%@:%@", before, ours] : ours;
+    if (value) setenv(list->variable, value.UTF8String, 1);
+    else unsetenv(list->variable);
 }
-static void chooseFeatures(Asker asker) {  // ANGLE reads them after it has asked for the GPU's family
+// ANGLE reads them when it starts on a GPU, after it has asked for that GPU's family. A browser can start it on both GPUs of a MacBook Pro.
+static void chooseFeatures(Asker asker, BOOL driverLacksFamily2) {
+    static FeatureList off = {"ANGLE_FEATURE_OVERRIDES_DISABLED", kFeaturesOff, nil}, on = {"ANGLE_FEATURE_OVERRIDES_ENABLED", kFeaturesOnInWebKit, nil};
+    static BOOL oursAreSet;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        addToEnvironment("ANGLE_FEATURE_OVERRIDES_DISABLED", kFeaturesOff);
-        if (asker & AskedByWebKit) addToEnvironment("ANGLE_FEATURE_OVERRIDES_ENABLED", kFeaturesOnInWebKit);
+        const char *offBefore = getenv(off.variable), *onBefore = getenv(on.variable);
+        off.setBefore = offBefore ? @(offBefore) : nil;
+        on.setBefore = onBefore ? @(onBefore) : nil;
     });
+    @synchronized(objc_getClass("_MTLDevice")) {
+        if (oursAreSet == driverLacksFamily2) return;
+        oursAreSet = driverLacksFamily2;
+        changeEnvironment(&off, driverLacksFamily2);
+        if (asker & AskedByWebKit) changeEnvironment(&on, driverLacksFamily2);
+    }
 }
 
 // Dawn asks for Apple6 or Mac2 before it offers subgroups, then for Apple7 or Mac2 before texture swizzles, neither of which these
@@ -71,7 +83,7 @@ static BOOL supportsFamily(id self, SEL _cmd, MTLGPUFamily family) {
     const void *address = __builtin_return_address(0);
     const Asker asker = askerAt(address);
     const BOOL forDawnsExtras = asker & AskedByChromium && isForSubgroupsOrSwizzles(family, address);
-    if (asker & AskedByANGLE) chooseFeatures(asker);
+    if (asker & AskedByANGLE) chooseFeatures(asker, !originalSupportsFamily(self, _cmd, MTLGPUFamilyMac2));
     if (originalSupportsFamily(self, _cmd, family)) return YES;
     if (family != MTLGPUFamilyMac2 || forDawnsExtras || !(asker & (AskedByANGLE | AskedByWebGPU))) return NO;
     report("%s's GPU family check passed", asker & AskedByWebGPU ? "WebGPU" : "ANGLE");
