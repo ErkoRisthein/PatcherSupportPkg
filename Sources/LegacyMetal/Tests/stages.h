@@ -7,7 +7,7 @@ enum { kItems = 256, kSide = 16 };
 typedef enum { kKernel, kVertex, kFragment, kStages } Stage;
 static const char *const kStageNames[] = {"kernel", "vertex function", "fragment function"};
 
-// With a texture (`textureType` is its type in Metal, else nil), work() takes it and two of the app's samplers too: t, app and pixels.
+// With a texture or an array of them (`textureType` is its type in Metal, else nil), work() takes it and two of the app's samplers too: t, app and pixels.
 static NSString *inEveryStageWith(NSString *work, NSString *textureType) {
     NSString *declared = textureType ? [NSString stringWithFormat:@", %@ t [[texture(0)]], sampler app [[sampler(0)]], sampler pixels [[sampler(1)]]", textureType] : @"";
     NSString *passed = textureType ? @", t, app, pixels" : @"";
@@ -29,7 +29,7 @@ static id stagePipeline(id<MTLLibrary> library, Stage stage, NSError **error) {
     d.colorAttachments[0].pixelFormat = MTLPixelFormatR8Unorm;
     return [library.device newRenderPipelineStateWithDescriptor:d error:error];
 }
-static BOOL runStageWith(id<MTLCommandQueue> queue, id pipeline, Stage stage, id<MTLBuffer> in, id<MTLBuffer> out, id<MTLTexture> texture,
+static BOOL runStageWith(id<MTLCommandQueue> queue, id pipeline, Stage stage, id<MTLBuffer> in, id<MTLBuffer> out, NSArray<id<MTLTexture>> *textures,
                          NSArray<id<MTLSamplerState>> *samplers) {
     id<MTLCommandBuffer> commands = [queue commandBuffer];
     if (stage == kKernel) {
@@ -37,7 +37,7 @@ static BOOL runStageWith(id<MTLCommandQueue> queue, id pipeline, Stage stage, id
         [e setComputePipelineState:pipeline];
         [e setBuffer:in offset:0 atIndex:0];
         [e setBuffer:out offset:0 atIndex:1];
-        [e setTexture:texture atIndex:0];
+        for (NSUInteger i = 0; i < textures.count; i++) [e setTexture:textures[i] atIndex:i];
         for (NSUInteger i = 0; i < samplers.count; i++) [e setSamplerState:samplers[i] atIndex:i];
         [e dispatchThreadgroups:MTLSizeMake(kItems / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
         [e endEncoding];
@@ -53,13 +53,13 @@ static BOOL runStageWith(id<MTLCommandQueue> queue, id pipeline, Stage stage, id
     if (stage == kVertex) {
         [e setVertexBuffer:in offset:0 atIndex:0];
         [e setVertexBuffer:out offset:0 atIndex:1];
-        [e setVertexTexture:texture atIndex:0];
+        for (NSUInteger i = 0; i < textures.count; i++) [e setVertexTexture:textures[i] atIndex:i];
         for (NSUInteger i = 0; i < samplers.count; i++) [e setVertexSamplerState:samplers[i] atIndex:i];
         [e drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:kItems];
     } else {
         [e setFragmentBuffer:in offset:0 atIndex:0];
         [e setFragmentBuffer:out offset:0 atIndex:1];
-        [e setFragmentTexture:texture atIndex:0];
+        for (NSUInteger i = 0; i < textures.count; i++) [e setFragmentTexture:textures[i] atIndex:i];
         for (NSUInteger i = 0; i < samplers.count; i++) [e setFragmentSamplerState:samplers[i] atIndex:i];
         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     }
