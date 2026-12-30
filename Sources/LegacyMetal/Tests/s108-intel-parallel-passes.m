@@ -235,7 +235,7 @@ int main(int argc, char **argv) {
                     resolves(kPlaces[p], MTLStoreActionMultisampleResolve, later, parts), resolves(kPlaces[p], MTLStoreActionStoreAndMultisampleResolve, later, parts);
             }
             for (int load = MTLLoadActionDontCare; load <= MTLLoadActionClear; load++) colors(kPlane, load, parts);
-            multisampledDepth([dev.name hasSuffix:@"4000"] ? 0 : parts);  // Ivy Bridge: a known limit, not only of parallel passes
+            multisampledDepth(parts);
             layersAndCounts(parts);
         }
         if (wrong) return FAIL(bug, "%s: %d of %d checks wrong, first: %s", name, wrong, checks, firstWrong.UTF8String);
