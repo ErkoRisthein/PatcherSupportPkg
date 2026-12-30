@@ -1,13 +1,63 @@
-// n16-kepler-masked-draw-occlusion: an occlusion query over a draw with every writeMask none and no depth or stencil
-// must count its samples; Kepler counted none. Fix: MetalOldCompat item 66. Checks: RGBA8Unorm (1 and 4 samples) and
-// RGBA16Float; the attachment keeps its clear color. Argument: GPU name (default: NVIDIA).
+// n16-kepler-masked-draw-occlusion: an occlusion query over a draw with every writeMask none and no depth or stencil must count its
+// samples; after a clear, Kepler counted none or half of them for draws of up to 16x16 pixels. Fix: LegacyMetalCompat item 66.
+// Checks: the whole target in RGBA8Unorm (1 and 4 samples) and RGBA16Float, squares of 1 to 64 pixels in five formats; the attachment
+// keeps its clear color. Argument: GPU name (default: NVIDIA).
 #import "repro.h"
 
 static NSString *const src = @
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "vertex float4 vs(uint i [[vertex_id]]) { float2 p[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)}; return float4(p[i], 0.5, 1); }\n"
+    "vertex float4 square(uint i [[vertex_id]], constant float &side [[buffer(0)]]) {\n"
+    "    return float4(float2(i == 1 || i == 2 || i == 4, i == 2 || i == 4 || i == 5) * side * 2 - 1, 0.5, 1); }\n"
     "fragment float4 fs() { return float4(0.9, 0.1, 0.8, 0.3); }\n";
+
+// Squares of 1 to 64 pixels in a cleared 64x64 target, ten times each; returns what's wrong, or nil.
+static NSString *squares(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLCommandQueue> queue) {
+    const MTLPixelFormat formats[] = {MTLPixelFormatRGBA8Unorm, MTLPixelFormatBGRA8Unorm, MTLPixelFormatRGBA8Unorm_sRGB, MTLPixelFormatR8Unorm, MTLPixelFormatRGB10A2Unorm};
+    int wrong = 0, all = 0;
+    NSString *first = nil;
+    for (int f = 0; f < 5; f++) for (NSUInteger samples = 1; samples <= 4; samples += 3) {
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"square"];
+        pd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        pd.colorAttachments[0].pixelFormat = formats[f];
+        pd.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+        pd.rasterSampleCount = samples;
+        NSError *err = nil;
+        id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        if (!ps) return [@"pipeline: " stringByAppendingString:err.localizedDescription];
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:formats[f] width:64 height:64 mipmapped:NO];
+        td.textureType = samples > 1 ? MTLTextureType2DMultisample : MTLTextureType2D;
+        td.sampleCount = samples;
+        td.usage = MTLTextureUsageRenderTarget;
+        td.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> target = [dev newTextureWithDescriptor:td];
+        for (int size = 1; size <= 64; size *= 2) for (int i = 0; i < 10; i++) @autoreleasepool {
+            id<MTLBuffer> visibility = [dev newBufferWithLength:8 options:MTLResourceStorageModeShared];
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = target;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rp.visibilityResultBuffer = visibility;
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+            const float side = size / 64.0f;
+            [re setRenderPipelineState:ps];
+            [re setVertexBytes:&side length:sizeof side atIndex:0];
+            [re setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+            [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            [re endEncoding];
+            if (!reproRun(cb)) return @"command buffer failed";
+            const uint64_t counted = *(uint64_t *)visibility.contents, want = size * size * samples;
+            all++;
+            if (counted == want) continue;
+            wrong++;
+            first = first ?: [NSString stringWithFormat:@"format %lu, %lu samples, %dx%d pixels: %llu, want %llu", formats[f], samples, size, size, counted, want];
+        }
+    }
+    return wrong ? [NSString stringWithFormat:@"%d of %d small draws with writeMask none are counted wrong, first %@", wrong, all, first] : nil;
+}
 
 int main(int argc, char **argv) { @autoreleasepool {
     const char *bug = "n16-kepler-masked-draw-occlusion";
@@ -18,6 +68,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLLibrary> lib = [dev newLibraryWithSource:[reproUniqueComment() stringByAppendingString:src] options:nil error:&err];
     if (!lib) return FAIL(bug, "compile: %s", err.localizedDescription.UTF8String);
     id<MTLCommandQueue> queue = [dev newCommandQueue];
+    NSString *wrong = squares(dev, lib, queue);
+    if (wrong) return FAIL(bug, "%s: %s", name, wrong.UTF8String);
     struct { MTLPixelFormat format; NSUInteger samples; const char *what; } kinds[] = {
         {MTLPixelFormatRGBA8Unorm, 1, "RGBA8Unorm"}, {MTLPixelFormatRGBA8Unorm, 4, "RGBA8Unorm 4x MSAA"}, {MTLPixelFormatRGBA16Float, 1, "RGBA16Float"}};
     for (int k = 0; k < 3; k++) {
