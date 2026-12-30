@@ -6399,6 +6399,18 @@ static bool needed(LLVMModuleRef module) {
     return false;
 }
 
+// How many groups a threadgroup has: with groups of one that is its size, which the function may not know.
+static bool countsGroups(LLVMModuleRef module) {
+    bool counts = false;
+    rewriteEachArgument(module, [&](LLVMValueRef function, const std::vector<LLVMValueRef> &description) {
+        long param = description.size() < 2 ? -1 : metadataInt(description[0]);
+        if (function && param >= 0 && (unsigned long)param < LLVMCountParams(function) && LLVMGetFirstUse(LLVMGetParam(function, (unsigned)param)))
+            counts |= isString(description[1], "air.simdgroups_per_threadgroup") || isString(description[1], "air.dispatch_simdgroups_per_threadgroup");
+        return std::vector<LLVMValueRef>();  // unchanged
+    });
+    return counts;
+}
+
 // A thread's place in its group and in the threadgroup
 static void answerArguments(LLVMModuleRef module) {
     LLVMContextRef context = LLVMGetModuleContext(module);
@@ -6417,7 +6429,7 @@ static void answerArguments(LLVMModuleRef module) {
 }
 
 static unsigned makeGroupsOfOne(LLVMModuleRef module) {
-    if (disabled("INTEL_SIMD_GROUP_FIX") || !needed(module)) return 0;
+    if (disabled("INTEL_SIMD_GROUP_FIX") || !needed(module) || countsGroups(module)) return 0;  // else it fails to compile, as before
     unsigned answered = 0;
     LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
