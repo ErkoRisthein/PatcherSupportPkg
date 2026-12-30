@@ -2,7 +2,8 @@
 // part that stores, and in between they neither store nor load. That lost depth clears in the HiZ, and all that LegacyMetalCompat keeps in
 // temporaries for a pass. Fix: LegacyMetalCompat/IntelRenderPasses.m makes every part store and load. Checks: passes with 0 to 3 sub-encoders
 // that clear, load or don't care, into depth, stencil and color (levels, slices, 3D planes, two attachments, all layers at once), with
-// resolves, store actions given later and visibility counts. Argument: GPU name.
+// resolves, store actions given later and visibility counts. Each part keeps a command buffer until its pool drains, and a queue has only 64
+// of them: hence the pools. Argument: GPU name.
 #import "repro.h"
 
 enum { kSize = 32, kStrip = 8, kSamples = 4, kLayers = 3 };
@@ -115,7 +116,7 @@ static BOOL finish(id<MTLCommandBuffer> cb) {
     return !cb.error;
 }
 
-static void depthAndStencil(MTLPixelFormat format, Place place, BOOL used, int parts) {
+static void depthAndStencil(MTLPixelFormat format, Place place, BOOL used, int parts) { @autoreleasepool {
     const BOOL hasDepth = format != MTLPixelFormatStencil8, hasStencil = format != MTLPixelFormatDepth32Float;
     id<MTLTexture> target = texture(format, place, 1);
     MTLRenderPassDescriptor *(^clearing)(double) = ^(double value) {
@@ -133,8 +134,8 @@ static void depthAndStencil(MTLPixelFormat format, Place place, BOOL used, int p
     if (!finish(cb)) return;
     if (depth) depth([what stringByAppendingString:@" depth"], parts, 0.25, 0.5);
     if (stencil) stencil([what stringByAppendingString:@" stencil"], parts, 191 / 255.0, 127 / 255.0);
-}
-static void colors(Place place, MTLLoadAction load, int parts) {
+}}
+static void colors(Place place, MTLLoadAction load, int parts) { @autoreleasepool {
     id<MTLTexture> first = texture(MTLPixelFormatRGBA8Unorm, place, 1), second = texture(MTLPixelFormatR32Float, place, 1);
     MTLRenderPassDescriptor *(^pass)(MTLLoadAction, double) = ^(MTLLoadAction action, double value) {
         MTLRenderPassDescriptor *made = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -151,8 +152,8 @@ static void colors(Place place, MTLLoadAction load, int parts) {
     const double rest = load == MTLLoadActionClear ? 0.5 : load == MTLLoadActionLoad ? 1 : NAN;
     red([what stringByAppendingString:@" 0"], parts, 0.75, rest);
     number([what stringByAppendingString:@" 2"], parts, 0.75, rest);
-}
-static void resolves(Place place, MTLStoreAction action, BOOL later, int parts) {
+}}
+static void resolves(Place place, MTLStoreAction action, BOOL later, int parts) { @autoreleasepool {
     id<MTLTexture> multisampled = texture(MTLPixelFormatRGBA8Unorm, kPlaces[0], kSamples), resolved = texture(MTLPixelFormatRGBA8Unorm, place, 1);
     id<MTLTexture> again = texture(MTLPixelFormatRGBA8Unorm, kPlaces[0], 1);
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -174,8 +175,8 @@ static void resolves(Place place, MTLStoreAction action, BOOL later, int parts) 
     NSString *what = [NSString stringWithFormat:@"%s, %d parts, store action %lu given %s:", place.name, parts, (unsigned long)action, later ? "later" : "at once"];
     read([what stringByAppendingString:@" the resolved color"], parts, 0.75, 0.5);
     if (stores) kept([what stringByAppendingString:@" the stored color"], parts, 0.75, 0.5);
-}
-static void multisampledDepth(int parts) {
+}}
+static void multisampledDepth(int parts) { @autoreleasepool {
     id<MTLTexture> depth = texture(MTLPixelFormatDepth32Float, kPlaces[0], kSamples), shown = texture(MTLPixelFormatR32Float, kPlaces[0], 1);
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor], *show = [MTLRenderPassDescriptor renderPassDescriptor];
     attach(pass.depthAttachment, depth, kPlaces[0], MTLLoadActionClear);
@@ -190,8 +191,8 @@ static void multisampledDepth(int parts) {
     [encoder endEncoding];
     void (^read)(NSString *, int, double, double) = readBack(cb, shown, kPlaces[0], Number);
     if (finish(cb)) read([NSString stringWithFormat:@"%d parts: multisampled depth", parts], parts, 0.25, 0.5);
-}
-static void layersAndCounts(int parts) {
+}}
+static void layersAndCounts(int parts) { @autoreleasepool {
     const Place all = {"all layers", MTLTextureType2DArray, 1, 0, 0};
     id<MTLTexture> color = texture(MTLPixelFormatRGBA8Unorm, all, 1), depth = texture(MTLPixelFormatDepth32Float, all, 1);
     id<MTLBuffer> counts = [dev newBufferWithLength:4 * 8 options:MTLResourceStorageModeShared];
@@ -213,7 +214,7 @@ static void layersAndCounts(int parts) {
     }
     for (int part = 0; part < parts; part++)
         check([NSString stringWithFormat:@"%d parts: the visibility count of part %d", parts, part], ((uint64_t *)counts.contents)[part], kStrip * kSize * kLayers);
-}
+}}
 
 int main(int argc, char **argv) {
     @autoreleasepool {
