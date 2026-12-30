@@ -1,6 +1,6 @@
 // a39-amd-msaa-without-fmask: shaders must read every sample of a multisample texture that has no FMASK. The AMD driver describes a
-// texture's FMASK to shaders only if it has one, which depth and stencil never do. On the FirePro D300 and D500, reads of the others
-// reset the GPU. The R9 M370X passes with and without the fix, so there this test only shows that the fix does no harm.
+// texture's FMASK to shaders only if it has one, which depth and stencil never do. Reads of the others
+// return wrong samples or reset the GPU: always on the FirePro D300 and D500, on the R9 M370X only at times (then every run fails).
 // Depth comes first, while the driver has described nothing yet; then the same once color textures with an FMASK have come and
 // gone. Each texture is read by a kernel and, only if that was right, by a fragment function.
 // Fix: AMDBronzeCompat item 16. From turbogizzmo's AMDMTLFix and etho-ya's report. Argument: GPU name.
