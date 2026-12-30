@@ -1,7 +1,7 @@
 // n52-kepler-negative-array-layer: a texture-array sample or gather at a negative layer must read layer 0, as WebGPU
 // clamps; Kepler took the i32 layer as unsigned and read the last one. Fix: GeForceAIRCompat NVAIR_ARRAY_LAYER_CLAMP,
 // in WebKit's WebGPU shaders, whose buffers are called __ArgumentBuffer_<n>: in others such a layer is a large unsigned one, the last.
-// Checks: 2D-array sample, sample at a level and gather, cube-array sample, at layers -1 and -5. Argument: GPU name
+// Checks (the second half on Kepler only, other GPUs read layer 0 there or the last one): 2D-array sample, sample at a level and gather, cube-array sample, at layers -1 and -5. Argument: GPU name
 // (default: NVIDIA).
 #import "repro.h"
 
@@ -50,7 +50,8 @@ int main(int argc, char **argv) {
         id<MTLBuffer> in = [dev newBufferWithBytes:layers length:sizeof layers options:MTLResourceStorageModeShared];
         id<MTLBuffer> out = [dev newBufferWithLength:7 * 4 * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLCommandQueue> queue = [dev newCommandQueue];
-        for (int m = 0; m < 2; m++) {
+        const BOOL kepler = [dev.name containsString:@"NVIDIA"];
+        for (int m = 0; m < (kepler ? 2 : 1); m++) {
             id<MTLComputePipelineState> pipeline = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:m ? @"native" : @"webgpu"] error:&error];
             if (!pipeline) return FAIL(bug, "%s: pipeline: %s", name, error.localizedDescription.UTF8String);
             id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -73,7 +74,7 @@ int main(int argc, char **argv) {
                         return FAIL(bug, "%s: %s at layer %d in a %s shader read layer %d, want %d", name, what[k], layers[i], m ? "Metal" : "WebGPU", got, want);
                 }
         }
-        return PASS(bug, "%s: texture-array samples and gathers at negative layers read layer 0 for WebGPU, the last for Metal (2D array sample, at a level, gather; "
-                         "cube array sample)", name);
+        return PASS(bug, "%s: texture-array samples and gathers at negative layers read layer 0 for WebGPU%s (2D array sample, at a level, gather; "
+                         "cube array sample)", name, kepler ? ", the last for Metal" : "");
     }
 }
