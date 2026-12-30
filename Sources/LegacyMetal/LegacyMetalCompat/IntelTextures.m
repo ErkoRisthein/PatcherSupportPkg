@@ -242,6 +242,13 @@ static void fixQueries(uint32_t *sampler, uint32_t *target) {
     BOOL is2D = sampler[0] >> 29 == 1;
     if (firstLayer && is2D && target[3] >> 21 > depth) target[3] = (target[3] & 0x1fffff) | depth << 21;
 }
+// Vertex and fragment functions write to textures, and read read_write ones, through the state for targets. It says that there is one
+// level, so all others were out of reach. It gets the levels of the state for the sampler: the first one and how many follow. (i118)
+static void reachAllLevels(const uint32_t *sampler, uint32_t *target, id<MTLTexture> texture) {
+    enum { kLevels = 0xff };
+    if (texture.mipmapLevelCount < 2 || !(texture.usage & MTLTextureUsageShaderWrite) || switchedOff("LEGACY_METAL_INTEL_WRITABLE_LEVELS")) return;
+    target[5] = (target[5] & ~(uint32_t)kLevels) | (sampler[5] & kLevels);
+}
 // Stencil views get the depth plane's horizontal mip alignment of 4, but the stencil plane is laid out with 8. (s43)
 static void alignStencil(uint32_t *sampler, MTLPixelFormat format) {
     if (format == MTLPixelFormatX32_Stencil8 || format == MTLPixelFormatX24_Stencil8) sampler[0] |= 1u << 15;
@@ -260,6 +267,7 @@ static void surfaceState(id self, SEL _cmd) {
     originalSurfaceState(self, _cmd);
     void *texture = (__bridge void *)self;
     fixQueries(samplerState(texture), targetState(texture));
+    reachAllLevels(samplerState(texture), targetState(texture), self);
     alignStencil(samplerState(texture), ((id<MTLTexture>)self).pixelFormat);
 }
 
