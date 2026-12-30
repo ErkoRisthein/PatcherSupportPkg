@@ -1,10 +1,12 @@
-// n90-kepler-compile-errors: a shader NVIDIA's compiler can't build has to fail at once and say why.
+// n90-kepler-compile-errors: a shader the GPU's compiler can't build has to fail at once and say why.
 // 1. When the compiler refuses a shader, its reason comes through the last of its twelve arguments. Our hook around it (n71) passed
 //    eleven: the reason was lost ("Compilation failed") and written to whatever address was on the stack.
 // 2. A texture function its library has no code for (atomics on 3D, 1D and array textures) crashes it, and with it the compiler
 //    service, which macOS starts again only after 10 seconds: each such shader kept the app waiting for 20.
-// Fix: GeForceAIRCompat passes all twelve, and NVAIR_REFUSE_MISSING. Checks: both kinds fail within seconds with the function's or
-// argument's name, the same call in code that is never reached is fine, and the shader after each compiles.
+// 3. A call through a function table crashes Intel's in the same way.
+// Fix: GeForceAIRCompat passes all twelve, and NVAIR_REFUSE_MISSING; IntelTextureAtomics, INTEL_REFUSE_TABLES_FIX. Checks: both kinds
+// fail within seconds with the function's or argument's name, or build; the same call in code that is never reached is fine, and the
+// shader after each compiles.
 // Argument: GPU name (default: NVIDIA).
 #import "repro.h"
 
@@ -37,6 +39,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         {"texture2d_array", "uint2(i & 7), i & 1", "texture_2d_array"}, {"texture1d", "i & 7", "texture_1d"}, {NULL, NULL, "visible_function_table"},
     };
     enum { kCount = sizeof kKinds / sizeof *kKinds, kMostSeconds = 8 };
+    int refused = 0;
     for (int r = 0; r < kCount; r++) {
         NSString *source = [kKinds[r].type ? kAtomics : kSource stringByReplacingOccurrencesOfString:@"ROUND" withString:@(r).stringValue];
         if (kKinds[r].type) {
@@ -49,7 +52,8 @@ int main(int argc, char **argv) { @autoreleasepool {
         NSDate *start = [NSDate date];
         NSString *reason = build(dev, library, @"refused", true);
         double seconds = -start.timeIntervalSinceNow;
-        if (!reason) return SKIP(bug, "%s compiles %s", name, kKinds[r].reason);
+        if (!reason) continue;
+        refused++;
         if (![reason containsString:@(kKinds[r].reason)])
             return FAIL(bug, "%s: %s: the reason is lost, Metal says \"%s\" (after %.0f s)", name, kKinds[r].reason, reason.UTF8String, seconds);
         if (seconds > kMostSeconds) return FAIL(bug, "%s: %s: refused only after %.0f s", name, kKinds[r].reason, seconds);
@@ -57,5 +61,6 @@ int main(int argc, char **argv) { @autoreleasepool {
             return FAIL(bug, "%s: %s in code that is never reached: %s", name, kKinds[r].reason, reason.UTF8String);
         if ((reason = build(dev, library, @"fine", true))) return FAIL(bug, "%s: the shader after a refused one failed: %s", name, reason.UTF8String);
     }
-    return PASS(bug, "%s: %d shaders it can't build were refused at once with the reason, and the ones after them compiled", name, (int)kCount);
+    if (!refused) return SKIP(bug, "%s compiles all of them", name);
+    return PASS(bug, "%s: %d of %d shaders were refused at once with the reason, and the ones after them compiled", name, refused, (int)kCount);
 }}
