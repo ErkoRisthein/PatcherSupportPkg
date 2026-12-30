@@ -425,9 +425,24 @@ static void nvVolumeT2B(id self, SEL _cmd, id t, NSUInteger slice, NSUInteger le
         NVO(origNVVolumeT2B)(self, _cmd, t, slice, level, MTLOriginMake(origin.x, origin.y, origin.z + z), MTLSizeMake(size.width, size.height, 1),
                         buffer, offset + z * image, row, image);
 }
+// The command buffer of the stencil copy being encoded on this thread, if it retains nothing: the driver copies stencil out of a combined
+// texture through a view that it lets go of after encoding, and the copy read zeros once something else had its place. nvNewView, which
+// makes the view, keeps it. Test: a38.
+static __thread void *nvStencilCopy;
+static void *nvUnretainedCommandBuffer(id encoder) {
+    if (![encoder respondsToSelector:@selector(commandBuffer)]) return NULL;
+    id<MTLCommandBuffer> commandBuffer = ((id (*)(id, SEL))objc_msgSend)(encoder, @selector(commandBuffer));
+    return commandBuffer.retainedReferences ? NULL : (__bridge void *)commandBuffer;
+}
 static void nvVolumeT2BOptions(id self, SEL _cmd, id t, NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLSize size, id buffer,
                                NSUInteger offset, NSUInteger row, NSUInteger image, MTLBlitOption options) {
     options = nvDepthOnlyOption(t, options);  // item 80
+    if (options & MTLBlitOptionStencilFromDepthStencil) {  // never a 3D texture
+        nvStencilCopy = nvUnretainedCommandBuffer(self);
+        NVO(origNVVolumeT2BOptions)(self, _cmd, t, slice, level, origin, size, buffer, offset, row, image, options);
+        nvStencilCopy = NULL;
+        return;
+    }
     if (!nvVolumeSplit(t, size, row, image))
         return NVO(origNVVolumeT2BOptions)(self, _cmd, t, slice, level, origin, size, buffer, offset, row, image, options);
     for (NSUInteger z = 0; z < size.depth; z++)
@@ -661,11 +676,13 @@ static id nvNewViewRange(id self, SEL _cmd, MTLPixelFormat format, MTLTextureTyp
 static id (*origNVNewView)(id, SEL, MTLPixelFormat) RETURNS_RETAINED;
 static id nvNewView(id self, SEL _cmd, MTLPixelFormat format) RETURNS_RETAINED;
 static id nvNewView(id self, SEL _cmd, MTLPixelFormat format) {
-    id<MTLTexture> view = self;
-    if (!view.parentTexture) return origNVNewView(self, _cmd, format);
-    BOOL cube = view.textureType == MTLTextureTypeCube || view.textureType == MTLTextureTypeCubeArray;
-    return nvNewViewRange(self, @selector(newTextureViewWithPixelFormat:textureType:levels:slices:), format, view.textureType,
-                          NSMakeRange(0, view.mipmapLevelCount), NSMakeRange(0, view.arrayLength * (cube ? 6 : 1)));
+    id<MTLTexture> texture = self, view;
+    BOOL cube = texture.textureType == MTLTextureTypeCube || texture.textureType == MTLTextureTypeCubeArray;
+    if (!texture.parentTexture) view = origNVNewView(self, _cmd, format);
+    else view = nvNewViewRange(self, @selector(newTextureViewWithPixelFormat:textureType:levels:slices:), format, texture.textureType,
+                               NSMakeRange(0, texture.mipmapLevelCount), NSMakeRange(0, texture.arrayLength * (cube ? 6 : 1)));
+    if (nvStencilCopy) keepUntilCompleted((__bridge id<MTLCommandBuffer>)nvStencilCopy, view);
+    return view;
 }
 static void keplerViewsOfViews(void) {
     static const char *const kTexture = "NVMTLTexture", *const kFormatView = "newTextureViewWithPixelFormat:",
