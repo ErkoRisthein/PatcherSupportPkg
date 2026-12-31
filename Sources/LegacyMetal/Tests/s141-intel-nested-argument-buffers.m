@@ -1,8 +1,8 @@
 // s141-intel-nested-argument-buffers: on Ivy Bridge, shaders that read textures or buffers through an argument buffer that another one points to failed to
 // build, and the other members were bound at wrong places. Checks: textures, constants, buffers and arrays of textures of the inner one, through a pointer,
-// a reference and an array of pointers, three levels deep, and the outer one's own members, in kernels, fragment and vertex functions; encoders from
-// newArgumentEncoderForBufferAtIndex:. Without the fix the GPU may hang: on Intel this runs only with S141_ANY_GPU=1 (WAY=<name's start>: one alone).
-// Fix: LegacyMetalCompat (IvyBridgeArgument*.m) and IntelTextureAtomics (ivbArgumentBuffers). Argument: GPU name.
+// a reference and an array of pointers, constants of one that a variable picks, three levels deep, and the outer one's own members, in kernels, fragment and
+// vertex functions; encoders from newArgumentEncoderForBufferAtIndex:. Without the fix the GPU may hang: on Intel this runs only with S141_ANY_GPU=1
+// (WAY=<name's start>: one alone). Fix: LegacyMetalCompat (IvyBridgeArgument*.m) and IntelTextureAtomics (ivbArgumentBuffers). Argument: GPU name.
 #import "repro.h"
 
 enum { kSide = 8, kThreads = kSide * kSide, kInners = 4, kStep = 256 };
@@ -25,6 +25,7 @@ static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace meta
     "READS(buffer, a.in->more[i])\n"
     "READS(reference, a.ref.t.read(place(i)).x + a.ref.k + a.ref.more[i])\n"
     "READS(several, a.several[0]->t.read(place(i)).x * 1000 + a.several[1]->t.read(place(i)).x)\n"
+    "READS(picked, a.several[i & 1]->k)\n"
     "READS(deep, a.in->deep->t.read(place(i)).x + a.several[1]->deep->value)\n"
     "READS(list, a.in->list[i & 1].read(place(i)).x)\n"
     "READS(own, a.t.read(place(i)).x)\n"
@@ -86,6 +87,7 @@ static uint32_t wanted(NSString *way, uint32_t i) {
     if ([way isEqual:@"buffer"]) return moreOf(0, i);
     if ([way isEqual:@"reference"]) return texel(5, i) + constantOf(1) + moreOf(1, i);
     if ([way isEqual:@"several"]) return texel(9, i) * 1000 + texel(13, i);
+    if ([way isEqual:@"picked"]) return constantOf(2 + (i & 1));
     if ([way isEqual:@"deep"]) return texel(4, i) + deepValueOf(3);
     if ([way isEqual:@"list"]) return texel(2 + (i & 1), i);
     if ([way isEqual:@"own"]) return texel(40, i);

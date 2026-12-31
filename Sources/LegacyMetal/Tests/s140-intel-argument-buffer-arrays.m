@@ -1,16 +1,18 @@
-// s140-intel-argument-buffer-arrays: on Ivy Bridge, arrays of textures and samplers in argument buffers were read at places that no texture has, and shaders
-// that write to such arrays failed to build. Checks: elements at fixed places, picked by a constant and picked by each thread, in kernels, fragment and
-// vertex functions; arrays passed by reference and by value; members after the arrays; an array too long for the driver beside others; the app's own
-// texture among the hidden ones, there before and after. Without the fix the GPU may hang: on Intel this runs only with S140_ANY_GPU=1 (WAY=<name's
+// s140-intel-argument-buffer-arrays: on Ivy Bridge, arrays of textures and samplers in argument buffers were read at places that no texture has, as were
+// buffers that a variable picks from an array there, and shaders that write to such arrays of textures failed to build. Checks: elements at fixed places,
+// picked by a constant and picked by each thread, in kernels, fragment and vertex functions; arrays passed by reference and by value; arrays of one;
+// members after the arrays; an array too long for the driver beside others; the app's own texture among the hidden ones, there before and after. Without the fix the GPU may hang: on Intel this runs only with S140_ANY_GPU=1 (WAY=<name's
 // start>: one alone). Fix: LegacyMetalCompat (IvyBridgeArgumentBindings.m) and IntelTextureAtomics (ivbArgumentBuffers). Argument: GPU name.
 #import "repro.h"
 
 enum { kElements = 3, kSide = 8, kThreads = kSide * kSide, kOwnSlot = 29, kLong = 40, kPicked = 1 };
-enum { kSingle = 3, kMore = 4, kIndex = 6, kSamplers = 7, kColorId = 9, kOut = 10 };  // ids in Set
+enum { kSingle = 3, kMore = 4, kIndex = 6, kSamplers = 7, kColorId = 9, kOut = 10, kBuffers = 11, kLone = 14, kHalves = 15 };  // ids in Set
 static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace metal;\n"
     "typedef array<texture2d<uint>, 3> Three;\n"
     "struct Set { Three t [[id(0)]]; texture2d<uint> single [[id(3)]]; array<texture2d<uint>, 2> more [[id(4)]]; constant uint &e [[id(6)]];\n"
-    "             array<sampler, 2> samplers [[id(7)]]; texture2d<float> color [[id(9)]]; device uint *out [[id(10)]]; };\n"
+    "             array<sampler, 2> samplers [[id(7)]]; texture2d<float> color [[id(9)]]; device uint *out [[id(10)]];\n"
+    "             array<constant uint *, 3> buffers [[id(11)]]; array<texture2d<uint>, 1> lone [[id(14)]];\n"
+    "             array<device uint *, 2> halves [[id(15)]]; };\n"
     "struct Long { array<texture2d<uint>, 40> t [[id(0)]]; texture2d<uint> single [[id(40)]]; device uint *out [[id(41)]]; };\n"
     "struct Written { array<texture2d<uint, access::write>, 3> t [[id(0)]]; constant uint &e [[id(6)]]; };\n"
     "struct Both { array<texture2d<uint, access::read_write>, 3> t [[id(0)]]; constant uint &e [[id(6)]]; };\n"
@@ -32,12 +34,17 @@ static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace meta
     "READS(single, a.single.read(place(i)).x)\n"
     "READS(reference, byReference(a.t, i))\n"
     "READS(copy, byValue(a.t, i))\n"
+    "READS(buffers, a.buffers[i % 3][i])\n"
+    "READS(bufferConstant, a.buffers[a.e][i])\n"
+    "READS(bufferFixed, a.buffers[2][i])\n"
+    "READS(lone, a.lone[0].read(place(i)).x)\n"
     "READS(samplers, uint(a.color.sample(a.samplers[i & 1], float2(1.5), level(0)).x * 8))\n"
     "#define WRITES(set, name, ...) \\\n"
     "  static void name(constant set &a, uint i) { __VA_ARGS__; } \\\n"
     "  kernel void kernel_##name(uint i [[thread_position_in_grid]], constant set &a [[buffer(0)]]) { name(a, i); } \\\n"
     "  fragment float4 fragment_##name(float4 at [[position]], constant set &a [[buffer(0)]]) { name(a, PIXEL); return 1; } \\\n"
     "  vertex Out vertex_##name(uint i [[vertex_id]], constant set &a [[buffer(0)]]) { name(a, i); return {float4(0), 1}; }\n"
+    "WRITES(Set, halves, a.halves[i >> 5][i & 31] = value(i, 6))\n"  // of `out`
     "WRITES(Written, write_fixed, a.t[0].write(value(i, 0), place(i)); a.t[1].write(value(i, 1), place(i)); a.t[2].write(value(i, 2), place(i)))\n"
     "WRITES(Written, write_constant, a.t[a.e].write(value(i, a.e), place(i)))\n"
     "WRITES(Written, write_picked, a.t[i % 3].write(value(i, i % 3), place(i)))\n"
@@ -52,7 +59,7 @@ static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace meta
 
 static id<MTLDevice> device;
 static id<MTLLibrary> library;
-static id<MTLBuffer> out, ownOut, picked;
+static id<MTLBuffer> out, ownOut, picked, values;  // values: the texels of the elements, one after the other
 static id<MTLTexture> elements[kElements], more[2], single, own, color;
 static id<MTLSamplerState> samplers[2];
 static id<MTLComputePipelineState> ownAgain;
@@ -72,6 +79,8 @@ static void makeResources(void) {
     ownOut = [device newBufferWithLength:kThreads * 4 options:MTLResourceStorageModeShared];
     const uint32_t index = kPicked;
     picked = [device newBufferWithBytes:&index length:4 options:MTLResourceStorageModeShared];
+    values = [device newBufferWithLength:kElements * kThreads * 4 options:MTLResourceStorageModeShared];
+    for (uint32_t k = 0; k < kElements * kThreads; k++) ((uint32_t *)values.contents)[k] = valueOf(k % kThreads, k / kThreads);
     more[0] = textureOf(4, YES), more[1] = textureOf(5, YES), single = textureOf(6, YES), own = textureOf(7, YES);
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:1 height:1 mipmapped:NO];
     d.storageMode = MTLStorageModeManaged;
@@ -97,12 +106,15 @@ static id<MTLBuffer> argumentsFor(id<MTLFunction> function, BOOL isRead) {
     if (!isRead) return buffer;
     [encoder setTexture:single atIndex:kSingle], [encoder setTextures:more withRange:NSMakeRange(kMore, 2)];
     [encoder setSamplerStates:samplers withRange:NSMakeRange(kSamplers, 2)], [encoder setTexture:color atIndex:kColorId], [encoder setBuffer:out offset:0 atIndex:kOut];
+    for (NSUInteger e = 0; e < kElements; e++) [encoder setBuffer:values offset:e * kThreads * 4 atIndex:kBuffers + e];
+    [encoder setTexture:more[1] atIndex:kLone];
+    for (NSUInteger half = 0; half < 2; half++) [encoder setBuffer:out offset:half * kThreads / 2 * 4 atIndex:kHalves + half];
     return buffer;
 }
 static void useAll(id encoder, BOOL isRead) {
     const MTLResourceUsage usage = isRead ? MTLResourceUsageRead | MTLResourceUsageSample : MTLResourceUsageWrite;
     for (int e = 0; e < kElements; e++) [encoder useResource:elements[e] usage:usage];
-    for (id<MTLResource> r in @[more[0], more[1], single, color, picked]) [encoder useResource:r usage:MTLResourceUsageRead | MTLResourceUsageSample];
+    for (id<MTLResource> r in @[more[0], more[1], single, color, picked, values]) [encoder useResource:r usage:MTLResourceUsageRead | MTLResourceUsageSample];
     [encoder useResource:out usage:MTLResourceUsageWrite];
 }
 static id<MTLRenderPipelineState> renderPipeline(id<MTLFunction> function, NSError **error) {
@@ -138,11 +150,12 @@ static void encodeKernel(id<MTLCommandBuffer> commands, id<MTLComputePipelineSta
     [encoder endEncoding];
 }
 static uint32_t wanted(NSString *way, uint32_t i) {
-    if ([way isEqual:@"fixed"]) return valueOf(i, 2);
-    if ([way isEqual:@"constant"]) return valueOf(i, kPicked);
+    if ([way isEqual:@"fixed"] || [way isEqual:@"bufferFixed"]) return valueOf(i, 2);
+    if ([way isEqual:@"constant"] || [way isEqual:@"bufferConstant"]) return valueOf(i, kPicked);
     if ([way isEqual:@"two"]) return valueOf(i, i % 3) * 1000 + valueOf(i, 4 + (i & 1));
     if ([way isEqual:@"among"]) return valueOf(i, i % 3) * 1000 + valueOf(i, 7);
-    if ([way isEqual:@"single"] || [way isEqual:@"long"]) return valueOf(i, 6);
+    if ([way isEqual:@"single"] || [way isEqual:@"long"] || [way isEqual:@"halves"]) return valueOf(i, 6);
+    if ([way isEqual:@"lone"]) return valueOf(i, 5);
     if ([way isEqual:@"samplers"]) return i & 1 ? 8 : 0;
     return valueOf(i, i % 3);
 }
@@ -198,6 +211,6 @@ int main(int argc, char **argv) {
         }
         if (!ways) return FAIL(bug, "no way's name starts with %s", getenv("WAY"));
         if (faults.count) return FAIL(bug, "%s: %lu fault(s) in %u ways: %s", device.name.UTF8String, faults.count, ways, [faults componentsJoinedByString:@", "].UTF8String);
-        return PASS(bug, "%s: %u ways to use arrays of textures and samplers in argument buffers right", device.name.UTF8String, ways);
+        return PASS(bug, "%s: %u ways to use arrays of textures, samplers and buffers in argument buffers right", device.name.UTF8String, ways);
     }
 }
