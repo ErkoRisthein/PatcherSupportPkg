@@ -1,7 +1,8 @@
 // argumentfuzz: random argument buffers, read by random kernels, vertex and fragment functions, compared with what the CPU put there.
 // Argument buffers hold constants of several types, textures, buffers, arrays of both and pointers to (arrays of) other argument buffers, with ids in
 // order or with gaps, beside textures and buffers bound directly at random places. Shaders only read, so that a fault shows as a wrong number.
-// argumentfuzz <first seed> <last seed> [GPU name] [SHOW=1: print the shaders]
+// argumentfuzz <first seed> <last seed> [GPU name] [SHOW=1: print the shaders] [CHOICES=1: also choices between members, i153]
+// [BUILD=1: only build them]
 #import "../repro.h"
 
 enum { kSide = 8, kThreads = kSide * kSide, kMaxTextures = 22, kMaxBuffers = 9 };  // a vertex function has 14 places for buffers here
@@ -170,6 +171,45 @@ static NSString *randomRead(Content *content, NSString *way, Value *value) {  //
     return constantRead(m, name, lane);
 }
 
+static NSString *const kTexelRead = @".read(uint2(i % 8, i / 8)).x", *const kNumberRead = @"[i]";
+typedef struct { NSString *condition; BOOL (^holds)(uint32_t i); } Condition;
+static Condition randomCondition(void) {
+    const uint32_t bit = 1u << randomBelow(4), limit = randomBelow(kThreads);
+    switch (randomBelow(4)) {
+        case 0: return (Condition){@"pick & 1", ^BOOL(uint32_t i) { return kPick & 1; }};
+        case 1: return (Condition){[NSString stringWithFormat:@"i < %u", limit], ^BOOL(uint32_t i) { return i < limit; }};
+        default: return (Condition){[NSString stringWithFormat:@"i & %u", bit], ^BOOL(uint32_t i) { return (i & bit) != 0; }};
+    }
+}
+// Two or three textures, or buffers, that threads choose from before they read: statements for `r`, or nil if the argument buffers have no such members
+static NSString *randomChoice(Content *__strong *contents, uint32_t count, uint32_t number, Value *value) {
+    NSString *const read = isChance(65) ? kTexelRead : kNumberRead;
+    NSMutableArray<NSString *> *members = [NSMutableArray array];
+    NSMutableArray<Value> *held = [NSMutableArray array];
+    const NSUInteger wanted = 2 + isChance(35);
+    for (int k = 0; k < 60 && members.count < wanted; k++) {
+        const uint32_t a = randomBelow(count);
+        Value found = nil;
+        NSString *text = randomRead(contents[a], [NSString stringWithFormat:@"a%u.", a], &found);
+        if (![text hasSuffix:read]) continue;
+        [members addObject:[text substringToIndex:text.length - read.length]], [held addObject:found];
+    }
+    if (members.count < wanted) return nil;
+    const Condition first = randomCondition(), second = randomCondition();
+    BOOL (^isFirst)(uint32_t) = first.holds, (^isSecond)(uint32_t) = second.holds;
+    Value one = held[0], two = held[1], three = held.lastObject;
+    *value = ^(uint32_t i) { return isFirst(i) ? one(i) : wanted == 2 || isSecond(i) ? two(i) : three(i); };
+    NSString *name = [NSString stringWithFormat:@"c%u", number], *type = read == kTexelRead ? @"texture2d<uint>" : @"constant uint *";
+    NSString *note = isChance(40) ? [NSString stringWithFormat:@"out[i + %d] = %u; ", kThreads, number] : @"";
+    NSString *rest = wanted == 2 ? [NSString stringWithFormat:@"%@ = %@;", name, members[1]]
+                     : isChance(50) ? [NSString stringWithFormat:@"%@ = %@ ? %@ : %@;", name, second.condition, members[1], members[2]]
+                     : [NSString stringWithFormat:@"if (%@) %@ = %@; else %@ = %@;", second.condition, name, members[1], name, members[2]];
+    NSString *choice = wanted == 2 && isChance(50) ? [NSString stringWithFormat:@"%@ %@ = %@ ? %@ : %@;", type, name, first.condition, members[0], members[1]]
+                       : isChance(50) ? [NSString stringWithFormat:@"%@ %@; if (%@) { %@%@ = %@; } else { %@ }", type, name, first.condition, note, name, members[0], rest]
+                       : [NSString stringWithFormat:@"%@ %@ = %@; if (!(%@)) { %@%@ }", type, name, members[0], first.condition, note, rest];
+    return [NSString stringWithFormat:@"    %@\n    r = r * 7 + %@%@;\n", choice, name, read];
+}
+
 typedef struct { uint32_t argument[2], count, texture, buffer, out, pick; } Places;  // indices of what the function is given directly
 static uint32_t freePlace(uint32_t *taken, uint32_t limit) {
     uint32_t place;
@@ -220,6 +260,11 @@ static int runSeed(uint32_t seed) {  // the number of wrong threads, or -1
     NSMutableArray<Value> *values = [NSMutableArray array];
     for (uint32_t r = 0, count = 2 + randomBelow(6); r < count; r++) {
         Value value = nil;
+        NSString *choice = getenv("CHOICES") && isChance(60) ? randomChoice(contents, at.count, r, &value) : nil;
+        if (choice) {
+            [reads appendString:choice], [values addObject:value];
+            continue;
+        }
         const uint32_t a = randomBelow(at.count);
         [reads appendFormat:@"    r = r * 7 + %@;\n", randomRead(contents[a], [NSString stringWithFormat:@"a%u.", a], &value)];
         [values addObject:value];
@@ -239,7 +284,8 @@ static int runSeed(uint32_t seed) {  // the number of wrong threads, or -1
     if (stage) d.vertexFunction = stage == 2 ? function : [library newFunctionWithName:@"whole"], d.fragmentFunction = stage == 2 ? [library newFunctionWithName:@"white"] : function;
     id pipeline = stage ? [device newRenderPipelineStateWithDescriptor:d error:&error] : (id)[device newComputePipelineStateWithFunction:function error:&error];
     if (!pipeline) return printf("%u: not built: %s\n", seed, error.localizedDescription.UTF8String), -1;
-    id<MTLBuffer> out = [device newBufferWithLength:kThreads * 4 options:MTLResourceStorageModeShared], pick = [device newBufferWithBytes:&kPick length:4 options:MTLResourceStorageModeShared];
+    if (getenv("BUILD")) return printf("%u built\n", seed), 0;
+    id<MTLBuffer> out = [device newBufferWithLength:2 * kThreads * 4 options:MTLResourceStorageModeShared], pick = [device newBufferWithBytes:&kPick length:4 options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> commands = [[device newCommandQueue] commandBuffer];
     id encoder;
     if (stage) {
@@ -286,6 +332,7 @@ int main(int argc, char **argv) {
     device = reproDevice(argc > 3 ? 2 : 1, name, "Intel");
     if (!device) return printf("no such GPU\n"), 77;
     int faults = 0, count = 0;
+    setvbuf(stdout, NULL, _IOLBF, 0);  // nothing is lost if a seed ends the process
     for (uint32_t seed = (uint32_t)atoi(argv[1]); seed <= (uint32_t)atoi(argv[2]); seed++, count++) @autoreleasepool { faults += runSeed(seed) != 0; }
     printf("%d seeds, %d wrong or not built\n", count, faults);
     return faults != 0;
