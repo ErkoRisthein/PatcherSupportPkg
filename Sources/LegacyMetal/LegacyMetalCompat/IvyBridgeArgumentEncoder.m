@@ -1,6 +1,5 @@
 // The argument encoders Ivy Bridge's driver lacks. An argument buffer has its struct's C layout; a buffer, texture or sampler in
 // it is a token (resource id << 32 | buffer offset) that IvyBridgeArgumentBindings.m turns into a binding at each draw.
-// Not covered: nested argument buffers.
 #import "IvyBridgeArgumentBuffers.h"
 #include <os/lock.h>
 
@@ -93,6 +92,19 @@ void abFlatten(MTLStructType *type, NSUInteger idBase, NSMutableData *slots, NSU
     *outAlign = maxAlign;
 }
 
+MTLStructType *abInnerArgumentBuffer(MTLStructType *type, NSUInteger memberId) {
+    for (MTLStructMember *m in type.members) {
+        MTLPointerType *pointer = m.dataType == MTLDataTypePointer && m.argumentIndex == memberId ? m.pointerType : nil;
+        MTLStructMember *elements = m.dataType == MTLDataTypeStruct && m.structType.members.count == 1 ? m.structType.members.firstObject : nil;
+        if (elements.dataType == MTLDataTypeArray && elements.arrayType.elementType == MTLDataTypePointer) {  // metal::array
+            const NSUInteger first = m.argumentIndex + elements.argumentIndex, stride = MAX(elements.arrayType.argumentIndexStride, (NSUInteger)1);
+            if (memberId >= first && (memberId - first) / stride < elements.arrayType.arrayLength) pointer = elements.arrayType.elementPointerType;
+        }
+        if (pointer) return pointer.elementIsArgumentBuffer ? pointer.elementStructType : nil;
+    }
+    return nil;
+}
+
 // Buffers, textures and samplers named by tokens: a weak table, so a token left behind by a freed one names nothing.
 static os_unfair_lock resourcesLock = OS_UNFAIR_LOCK_INIT;
 static NSPointerArray *resources;  // by id; 0 is none
@@ -124,6 +136,7 @@ id abResourceForToken(uint64_t token) {
 NAMED_FOR_DRIVER("IvyBridgeArgumentLayout")
 @interface IvyBridgeArgumentLayout : _MTLIndirectArgumentBufferLayout {
   @public
+    MTLStructType *type;
     NSData *slots;
     NSUInteger size, align;
 }
@@ -134,6 +147,7 @@ NAMED_FOR_DRIVER("IvyBridgeArgumentLayout")
     NSMutableData *flat = [NSMutableData data];
     NSUInteger s = 0, a = 1;
     abFlatten(structType, 0, flat, &s, &a);
+    type = structType;
     slots = flat;
     size = MAX(s, (NSUInteger)8);
     align = MAX(a, (NSUInteger)8);
@@ -152,6 +166,8 @@ NAMED_FOR_DRIVER("IvyBridgeArgumentLayout")
     return s ? s->offset : NSNotFound;
 }
 @end
+
+static id newEncoderForStruct(id<MTLDevice> device, MTLStructType *type) NS_RETURNS_RETAINED;
 
 NAMED_FOR_DRIVER("IvyBridgeArgumentEncoder")
 @interface IvyBridgeArgumentEncoder : _MTLIndirectArgumentEncoder {
@@ -204,7 +220,10 @@ NAMED_FOR_DRIVER("IvyBridgeArgumentEncoder")
 - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained[])samplers withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++) [self setSamplerState:samplers[i] atIndex:range.location + i];
 }
-- (id<MTLArgumentEncoder>)newArgumentEncoderForBufferAtIndex:(NSUInteger)index { return nil; }
+- (id<MTLArgumentEncoder>)newArgumentEncoderForBufferAtIndex:(NSUInteger)index {
+    MTLStructType *inner = abInnerArgumentBuffer(argumentLayout->type, index);
+    return inner ? newEncoderForStruct([(id<MTLArgumentEncoder>)self device], inner) : nil;
+}
 @end
 
 static id newLayout(id self, SEL _cmd, MTLStructType *type) NS_RETURNS_RETAINED;
@@ -216,6 +235,9 @@ static id newLayout(id self, SEL _cmd, MTLStructType *type) {
 static id newEncoder(id self, SEL _cmd, id layout) NS_RETURNS_RETAINED;
 static id newEncoder(id self, SEL _cmd, id layout) {
     return [layout isKindOfClass:[IvyBridgeArgumentLayout class]] ? [[IvyBridgeArgumentEncoder alloc] initWithLayout:layout device:self] : nil;
+}
+static id newEncoderForStruct(id<MTLDevice> device, MTLStructType *type) {
+    return [[IvyBridgeArgumentEncoder alloc] initWithLayout:newLayout(device, NULL, type) device:device];
 }
 
 void installIvyBridgeArgumentEncoders(Class device) {

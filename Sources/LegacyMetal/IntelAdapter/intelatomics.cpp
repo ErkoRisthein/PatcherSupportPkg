@@ -2569,8 +2569,10 @@ static unsigned moveEmulatedReferenceSlotsToLocation(LLVMModuleRef module) {
 // pointer member was read as an offset into the argument buffer itself, and vertex and fragment functions failed to
 // build (i85, s61; WebKit's ANGLE puts every WebGL 2 uniform block in one). Each pointer member becomes a hidden buffer
 // parameter __ivbab_<argument buffer index>_<id> at a free buffer index counted down from 30 (vertex functions keep
-// 0-16 for vertex buffers), which LegacyMetalCompat/IvyBridgeArgumentBindings.m binds; texture and sampler members, which crashed the compiler service, likewise become hidden texture and sampler
-// parameters counted down from 30 and 15 (s86). Constants stay in the argument buffer.
+// 0-16 for vertex buffers), which LegacyMetalCompat/IvyBridgeArgumentBindings.m binds; texture and sampler members,
+// which crashed the compiler service, likewise become hidden texture and sampler parameters counted down from 30 and 15
+// (s86), and arrays of them arrays (s140). An argument buffer that a member points to becomes a hidden parameter first,
+// then its members do (s141). Constants stay in the argument buffer.
 // (LLVMGetAttributeCountAtIndex dereferences an empty attribute set in this LLVM, so the attributes go over whole)
 extern "C" void functionCopyAttributesFrom(void *function, const void *source) asm("__ZN4llvm8Function18copyAttributesFromEPKNS_11GlobalValueE");
 extern "C" void basicBlockInsertInto(void *block, void *function, void *before) asm("__ZN4llvm10BasicBlock10insertIntoEPNS_8FunctionEPS0_");
@@ -2585,6 +2587,7 @@ struct ArgumentBufferSlot {  // one pointer or handle of an argument buffer, rea
     LLVMValueRef kindNode;  // the member's !{n, !"air.buffer", !"air.location_index", id, count, ...}
     LLVMValueRef param = nullptr;
     LLVMTypeRef type = nullptr;  // the pointer or handle type at the path: the hidden parameter's type
+    unsigned count = 0;  // of an array of textures or samplers, whose path leads to the array: its length
 };
 
 
@@ -2607,9 +2610,10 @@ static bool structInfoMembers(LLVMValueRef info, std::vector<StructInfoMember> &
     }
     return !out.empty();
 }
+static bool isArgumentBuffer(const std::vector<LLVMValueRef> &description) { return description.size() > 1 && isString(description[1], "air.indirect_buffer"); }
 static bool isBufferKind(LLVMValueRef kind, long &id) {
     std::vector<LLVMValueRef> f = metadataOperands(kind);
-    if (f.size() < 2 || !isString(f[1], "air.buffer")) return false;
+    if (f.size() < 2 || (!isString(f[1], "air.buffer") && !isArgumentBuffer(f))) return false;
     id = fieldAfter(f, "air.location_index");
     return id >= 0;
 }
@@ -2630,6 +2634,33 @@ static int handleSlotKind(LLVMValueRef kind, LLVMTypeRef element, long &id, std:
     return id >= 0 && LLVMGetTypeKind(element) == kAbPointerKind ? slot : -1;
 }
 
+// What a struct around one thing holds (metal::array, metal::texture2d, metal::sampler), and the path to it.
+static LLVMTypeRef unwrapped(LLVMTypeRef type, std::vector<unsigned> &path) {
+    while (LLVMGetTypeKind(type) == kAbStructKind && LLVMCountStructElementTypes(type) == 1) {
+        type = LLVMStructGetTypeAtIndex(type, 0);
+        path.push_back(0);
+    }
+    return type;
+}
+// An array of textures or samplers becomes one hidden parameter, an array like the ones that functions take as arguments. (s140)
+static bool handleArraySlot(LLVMValueRef kind, LLVMTypeRef element, ArgumentBufferSlot &slot) {
+    std::vector<LLVMValueRef> f = metadataOperands(kind);
+    if (f.size() < 2 || disabled("INTEL_IVB_ARGUMENT_BUFFER_ARRAYS")) return false;
+    const bool isTexture = isString(f[1], "air.texture");
+    const long id = fieldAfter(f, "air.location_index"), count = fieldAfter(f, "air.location_index", 2);
+    LLVMTypeRef array = unwrapped(element, slot.path);
+    if ((!isTexture && !isString(f[1], "air.sampler")) || LLVMGetTypeKind(array) != kAbArrayKind) return false;
+    std::vector<unsigned> ignored;
+    LLVMTypeRef handle = unwrapped(LLVMGetElementType(array), ignored);
+    if (id < 0 || count < 1 || count != (long)LLVMGetArrayLength(array) || LLVMGetTypeKind(handle) != kAbPointerKind) return false;
+    slot.kind = isTexture ? kSlotTexture : kSlotSampler;
+    slot.id = (unsigned)id;
+    slot.count = (unsigned)count;
+    slot.kindNode = kind;
+    slot.type = LLVMPointerType(LLVMArrayType(handle, slot.count), 0);
+    return true;
+}
+
 // A struct element that is only padding: [n x i8].
 static bool bytePadding(LLVMTypeRef type) {
     return LLVMGetTypeKind(type) == kAbArrayKind && LLVMGetTypeKind(LLVMGetElementType(type)) == kAbIntegerKind &&
@@ -2641,7 +2672,7 @@ static bool bytePadding(LLVMTypeRef type) {
 // `device array<T, 1> &x [[id(0)]]; uint length [[id(1)]];`) is a packed struct with explicit padding instead, whose
 // members are matched to elements by byte offset (i82). False for a layout this pass doesn't follow.
 static bool argumentBufferSlots(LLVMValueRef info, LLVMTypeRef structType, unsigned bufferIndex, std::vector<ArgumentBufferSlot> &out,
-                                LLVMTargetDataRef td) {
+                                std::vector<ArgumentBufferSlot> &arrays, LLVMTargetDataRef td) {
     std::vector<StructInfoMember> members;
     if (!structInfoMembers(info, members) || LLVMGetTypeKind(structType) != kAbStructKind) return false;
     unsigned elements = LLVMCountStructElementTypes(structType);
@@ -2678,55 +2709,74 @@ static bool argumentBufferSlots(LLVMValueRef info, LLVMTypeRef structType, unsig
             out.back().type = pointer;
             continue;
         }
+        ArgumentBufferSlot array = {0, bufferIndex, 0, 0, {e}, nullptr};
+        if (members[m].kind && handleArraySlot(members[m].kind, element, array)) {
+            (array.count > 1 ? arrays : out).push_back(array);  // reflection describes an array of one like a single member
+            continue;
+        }
         if (!members[m].nested) continue;
         std::vector<StructInfoMember> nested;
         if (!structInfoMembers(members[m].nested, nested) || nested.size() != 1 || !nested[0].kind || !isBufferKind(nested[0].kind, id))
             continue;  // a nested struct of something else
         if (LLVMGetTypeKind(element) != kAbStructKind || LLVMCountStructElementTypes(element) != 1) return false;
-        LLVMTypeRef array = LLVMStructGetTypeAtIndex(element, 0);
-        if (LLVMGetTypeKind(array) != kAbArrayKind || LLVMGetTypeKind(LLVMGetElementType(array)) != kAbPointerKind ||
-            nested[0].count != (long)LLVMGetArrayLength(array))
+        LLVMTypeRef pointers = LLVMStructGetTypeAtIndex(element, 0);
+        if (LLVMGetTypeKind(pointers) != kAbArrayKind || LLVMGetTypeKind(LLVMGetElementType(pointers)) != kAbPointerKind ||
+            nested[0].count != (long)LLVMGetArrayLength(pointers))
             return false;
         // the __elems member's id counts from the array's own first id (!"air.indirect_argument", i32 3 for
         // array<constant B *, 3> b [[id(3)]]), which an argument buffer with two arrays needs
         long first = members[m].firstId > 0 ? members[m].firstId : 0;
-        for (unsigned j = 0; j < LLVMGetArrayLength(array); j++) {
+        for (unsigned j = 0; j < LLVMGetArrayLength(pointers); j++) {
             out.push_back({kSlotBuffer, bufferIndex, (unsigned)(first + id) + j, 0, {e, 0, j}, nested[0].kind});
-            out.back().type = LLVMGetElementType(array);
+            out.back().type = LLVMGetElementType(pointers);
         }
     }
     return true;
 }
 
-// The slot a load reads its pointer through: GEP(param, 0, path...) with constant indices. *wrapper: the GEP is to the
-// metal::texture2d / metal::sampler struct around a handle (path... without its last 0), which WebKit's copies of such a
-// member load as an i64 through a bitcast (`texture2d<float> t = ab.t;`).
-static ArgumentBufferSlot *slotOf(LLVMValueRef gep, LLVMValueRef param, unsigned bufferIndex, std::vector<ArgumentBufferSlot> &slots,
-                                  bool *wrapper) {
-    if (!gep || !LLVMIsAGetElementPtrInst(gep) || LLVMGetOperand(gep, 0) != param) return nullptr;
-    int n = LLVMGetNumOperands(gep);
-    if (n < 3) return nullptr;
-    std::vector<unsigned> path;
-    for (int i = 1; i < n; i++) {
-        LLVMValueRef index = LLVMGetOperand(gep, i);
-        if (!LLVMIsAConstantInt(index)) return nullptr;
-        if (i > 1) path.push_back((unsigned)LLVMConstIntGetZExtValue(index));
-        else if (LLVMConstIntGetZExtValue(index)) return nullptr;
-    }
-    *wrapper = false;
-    for (ArgumentBufferSlot &s : slots)
-        if (s.bufferIndex == bufferIndex && s.path == path) return &s;
-    path.push_back(0);
-    for (ArgumentBufferSlot &s : slots)
-        if (s.bufferIndex == bufferIndex && s.kind != kSlotBuffer && s.path == path) return *wrapper = true, &s;
-    return nullptr;
-}
 enum { kOpIntToPtr = 40 };  // LLVMOpcode
 // A load the rewrite can replace: of the pointer itself, or of a 64-bit integer through a bitcast.
 static bool slotLoad(LLVMValueRef load, LLVMValueRef from) {
     if (!LLVMIsALoadInst(load) || LLVMGetOperand(load, 0) != from) return false;
     LLVMTypeRef t = LLVMTypeOf(load);
     return LLVMGetTypeKind(t) == kAbPointerKind || (LLVMGetTypeKind(t) == kAbIntegerKind && LLVMGetIntTypeWidth(t) == 64);
+}
+
+// The loads of an argument buffer's members: also at a run-time index, through several GEPs in a row, which inlined functions leave, and through a
+// bitcast: WebKit's copies of a texture or sampler member (`texture2d<float> t = ab.t;`) load it as an i64, and its bind groups with dynamic offsets
+// read the first member through a cast of the argument buffer itself.
+struct MemberLoad {
+    LLVMValueRef inst;
+    std::vector<LLVMValueRef> way;  // the indices to what it loads, after the argument buffer's own; those left out at the end are 0
+};
+static bool isZero(LLVMValueRef value) { return LLVMIsAConstantInt(value) && LLVMConstIntGetZExtValue(value) == 0; }
+static void findMemberLoads(LLVMValueRef pointer, const std::vector<LLVMValueRef> &way, std::vector<MemberLoad> &out) {
+    for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
+        LLVMValueRef user = LLVMGetUser(u);
+        if (slotLoad(user, pointer)) out.push_back({user, way});
+        if (LLVMIsABitCastInst(user))
+            for (LLVMUseRef w = LLVMGetFirstUse(user); w; w = LLVMGetNextUse(w))
+                if (slotLoad(LLVMGetUser(w), user)) out.push_back({LLVMGetUser(w), way});
+        if (!LLVMIsAGetElementPtrInst(user) || LLVMGetOperand(user, 0) != pointer) continue;
+        std::vector<LLVMValueRef> longer = way;
+        LLVMValueRef first = LLVMGetOperand(user, 1);
+        if (!isZero(first)) {  // a step from the element that `way` ends at; from the argument buffer's own start, another argument buffer
+            if (way.empty() || !isZero(way.back())) continue;
+            longer.back() = first;
+        }
+        for (int i = 2; i < LLVMGetNumOperands(user); i++) longer.push_back(LLVMGetOperand(user, i));
+        findMemberLoads(user, longer, out);
+    }
+}
+// Whether `way` leads to what is at `path`. With `index`, `path` leads to an array, and *index is the place in it, null for the first one.
+static bool leadsTo(const std::vector<LLVMValueRef> &way, const std::vector<unsigned> &path, LLVMValueRef *index = nullptr) {
+    for (size_t i = 0; i < std::max(path.size(), way.size()); i++) {
+        if (index && i == path.size()) continue;
+        const unsigned long long wanted = i < path.size() ? path[i] : 0;
+        if (i < way.size() ? !LLVMIsAConstantInt(way[i]) || LLVMConstIntGetZExtValue(way[i]) != wanted : wanted != 0) return false;
+    }
+    if (index) *index = path.size() < way.size() ? way[path.size()] : nullptr;
+    return true;
 }
 
 // ---- program-scope constants in vertex and fragment functions on Ivy Bridge -----------------------------------------
@@ -2898,169 +2948,242 @@ static LLVMValueRef withMoreParameters(LLVMModuleRef module, LLVMValueRef functi
     return longer;
 }
 
+// Everything that uses the pointer or handle that `load` read uses `value` instead. The builder stands before the load.
+static void replaceMemberLoad(LLVMBuilderRef builder, LLVMValueRef load, LLVMValueRef value) {
+    LLVMTypeRef loaded = LLVMTypeOf(load);
+    if (loaded == LLVMTypeOf(value)) {
+        LLVMReplaceAllUsesWith(load, value);
+    } else if (LLVMGetTypeKind(loaded) == kAbIntegerKind) {  // an i64 copy: its inttoptr to the handle type is the value
+        std::vector<LLVMValueRef> handles;
+        for (LLVMUseRef w = LLVMGetFirstUse(load); w; w = LLVMGetNextUse(w))
+            if (LLVMGetInstructionOpcode(LLVMGetUser(w)) == kOpIntToPtr && LLVMTypeOf(LLVMGetUser(w)) == LLVMTypeOf(value))
+                handles.push_back(LLVMGetUser(w));
+        for (LLVMValueRef h : handles) {
+            LLVMReplaceAllUsesWith(h, value);
+            LLVMInstructionEraseFromParent(h);
+        }
+        if (LLVMGetFirstUse(load)) LLVMReplaceAllUsesWith(load, LLVMBuildPtrToInt(builder, value, loaded, ""));
+    } else {
+        LLVMReplaceAllUsesWith(load, LLVMBuildBitCast(builder, value, loaded, ""));
+    }
+    LLVMInstructionEraseFromParent(load);
+}
+
+// One that a function is given, or that a member of another points to. (s141)
+struct ArgumentBuffer {
+    unsigned index;  // the buffer index it is bound at
+    LLVMValueRef info;  // its struct_type_info
+    LLVMTypeRef type;  // a pointer to its struct
+    LLVMValueRef param;  // null if the function never reads the pointer to it
+};
+static LLVMValueRef structInfoOf(const std::vector<LLVMValueRef> &description) {
+    for (size_t k = 0; k + 1 < description.size(); k++)
+        if (isString(description[k], "air.struct_type_info")) return description[k + 1];
+    return nullptr;
+}
+
+// Hidden indices are counted down per kind, in order of argument buffer index and id, as IvyBridgeArgumentBindings.m does too.
+struct HiddenIndices {
+    std::set<unsigned> used[kSlotKinds];  // by the function's own arguments
+    int next[kSlotKinds] = {30, 30, 15}, lowest[kSlotKinds] = {0, 0, 0};
+    bool place(std::vector<ArgumentBufferSlot> &slots) {  // false if they don't all fit
+        for (ArgumentBufferSlot &s : slots) {
+            int &n = next[s.kind];
+            while (n >= lowest[s.kind] && used[s.kind].count((unsigned)n)) n--;
+            if (n < lowest[s.kind]) return false;
+            s.hidden = (unsigned)n--;
+        }
+        return true;
+    }
+    bool placeArray(ArgumentBufferSlot &array) {  // at the highest free indices in a row
+        int n = next[array.kind], free = 0;
+        for (; n >= 0 && free < (int)array.count; n--) free = used[array.kind].count((unsigned)n) ? 0 : free + 1;
+        if (free < (int)array.count) return false;
+        array.hidden = (unsigned)(n + 1);
+        next[array.kind] = n;
+        return true;
+    }
+};
+
+// The function's argument buffers, and the indices that its arguments use. False if one can't be read.
+static bool readArguments(LLVMValueRef function, const std::vector<LLVMValueRef> &args, std::vector<ArgumentBuffer> &buffers, HiddenIndices &indices) {
+    for (LLVMValueRef arg : args) {
+        std::vector<LLVMValueRef> f = metadataOperands(arg);
+        if (f.size() < 2) continue;
+        const int kind = isArgumentBuffer(f) || isString(f[1], "air.buffer") ? kSlotBuffer : isString(f[1], "air.texture") ? kSlotTexture
+                         : isString(f[1], "air.sampler") ? kSlotSampler : -1;
+        if (kind < 0) continue;
+        const long index = fieldAfter(f, "air.location_index"), count = fieldAfter(f, "air.location_index", 2), param = metadataInt(f[0]);
+        if (index < 0 || param < 0 || (unsigned)param >= LLVMCountParams(function)) return false;
+        for (long k = 0; k < std::max(count, 1l); k++) indices.used[kind].insert((unsigned)(index + k));
+        if (!isArgumentBuffer(f)) continue;
+        LLVMValueRef info = structInfoOf(f), value = LLVMGetParam(function, (unsigned)param);
+        if (!info) return false;
+        buffers.push_back({(unsigned)index, info, LLVMTypeOf(value), value});
+    }
+    return true;
+}
+
+// What a load of a member gets instead: a hidden parameter, an element of one that is an array, or one of the hidden buffers of an array of pointers
+struct HiddenLoad {
+    LLVMValueRef load, index;  // index: the place in an array, null for the first one
+    std::vector<ArgumentBufferSlot *> slots;
+};
+static bool isInPointerArray(const ArgumentBufferSlot &slot) { return slot.kind == kSlotBuffer && slot.path.size() == 3; }  // {member, 0, place}
+static std::vector<ArgumentBufferSlot *> elementsOfPointerArray(const ArgumentBufferSlot &one, std::vector<ArgumentBufferSlot> &slots) {
+    std::vector<ArgumentBufferSlot *> elements;
+    for (ArgumentBufferSlot &s : slots)
+        if (s.bufferIndex == one.bufferIndex && isInPointerArray(s) && s.path[0] == one.path[0]) elements.push_back(&s);  // in order of their ids
+    return elements;
+}
+// The place in an array of pointers that `way` leads to, if a variable picks it
+static LLVMValueRef pickedPlace(const std::vector<LLVMValueRef> &way, const ArgumentBufferSlot &slot) {
+    LLVMValueRef place = nullptr;
+    return isInPointerArray(slot) && leadsTo(way, {slot.path[0], slot.path[1]}, &place) && place && !LLVMIsAConstantInt(place) ? place : nullptr;
+}
+static std::vector<HiddenLoad> hiddenLoads(const std::vector<ArgumentBuffer> &buffers, std::vector<ArgumentBufferSlot> &slots, const std::vector<ArgumentBufferSlot *> &arrays) {
+    std::vector<HiddenLoad> hidden;
+    for (const ArgumentBuffer &b : buffers) {
+        std::vector<MemberLoad> loads;
+        if (b.param) findMemberLoads(b.param, {}, loads);
+        for (const MemberLoad &l : loads) {
+            HiddenLoad found = {l.inst, nullptr, {}};
+            for (ArgumentBufferSlot &s : slots) {
+                if (s.bufferIndex != b.index || !found.slots.empty()) continue;
+                if (leadsTo(l.way, s.path, s.count ? &found.index : nullptr)) found.slots = {&s};
+                else if (LLVMValueRef place = pickedPlace(l.way, s)) found.index = place, found.slots = elementsOfPointerArray(s, slots);
+            }
+            for (ArgumentBufferSlot *array : arrays)
+                if (array->bufferIndex == b.index && found.slots.empty() && leadsTo(l.way, array->path, &found.index)) found.slots = {array};
+            if (!found.slots.empty()) hidden.push_back(found);
+        }
+    }
+    return hidden;
+}
+static LLVMValueRef hiddenValue(LLVMBuilderRef builder, LLVMTypeRef i32, const HiddenLoad &l) {
+    enum { kIntEQ = 32 };
+    LLVMValueRef value = l.slots.back()->param;
+    if (l.slots[0]->count) {
+        LLVMValueRef first = LLVMConstInt(i32, 0, 0), place[] = {first, l.index ? l.index : first};
+        return LLVMBuildLoad(builder, LLVMBuildInBoundsGEP(builder, value, place, 2, ""), "");
+    }
+    for (size_t k = l.slots.size() - 1; k-- > 0;)  // splitBufferChoices then does what is done with it on each buffer
+        value = LLVMBuildSelect(builder, LLVMBuildICmp(builder, kIntEQ, l.index, LLVMConstInt(LLVMTypeOf(l.index), k, 0), ""), l.slots[k]->param, value, "");
+    return value;
+}
+
+// What describes a hidden parameter in the function's list of arguments: the member's own description, at its place
+static LLVMValueRef describeHidden(LLVMContextRef context, const ArgumentBufferSlot &slot, unsigned param, const std::string &name) {
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(context);
+    std::vector<LLVMValueRef> f = metadataOperands(slot.kindNode);
+    f[0] = LLVMConstInt(i32, param, 0);
+    for (size_t k = 0; k + 1 < f.size(); k++) {
+        if (isString(f[k], "air.location_index") && k + 2 < f.size()) {
+            f[k + 1] = LLVMConstInt(i32, slot.hidden, 0);
+            f[k + 2] = LLVMConstInt(i32, std::max(slot.count, 1u), 0);
+        }
+        if (isString(f[k], "air.arg_name")) f[k + 1] = LLVMMDStringInContext(context, name.c_str(), (unsigned)name.size());
+    }
+    return LLVMMDNodeInContext(context, f.data(), (unsigned)f.size());
+}
+
+// Makes hidden parameters of what the argument buffers' members refer to. Leaves in `buffers` the argument buffers among that, for the next round.
+// False if nothing changed.
+static bool hideMembers(LLVMModuleRef module, LLVMValueRef node, std::vector<ArgumentBuffer> &buffers, HiddenIndices &indices, LLVMTargetDataRef layout) {
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(context);
+    const std::vector<LLVMValueRef> parts = metadataOperands(node);
+    LLVMValueRef function = parts[0];
+    const unsigned params = LLVMCountParams(function);
+    const std::string name = LLVMGetValueName(function);
+    std::vector<ArgumentBufferSlot> slots, arrays;
+    for (const ArgumentBuffer &b : buffers)
+        if (LLVMGetTypeKind(b.type) != kAbPointerKind || !argumentBufferSlots(b.info, LLVMGetElementType(b.type), b.index, slots, arrays, layout)) return false;
+    const auto isBefore = [](const ArgumentBufferSlot &a, const ArgumentBufferSlot &b) {
+        return a.bufferIndex != b.bufferIndex ? a.bufferIndex < b.bufferIndex : a.id < b.id;
+    };
+    std::sort(slots.begin(), slots.end(), isBefore);
+    std::sort(arrays.begin(), arrays.end(), isBefore);
+    if (!indices.place(slots)) {
+        if (logging()) fprintf(stderr, "[inteltex] %s: %zu argument-buffer pointers/handles, not enough free indices\n", name.c_str(), slots.size());
+        return false;
+    }
+    std::vector<ArgumentBufferSlot *> placed;  // an array that doesn't fit is left as it was
+    for (ArgumentBufferSlot &array : arrays)
+        if (indices.placeArray(array)) placed.push_back(&array);
+    const std::vector<HiddenLoad> loads = hiddenLoads(buffers, slots, placed);
+    if (loads.empty()) return false;
+    std::vector<ArgumentBufferSlot *> hidden;  // slots that get a parameter, in parameter order
+    for (const HiddenLoad &l : loads)
+        for (ArgumentBufferSlot *slot : l.slots)
+            if (std::find(hidden.begin(), hidden.end(), slot) == hidden.end()) hidden.push_back(slot);
+    // the new function: the old parameters, then one per loaded slot; the body moves over
+    std::vector<LLVMTypeRef> hiddenTypes;
+    for (const ArgumentBufferSlot *s : hidden) hiddenTypes.push_back(s->type);
+    LLVMValueRef rewritten = withMoreParameters(module, function, hiddenTypes);
+    std::vector<LLVMValueRef> args = metadataOperands(parts[2]);
+    for (unsigned h = 0; h < hidden.size(); h++) {
+        ArgumentBufferSlot *s = hidden[h];
+        const unsigned param = params + h;
+        const std::string hiddenName = "__ivbab_" + std::to_string(s->bufferIndex) + "_" + std::to_string(s->id);
+        s->param = LLVMGetParam(rewritten, param);
+        LLVMSetValueName(s->param, hiddenName.c_str());
+        if (s->count)
+            for (const char *attribute : {"byval", "nocapture", "readonly"})
+                LLVMAddAttributeAtIndex(rewritten, param + 1,
+                                        LLVMCreateEnumAttribute(context, LLVMGetEnumAttributeKindForName(attribute, strlen(attribute)), 0));
+        args.push_back(describeHidden(context, *s, param, hiddenName));
+    }
+    LLVMBuilderRef builder = LLVMCreateBuilderInContext(context);
+    for (const HiddenLoad &l : loads) {
+        LLVMValueRef address = LLVMGetOperand(l.load, 0);
+        LLVMPositionBuilderBefore(builder, l.load);
+        replaceMemberLoad(builder, l.load, hiddenValue(builder, i32, l));
+        while ((LLVMIsAGetElementPtrInst(address) || LLVMIsABitCastInst(address)) && !LLVMGetFirstUse(address)) {
+            LLVMValueRef from = LLVMGetOperand(address, 0);
+            LLVMInstructionEraseFromParent(address);
+            address = from;
+        }
+    }
+    LLVMDisposeBuilder(builder);
+    void *entry = metadataOf(node), *argList = metadataOf(LLVMMDNodeInContext(context, args.data(), (unsigned)args.size()));
+    if (entry && argList) {
+        mdNodeReplaceOperand(entry, 0, valueAsMetadataGet(rewritten));
+        mdNodeReplaceOperand(entry, 2, argList);
+    }
+    if (!LLVMGetFirstUse(function)) LLVMDeleteFunction(function);
+    if (logging()) {
+        fprintf(stderr, "[inteltex] %s: %zu argument-buffer pointer/handle load(s) read hidden argument(s)", name.c_str(), loads.size());
+        for (const ArgumentBufferSlot *s : hidden) fprintf(stderr, s->count ? " %u.%u->%c%u x %u" : " %u.%u->%c%u", s->bufferIndex, s->id, "bts"[s->kind], s->hidden, s->count);
+        fprintf(stderr, "\n");
+    }
+    buffers.clear();
+    for (const ArgumentBufferSlot &s : slots) {
+        const std::vector<LLVMValueRef> description = metadataOperands(s.kindNode);
+        LLVMValueRef info = isArgumentBuffer(description) ? structInfoOf(description) : nullptr;
+        if (info) buffers.push_back({s.hidden, info, s.type, s.param});
+    }
+    return true;
+}
+
 static unsigned ivbArgumentBuffers(LLVMModuleRef module) {
     if (disabled("INTEL_IVB_ARGUMENT_BUFFER_FIX")) return 0;
     inlineArgumentBufferCallees(module);
     unsigned rewritten = 0;
     const char *dataLayout = LLVMGetDataLayoutStr(module);
     LLVMTargetDataRef layout = dataLayout ? LLVMCreateTargetData(dataLayout) : nullptr;  // for packed structs, see argumentBufferSlots
-    struct DisposeLayout { LLVMTargetDataRef t; ~DisposeLayout() { if (t) LLVMDisposeTargetData(t); } } disposeLayout{layout};
-    LLVMContextRef context = LLVMGetModuleContext(module);
-    LLVMTypeRef i32 = LLVMInt32TypeInContext(context);
     forEachEntryPoint(module, [&](const EntryPoint &entry) {
-        const std::vector<LLVMValueRef> &parts = entry.operands;
-        const char *list = entry.list;
-        if (parts.size() < 3 || !parts[0] || LLVMIsDeclaration(parts[0])) return;
-        LLVMValueRef function = parts[0];
-        unsigned params = LLVMCountParams(function);
-        std::vector<LLVMValueRef> args = metadataOperands(parts[2]);
-        // buffer, texture and sampler indices the function already uses, and its argument buffers in index order
-        std::set<unsigned> used[kSlotKinds];
-        std::map<unsigned, std::pair<unsigned, LLVMValueRef>> buffers;  // index -> (param, struct_type_info)
-        bool ok = true;
-        for (LLVMValueRef arg : args) {
-            std::vector<LLVMValueRef> f = metadataOperands(arg);
-            if (f.size() < 2) continue;
-            bool plain = isString(f[1], "air.buffer"), indirect = isString(f[1], "air.indirect_buffer");
-            int handle = isString(f[1], "air.texture") ? kSlotTexture : isString(f[1], "air.sampler") ? kSlotSampler : -1;
-            if (!plain && !indirect && handle < 0) continue;
-            long index = fieldAfter(f, "air.location_index"), count = fieldAfter(f, "air.location_index", 2), param = metadataInt(f[0]);
-            if (index < 0 || param < 0 || (unsigned)param >= params) { ok = false; break; }
-            for (long k = 0; k < (count > 0 ? count : 1); k++) used[handle < 0 ? kSlotBuffer : handle].insert((unsigned)(index + k));
-            if (handle >= 0) continue;
-            if (!indirect) continue;
-            long info = -1;
-            for (size_t k = 0; k + 1 < f.size(); k++)
-                if (isString(f[k], "air.struct_type_info")) info = (long)k + 1;
-            if (info < 0) { ok = false; break; }
-            buffers[(unsigned)index] = {(unsigned)param, f[info]};
-        }
-        if (!ok || buffers.empty()) return;
-        std::vector<ArgumentBufferSlot> slots;
-        for (auto &b : buffers) {
-            LLVMTypeRef type = LLVMTypeOf(LLVMGetParam(function, b.second.first));
-            if (LLVMGetTypeKind(type) != kAbPointerKind ||
-                !argumentBufferSlots(b.second.second, LLVMGetElementType(type), b.first, slots, layout)) { ok = false; break; }
-        }
-        if (!ok || slots.empty()) return;
-        std::sort(slots.begin(), slots.end(), [](const ArgumentBufferSlot &a, const ArgumentBufferSlot &b) {
-            return a.bufferIndex != b.bufferIndex ? a.bufferIndex < b.bufferIndex : a.id < b.id;
-        });
-        // counted down per kind, in order of argument buffer index and id (as IvyBridgeArgumentEncoder.m does)
-        int next[kSlotKinds] = {30, 30, 15};
-        int lowest[kSlotKinds] = {!strcmp(list, "air.vertex") ? 17 : 0, 0, 0};
-        for (ArgumentBufferSlot &s : slots) {
-            int &n = next[s.kind];
-            while (n >= lowest[s.kind] && used[s.kind].count((unsigned)n)) n--;
-            if (n < lowest[s.kind]) { ok = false; break; }
-            s.hidden = (unsigned)n--;
-        }
-        if (!ok) {
-            if (logging()) fprintf(stderr, "[inteltex] %s: %zu argument-buffer pointers/handles, not enough free indices\n",
-                                   LLVMGetValueName(function), slots.size());
-            return;
-        }
-        // the pointer loads: load(GEP(argument buffer, 0, member[, element])), or through a bitcast of it
-        struct SlotLoad { LLVMValueRef first, cast; ArgumentBufferSlot *second; };
-        std::vector<SlotLoad> loads;
-        for (auto &b : buffers) {
-            LLVMValueRef param = LLVMGetParam(function, b.second.first);
-            for (LLVMUseRef u = LLVMGetFirstUse(param); u; u = LLVMGetNextUse(u)) {
-                LLVMValueRef gep = LLVMGetUser(u);
-                bool wrapper = false;
-                ArgumentBufferSlot *slot = slotOf(gep, param, b.first, slots, &wrapper);
-                if (!slot && LLVMIsABitCastInst(gep) && LLVMGetOperand(gep, 0) == param) {
-                    // the first member, at offset 0, read through a cast of the argument buffer itself (WebKit's
-                    // `i8 constant *` for a bind group with dynamic offsets): element 0, or the handle in its wrapper
-                    for (ArgumentBufferSlot &s : slots)
-                        if (s.bufferIndex == b.first && (s.path == std::vector<unsigned>{0} ||
-                                                         (s.kind != kSlotBuffer && s.path == std::vector<unsigned>{0, 0})))
-                            slot = &s;
-                    if (slot)
-                        for (LLVMUseRef w = LLVMGetFirstUse(gep); w; w = LLVMGetNextUse(w))
-                            if (slotLoad(LLVMGetUser(w), gep)) loads.push_back({LLVMGetUser(w), gep, slot});
-                    continue;
-                }
-                if (!slot) continue;
-                for (LLVMUseRef v = LLVMGetFirstUse(gep); v; v = LLVMGetNextUse(v)) {
-                    LLVMValueRef user = LLVMGetUser(v);
-                    if (!wrapper && slotLoad(user, gep)) loads.push_back({user, nullptr, slot});
-                    else if (LLVMIsABitCastInst(user) && LLVMGetOperand(user, 0) == gep)
-                        for (LLVMUseRef w = LLVMGetFirstUse(user); w; w = LLVMGetNextUse(w))
-                            if (slotLoad(LLVMGetUser(w), user)) loads.push_back({LLVMGetUser(w), user, slot});
-                }
-            }
-        }
-        if (loads.empty()) return;
-        std::vector<ArgumentBufferSlot *> hidden;  // slots that get a parameter, in parameter order
-        for (auto &l : loads)
-            if (std::find(hidden.begin(), hidden.end(), l.second) == hidden.end()) hidden.push_back(l.second);
-        // the new function: the old parameters, then one per loaded slot; the body moves over
-        std::vector<LLVMTypeRef> hiddenTypes;
-        for (ArgumentBufferSlot *s : hidden)
-            for (auto &l : loads)
-                if (l.second == s) { hiddenTypes.push_back(s->type ? s->type : LLVMTypeOf(l.first)); break; }
-        const std::string name = LLVMGetValueName(function);
-        LLVMValueRef rewrittenFn = withMoreParameters(module, function, hiddenTypes);
-        std::vector<LLVMValueRef> newArgs = args;
-        for (size_t h = 0; h < hidden.size(); h++) {
-            ArgumentBufferSlot *s = hidden[h];
-            s->param = LLVMGetParam(rewrittenFn, params + (unsigned)h);
-            char hiddenName[48];
-            snprintf(hiddenName, sizeof hiddenName, "__ivbab_%u_%u", s->bufferIndex, s->id);
-            LLVMSetValueName(s->param, hiddenName);
-            std::vector<LLVMValueRef> f = metadataOperands(s->kindNode);
-            f[0] = LLVMConstInt(i32, params + h, 0);
-            for (size_t k = 0; k + 1 < f.size(); k++) {
-                if (isString(f[k], "air.location_index") && k + 2 < f.size()) {
-                    f[k + 1] = LLVMConstInt(i32, s->hidden, 0);
-                    f[k + 2] = LLVMConstInt(i32, 1, 0);
-                }
-                if (isString(f[k], "air.arg_name")) f[k + 1] = LLVMMDStringInContext(context, hiddenName, (unsigned)strlen(hiddenName));
-            }
-            newArgs.push_back(LLVMMDNodeInContext(context, f.data(), (unsigned)f.size()));
-        }
-        LLVMBuilderRef builder = LLVMCreateBuilderInContext(context);
-        for (auto &l : loads) {
-            LLVMValueRef gep = l.cast ? LLVMGetOperand(l.cast, 0) : LLVMGetOperand(l.first, 0), param = l.second->param;
-            LLVMTypeRef loaded = LLVMTypeOf(l.first);
-            if (loaded == LLVMTypeOf(param)) {
-                LLVMReplaceAllUsesWith(l.first, param);
-            } else if (LLVMGetTypeKind(loaded) == kAbIntegerKind) {  // an i64 copy: its inttoptr to the handle type is the parameter
-                std::vector<LLVMValueRef> handles;
-                for (LLVMUseRef w = LLVMGetFirstUse(l.first); w; w = LLVMGetNextUse(w))
-                    if (LLVMGetInstructionOpcode(LLVMGetUser(w)) == kOpIntToPtr && LLVMTypeOf(LLVMGetUser(w)) == LLVMTypeOf(param))
-                        handles.push_back(LLVMGetUser(w));
-                for (LLVMValueRef h : handles) {
-                    LLVMReplaceAllUsesWith(h, param);
-                    LLVMInstructionEraseFromParent(h);
-                }
-                if (LLVMGetFirstUse(l.first)) {
-                    LLVMPositionBuilderBefore(builder, l.first);
-                    LLVMReplaceAllUsesWith(l.first, LLVMBuildPtrToInt(builder, param, loaded, ""));
-                }
-            } else {
-                LLVMPositionBuilderBefore(builder, l.first);
-                LLVMReplaceAllUsesWith(l.first, LLVMBuildBitCast(builder, param, loaded, ""));
-            }
-            LLVMInstructionEraseFromParent(l.first);
-            if (l.cast && !LLVMGetFirstUse(l.cast)) LLVMInstructionEraseFromParent(l.cast);
-            if (LLVMIsAGetElementPtrInst(gep) && !LLVMGetFirstUse(gep)) LLVMInstructionEraseFromParent(gep);  // not the argument buffer itself
-        }
-        LLVMDisposeBuilder(builder);
-        void *node = metadataOf(entry.node), *argList = metadataOf(LLVMMDNodeInContext(context, newArgs.data(), (unsigned)newArgs.size()));
-        if (node && argList) {
-            mdNodeReplaceOperand(node, 0, valueAsMetadataGet(rewrittenFn));
-            mdNodeReplaceOperand(node, 2, argList);
-        }
-        if (!LLVMGetFirstUse(function)) LLVMDeleteFunction(function);
-        rewritten++;
-        if (logging()) {
-            fprintf(stderr, "[inteltex] %s: %zu argument-buffer pointer/handle load(s) read hidden argument(s)", name.c_str(), loads.size());
-            for (ArgumentBufferSlot *s : hidden) fprintf(stderr, " %u.%u->%c%u", s->bufferIndex, s->id, "bts"[s->kind], s->hidden);
-            fprintf(stderr, "\n");
-        }
+        LLVMValueRef function = entry.function();
+        if (entry.operands.size() < 3 || !function || LLVMIsDeclaration(function)) return;
+        std::vector<ArgumentBuffer> buffers;
+        HiddenIndices indices;
+        if (!strcmp(entry.list, "air.vertex")) indices.lowest[kSlotBuffer] = 17;
+        if (!readArguments(function, metadataOperands(entry.operands[2]), buffers, indices)) return;
+        bool isChanged = false;
+        while (!buffers.empty() && hideMembers(module, entry.node, buffers, indices, layout)) isChanged = true;
+        rewritten += isChanged;
     });
+    if (layout) LLVMDisposeTargetData(layout);
     return rewritten;
 }
 
@@ -3070,6 +3193,15 @@ static unsigned ivbArgumentBuffers(LLVMModuleRef module) {
 // layout (compute kernels, IvyBridgeArgumentEncoder.m) has 8, so members after a pointer were read early (i84).
 // Each member access addresses the member at its byte offset in the data layout instead (an i8 GEP), which the back
 // end doesn't lay out again.
+static std::vector<LLVMValueRef> argumentBufferAndChoices(LLVMValueRef param) {  // and the choices between it and others that a shader reads through
+    std::vector<LLVMValueRef> pointers = {param};
+    for (size_t k = 0; k < pointers.size(); k++)
+        for (LLVMUseRef u = LLVMGetFirstUse(pointers[k]); u; u = LLVMGetNextUse(u)) {
+            LLVMValueRef user = LLVMGetUser(u);
+            if ((LLVMIsASelectInst(user) || LLVMIsAPHINode(user)) && std::find(pointers.begin(), pointers.end(), user) == pointers.end()) pointers.push_back(user);
+        }
+    return pointers;
+}
 static unsigned ivbArgumentBufferOffsets(LLVMModuleRef module) {
     if (disabled("INTEL_IVB_ARGUMENT_BUFFER_OFFSETS")) return 0;
     const char *dataLayout = LLVMGetDataLayoutStr(module);
@@ -3096,10 +3228,10 @@ static unsigned ivbArgumentBufferOffsets(LLVMModuleRef module) {
                 if (LLVMGetTypeKind(pointer) != kAbPointerKind || LLVMGetTypeKind(LLVMGetElementType(pointer)) != kAbStructKind) continue;
                 LLVMTypeRef structType = LLVMGetElementType(pointer);
                 unsigned space = LLVMGetPointerAddressSpace(pointer);
-                std::vector<LLVMValueRef> geps;  // GEP(param, 0, constant element, ...)
-                for (LLVMUseRef u = LLVMGetFirstUse(param); u; u = LLVMGetNextUse(u)) {
+                std::vector<LLVMValueRef> geps, bases = argumentBufferAndChoices(param);  // GEP(base, 0, constant element, ...)
+                for (LLVMValueRef base : bases) for (LLVMUseRef u = LLVMGetFirstUse(base); u; u = LLVMGetNextUse(u)) {
                     LLVMValueRef gep = LLVMGetUser(u);
-                    if (!LLVMIsAGetElementPtrInst(gep) || LLVMGetOperand(gep, 0) != param || LLVMGetNumOperands(gep) < 3) continue;
+                    if (!LLVMIsAGetElementPtrInst(gep) || LLVMGetOperand(gep, 0) != base || LLVMGetNumOperands(gep) < 3) continue;
                     LLVMValueRef first = LLVMGetOperand(gep, 1), element = LLVMGetOperand(gep, 2);
                     if (!LLVMIsAConstantInt(first) || LLVMConstIntGetZExtValue(first) || !LLVMIsAConstantInt(element)) continue;
                     if (LLVMConstIntGetZExtValue(element) >= LLVMCountStructElementTypes(structType)) continue;
@@ -3110,7 +3242,7 @@ static unsigned ivbArgumentBufferOffsets(LLVMModuleRef module) {
                     LLVMTypeRef member = LLVMStructGetTypeAtIndex(structType, e);
                     LLVMPositionBuilderBefore(builder, gep);
                     LLVMValueRef offset = LLVMConstInt(i64, LLVMOffsetOfElement(layout, structType, e), 0);
-                    LLVMValueRef bytes = LLVMBuildInBoundsGEP(builder, LLVMBuildBitCast(builder, param, LLVMPointerType(i8, space), ""), &offset, 1, "");
+                    LLVMValueRef bytes = LLVMBuildInBoundsGEP(builder, LLVMBuildBitCast(builder, LLVMGetOperand(gep, 0), LLVMPointerType(i8, space), ""), &offset, 1, "");
                     LLVMValueRef at = LLVMBuildBitCast(builder, bytes, LLVMPointerType(member, space), "");
                     int n = LLVMGetNumOperands(gep);
                     if (n > 3) {  // further indices into the member: GEP(member, 0, ...)
@@ -7932,7 +8064,7 @@ static LLVMValueRef elementOfHandleArray(LLVMValueRef v) {  // the address v was
 // An atomic on an element that a variable picks is done on the chosen one: a branch for each, as the tag of step 1 names one texture (i130). So is
 // everything else with an array's writable textures on Ivy Bridge. The plugin looks the element's number up in private memory, and iCBE takes it from one
 // thread: threads that picked different ones all wrote to the first one's, and where a constant picks, some wrote to a number that no texture has, which
-// hung the GPU (i132).
+// hung the GPU (i132). In vertex functions there, samples with a picked sampler are too: iCBE took both vertices of a pair to the first one's sampler (i134).
 static bool isTextureAtomic(LLVMValueRef inst) {
     const std::string name = LLVMIsACallInst(inst) ? calledName(inst) : "";
     return coherent::hasPrefix(name, "air.atomic_") && name.find("_explicit_texture_") != std::string::npos;
@@ -7952,15 +8084,17 @@ static bool isWritableArray(LLVMModuleRef module, LLVMValueRef array) {
     });
     return isWritable;
 }
-static LLVMValueRef arrayPickedFrom(LLVMValueRef call) {  // the array of textures that the call's one is loaded from, at a place that isn't fixed
-    LLVMValueRef handle = LLVMIsACallInst(call) && LLVMGetNumOperands(call) > 1 ? LLVMGetOperand(call, 0) : nullptr;
+struct PickedAccess { LLVMValueRef call, array; unsigned operand; };  // operand: the texture's or sampler's, which the call gets from the array
+enum { kTextureOperand = 0, kSamplerOperand = 1 };
+static LLVMValueRef arrayPickedFrom(LLVMValueRef call, unsigned operand) {  // the array that the operand is loaded from, at a place that isn't fixed
+    LLVMValueRef handle = LLVMIsACallInst(call) && LLVMGetNumOperands(call) > (int)operand + 1 ? LLVMGetOperand(call, operand) : nullptr;
     if (!handle || !LLVMIsALoadInst(handle) || elementOfHandleArray(handle)) return nullptr;
     std::vector<LLVMValueRef> arrays = choices::buffersOf(LLVMGetOperand(handle, 0));
     return arrays.size() == 1 && isHandleArray(arrays[0]) ? arrays[0] : nullptr;
 }
-static void doForEachElement(LLVMBuilderRef b, LLVMContextRef context, LLVMValueRef access) {
+static void doForEachElement(LLVMBuilderRef b, LLVMContextRef context, LLVMValueRef access, unsigned operand) {
     enum { kIntEQ = 32 };
-    const LLVMValueRef handle = LLVMGetOperand(access, 0), address = LLVMGetOperand(handle, 0), array = LLVMGetOperand(address, 0);
+    const LLVMValueRef handle = LLVMGetOperand(access, operand), address = LLVMGetOperand(handle, 0), array = LLVMGetOperand(address, 0);
     const unsigned last = (unsigned)LLVMGetNumOperands(address) - 1, count = LLVMGetArrayLength(LLVMGetElementType(LLVMTypeOf(array)));
     const LLVMValueRef index = LLVMGetOperand(address, last);
     LLVMBasicBlockRef asking = LLVMGetInstructionParent(access), after = int64::splitAt(b, context, access);
@@ -7981,7 +8115,7 @@ static void doForEachElement(LLVMBuilderRef b, LLVMContextRef context, LLVMValue
         for (unsigned i = 1; i <= last; i++) place.push_back(i == last ? LLVMConstInt(LLVMTypeOf(index), k, false) : LLVMGetOperand(address, i));
         LLVMValueRef element = LLVMBuildLoad(b, LLVMBuildInBoundsGEP(b, array, place.data(), (unsigned)place.size(), ""), ""), copy = LLVMInstructionClone(access);
         LLVMInsertIntoBuilder(b, copy);
-        LLVMSetOperand(copy, 0, element);
+        LLVMSetOperand(copy, operand, element);
         LLVMBuildBr(b, after);
         results.push_back(copy), blocks.push_back(own);
     }
@@ -8082,21 +8216,66 @@ static unsigned accessesToPickedElements(LLVMModuleRef module) {
     LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
     unsigned fixed = 0;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
-        std::vector<std::pair<LLVMValueRef, LLVMValueRef>> accesses;  // and the array each picks from
+        std::vector<PickedAccess> accesses;
+        const bool isVertexOnIvyBridge = ivyBridgePlugin && isEntry(module, "air.vertex", f);
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
             for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
-                LLVMValueRef array = arrayPickedFrom(inst);
-                if (array && (isTextureAtomic(inst) || (ivyBridgePlugin && isWritableArray(module, array)))) accesses.push_back({inst, array});
+                LLVMValueRef textures = arrayPickedFrom(inst, kTextureOperand), samplers = isVertexOnIvyBridge ? arrayPickedFrom(inst, kSamplerOperand) : nullptr;
+                if (textures && (isTextureAtomic(inst) || (ivyBridgePlugin && isWritableArray(module, textures)))) accesses.push_back({inst, textures, kTextureOperand});
+                else if (samplers) accesses.push_back({inst, samplers, kSamplerOperand});
             }
         choices::Offsets offsets(b, layout, context);
-        for (auto &[access, array] : accesses) LLVMSetOperand(access, 0, offsets.elementFor(LLVMGetOperand(access, 0), array));
-        for (auto &[access, array] : accesses)
-            if (!elementOfHandleArray(LLVMGetOperand(access, 0))) doForEachElement(b, context, access);
+        for (const PickedAccess &a : accesses) LLVMSetOperand(a.call, a.operand, offsets.elementFor(LLVMGetOperand(a.call, a.operand), a.array));
+        for (const PickedAccess &a : accesses)
+            if (!elementOfHandleArray(LLVMGetOperand(a.call, a.operand))) doForEachElement(b, context, a.call, a.operand);
         fixed += (unsigned)accesses.size();
     }
     LLVMDisposeTargetData(layout);
     LLVMDisposeBuilder(b);
     return fixed;
+}
+
+// ---- fixed elements of an array beside picked ones -------------------------------------------------------------------
+// Where a variable picks from an array of textures, the plugin reads all of the array's handles from private memory. It made one read of two handles whose
+// places follow each other, after which it knew neither texture, and what was read from them was 0 (i135). It doesn't where the later place is read first.
+static bool isPickedFrom(LLVMValueRef array) {
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(LLVMGetParamParent(array)); bb; bb = LLVMGetNextBasicBlock(bb))
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+            if (!loadsHandle(inst) || elementOfHandleArray(inst)) continue;
+            const std::vector<LLVMValueRef> arrays = choices::buffersOf(LLVMGetOperand(inst, 0));
+            if (std::find(arrays.begin(), arrays.end(), array) != arrays.end()) return true;
+        }
+    return false;
+}
+static unsigned long long placeOfHandle(LLVMValueRef load) {
+    LLVMValueRef address = LLVMGetOperand(load, 0);
+    return LLVMConstIntGetZExtValue(LLVMGetOperand(address, (unsigned)LLVMGetNumOperands(address) - 1));
+}
+static void loadLastPlaceFirst(LLVMBuilderRef b, std::vector<LLVMValueRef> loads) {  // of one array, in one block
+    LLVMPositionBuilderBefore(b, loads[0]);
+    std::stable_sort(loads.begin(), loads.end(), [](LLVMValueRef one, LLVMValueRef other) { return placeOfHandle(one) > placeOfHandle(other); });
+    for (LLVMValueRef load : loads) {
+        LLVMValueRef address = LLVMInstructionClone(LLVMGetOperand(load, 0)), moved = LLVMInstructionClone(load);
+        LLVMInsertIntoBuilder(b, address), LLVMInsertIntoBuilder(b, moved);
+        LLVMSetOperand(moved, 0, address);
+        LLVMReplaceAllUsesWith(load, moved);
+    }
+    for (LLVMValueRef load : loads) LLVMInstructionEraseFromParent(load);
+}
+static unsigned fixedElementsBesidePicked(LLVMModuleRef module) {
+    if (disabled("INTEL_FIXED_ELEMENT_FIX")) return 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
+    unsigned moved = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb)) {
+            std::map<LLVMValueRef, std::vector<LLVMValueRef>> fixedLoads;  // of each array
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst))
+                if (LLVMValueRef address = LLVMIsALoadInst(inst) ? elementOfHandleArray(inst) : nullptr) fixedLoads[LLVMGetOperand(address, 0)].push_back(inst);
+            for (const auto &[array, loads] : fixedLoads)
+                if (loads.size() > 1 && isPickedFrom(array)) loadLastPlaceFirst(b, loads), moved += (unsigned)loads.size();
+        }
+    LLVMDisposeBuilder(b);
+    return moved;
 }
 
 // ---- reads of private memory after a store at a run-time index --------------------------------------------------------
@@ -9901,7 +10080,8 @@ static const ModuleFix kModuleFixes[] = {
     {splitBufferChoices, "%u access(es) through a pointer chosen between buffers done per buffer"},  // after the two rewrites above, which make and remove such selects
     {chooseBufferOffsets, "%u access(es) in a kernel through a pointer selected within a buffer done at a selected offset"},  // after the split, which leaves such pointers
     {indexChosenHandles, "%u texture/sampler load(s) from a chosen place in an array done at a chosen index"},
-    {accessesToPickedElements, "%u call(s) with a writable texture that a variable picks from an array done with a branch for each"},  // after the loads at a chosen index
+    {accessesToPickedElements, "%u call(s) with a writable texture or a sampler that a variable picks from an array done with a branch for each"},  // after the loads at a chosen index
+    {fixedElementsBesidePicked, "%u load(s) of textures or samplers at fixed places in arrays that a variable picks from too done last place first", kIvyBridgeOnly},  // after those that still pick
     {keepBufferSteps, "%u load(s) in a vertex/fragment function done at an offset in bytes from the buffer's start"},
     {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
     {volatilePrivateReloads, "%u load(s) from private variables that are copied and stored to at a run-time index made volatile"},
