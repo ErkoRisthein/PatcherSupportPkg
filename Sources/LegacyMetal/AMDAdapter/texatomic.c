@@ -2462,15 +2462,21 @@ static unsigned narrowUnsignedConstants(void *module) {
 }
 
 // libAMDIL902 crashes on a lane of a 64-bit vector whose number is only known at run time (`wide[i] = x`, and `x = wide[i]` for a vector that
-// isn't read from memory just then). Each lane is compared with the number instead. (a43, i122)
+// isn't read from a buffer just then). Each lane is compared with the number instead. (a43, i122, i127)
 enum { kOpcodeInsertElement = 60, kMostWideLanes = 4 };
+static unsigned pointerAddressSpace(void *pointerType);
+static bool isReadFromBuffer(void *v) {
+    enum { kDevice = 1, kConstant = 2 };
+    const unsigned space = isInstruction(v, kOpcodeLoad) ? pointerAddressSpace(typeOf(operand(v, 0))) : 0;
+    return space == kDevice || space == kConstant;
+}
 static bool pickedAtRunTime(void *inst) {
     const bool puts = isInstruction(inst, kOpcodeInsertElement);
     uint64_t constant;
     if ((!puts && !isInstruction(inst, kOpcodeExtractElement)) || hungOffUses(inst) || numOperands(inst) != (puts ? 3 : 2)) return false;
     void *vector = operand(inst, 0), *lane = elementType(typeOf(vector));
     return typeID(lane) == kTypeInteger && intBits(lane) == 64 && arrayLength(typeOf(vector)) <= kMostWideLanes &&
-           !constantIntValue(operand(inst, puts ? 2 : 1), &constant) && (puts || !isInstruction(vector, kOpcodeLoad));
+           !constantIntValue(operand(inst, puts ? 2 : 1), &constant) && (puts || !isReadFromBuffer(vector));
 }
 static void *wideLane(void *vector, void *index, void *before) {
     void *lane = api.userNew(96, 2);
@@ -2517,6 +2523,62 @@ static unsigned wideLanesByIndex(void *module) {
             }
         }
         api.replaceAllUsesWith(inst, result);
+        api.eraseFromParent(inst);
+    }
+    return count;
+}
+
+// libAMDIL902 makes a char or short 64 bits wide without its sign, and keeps only 8 bits of a short, when it came out of a 32-bit number (i128). Such a
+// number, also when it is written as a shift up and down again, is extended to 32 bits, and the upper half is made of copies of its sign.
+enum { kOpcodeWidenSign = 38, kNarrowByte = 8, kNarrowHalfword = 16, kWordBits = 32 };
+static bool shiftedByConstant(void *v, unsigned opcode, uint64_t *by) {
+    return isInstruction(v, opcode) && !hungOffUses(v) && numOperands(v) == 2 && constantIntValue(operand(v, 1), by);
+}
+static void *laneOrSelf(void *type) { return typeID(type) == kTypeVector ? elementType(type) : type; }
+static void *narrowSignedSource(void *inst, unsigned *bits) {  // what `inst` extends from its lowest *bits bits to 64, or NULL
+    void *lane = laneOrSelf(typeOf(inst));
+    if (typeID(lane) != kTypeInteger || intBits(lane) != 64) return NULL;
+    if (isInstruction(inst, kOpcodeWidenSign) && !hungOffUses(inst) && numOperands(inst) == 1) {
+        *bits = intBits(laneOrSelf(typeOf(operand(inst, 0))));
+        return *bits == kNarrowByte || *bits == kNarrowHalfword ? operand(inst, 0) : NULL;
+    }
+    uint64_t down, up;
+    if (!shiftedByConstant(inst, kOpcodeAShr, &down) || !shiftedByConstant(operand(inst, 0), kOpcodeShl, &up) || down != up) return NULL;
+    *bits = (unsigned)(64 - down);
+    return *bits == kNarrowByte || *bits == kNarrowHalfword ? operand(operand(inst, 0), 0) : NULL;
+}
+static void *sameInEveryLane(void *type, uint64_t value) {
+    void *constant = api.constantIntGet(laneOrSelf(type), value, false);
+    return typeID(type) == kTypeVector ? api.splat((unsigned)arrayLength(type), constant) : constant;
+}
+static unsigned signsOfWidenedNumbers(void *module) {
+    if (disabled("AMD_WIDE_SIGN_FIX") || !api.binaryCreate || !api.castCreate || !api.splat || !api.vectorTypeGet || !api.getInt8Ty) return 0;
+    enum { kMax = 1024 };
+    void *found[kMax];
+    unsigned count = 0, bits;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *fn = nextNode(functions); fn != functions; fn = nextNode(fn)) {
+        char *function = fn - kFunctionNode, *blocks = function + kFunctionBlocks;
+        if (*(void **)(function + kFunctionParent) != module) return 0;  // layout mismatch: leave the module alone
+        for (char *bn = nextNode(blocks); bn != blocks; bn = nextNode(bn)) {
+            char *block = bn - kBlockNode, *insts = block + kBlockInstructions;
+            if (*(void **)(block + kBlockParent) != function) return 0;
+            for (char *in = nextNode(insts); in != insts; in = nextNode(in)) {
+                char *inst = in - kInstructionNode;
+                if (*(void **)(inst + kInstructionParent) != block) return 0;
+                if (count < kMax && narrowSignedSource(inst, &bits)) found[count++] = inst;
+            }
+        }
+    }
+    for (unsigned c = 0; c < count; c++) {
+        void *inst = found[c], *wide = typeOf(inst), *source = narrowSignedSource(inst, &bits), *context = api.getContext(inst);
+        void *narrow = bits == kNarrowByte ? api.getInt8Ty(context) : api.getInt16Ty(context), *word = api.getInt32Ty(context);
+        if (typeID(wide) == kTypeVector) narrow = api.vectorTypeGet(narrow, (unsigned)arrayLength(wide)), word = api.vectorTypeGet(word, (unsigned)arrayLength(wide));
+        if (typeOf(source) != narrow) source = api.castCreate(kOpcodeTrunc, source, narrow, &kNoName, inst);
+        void *low = api.castCreate(kOpcodeWidenSign, source, word, &kNoName, inst);
+        void *high = api.binaryCreate(kOpcodeAShr, low, sameInEveryLane(word, kWordBits - 1), &kNoName, inst);
+        void *upper = api.binaryCreate(kOpcodeShl, api.castCreate(kOpcodeZExt, high, wide, &kNoName, inst), sameInEveryLane(wide, kWordBits), &kNoName, inst);
+        api.replaceAllUsesWith(inst, api.binaryCreate(kOpcodeOrBits, upper, api.castCreate(kOpcodeZExt, low, wide, &kNoName, inst), &kNoName, inst));
         api.eraseFromParent(inst);
     }
     return count;
@@ -3479,6 +3541,7 @@ static const ModuleFix kModuleFixes[] = {
     {zextShiftHalves, "%u zext shift(s) built from halves"},
     {constantMinMax, "%u min/max/clamp call(s) with constant arguments folded"},
     {wideLanesByIndex, "%u lane(s) of 64-bit vectors picked with comparisons"},
+    {signsOfWidenedNumbers, "%u char(s) or short(s) made 64 bits wide in halves"},
     {wideCompares, "%u 64-bit comparison(s) done on the 32-bit halves"},
     {wideBitBranches, "%u branch(es) on bits of a 64-bit value tested through extract_bits"},
     {shiftedDividends, "%u signed division(s) of a cut 64-bit value: dividend built from the halves"},
