@@ -24,8 +24,8 @@
 //  88. swizzled texture views were nil (MoltenVK: Godot's L8 / LA8 and font textures): swizzled in the header
 //  89. argument encoders said 8-byte alignment, constant buffers bind in 256-byte steps (Godot's glow): 256
 // 103. samplers with pixel coordinates read textures with mip levels at normalized ones (Apple's image filters): a view of one level
+#import "Descriptors.h"
 #import "KeepUntilCompleted.h"
-#import "LegacyMetalCompat.h"
 #import <IOKit/IOKitLib.h>
 #import <objc/message.h>
 #include <ctype.h>
@@ -225,11 +225,10 @@ typedef id (*RenderEncoderIMP)(id, SEL, MTLRenderPassDescriptor *);
 
 // What of a pass the hooks on making its encoder have to do something about; nearly every pass has none of it. The outermost hook (nvSeenEncoder) looks
 // once, and what it saw holds for that call and descriptor only: apps change their descriptors and use them again, and a hook that changes the
-// pass hands on a copy, which is looked at again. The attachments are read where Metal keeps them, since asking for one makes it.
+// pass hands on a copy, which is looked at again.
 enum { kPassHasRows = 1, kPassHasLevelResolve = 2, kPassHasDepthLevels = 4, kPassHasCounts = 8 };
 typedef const void *NVRaw;  // an object without ARC's retains
 static __thread struct { NVRaw pass; uint32_t has; } nvSeen;
-static ptrdiff_t nvAttachments = -1;  // in the object with the color attachments: 8 of them, depth and stencil; -1: not where we think
 static inline NVRaw nvGet(NVRaw object, SEL selector) { return ((NVRaw (*)(NVRaw, SEL))objc_msgSend)(object, selector); }
 static inline NSUInteger nvNumber(NVRaw object, SEL selector) { return ((NSUInteger (*)(NVRaw, SEL))objc_msgSend)(object, selector); }
 static inline NVRaw nvRootTexture(NVRaw texture) {
@@ -242,22 +241,16 @@ static BOOL nvHasLevelsOrLayers(NVRaw texture) {
     return type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray || nvNumber(root, @selector(mipmapLevelCount)) > 1 || nvNumber(root, @selector(arrayLength)) > 1;
 }
 static uint32_t nvLookAtPass(NVRaw pass) {
-    enum { kColors = 8, kAll = 10 };
-    const NVRaw colors = pass ? nvGet(pass, @selector(colorAttachments)) : NULL;
-    NVRaw all[kAll] = {NULL};
+    NVRaw all[kPassAttachments];
     uint32_t has = 0;
-    if (!colors) return 0;
-    if (nvAttachments >= 0) memcpy(all, (const char *)colors + nvAttachments, sizeof all);
-    else {
-        for (NSUInteger i = 0; i < kColors; i++) all[i] = ((NVRaw (*)(NVRaw, SEL, NSUInteger))objc_msgSend)(colors, @selector(objectAtIndexedSubscript:), i);
-        all[kColors] = nvGet(pass, @selector(depthAttachment)), all[kColors + 1] = nvGet(pass, @selector(stencilAttachment));
-    }
-    for (int i = 0; i < kColors; i++) {
+    if (!pass) return 0;
+    passAttachments(pass, all);
+    for (int i = 0; i < kColorAttachments; i++) {
         const NVRaw texture = all[i] ? nvGet(all[i], @selector(texture)) : NULL, resolve = texture ? nvGet(all[i], @selector(resolveTexture)) : NULL;
         if (texture && nvGet(nvRootTexture(texture), @selector(buffer))) has |= kPassHasRows;
         if (resolve && (nvNumber(all[i], @selector(resolveLevel)) || nvGet(resolve, @selector(parentTexture)))) has |= kPassHasLevelResolve;
     }
-    const NVRaw depth = all[kColors] ? nvGet(all[kColors], @selector(texture)) : NULL, stencil = all[kColors + 1] ? nvGet(all[kColors + 1], @selector(texture)) : NULL;
+    const NVRaw depth = all[kPassDepth] ? nvGet(all[kPassDepth], @selector(texture)) : NULL, stencil = all[kPassStencil] ? nvGet(all[kPassStencil], @selector(texture)) : NULL;
     if ((depth && nvHasLevelsOrLayers(depth)) || (stencil && stencil != depth && nvHasLevelsOrLayers(stencil))) has |= kPassHasDepthLevels;
     return nvGet(pass, @selector(visibilityResultBuffer)) ? has | kPassHasCounts : has;
 }
@@ -278,11 +271,6 @@ static NVRaw nvSeenParallelEncoder(NVRaw self, SEL _cmd, NVRaw pass) { return nv
 static void keplerSeenPasses(void) {  // after the hooks that ask, so that it's outside of them; without it each of them looks for itself
     static const char *const kBuffer = "NVMTLCommandBuffer", *const kOne = "renderCommandEncoderWithDescriptor:", *const kParallel = "parallelRenderCommandEncoderWithDescriptor:";
     if (origNVSeenEncoder || !definesMethod(kBuffer, kOne)) return;
-    Class array = objc_getClass("MTLRenderPassColorAttachmentDescriptorArrayInternal");
-    Ivar colors = class_getInstanceVariable(array, "_color_descriptors"), depth = class_getInstanceVariable(array, "_depth_descriptor"), stencil = class_getInstanceVariable(array, "_stencil_descriptor");
-    if (colors && depth && stencil && !strncmp(ivar_getTypeEncoding(colors), "[8@", 3) && ivar_getOffset(depth) == ivar_getOffset(colors) + 64 &&
-        ivar_getOffset(stencil) == ivar_getOffset(depth) + 8)
-        nvAttachments = ivar_getOffset(colors);
     origNVSeenEncoder = (RenderEncoderIMP)replaceMethod(kBuffer, kOne, (IMP)nvSeenEncoder);
     if (definesMethod(kBuffer, kParallel)) origNVSeenParallelEncoder = (RenderEncoderIMP)replaceMethod(kBuffer, kParallel, (IMP)nvSeenParallelEncoder);
 }
