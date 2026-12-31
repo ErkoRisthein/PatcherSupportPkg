@@ -157,12 +157,12 @@ static id makingWithoutHiZ(id<MTLDevice> device, MTLTextureDescriptor *descripto
     }
 }
 static id (*originalHeapNewTexture)(id, SEL, MTLTextureDescriptor *) NS_RETURNS_RETAINED;
-static id heapNewTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) NS_RETURNS_RETAINED;
-static id heapNewTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
+static id newFlatInHeap(id self, SEL _cmd, MTLTextureDescriptor *descriptor) NS_RETURNS_RETAINED;
+static id newFlatInHeap(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
     return makingWithoutHiZ([(id<MTLHeap>)self device], descriptor, ^{ return originalHeapNewTexture(self, _cmd, descriptor); });
 }
 
-// Ivy Bridge's kernel driver takes a heap for a texture with one face. Kernels that reach faces 1 to 5 of a cube from a heap through a flat
+// The kernel driver takes a heap for a texture with one face. Kernels that reach faces 1 to 5 of a cube from a heap through a flat
 // view, and all work on those faces with depth or stencil, end in a GPU error, but none on the slices of an array, which takes the same
 // memory. So such a cube is a view of an array, which makeAliasable is for. (s111, s127)
 static Class cubeInHeap;  // a view, until its dealloc: that calls makeAliasable, but others may still use the array
@@ -181,14 +181,14 @@ static Class makeCubeInHeap(void) {
     objc_registerClassPair(cube);
     return cube;
 }
-static id newCubeInHeap(id self, SEL _cmd, MTLTextureDescriptor *descriptor) NS_RETURNS_RETAINED;
-static id newCubeInHeap(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
+static id newInHeap(id self, SEL _cmd, MTLTextureDescriptor *descriptor) NS_RETURNS_RETAINED;
+static id newInHeap(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
     const BOOL cube = descriptor.textureType == MTLTextureTypeCube || descriptor.textureType == MTLTextureTypeCubeArray;
-    if (!cube) return originalHeapNewTexture(self, _cmd, descriptor);
+    if (!cube || !cubeInHeap) return newFlatInHeap(self, _cmd, descriptor);
     MTLTextureDescriptor *faces = [descriptor copy];
     faces.textureType = MTLTextureType2DArray;
     faces.arrayLength = 6 * MAX(descriptor.arrayLength, (NSUInteger)1);
-    id<MTLTexture> array = originalHeapNewTexture(self, _cmd, faces);
+    id<MTLTexture> array = newFlatInHeap(self, _cmd, faces);
     id<MTLTexture> view = [array newTextureViewWithPixelFormat:descriptor.pixelFormat
                                                    textureType:descriptor.textureType
                                                         levels:NSMakeRange(0, descriptor.mipmapLevelCount)
@@ -325,10 +325,9 @@ void installIntelTextures(void) {
     if (originalNewTexture || !texture || switchedOff("LEGACY_METAL_INTEL_TEXTURES")) return;
     originalNewTexture = (void *)replaceMethod("MTLIGAccelDevice", "newTextureWithDescriptor:", (IMP)newTexture);
     Ivar hizDisable = class_getInstanceVariable(objc_getClass("MTLIGAccelDevice"), "bHizDisable");
-    if (hizDisable && !strcmp(ivar_getTypeEncoding(hizDisable), "B")) {
-        hizDisableOffset = ivar_getOffset(hizDisable);
-        originalHeapNewTexture = (void *)replaceMethod("MTLIGAccelHeap", "newTextureWithDescriptor:", (IMP)heapNewTexture);
-    }
+    if (hizDisable && !strcmp(ivar_getTypeEncoding(hizDisable), "B")) hizDisableOffset = ivar_getOffset(hizDisable);
+    cubeInHeap = makeCubeInHeap();
+    originalHeapNewTexture = (void *)replaceMethod("MTLIGAccelHeap", "newTextureWithDescriptor:", (IMP)newInHeap);
     originalNewView = (void *)replaceMethod(kTexture, "newTextureViewWithPixelFormat:", (IMP)newView);
     originalNewRangeView = (void *)replaceMethod(kTexture, "newTextureViewWithPixelFormat:textureType:levels:slices:", (IMP)newRangeView);
     Ivar info = class_getInstanceVariable(texture, "m_Info"), arrayLength = class_getInstanceVariable(texture, "_arrayLength");
@@ -338,8 +337,6 @@ void installIntelTextures(void) {
     originalInitView = (void *)replaceMethod(kTexture, "initWithTexture:pixelFormat:textureType:levels:slices:", (IMP)initView);
     originalSurfaceState = (void *)replaceMethod(kTexture, "initializeHWSurfaceState", (IMP)surfaceState);
     if (!isIvyBridgeDriver()) return;
-    cubeInHeap = makeCubeInHeap();
-    if (cubeInHeap) originalHeapNewTexture = (void *)replaceMethod("MTLIGAccelHeap", "newTextureWithDescriptor:", (IMP)newCubeInHeap);
     if (switchedOff("LEGACY_METAL_INTEL_DEPTH_LEVELS")) return;
     oursNotScheduled = dispatch_group_create();
     appsNotScheduled = dispatch_group_create();
