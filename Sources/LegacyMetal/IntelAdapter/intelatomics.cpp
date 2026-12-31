@@ -9249,6 +9249,48 @@ static void hookCubeSamplers(void *iCBE) {
     }
     if (logging()) fprintf(stderr, "[inteltex] iCBE SetSamplerTextureMask %s\n", originalNoteTextures ? "hooked" : "NOT hooked");
 }
+// A vertex function reads a multisampled texture with two messages: LD_MCS fetches the texel's sample table, LD2DMS reads the sample. The last source of
+// such an instruction is the message's header, a copy of r0. But CGen7CPSampleInstruction::Initialize plans four sources for LD2DMS where it needs five (for
+// newer chips it does), so the table was the last one, and the sampler took texel offsets and a channel mask from it. In a branch a lane that isn't taken has no
+// table: its register holds what the thread before left there, and the read got 0 or garbage (i144). The fifth source is the header of the LD_MCS before it.
+enum { kInstructionSources = 0x20, kInstructionSourceCount = 0x30, kOpcodeFetchSampleTable = 0x100, kOpcodeReadSample = 0xd2, kSourcesOfFetch = 2, kPlannedSources = 4 };
+struct LIRSource { uint32_t reg; uint8_t rest[4]; };
+static const void *vertexTextureInstruction;  // the vtable of USC::CGen7CPSampleInstruction
+static thread_local uint32_t headerOfFetch;
+static int (*originalAllocateOperands)(char *instruction);
+static int (*originalAddInstruction)(void *list, char *instruction);
+static uint16_t &sourceCount(char *instruction) { return *(uint16_t *)(instruction + kInstructionSourceCount); }
+static bool isVertexTextureInstruction(const char *instruction, int wantedOpcode) {
+    int opcode;
+    memcpy(&opcode, instruction + kInstructionOpcode, sizeof opcode);
+    return opcode == wantedOpcode && *(const void *const *)instruction == vertexTextureInstruction;
+}
+static int allocateOperands(char *instruction) {
+    if (isVertexTextureInstruction(instruction, kOpcodeReadSample) && sourceCount(instruction) == kPlannedSources) sourceCount(instruction)++;
+    return originalAllocateOperands(instruction);
+}
+static int addInstruction(void *list, char *instruction) {
+    LIRSource *sources = *(LIRSource **)(instruction + kInstructionSources);
+    if (isVertexTextureInstruction(instruction, kOpcodeFetchSampleTable) && sourceCount(instruction) == kSourcesOfFetch)
+        headerOfFetch = sources[kSourcesOfFetch - 1].reg;
+    if (isVertexTextureInstruction(instruction, kOpcodeReadSample) && sourceCount(instruction) == kPlannedSources + 1)
+        sources[kPlannedSources].reg = headerOfFetch;
+    return originalAddInstruction(list, instruction);
+}
+static void hookSampleReads(void *iCBE) {
+    if (disabled("INTEL_SAMPLE_HEADER_FIX")) return;
+    static const unsigned char kPrologueOfAdd[] = {0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10, 0x48, 0x8d, 0x55, 0xf8};
+    enum { kBeforeFunctions = 0x10 };  // a vtable's address point comes after two words
+    const char *table = (const char *)dlsym(iCBE, "_ZTVN3USC24CGen7CPSampleInstructionE");
+    unsigned char *allocate = (unsigned char *)dlsym(iCBE, "_ZN3USC19CGen4LIRInstruction21AllocateOperandArraysEv");
+    unsigned char *add = (unsigned char *)dlsym(iCBE, "_ZN3USC29CDecomposedLirInstructionList14AddInstructionEPNS_19CGen4LIRInstructionE");
+    if (table && allocate && add) {
+        vertexTextureInstruction = table + kBeforeFunctions;
+        originalAddInstruction = (decltype(originalAddInstruction))hookFunction(add, (void *)addInstruction, kPrologueOfAdd, sizeof kPrologueOfAdd);
+        if (originalAddInstruction) originalAllocateOperands = (decltype(originalAllocateOperands))hookFunction(allocate, (void *)allocateOperands);
+    }
+    if (logging()) fprintf(stderr, "[inteltex] iCBE AllocateOperandArrays %s\n", originalAllocateOperands ? "hooked" : "NOT hooked");
+}
 static void installICBEHook() {
     static bool done;
     if (done) return;
@@ -9268,7 +9310,7 @@ static void installICBEHook() {
     for (const char *path : kICBEPaths) if ((h = dlopen(path, RTLD_NOLOAD | RTLD_LAZY))) break;
     for (const char *path : kICBEPaths) if (!h && (h = dlopen(path, RTLD_LAZY))) break;  // the plugin loads it on demand
     unsigned char *entry = h ? (unsigned char *)dlsym(h, "CompilePixelShaderOpenGL") : nullptr;
-    if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h), hookPickedNumbers(h), hookCubeSamplers(h);
+    if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h), hookPickedNumbers(h), hookCubeSamplers(h), hookSampleReads(h);
     if (entry) originalCompilePixelShader = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShader);
     if (logging()) fprintf(stderr, "[inteltex] iCBE CompilePixelShaderOpenGL %s\n", originalCompilePixelShader ? "hooked" : "NOT hooked");
 }
