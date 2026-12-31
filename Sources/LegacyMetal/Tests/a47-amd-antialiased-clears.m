@@ -115,9 +115,10 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLLibrary> library = [dev newLibraryWithSource:source() options:nil error:&error];
     if (!library) return FAIL(bug, "%s: %s", name, error.localizedDescription.UTF8String);
     id<MTLCommandQueue> queue = [dev newCommandQueue];
+    const BOOL hasArrays = [dev supportsFamily:MTLGPUFamilyMac2];  // of antialiased textures: Ivy Bridge's compiler can't build a shader that reads one
     id<MTLComputePipelineState> readers[3][3];
     static const char *const kReaders[] = {"one", "samples", "layers"};
-    for (int r = 0; r < 3; r++) for (Kind kind = kFloats; kind <= kUints; kind++)
+    for (int r = 0; r < (hasArrays ? 3 : 2); r++) for (Kind kind = kFloats; kind <= kUints; kind++)
         readers[r][kind] = [dev newComputePipelineStateWithFunction:[library newFunctionWithName:[NSString stringWithFormat:@"%s_%s", kReaders[r], kSuffixes[kind]]] error:nil];
     int checks = 0, failures = 0;
     NSString *first = nil;
@@ -128,7 +129,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         id<MTLRenderPipelineState> drawsSome = drawing(library, format, kind, samples), drawsAll = drawing(library, format, kind, 1);
         if (!drawsSome || !drawsAll) return FAIL(bug, "%s: no pipeline for %s", name, kFormats[f].name);
         NSMutableArray *kept = [NSMutableArray array];
-        for (PlaceOf place = kOwn; place < ([dev supportsFamily:MTLGPUFamilyMac2] ? kPlaces : kArray); place++)  // other GPUs have no arrays of these
+        for (PlaceOf place = kOwn; place < (hasArrays ? kPlaces : kArray); place++)
             for (int draws = 0; draws < 2; draws++) for (size_t c = 0; c < sizeof kColors / sizeof *kColors; c++, checks++) {
             const MTLClearColor color = {inFormat(kColors[c].red, kind), inFormat(kColors[c].green, kind), inFormat(kColors[c].blue, kind), inFormat(kColors[c].alpha, kind)};
             float drawn[kChannels];
