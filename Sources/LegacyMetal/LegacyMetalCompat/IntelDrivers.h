@@ -106,6 +106,8 @@ void installIntelDepthTargets(void);
 typedef struct { uint8_t cube, flat; } CubeSplit;                    // texture indices: the same if the kernel only reads or writes the texture
 NSData *splitCubes(id<MTLComputePipelineState> pipeline);            // CubeSplits: once for each new pipeline, whose arguments it changes
 id<MTLTexture> flatHalf(id<MTLTexture> texture);                     // what to bind at the flat index: the texture itself if it doesn't need a view
+// IntelSampleCopies.m
+BOOL copySamplesByDrawing(id<MTLBlitCommandEncoder> blit, Place from, MTLSize size, Place to);  // NO if the driver has to copy
 // IntelResolves.m
 void resolveAllSamples(id<MTLRenderCommandEncoder> encoder);
 uint32_t samplesOfPass(const char *driverEncoder);

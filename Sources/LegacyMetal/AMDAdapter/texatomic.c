@@ -2565,22 +2565,28 @@ static unsigned wideLanesByIndex(void *module) {
 
 // libAMDIL902 makes a char or short 64 bits wide without its sign, and keeps only 8 bits of a short, when it came out of a 32-bit number (a45). Such a
 // number, also when it is written as a shift up and down again, is extended to 32 bits, and the upper half is made of copies of its sign.
+// The same goes for the lower half of a 64-bit number (`long(int(z)) - y`).
 enum { kOpcodeWidenSign = 38, kNarrowByte = 8, kNarrowHalfword = 16, kWordBits = 32 };
 static bool shiftedByConstant(void *v, unsigned opcode, uint64_t *by) {
     return isInstruction(v, opcode) && !hungOffUses(v) && numOperands(v) == 2 && constantIntValue(operand(v, 1), by);
 }
 static void *laneOrSelf(void *type) { return typeID(type) == kTypeVector ? elementType(type) : type; }
+static bool losesItsSign(void *source, unsigned bits) {
+    if (bits == kNarrowByte || bits == kNarrowHalfword) return true;
+    enum { kOpcodeProduct = 15 };  // LLVM makes a 64-bit one 32 bits wide if only its lower half is used
+    return bits == kWordBits && (intBits(laneOrSelf(typeOf(source))) == 64 || isInstruction(source, kOpcodeTrunc) || isInstruction(source, kOpcodeProduct));
+}
 static void *narrowSignedSource(void *inst, unsigned *bits) {  // what `inst` extends from its lowest *bits bits to 64, or NULL
     void *lane = laneOrSelf(typeOf(inst));
     if (typeID(lane) != kTypeInteger || intBits(lane) != 64) return NULL;
     if (isInstruction(inst, kOpcodeWidenSign) && !hungOffUses(inst) && numOperands(inst) == 1) {
         *bits = intBits(laneOrSelf(typeOf(operand(inst, 0))));
-        return *bits == kNarrowByte || *bits == kNarrowHalfword ? operand(inst, 0) : NULL;
+        return losesItsSign(operand(inst, 0), *bits) ? operand(inst, 0) : NULL;
     }
     uint64_t down, up;
     if (!shiftedByConstant(inst, kOpcodeAShr, &down) || !shiftedByConstant(operand(inst, 0), kOpcodeShl, &up) || down != up) return NULL;
     *bits = (unsigned)(64 - down);
-    return *bits == kNarrowByte || *bits == kNarrowHalfword ? operand(operand(inst, 0), 0) : NULL;
+    return losesItsSign(operand(operand(inst, 0), 0), *bits) ? operand(operand(inst, 0), 0) : NULL;
 }
 static void *sameInEveryLane(void *type, uint64_t value) {
     void *constant = api.constantIntGet(laneOrSelf(type), value, false);
@@ -2607,10 +2613,10 @@ static unsigned signsOfWidenedNumbers(void *module) {
     }
     for (unsigned c = 0; c < count; c++) {
         void *inst = found[c], *wide = typeOf(inst), *source = narrowSignedSource(inst, &bits), *context = api.getContext(inst);
-        void *narrow = bits == kNarrowByte ? api.getInt8Ty(context) : api.getInt16Ty(context), *word = api.getInt32Ty(context);
+        void *word = api.getInt32Ty(context), *narrow = bits == kNarrowByte ? api.getInt8Ty(context) : bits == kNarrowHalfword ? api.getInt16Ty(context) : word;
         if (typeID(wide) == kTypeVector) narrow = api.vectorTypeGet(narrow, (unsigned)arrayLength(wide)), word = api.vectorTypeGet(word, (unsigned)arrayLength(wide));
         if (typeOf(source) != narrow) source = api.castCreate(kOpcodeTrunc, source, narrow, &kNoName, inst);
-        void *low = api.castCreate(kOpcodeWidenSign, source, word, &kNoName, inst);
+        void *low = narrow == word ? source : api.castCreate(kOpcodeWidenSign, source, word, &kNoName, inst);
         void *high = api.binaryCreate(kOpcodeAShr, low, sameInEveryLane(word, kWordBits - 1), &kNoName, inst);
         void *upper = api.binaryCreate(kOpcodeShl, api.castCreate(kOpcodeZExt, high, wide, &kNoName, inst), sameInEveryLane(wide, kWordBits), &kNoName, inst);
         api.replaceAllUsesWith(inst, api.binaryCreate(kOpcodeOrBits, upper, api.castCreate(kOpcodeZExt, low, wide, &kNoName, inst), &kNoName, inst));

@@ -193,7 +193,7 @@ static void between(id self, SEL _cmd, id source, NSUInteger sourceSlice, NSUInt
     if (copyBetweenVariants(self, from, size, to)) return;  // through toTexture
     if (!holdsDepthOrStencil(from.texture.pixelFormat) && !holdsDepthOrStencil(to.texture.pixelFormat)) {
         if (from.texture.sampleCount > 1) correctRowsOfSamples(from.texture), correctRowsOfSamples(to.texture);
-        driverBetween(self, from, size, to, options);
+        if (!copySamplesByDrawing(self, from, size, to)) driverBetween(self, from, size, to, options);
         return textureWrittenByBlit(self, to.texture);
     }
     // Not sent to self again: this method isn't public, so it may not be recorded

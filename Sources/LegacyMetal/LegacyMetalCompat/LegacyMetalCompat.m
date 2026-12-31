@@ -44,6 +44,7 @@ static void installIntelFixes(void) {
     installIntelSamplers();
     installIntelReadWriteTextures();
     installIntelCopies();
+    installIntelSampleCopies();
     installIntelSwizzledViews();
     installIntelCommandBuffers();
     installIntelFrameworks();
