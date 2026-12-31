@@ -8,6 +8,7 @@ for src in [a-z][0-9]*.m; do
     name=${src%.m}
     extra=
     grep -q '<CoreImage/CoreImage.h>' "$src" && extra="-framework CoreImage -framework CoreGraphics"  # the Core Image tests only: the others stay without it
+    grep -q '<MetalPerformanceShaders/' "$src" && extra="-framework MetalPerformanceShaders"  # n97
     grep -q '<MetalPerformanceShadersGraph/' "$src" && extra="-framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph"  # s57
     grep -q '<MetalFX/' "$src" && extra="-framework MetalFX"  # s58
     grep -q '<SceneKit/' "$src" && extra="-framework SceneKit -framework SpriteKit -framework AppKit"  # s84
