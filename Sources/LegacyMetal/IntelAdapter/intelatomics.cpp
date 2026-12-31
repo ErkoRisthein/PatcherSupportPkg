@@ -8535,6 +8535,67 @@ static bool passesHandlesOn(LLVMValueRef f) {
         }
     return false;
 }
+// Two calls that get an array by value may share its copy: a phi of whole arrays, one built in each branch before the second call. Nothing sees which array its
+// elements come from, and a picked one read as 0 (i147). Each element gets a phi of its own, which loadOnceAfterBranches knows.
+class MergedArrays {
+public:
+    MergedArrays(LLVMBuilderRef b, LLVMValueRef f) : b(b), f(f) {}
+    void split() {
+        std::vector<LLVMValueRef> elements;
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst))
+                if (LLVMIsAExtractValueInst(inst) && isHandleType(LLVMTypeOf(inst)) && LLVMIsAPHINode(LLVMGetOperand(inst, 0))) elements.push_back(inst);
+        for (LLVMValueRef element : elements) {
+            const Place place = placeOf(element);
+            if (std::set<LLVMValueRef> seen; !isBuiltAt(LLVMGetOperand(element, 0), place, seen)) continue;
+            LLVMReplaceAllUsesWith(element, elementAt(LLVMGetOperand(element, 0), place));
+            LLVMInstructionEraseFromParent(element);
+        }
+    }
+
+private:
+    using Place = std::vector<unsigned>;
+    LLVMBuilderRef b;
+    LLVMValueRef f;
+    std::map<std::pair<LLVMValueRef, Place>, LLVMValueRef> phis;
+    static Place placeOf(LLVMValueRef inst) {  // of an extractvalue or insertvalue
+        const unsigned *indices = LLVMGetIndices(inst);
+        return Place(indices, indices + LLVMGetNumIndices(inst));
+    }
+    static bool overlap(const Place &a, const Place &b) { return std::equal(a.begin(), a.begin() + std::min(a.size(), b.size()), b.begin()); }
+    static LLVMValueRef insertAt(LLVMValueRef array, const Place &place) {  // what put something there, or what the array starts from
+        while (LLVMIsAInsertValueInst(array) && !overlap(placeOf(array), place)) array = LLVMGetOperand(array, 0);
+        return array;
+    }
+    static bool isBuiltAt(LLVMValueRef array, const Place &place, std::set<LLVMValueRef> &seen) {  // an element of its own on every way there
+        array = insertAt(array, place);
+        if (LLVMIsAInsertValueInst(array)) return placeOf(array) == place;
+        if (!LLVMIsAPHINode(array)) return false;
+        if (!seen.insert(array).second) return true;
+        for (unsigned i = 0, n = LLVMCountIncoming(array); i < n; i++)
+            if (!isBuiltAt(LLVMGetIncomingValue(array, i), place, seen)) return false;
+        return true;
+    }
+    LLVMValueRef elementAt(LLVMValueRef array, const Place &place) {  // where isBuiltAt
+        array = insertAt(array, place);
+        if (LLVMIsAInsertValueInst(array)) return LLVMGetOperand(array, 1);
+        LLVMValueRef &known = phis[{array, place}];
+        if (known) return known;
+        LLVMPositionBuilderBefore(b, array);
+        LLVMValueRef phi = known = LLVMBuildPhi(b, elementType(array, place), "");
+        for (unsigned i = 0, n = LLVMCountIncoming(array); i < n; i++) {
+            LLVMValueRef element = elementAt(LLVMGetIncomingValue(array, i), place);
+            LLVMBasicBlockRef from = LLVMGetIncomingBlock(array, i);
+            LLVMAddIncoming(phi, &element, &from, 1);
+        }
+        return phi;
+    }
+    static LLVMTypeRef elementType(LLVMValueRef array, const Place &place) {
+        LLVMTypeRef type = LLVMTypeOf(array);
+        for (unsigned index : place) type = LLVMGetTypeKind(type) == kTypeKindStruct ? LLVMStructGetTypeAtIndex(type, index) : LLVMGetElementType(type);
+        return type;
+    }
+};
 static unsigned inlineHandleArrayCallees(LLVMModuleRef module) {
     if (disabled("INTEL_HANDLE_CHOICE_FIX")) return 0;
     std::vector<LLVMValueRef> callers;
@@ -8545,6 +8606,9 @@ static unsigned inlineHandleArrayCallees(LLVMModuleRef module) {
     LLVMAddInstructionCombiningPass(passes);  // elements are found by their place in the array itself, not in a struct around it
     LLVMRunPassManager(passes, module);
     LLVMDisposePassManager(passes);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) MergedArrays(b, f).split();
+    LLVMDisposeBuilder(b);
     return inlined;
 }
 static unsigned indexChosenHandles(LLVMModuleRef module) {
