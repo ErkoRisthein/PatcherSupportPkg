@@ -8513,6 +8513,9 @@ static unsigned picksInArgumentBuffers(LLVMModuleRef module) {
     LLVMDisposeBuilder(b);
     return fixed;
 }
+// If a vertex function picks anything from an array of multisampled textures at run time, also a size, iCBE reads the last texture of all for each element,
+// fixed ones too: it never sets the register that should hold the number. (i142)
+static bool isMultisampled(LLVMValueRef access) { return calledName(access).find("_2d_ms") != std::string::npos; }
 static unsigned accessesToPickedElements(LLVMModuleRef module) {
     const char *dataLayout = LLVMGetDataLayoutStr(module);
     if (disabled("INTEL_PICKED_ELEMENT_FIX") || !dataLayout) return 0;
@@ -8526,7 +8529,7 @@ static unsigned accessesToPickedElements(LLVMModuleRef module) {
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
             for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
                 LLVMValueRef textures = arrayPickedFrom(inst, kTextureOperand), samplers = isVertex ? arrayPickedFrom(inst, kSamplerOperand) : nullptr;
-                if (textures && (isTextureAtomic(inst) || isWritableArray(module, textures))) accesses.push_back({inst, textures, kTextureOperand});
+                if (textures && (isTextureAtomic(inst) || isWritableArray(module, textures) || (isVertex && isMultisampled(inst)))) accesses.push_back({inst, textures, kTextureOperand});
                 else if (samplers) accesses.push_back({inst, samplers, kSamplerOperand});
             }
         choices::Offsets offsets(b, layout, context);
@@ -10395,7 +10398,7 @@ static const ModuleFix kModuleFixes[] = {
     {selectBufferIndices, "%u select(s) of pointers into one buffer turned into a selected index or loads of both fields"},  // after flattenBranchChains, whose selects can pick pointers
     {splitBufferChoices, "%u access(es) through a pointer chosen between buffers done per buffer"},  // after the two rewrites above, which make and remove such selects
     {chooseBufferOffsets, "%u access(es) in a kernel through a pointer selected within a buffer done at a selected offset"},  // after the split, which leaves such pointers
-    {accessesToPickedElements, "%u call(s) with a writable texture or a sampler that a variable picks from an array done with a branch for each"},  // after the loads at a chosen index
+    {accessesToPickedElements, "%u call(s) with a writable or multisampled texture or a sampler that a variable picks from an array done with a branch for each"},  // after the loads at a chosen index
     {keepBufferSteps, "%u load(s) in a vertex/fragment function done at an offset in bytes from the buffer's start"},
     {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
     {volatilePrivateReloads, "%u load(s) from private variables that are copied and stored to at a run-time index made volatile"},
