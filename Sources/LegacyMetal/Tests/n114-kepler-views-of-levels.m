@@ -4,7 +4,9 @@
 // Checks: a command buffer makes no more views than its written textures have levels above 0, in two encoders too (each of a parallel encoder's has a command
 // buffer of its own, and so its own views); they're gone when it's done, though the app keeps it, and when it's never committed; and every write reaches
 // its place: also after a change to a pipeline that writes other ones of the same textures, for textures that are read and written by turns in one encoder,
-// and for one that is read and written through two views. Fix: LegacyMetalCompat (Kepler.m), item 101. Argument: GPU name (default: NVIDIA).
+// and for one that is read and written through two views. The same for textures with levels that a sampler with pixel coordinates reads: item 103 needs
+// one view of each, and made them again and again with more than 4 in turn. Fix: LegacyMetalCompat (Kepler.m), items 101 and 103.
+// Argument: GPU name (default: NVIDIA).
 #import "repro.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -17,6 +19,7 @@ static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace meta
     "kernel void one(texture2d<uint> other [[texture(0)]], Written t [[texture(1)]], constant uint4 &i [[buffer(0)]]) { t.write(i.x + other.read(uint2(0), 1).x, i.yz, i.w); }\n"
     "kernel void first(Written a [[texture(0)]], texture2d<uint> b [[texture(1)]], Written c [[texture(2)]]) { const uint v = 1 + b.read(uint2(0), 2).x; a.write(v, uint2(3, 0), 1); c.write(v, uint2(3, 0), 1); }\n"
     "kernel void second(texture2d<uint> a [[texture(0)]], Written b [[texture(1)]], Written c [[texture(2)]]) { const uint v = 2 + a.read(uint2(0), 2).x; b.write(v, uint2(5, 0), 1); c.write(v, uint2(5, 0), 1); }\n"
+    "kernel void sampled(texture2d<float> t [[texture(0)]], sampler pixels [[sampler(0)]], device float *out [[buffer(0)]], constant uint &i [[buffer(1)]]) { out[i] = t.sample(pixels, float2(3.5, 5.5), level(0)).x; }\n"
     "struct Point { float4 at [[position]]; float size [[point_size]]; };\n"
     "vertex Point point() { return {float4(0, 0, 0, 1), 1}; }\n"
     "fragment void drawn(texture2d<uint> other [[texture(0)]], Written t [[texture(1)]], constant uint4 &i [[buffer(0)]]) { t.write(i.x + other.read(uint2(0), 1).x, i.yz, i.w); }\n";
@@ -87,9 +90,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     NSError *error = nil;
     id<MTLLibrary> library = [device newLibraryWithSource:kSource options:nil error:&error];
     if (!library) return FAIL(kBug, "%s: %s", gpu, error.localizedDescription.UTF8String);
-    id<MTLComputePipelineState> kernels[3];
-    NSString *const names[3] = {@"one", @"first", @"second"};
-    for (int i = 0; i < 3; i++)
+    id<MTLComputePipelineState> kernels[4];
+    NSString *const names[4] = {@"one", @"first", @"second", @"sampled"};
+    for (int i = 0; i < 4; i++)
         if (!(kernels[i] = [device newComputePipelineStateWithFunction:[library newFunctionWithName:names[i]] error:&error])) return FAIL(kBug, "%s: %s: %s", gpu, names[i].UTF8String, error.localizedDescription.UTF8String);
     MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
     p.vertexFunction = [library newFunctionWithName:@"point"], p.fragmentFunction = [library newFunctionWithName:@"drawn"], p.colorAttachments[0].pixelFormat = MTLPixelFormatR8Unorm;
@@ -165,6 +168,41 @@ int main(int argc, char **argv) { @autoreleasepool {
         if (!allGone()) return FAIL(kBug, "%s: %s: %ld views are still there afterwards", gpu, kWays[way], atomic_load(&alive));
         if (way < 2 && (wrong = wrongTexels(textures, &first))) return FAIL(kBug, "%s: %s: %u texels wrong, first %s", gpu, kWays[way], wrong, first.UTF8String);
     }
+
+    // Read by turns through a sampler with pixel coordinates, in two encoders
+    atomic_store(&made, 0);
+    @autoreleasepool {
+        MTLTextureDescriptor *levels = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:kSide height:kSide mipmapped:YES];
+        MTLSamplerDescriptor *byPixel = [MTLSamplerDescriptor new];
+        byPixel.normalizedCoordinates = NO;
+        id<MTLSamplerState> pixels = [device newSamplerStateWithDescriptor:byPixel];
+        NSMutableArray<id<MTLTexture>> *textures = [NSMutableArray array];
+        for (int n = 0; n < kTextures; n++) {
+            [textures addObject:[device newTextureWithDescriptor:levels]];
+            [textures[n] replaceRegion:MTLRegionMake2D(3, 5, 1, 1) mipmapLevel:0 withBytes:(const float[1]){(float)n + 1} bytesPerRow:4];
+        }
+        id<MTLBuffer> out = [device newBufferWithLength:2 * kDispatches * 4 options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> commands = [queue commandBuffer];
+        for (uint32_t row = 0; row < 2; row++) {
+            id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+            [encoder setComputePipelineState:kernels[3]];
+            [encoder setSamplerState:pixels atIndex:0];
+            [encoder setBuffer:out offset:0 atIndex:0];
+            for (uint32_t i = row * kDispatches; i < (row + 1) * kDispatches; i++) {
+                [encoder setTexture:textures[i % kTextures] atIndex:0];
+                [encoder setBytes:&i length:4 atIndex:1];
+                [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            }
+            [encoder endEncoding];
+        }
+        if (atomic_load(&made) > kTextures) return FAIL(kBug, "%s: a sampler with pixel coordinates made %ld views for %d textures", gpu, atomic_load(&made), kTextures);
+        finish(commands, @[]);
+        if (commands.error) return FAIL(kBug, "%s: %s", gpu, commands.error.localizedDescription.UTF8String);
+        for (int i = 0; i < 2 * kDispatches; i++)
+            if (((const float *)out.contents)[i] != i % kTextures + 1)
+                return FAIL(kBug, "%s: read %d through a sampler with pixel coordinates is %g, not %d", gpu, i, ((const float *)out.contents)[i], i % kTextures + 1);
+    }
+    if (!allGone()) return FAIL(kBug, "%s: a sampler with pixel coordinates: %ld views are still there afterwards", gpu, atomic_load(&alive));
 
     // Two pipelines, one after the other, with the same textures bound
     memset(wanted, 0, sizeof wanted);
