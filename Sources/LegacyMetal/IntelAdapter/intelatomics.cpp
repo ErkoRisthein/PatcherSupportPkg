@@ -143,7 +143,7 @@ static LLVMValueRef packCoords(LLVMBuilderRef b, LLVMTypeRef i32, LLVMValueRef c
     return out;  // at most 3 lanes: w is free for the image tag
 }
 
-// The image tag, kImageTag | the texture's binding ([[texture(n)]], AIR air.location_index), goes in two places:
+// The image tag, kImageTag | the texture's element in its array | its binding ([[texture(n)]], AIR air.location_index), goes in two places:
 //  - the intrinsic's first spare i32 operand: the back end's LowerImageAtomic only finds a texture argument's UAV in
 //    the entry block (elsewhere the argument is a copied virtual register and the atomic is silently dropped), so
 //    hookedLowerImageAtomic replaces the image operand with the tag. The value (the new value for compare-exchange)
@@ -151,7 +151,7 @@ static LLVMValueRef packCoords(LLVMBuilderRef b, LLVMTypeRef i32, LLVMValueRef c
 //    overwrites the last argument of every call that takes a texture with encoded texture information;
 //  - the coordinates' unused w lane: the IGIL printer can't show such an image operand, so the IGIL text fix finds
 //    the texture through coords.w, writes the uN declared for that binding and clears w.
-static const unsigned kImageTag = 0x7A100000, kImageTagMask = 0xFFF00000, kBindingMask = 0xFFFFF;
+static const unsigned kImageTag = 0x7A100000, kImageTagMask = 0xFFF00000, kElementShift = 12, kBindingMask = 0xFFF, kElementMask = 0xFF;
 static long metadataInt(LLVMValueRef value) {
     return value && LLVMIsAConstantInt(value) ? (long)LLVMConstIntGetZExtValue(value) : -1;
 }
@@ -227,13 +227,19 @@ static int textureBinding(LLVMModuleRef module, LLVMValueRef function, unsigned 
     });
     return binding;
 }
+static LLVMValueRef elementOfHandleArray(LLVMValueRef v);
 static LLVMValueRef imageTag(LLVMModuleRef module, LLVMTypeRef i32, LLVMValueRef texture) {
-    if (!LLVMIsAArgument(texture)) return nullptr;
+    unsigned element = 0;
+    if (LLVMValueRef address = elementOfHandleArray(texture)) {
+        element = (unsigned)LLVMConstIntGetZExtValue(LLVMGetOperand(address, (unsigned)LLVMGetNumOperands(address) - 1));
+        texture = LLVMGetOperand(address, 0);
+    }
+    if (!LLVMIsAArgument(texture) || element > kElementMask) return nullptr;
     LLVMValueRef function = LLVMGetParamParent(texture);
     for (unsigned k = 0, count = LLVMCountParams(function); k < count; k++) {
         if (LLVMGetParam(function, k) != texture) continue;
         int binding = textureBinding(module, function, k);
-        return binding >= 0 && binding <= (int)kBindingMask ? LLVMConstInt(i32, kImageTag | binding, 0) : nullptr;
+        return binding >= 0 && binding <= (int)kBindingMask ? LLVMConstInt(i32, kImageTag | element << kElementShift | binding, 0) : nullptr;
     }
     return nullptr;
 }
@@ -267,14 +273,15 @@ static unsigned lowerTextureAtomics(LLVMModuleRef module) {
             unsigned extra = layered ? 1 : 0, expect = op.kind == kLoad ? 5 : op.kind == kCompareExchange ? 8 : 6;
             if ((unsigned)LLVMGetNumOperands(call) != expect + extra) continue;
             LLVMValueRef texture = LLVMGetOperand(call, 0), image = imageTag(module, i32, texture);
-            if (!image) {  // not an argument with a binding (a texture array element, ...): left as is, the compile fails
+            if (!image) {  // not an argument with a binding, or its element: left as is, the compile fails
                 if (logging()) fprintf(stderr, "[inteltex] %s: texture is not a function argument with a binding, not lowered\n", name);
                 continue;
             }
             unsigned c = op.kind == kStore ? 2 : 1;
             LLVMValueRef coord = LLVMGetOperand(call, c), layer = layered ? LLVMGetOperand(call, c + 1) : nullptr;
             LLVMPositionBuilderBefore(b, call);
-            LLVMValueRef zero = LLVMConstInt(i32, 0, 0), texturePointer = LLVMBuildPtrToInt(b, texture, i32, "");
+            LLVMValueRef zero = LLVMConstInt(i32, 0, 0);
+            LLVMValueRef texturePointer = LLVMIsAArgument(texture) ? LLVMBuildPtrToInt(b, texture, i32, "") : zero;  // an element's handle has no value there
             LLVMValueRef coords = LLVMBuildInsertElement(b, packCoords(b, i32, coord, layer), image, LLVMConstInt(i32, 3, 0), ""), old;
             if (op.kind == kCompareExchange) {
                 LLVMValueRef expectedPointer = LLVMGetOperand(call, 1 + extra + 1);
@@ -1736,29 +1743,26 @@ static thread_local bool asksForActiveLanes;
 
 static thread_local std::string lastIGILForDump;  // INTELTEX_DUMP_KERNELS: the IGIL text iCBE compiles next on this thread
 // ---- image atomics -------------------------------------------------------------------------------------------------
-// IMM_ATOMIC_<OP> dst, rI, rC, ...  where rC = MOV_SWZ rC, x, y, z, rT.c and MOV rT.c, <kImageTag | binding>
-//   ->  MOV rC.w, 0;  IMM_ATOMIC_<OP> dst, uM, rC, ...   (uM: the DCL_UAVTYPED with LOCATION_INDEX binding, 0)
+// IMM_ATOMIC_<OP> dst, rI, rC, ...  where rC = MOV_SWZ rC, x, y, z, rT.c and MOV rT.c, <kImageTag | element | binding>
+//   ->  MOV rC.w, 0;  IMM_ATOMIC_<OP> dst, uM, rC, ...   (uM: the DCL_UAVTYPED with LOCATION_INDEX binding, element)
 // An atomic whose texture can't be found gets "unresolved_image", which fails the compile rather than address the
 // wrong texture.
-static std::vector<int> uavOfEachBinding(const std::vector<std::string> &lines) {
-    std::vector<int> uavOfBinding;  // DCL_UAVTYPED uM = { ... LOCATION_INDEX, binding, element ... }
+static std::map<unsigned, int> uavOfEachTexture(const std::vector<std::string> &lines) {  // by element and binding, as in the tag
+    std::map<unsigned, int> uavs;  // DCL_UAVTYPED uM = { ... LOCATION_INDEX, binding, element ... }
     for (size_t i = 0; i < lines.size(); i++) {
         unsigned u, binding, element;
         if (sscanf(lines[i].c_str(), " DCL_UAVTYPED u%u", &u) != 1) continue;
         for (size_t k = i + 1; k < lines.size() && lines[k].find("};") == std::string::npos; k++)
             if (sscanf(lines[k].c_str(), " LOCATION_INDEX, %u, %u", &binding, &element) == 2) {
-                if (element == 0 && binding <= kBindingMask) {
-                    if (uavOfBinding.size() <= binding) uavOfBinding.resize(binding + 1, -1);
-                    uavOfBinding[binding] = (int)u;
-                }
+                if (element <= kElementMask && binding <= kBindingMask) uavs[element << kElementShift | binding] = (int)u;
                 break;
             }
     }
-    return uavOfBinding;
+    return uavs;
 }
 // The UAV of the texture step 1 tagged into the w lane of the atomic's coordinates, or -1.
 static int taggedImageUAV(const std::vector<std::string> &lines, size_t atomicLine, const std::string &coordinates,
-                          const std::vector<int> &uavOfBinding) {
+                          const std::map<unsigned, int> &uavs) {
     std::string swizzleOpcode, tagOpcode;
     std::vector<std::string> swizzle, tag;
     if (coordinates.empty() || definition(lines, atomicLine, coordinates, swizzleOpcode, swizzle) < 0 ||
@@ -1767,13 +1771,14 @@ static int taggedImageUAV(const std::vector<std::string> &lines, size_t atomicLi
     if (tagRegister.empty() || definition(lines, atomicLine, tagRegister, tagOpcode, tag) < 0 || tagOpcode != "MOV" ||
         tag.size() != 2) return -1;
     unsigned long long value = strtoull(tag[1].c_str(), nullptr, 0);
-    if ((value & kImageTagMask) != kImageTag || (value & kBindingMask) >= uavOfBinding.size()) return -1;
-    return uavOfBinding[value & kBindingMask];
+    if ((value & kImageTagMask) != kImageTag) return -1;
+    const auto uav = uavs.find((unsigned)value & ~kImageTagMask);
+    return uav == uavs.end() ? -1 : uav->second;
 }
 static void bindImageAtomics(std::string &s) {
     if (s.find("IMM_ATOMIC_") == std::string::npos) return;
     std::vector<std::string> lines = splitLines(s);
-    std::vector<int> uavOfBinding = uavOfEachBinding(lines);
+    const std::map<unsigned, int> uavs = uavOfEachTexture(lines);
     unsigned fixed = 0, failed = 0;
     std::vector<std::string> out;
     for (size_t i = 0; i < lines.size(); i++) {
@@ -1784,7 +1789,7 @@ static void bindImageAtomics(std::string &s) {
             continue;
         }
         std::string coords = operandRegister(ops[2]);
-        int u = taggedImageUAV(lines, i, coords, uavOfBinding);
+        int u = taggedImageUAV(lines, i, coords, uavs);
         if (u < 0 && ops[1].find("unresolved_image") == std::string::npos) {  // not one of ours
             out.push_back(lines[i]);
             continue;
@@ -7840,6 +7845,53 @@ static LLVMValueRef elementOfHandleArray(LLVMValueRef v) {  // the address v was
         if (!LLVMIsAConstantInt(LLVMGetOperand(from, k))) return nullptr;
     return from;
 }
+// An atomic on an element that a variable picks is done on the chosen one: a branch for each, as the tag of step 1 names one texture. (i130)
+static bool isTextureAtomic(LLVMValueRef inst) {
+    const std::string name = LLVMIsACallInst(inst) ? calledName(inst) : "";
+    return coherent::hasPrefix(name, "air.atomic_") && name.find("_explicit_texture_") != std::string::npos;
+}
+static LLVMValueRef arrayPickedFrom(LLVMValueRef call) {  // the array of textures that the call's one is loaded from, at a place that isn't fixed
+    LLVMValueRef handle = LLVMIsACallInst(call) && LLVMGetNumOperands(call) > 1 ? LLVMGetOperand(call, 0) : nullptr;
+    if (!handle || !LLVMIsALoadInst(handle) || elementOfHandleArray(handle)) return nullptr;
+    std::vector<LLVMValueRef> arrays = choices::buffersOf(LLVMGetOperand(handle, 0));
+    return arrays.size() == 1 && isHandleArray(arrays[0]) ? arrays[0] : nullptr;
+}
+static void doForEachElement(LLVMBuilderRef b, LLVMContextRef context, LLVMValueRef access) {
+    enum { kIntEQ = 32 };
+    const LLVMValueRef handle = LLVMGetOperand(access, 0), address = LLVMGetOperand(handle, 0), array = LLVMGetOperand(address, 0);
+    const unsigned last = (unsigned)LLVMGetNumOperands(address) - 1, count = LLVMGetArrayLength(LLVMGetElementType(LLVMTypeOf(array)));
+    const LLVMValueRef index = LLVMGetOperand(address, last);
+    LLVMBasicBlockRef asking = LLVMGetInstructionParent(access), after = int64::splitAt(b, context, access);
+    std::vector<LLVMValueRef> results;
+    std::vector<LLVMBasicBlockRef> blocks;
+    for (unsigned k = 0; k < count; k++) {
+        LLVMBasicBlockRef own = asking;
+        if (const bool isLast = k + 1 == count; !isLast) {
+            own = LLVMAppendBasicBlockInContext(context, LLVMGetBasicBlockParent(after), "");
+            LLVMBasicBlockRef others = LLVMAppendBasicBlockInContext(context, LLVMGetBasicBlockParent(after), "");
+            LLVMMoveBasicBlockAfter(own, asking), LLVMMoveBasicBlockAfter(others, own);
+            LLVMPositionBuilderAtEnd(b, asking);
+            LLVMBuildCondBr(b, LLVMBuildICmp(b, kIntEQ, index, LLVMConstInt(LLVMTypeOf(index), k, false), ""), own, others);
+            asking = others;
+        }
+        LLVMPositionBuilderAtEnd(b, own);
+        std::vector<LLVMValueRef> place;
+        for (unsigned i = 1; i <= last; i++) place.push_back(i == last ? LLVMConstInt(LLVMTypeOf(index), k, false) : LLVMGetOperand(address, i));
+        LLVMValueRef element = LLVMBuildLoad(b, LLVMBuildInBoundsGEP(b, array, place.data(), (unsigned)place.size(), ""), ""), copy = LLVMInstructionClone(access);
+        LLVMInsertIntoBuilder(b, copy);
+        LLVMSetOperand(copy, 0, element);
+        LLVMBuildBr(b, after);
+        results.push_back(copy), blocks.push_back(own);
+    }
+    if (LLVMGetFirstUse(access)) {
+        LLVMPositionBuilderBefore(b, LLVMGetFirstInstruction(after));
+        LLVMValueRef result = LLVMBuildPhi(b, LLVMTypeOf(access), "");
+        LLVMAddIncoming(result, results.data(), blocks.data(), (unsigned)results.size());
+        LLVMReplaceAllUsesWith(access, result);
+    }
+    LLVMInstructionEraseFromParent(access);
+    if (!LLVMGetFirstUse(handle)) LLVMInstructionEraseFromParent(handle);
+}
 struct HandleCopy { LLVMValueRef variable, element = nullptr; std::vector<LLVMValueRef> writes; bool isPicked = false; };  // writes: and lifetime marks
 static bool isLifetimeMark(LLVMValueRef inst) { return LLVMIsACallInst(inst) && coherent::hasPrefix(calledName(inst), "llvm.lifetime."); }
 static bool followCopy(LLVMValueRef pointer, HandleCopy &copy, std::set<LLVMValueRef> &seen) {  // false if it isn't one element's copy throughout
@@ -7915,6 +7967,30 @@ static unsigned indexChosenHandles(LLVMModuleRef module) {
             }
         choices::Offsets offsets(b, layout, context);
         for (auto &[load, array] : loads) replaceHandleLoad(b, load, offsets.elementFor(load, array)), fixed++;
+    }
+    LLVMDisposeTargetData(layout);
+    LLVMDisposeBuilder(b);
+    return fixed;
+}
+static unsigned accessesToPickedElements(LLVMModuleRef module) {
+    const char *dataLayout = LLVMGetDataLayoutStr(module);
+    if (disabled("INTEL_PICKED_ELEMENT_FIX") || !dataLayout) return 0;
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
+    unsigned fixed = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        std::vector<std::pair<LLVMValueRef, LLVMValueRef>> accesses;  // and the array each picks from
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                LLVMValueRef array = arrayPickedFrom(inst);
+                if (array && isTextureAtomic(inst)) accesses.push_back({inst, array});
+            }
+        choices::Offsets offsets(b, layout, context);
+        for (auto &[access, array] : accesses) LLVMSetOperand(access, 0, offsets.elementFor(LLVMGetOperand(access, 0), array));
+        for (auto &[access, array] : accesses)
+            if (!elementOfHandleArray(LLVMGetOperand(access, 0))) doForEachElement(b, context, access);
+        fixed += (unsigned)accesses.size();
     }
     LLVMDisposeTargetData(layout);
     LLVMDisposeBuilder(b);
@@ -9723,6 +9799,7 @@ static const ModuleFix kModuleFixes[] = {
     {splitBufferChoices, "%u access(es) through a pointer chosen between buffers done per buffer"},  // after the two rewrites above, which make and remove such selects
     {chooseBufferOffsets, "%u access(es) in a kernel through a pointer selected within a buffer done at a selected offset"},  // after the split, which leaves such pointers
     {indexChosenHandles, "%u texture/sampler load(s) from a chosen place in an array done at a chosen index"},
+    {accessesToPickedElements, "%u atomic(s) on an element that a variable picks done with a branch for each"},  // after the loads at a chosen index
     {keepBufferSteps, "%u load(s) in a vertex/fragment function done at an offset in bytes from the buffer's start"},
     {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
     {volatilePrivateReloads, "%u load(s) from private variables that are copied and stored to at a run-time index made volatile"},
