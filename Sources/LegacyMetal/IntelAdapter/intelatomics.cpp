@@ -970,10 +970,10 @@ static unsigned vertexBufferWrites(std::string &s) {
 }
 
 // ---- buffer textures of an array read at one place in vertex functions ---------------------------------------------------
-// iCBE fails where a vertex function reads two buffer textures that an array's index names (`LOAD r, r48, t[r59.x], 1D`) at the same place:
-// `t[pick].read(at)` and `t[pick + 1].read(at)`, and since i135's fix `t[0]` and `t[1]` next to a picked one (i145). Each further read gets a copy of the
-// place that iCBE doesn't see through: bits flipped and flipped back, others for each copy, since it would join equal ones. On Haswell the plugin copies the place
-// for every read, so equal places are found by their values.
+// iCBE fails where a vertex function reads two buffer textures at the same place and an array's index names one of them (`LOAD r, r48, t[r59.x], 1D`):
+// `t[pick].read(at)` and `t[pick + 1].read(at)` or `u.read(at)`, and since i135's fix `t[0]` and `t[1]` next to a picked one (i145). Each further read gets a
+// copy of the place that iCBE doesn't see through: bits flipped and flipped back, others for each copy, since it would join equal ones. On Haswell the plugin
+// copies the place for every read, so equal places are found by their values.
 static unsigned separateBufferPlaces(std::string &s) {
     static const std::string kPicked = " t[";
     enum { kFlippedBits = 0x55550000 };
@@ -982,15 +982,20 @@ static unsigned separateBufferPlaces(std::string &s) {
     unsigned long last = 0;
     if (sscanf(s.c_str() + std::min(s.find("DCL_TEMPS r0..r"), s.size()), "DCL_TEMPS r0..r%lu", &last) != 1) return 0;
     std::vector<std::string> out;
-    std::set<std::string> places;
+    std::map<std::string, bool> places;  // and whether an array's index named a texture read there
     LaneValues values;
     unsigned separated = 0;
     for (std::string &line : splitLines(s)) {
         std::string opcode;
         const std::vector<std::string> ops = instructionOperands(line, &opcode);
-        const bool isPickedRead = opcode == "LOAD" && ops.size() == 4 && !ops[2].compare(0, kPicked.size(), kPicked) && ops[3] == " 1D";
-        const std::string place = isPickedRead ? operandRegister(ops[1]) : "";
-        const bool isSamePlace = !place.empty() && ops[1] == " " + place && !places.insert(values.of(ops[1] + ".x") + "," + values.of(ops[1] + ".w")).second;
+        const bool isRead = opcode == "LOAD" && ops.size() == 4 && ops[3] == " 1D", isPicked = isRead && !ops[2].compare(0, kPicked.size(), kPicked);
+        const std::string place = isPicked || (isRead && s.find("\tDCL_RESOURCE" + ops[2] + ", BUFFER,") != std::string::npos) ? operandRegister(ops[1]) : "";
+        bool isSamePlace = false;
+        if (!place.empty() && ops[1] == " " + place) {
+            const auto [known, isFirst] = places.insert({values.of(ops[1] + ".x") + "," + values.of(ops[1] + ".w"), isPicked});
+            isSamePlace = !isFirst && (isPicked || known->second);
+            known->second |= isPicked;
+        }
         if (!ops.empty() && opcode.compare(0, 4, "DCL_")) values.execute(opcode, ops);
         if (isSamePlace) {
             const std::string flipped = "r" + std::to_string(++last) + ".x", copy = "r" + std::to_string(++last), bits = std::to_string(kFlippedBits + separated);
