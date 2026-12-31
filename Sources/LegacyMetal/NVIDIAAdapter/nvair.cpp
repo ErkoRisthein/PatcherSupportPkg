@@ -2381,7 +2381,8 @@ static LLVMValueRef levelHandleHelper(Gen &g, LLVMTypeRef record) {
     LLVMValueRef index = LLVMBuildZExt(b, LLVMBuildLoad(b, word(level), ""), g.i64, "");
     LLVMBuildRet(b, LLVMBuildOr(b, LLVMBuildAnd(b, handle, g.c64(0xffffffff00000000ull), ""), index, ""));
     LLVMPositionBuilderAtEnd(b, missing);
-    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, levels, g.c32(0xffffffffu), ""), never, outside);
+    LLVMValueRef last = LLVMBuildLoad(b, word(g.c32(kLevelWords - 1)), "");  // not `levels`: for a constant level the passes know it's no more than that
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, last, g.c32(0xffffffffu), ""), never, outside);
     LLVMPositionBuilderAtEnd(b, never);
     LLVMBuildStore(b, level, word(g.c32(kLevelWords - 1)));
     LLVMBuildBr(b, outside);
