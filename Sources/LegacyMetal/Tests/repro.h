@@ -131,7 +131,7 @@ __attribute__((unused)) static int reproFuzzKernel(const char *bug, id<MTLDevice
     memset(out.contents, 0xcd, out.length);
     if (!reproDispatch([dev newCommandQueue], ps, @[in, out], MTLSizeMake(T / 64, 1, 1), MTLSizeMake(64, 1, 1)))
         return FAIL(bug, "%s: command buffer failed", name);
-    const uint32_t *o = out.contents;
+    const uint32_t *o = (const uint32_t *)out.contents;
     int wrong = 0, first = -1;
     for (int t = 0; t < T; t++) {
         uint32_t h = 2166136261u;
