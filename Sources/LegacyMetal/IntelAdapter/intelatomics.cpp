@@ -8783,7 +8783,7 @@ struct HandlePlaces {
     std::vector<LLVMValueRef> all;
     std::map<LLVMValueRef, LLVMValueRef> source;  // of each: an array that is an argument, the load of a fixed element, or a handle that is an argument
     bool isMixed = false;  // several, and an array is among them
-    bool isChosenLate = false;  // all come from one array, and the choice is between what was loaded there: with a picked element among it, or as numbers
+    bool isChosenLate = false;  // all come from one array, and what was loaded there is chosen with a picked element among it, or is a number
 };
 static bool isPickedElement(LLVMValueRef load) {
     LLVMValueRef address = LLVMGetOperand(load, 0);
@@ -8794,13 +8794,13 @@ static HandlePlaces placesOf(choices::Offsets &offsets, LLVMValueRef handle) {  
     HandlePlaces places;
     std::vector<LLVMValueRef> open = {handle};
     std::set<LLVMValueRef> seen;
-    bool isChoiceOfHandles = false, isChoiceOfNumbers = false, hasPickedElement = false;
+    bool isChoiceOfHandles = false, isNumber = false, hasPickedElement = false;
     while (!open.empty()) {
         LLVMValueRef v = open.back();
         open.pop_back();
         if (!seen.insert(v).second || choices::pointsNowhere(v)) continue;
         isChoiceOfHandles |= choices::isChoice(v) && isHandleType(LLVMTypeOf(v));
-        isChoiceOfNumbers |= choices::isChoice(v) && LLVMGetTypeKind(LLVMTypeOf(v)) == kTypeKindInteger;
+        isNumber |= LLVMIsAIntToPtrInst(v) != nullptr;
         hasPickedElement |= LLVMIsALoadInst(v) && isPickedElement(v);
         if (choices::isChoice(v) || isHandleStep(v)) {
             choices::eachSource(v, [&](LLVMValueRef source) { open.push_back(source); });
@@ -8815,7 +8815,7 @@ static HandlePlaces placesOf(choices::Offsets &offsets, LLVMValueRef handle) {  
     }
     places.isMixed &= places.all.size() > 1;
     const bool isOneArray = places.all.size() == 1 && isHandleArray(places.source.at(places.all[0]));
-    places.isChosenLate = isOneArray && ((isChoiceOfHandles && hasPickedElement) || isChoiceOfNumbers);
+    places.isChosenLate = isOneArray && ((isChoiceOfHandles && hasPickedElement) || isNumber);
     return places;
 }
 // A number beside each phi and select that a handle comes through
