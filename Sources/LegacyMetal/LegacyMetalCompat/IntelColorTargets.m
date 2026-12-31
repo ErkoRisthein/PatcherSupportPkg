@@ -78,6 +78,8 @@ static void clearBeforePass(IntelPass *pass, NSUInteger i) {
     changePass(pass).colorAttachments[i].loadAction = MTLLoadActionLoad;
 }
 void clearTargetsApart(IntelPass *pass) {
+    const BOOL hasSeveral = pass->colors & (pass->colors - 1);
+    if (!hasSeveral) return;
     const BOOL isLayered = pass->asked.renderTargetArrayLength > 1;
     if (isLayered && isIvyBridgeDriver()) return;  // it doesn't clear layered passes in blocks, and gets every color right
     NSUInteger sizes = 0;
@@ -138,6 +140,7 @@ void resolveThroughTemporaries(IntelPass *pass) {
 void render3DLevelsThroughTemporaries(IntelPass *pass) {
     for EACH_COLOR(i, pass) {
         MTLRenderPassColorAttachmentDescriptor *a = currentPass(pass).colorAttachments[i];
+        if (!a.level && !a.texture.parentTexture) continue;  // most targets
         NSUInteger level = a.level, slice = a.slice, plane = a.depthPlane;
         id<MTLTexture> target = rootTexture(a.texture, &level, &slice);
         if (target.textureType != MTLTextureType3D || !level) continue;

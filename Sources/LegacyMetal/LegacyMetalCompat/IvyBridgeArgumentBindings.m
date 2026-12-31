@@ -345,16 +345,32 @@ static void abComputeDescOptAsync(id self, SEL _cmd, MTLComputePipelineDescripto
 typedef struct { void *data; NSUInteger length, room; } ABBytes;  // a copy of what setBytes got; length 0: nothing
 static _Atomic uint64_t abEncodersGone;
 
-// What an encoder has bound, per stage (0 vertex, 1 fragment, 2 compute), and its pipeline's hidden bindings.
+// What one stage of an encoder has bound. `used`: the slots that were ever set, which are all there is to let go of.
+typedef struct {
+    uint32_t used;
+    __strong id buffers[31];
+    NSUInteger offsets[31];
+    ABBytes bytes[31];
+} ABBuffers;
+typedef struct {
+    uint32_t used;
+    __strong id textures[31];
+} ABTextures;
+typedef struct {
+    uint32_t used;
+    __strong id samplers[16];
+    float lodMin[16], lodMax[16];
+    BOOL clamped[16];
+} ABSamplers;
+
+// What an encoder has bound, per stage (0 vertex, 1 fragment, 2 compute), and its pipeline's hidden bindings. The tables are made when a
+// stage first gets something: most encoders use few, and all of them together take longer to make and let go of than the driver's encoder.
 NAMED_FOR_DRIVER("IvyBridgeBoundResources")
 @interface IvyBridgeBoundResources : NSObject {
   @public
-    __strong id buffers[3][31];
-    NSUInteger offsets[3][31];
-    ABBytes bytes[3][31];
-    __strong id textures[3][31], samplers[3][16];
-    float lodMin[3][16], lodMax[3][16];
-    BOOL clamped[3][16];
+    ABBuffers *buffers[3];
+    ABTextures *textures[3];
+    ABSamplers *samplers[3];
     __strong id pipeline;
     __strong NSData *bindings;
     __strong NSData *vertexMoves;
@@ -364,8 +380,14 @@ NAMED_FOR_DRIVER("IvyBridgeBoundResources")
 @implementation IvyBridgeBoundResources
 - (void)dealloc {  // when its encoder goes, before the encoder's memory is free: a new encoder can get that address, so all threads forget theirs
     atomic_fetch_add_explicit(&abEncodersGone, 1, memory_order_relaxed);
-    for (int stage = 0; stage < 3; stage++)
-        for (int index = 0; index < 31; index++) free(bytes[stage][index].data);
+    for (int stage = 0; stage < 3; stage++) {
+        for EACH_BIT(slot, buffers[stage] ? buffers[stage]->used : 0) buffers[stage]->buffers[slot] = nil, free(buffers[stage]->bytes[slot].data);
+        for EACH_BIT(slot, textures[stage] ? textures[stage]->used : 0) textures[stage]->textures[slot] = nil;
+        for EACH_BIT(slot, samplers[stage] ? samplers[stage]->used : 0) samplers[stage]->samplers[slot] = nil;
+        free(buffers[stage]);
+        free(textures[stage]);
+        free(samplers[stage]);
+    }
 }
 @end
 // Not retained for the length of a call, which would take longer than the rest of it
@@ -392,6 +414,18 @@ static inline Bound abState(Encoder encoder) {
     if (abLast.encoder != (__bridge const void *)encoder || abLast.gone != gone) abFindState(encoder, gone);
     return (__bridge Bound)abLast.state;
 }
+// The table to note something at this slot in
+#define AB_TABLE_FOR(name, Table, tables)                                 \
+    static inline Table *name(Encoder encoder, int stage, NSUInteger slot) { \
+        Bound s = abState(encoder);                                       \
+        if (!s->tables[stage]) s->tables[stage] = calloc(1, sizeof(Table)); \
+        s->tables[stage]->used |= 1u << slot;                             \
+        return s->tables[stage];                                          \
+    }
+AB_TABLE_FOR(abBuffersFor, ABBuffers, buffers)
+AB_TABLE_FOR(abTexturesFor, ABTextures, textures)
+AB_TABLE_FOR(abSamplersFor, ABSamplers, samplers)
+static inline id abBoundTexture(Bound s, int stage, NSUInteger slot) { return s->textures[stage] ? s->textures[stage]->textures[slot] : nil; }
 
 typedef void (*ABSetBufferIMP)(id, SEL, id, NSUInteger, NSUInteger);
 typedef void (*ABSetOffsetIMP)(id, SEL, NSUInteger, NSUInteger);
@@ -407,16 +441,16 @@ static SEL abSetBufferSel[3], abSetBytesSel[3];
 
 static void abRecordBuffer(Encoder encoder, int stage, id buffer, NSUInteger offset, NSUInteger index) {
     if (index >= 31) return;
-    Bound s = abState(encoder);
-    s->buffers[stage][index] = buffer;
-    s->offsets[stage][index] = offset;
-    s->bytes[stage][index].length = 0;
+    ABBuffers *bound = abBuffersFor(encoder, stage, index);
+    bound->buffers[index] = buffer;
+    bound->offsets[index] = offset;
+    bound->bytes[index].length = 0;
 }
 static void abRecordBytes(Encoder encoder, int stage, const void *data, NSUInteger length, NSUInteger index) {
     if (index >= 31) return;
-    Bound s = abState(encoder);
-    ABBytes *bytes = &s->bytes[stage][index];
-    s->buffers[stage][index] = nil;
+    ABBuffers *bound = abBuffersFor(encoder, stage, index);
+    ABBytes *bytes = &bound->bytes[index];
+    bound->buffers[index] = nil;
     bytes->length = 0;
     if (!data || length > 4096) return;
     if (length > bytes->room) {
@@ -437,7 +471,7 @@ static void abBindBytes(id encoder, int stage, ABBytes bytes, NSUInteger index) 
         abOrigSetBuffer[stage](self, _cmd, buffer, offset, index);                                                       \
     }                                                                                                                    \
     static void abSetOffset##name(Encoder self, SEL _cmd, NSUInteger offset, NSUInteger index) {                         \
-        if (index < 31) abState(self)->offsets[stage][index] = offset;                                                   \
+        if (index < 31) abBuffersFor(self, stage, index)->offsets[index] = offset;                                       \
         abOrigSetOffset[stage](self, _cmd, offset, index);                                                               \
     }                                                                                                                    \
     static void abSetBuffers##name(Encoder self, SEL _cmd, const id __unsafe_unretained *buffers, const NSUInteger *offsets, \
@@ -464,15 +498,15 @@ static ABSetSamplerLodIMP abOrigSetSamplerLod[3];
 static ABSetSamplersLodIMP abOrigSetSamplersLod[3];
 static SEL abSetTextureSel[3], abSetSamplerSel[3], abSetSamplerLodSel[3];
 static void abRecordTexture(Encoder encoder, int stage, id texture, NSUInteger index) {
-    if (index < 31) abState(encoder)->textures[stage][index] = texture;
+    if (index < 31) abTexturesFor(encoder, stage, index)->textures[index] = texture;
 }
 static void abRecordSampler(Encoder encoder, int stage, id sampler, BOOL clamped, float min, float max, NSUInteger index) {
     if (index >= 16) return;
-    Bound s = abState(encoder);
-    s->samplers[stage][index] = sampler;
-    s->clamped[stage][index] = clamped;
-    s->lodMin[stage][index] = min;
-    s->lodMax[stage][index] = max;
+    ABSamplers *bound = abSamplersFor(encoder, stage, index);
+    bound->samplers[index] = sampler;
+    bound->clamped[index] = clamped;
+    bound->lodMin[index] = min;
+    bound->lodMax[index] = max;
 }
 #define AB_HANDLE_HOOKS(name, stage)                                                                                     \
     static void abSetTexture##name(Encoder self, SEL _cmd, id texture, NSUInteger index) {                               \
@@ -522,16 +556,17 @@ static void abSetComputePipeline(Encoder self, SEL _cmd, id pipeline) {
     abOrigSetComputePipeline(self, _cmd, pipeline);
 }
 
+// Binds what the app has at `from` at `to`, if anything
+static void abBindBuffer(id encoder, Bound s, int stage, NSUInteger from, NSUInteger to) {
+    const ABBuffers *bound = s->buffers[stage];
+    if (!bound) return;
+    if (bound->buffers[from]) abOrigSetBuffer[stage](encoder, abSetBufferSel[stage], bound->buffers[from], bound->offsets[from], to);
+    else if (bound->bytes[from].length) abBindBytes(encoder, stage, bound->bytes[from], to);
+}
 // binds the app's vertex buffers at the indices their layouts moved to (restore NO), or puts back what was there
-static void abBindMovedVertexBuffers(id encoder, IvyBridgeBoundResources *s, BOOL restore) {
+static void abBindMovedVertexBuffers(id encoder, Bound s, BOOL restore) {
     const ABVertexMove *m = s->vertexMoves.bytes;
-    for (NSUInteger k = 0; k < s->vertexMoves.length / sizeof(ABVertexMove); k++) {
-        NSUInteger source = restore ? m[k].to : m[k].from;
-        if (s->buffers[0][source])
-            abOrigSetBuffer[0](encoder, abSetBufferSel[0], s->buffers[0][source], s->offsets[0][source], m[k].to);
-        else if (s->bytes[0][source].length)
-            abBindBytes(encoder, 0, s->bytes[0][source], m[k].to);
-    }
+    for (NSUInteger k = 0; k < s->vertexMoves.length / sizeof(ABVertexMove); k++) abBindBuffer(encoder, s, 0, restore ? m[k].to : m[k].from, m[k].to);
 }
 
 // `referred`: the textures from argument buffers, by the hidden index they are at
@@ -539,7 +574,7 @@ static void abBindFlatHalves(id encoder, Bound s, const id __unsafe_unretained *
     const CubeSplit *splits = s->cubeSplits.bytes;
     for (NSUInteger k = 0; k < s->cubeSplits.length / sizeof(CubeSplit); k++) {
         const NSUInteger cube = splits[k].cube, flat = splits[k].flat;
-        id texture = referred[cube] ?: s->textures[2][cube], half = flatHalf(texture), apps = s->textures[2][flat];
+        id texture = referred[cube] ?: abBoundTexture(s, 2, cube), half = flatHalf(texture), apps = abBoundTexture(s, 2, flat);
         if (cube == flat && half == texture) continue;
         if (!restore) abOrigSetTexture[2](encoder, abSetTextureSel[2], half, flat);
         else if (apps) abOrigSetTexture[2](encoder, abSetTextureSel[2], apps, flat);
@@ -549,8 +584,10 @@ static void abBindFlatHalves(id encoder, Bound s, const id __unsafe_unretained *
 typedef struct { const uint8_t *contents; NSUInteger length, offset; } ABArgumentBuffer;
 static ABArgumentBuffer abContentsOf(id buffer, NSUInteger offset) { return (ABArgumentBuffer){[buffer contents], [buffer length], offset}; }
 static ABArgumentBuffer abAppsArgumentBuffer(Bound s, int stage, NSUInteger index) {
-    if (s->buffers[stage][index]) return abContentsOf(s->buffers[stage][index], s->offsets[stage][index]);
-    return (ABArgumentBuffer){s->bytes[stage][index].length ? s->bytes[stage][index].data : NULL, s->bytes[stage][index].length, 0};
+    const ABBuffers *bound = s->buffers[stage];
+    if (!bound) return (ABArgumentBuffer){NULL, 0, 0};
+    if (bound->buffers[index]) return abContentsOf(bound->buffers[index], bound->offsets[index]);
+    return (ABArgumentBuffer){bound->bytes[index].length ? bound->bytes[index].data : NULL, bound->bytes[index].length, 0};
 }
 
 // Binds what the bound argument buffers point to (restore NO), or puts back what the app had bound there (YES).
@@ -562,21 +599,20 @@ static void abBind(id encoder, Bound s, BOOL restore) {
     for (NSUInteger k = 0; k < s->bindings.length / sizeof(ABBinding); k++) {
         int st = b[k].stage, h = b[k].hidden;
         if (restore && b[k].kind == kABTexture) {
-            if (s->textures[st][h]) abOrigSetTexture[st](encoder, abSetTextureSel[st], s->textures[st][h], h);
+            id texture = abBoundTexture(s, st, h);
+            if (texture) abOrigSetTexture[st](encoder, abSetTextureSel[st], texture, h);
             continue;
         }
         if (restore && b[k].kind == kABSampler) {
-            if (s->samplers[st][h] && s->clamped[st][h])
-                abOrigSetSamplerLod[st](encoder, abSetSamplerLodSel[st], s->samplers[st][h], s->lodMin[st][h], s->lodMax[st][h], h);
-            else if (s->samplers[st][h])
-                abOrigSetSampler[st](encoder, abSetSamplerSel[st], s->samplers[st][h], h);
+            const ABSamplers *bound = s->samplers[st];
+            if (bound && bound->samplers[h] && bound->clamped[h])
+                abOrigSetSamplerLod[st](encoder, abSetSamplerLodSel[st], bound->samplers[h], bound->lodMin[h], bound->lodMax[h], h);
+            else if (bound && bound->samplers[h])
+                abOrigSetSampler[st](encoder, abSetSamplerSel[st], bound->samplers[h], h);
             continue;
         }
         if (restore) {
-            if (s->buffers[st][b[k].hidden])
-                abOrigSetBuffer[st](encoder, abSetBufferSel[st], s->buffers[st][b[k].hidden], s->offsets[st][b[k].hidden], b[k].hidden);
-            else if (s->bytes[st][b[k].hidden].length)
-                abBindBytes(encoder, st, s->bytes[st][b[k].hidden], b[k].hidden);
+            abBindBuffer(encoder, s, st, h, h);
             continue;
         }
         const ABArgumentBuffer from = b[k].isNested ? inner[st][b[k].argument] : abAppsArgumentBuffer(s, st, b[k].argument);
