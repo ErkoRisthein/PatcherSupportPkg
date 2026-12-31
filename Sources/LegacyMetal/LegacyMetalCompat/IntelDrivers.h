@@ -66,6 +66,7 @@ static inline NSUInteger depthBytes(MTLPixelFormat format) { return format == MT
 
 // IntelTextures.m: whether the texture's depth has the driver's HiZ, which copies don't keep up to date.
 BOOL hasHiZ(id<MTLTexture> texture);
+void correctRowsOfSamples(id<MTLTexture> texture);  // of a multisampled color texture before a copy
 id<MTLTexture> stencilOf(id<MTLTexture> texture, NSUInteger level, NSUInteger slice);  // a view that kernels can also write
 BOOL losesHiZ(id<MTLTexture> texture, NSUInteger level);  // whether using the level takes the HiZ from the texture, which isn't a view
 void prepareDepthLevel(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level, MTLLoadAction loadAction);  // before each pass on it

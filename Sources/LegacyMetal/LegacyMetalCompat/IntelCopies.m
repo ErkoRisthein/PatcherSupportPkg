@@ -187,20 +187,13 @@ static BOOL copyBetweenVariants(id self, Place from, MTLSize size, Place to) {
     return YES;
 }
 
-// The samples of a color texture lie one after the other in memory, each in the texture's height rounded up to 4 rows. Copies of 4x textures
-// round it up to 8 instead and leave some rows as they were. Copies as high as that reach all rows, and end within the texture's last tile. (s128)
-static MTLSize reachingAllSamples(id<MTLTexture> texture, MTLSize size) {
-    enum { kSamples = 4, kRows = 8 };
-    if (texture.sampleCount == kSamples && size.height == texture.height) size.height = (size.height + kRows - 1) / kRows * kRows;
-    return size;
-}
-
 static void between(id self, SEL _cmd, id source, NSUInteger sourceSlice, NSUInteger sourceLevel, MTLOrigin sourceOrigin, MTLSize size, id target,
                     NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLBlitOption options) {
     Place from = placeInTexture(source, sourceSlice, sourceLevel, sourceOrigin), to = placeInTexture(target, slice, level, origin);
     if (copyBetweenVariants(self, from, size, to)) return;  // through toTexture
     if (!holdsDepthOrStencil(from.texture.pixelFormat) && !holdsDepthOrStencil(to.texture.pixelFormat)) {
-        driverBetween(self, from, reachingAllSamples(from.texture, size), to, options);
+        if (from.texture.sampleCount > 1) correctRowsOfSamples(from.texture), correctRowsOfSamples(to.texture);
+        driverBetween(self, from, size, to, options);
         return textureWrittenByBlit(self, to.texture);
     }
     // Not sent to self again: this method isn't public, so it may not be recorded
