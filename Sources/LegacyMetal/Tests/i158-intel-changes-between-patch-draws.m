@@ -10,7 +10,7 @@ static const char *const kBindingNames[] = {"constants at a computed row", "a st
     "a texture", "a range of textures", "a sampler", "a range of samplers"};
 typedef enum { kDirect, kIndexed, kIndirect, kIndexedIndirect, kDrawKinds } DrawKind;
 static const char *const kDrawNames[] = {"drawPatches", "drawIndexedPatches", "indirect drawPatches", "indirect drawIndexedPatches"};
-enum { kDraws = 5, kRows = 8, kReadRow = 3, kChecks = (kBindings * 2 + kDrawKinds) * kDraws };
+enum { kDraws = 5, kRows = 16, kReadRow = 3, kChecks = (kBindings * 2 + kDrawKinds) * kDraws };
 
 static BOOL readsTexture(Binding b) { return b >= kTexture; }
 static BOOL picksLevel(Binding b) { return b >= kSampler; }
