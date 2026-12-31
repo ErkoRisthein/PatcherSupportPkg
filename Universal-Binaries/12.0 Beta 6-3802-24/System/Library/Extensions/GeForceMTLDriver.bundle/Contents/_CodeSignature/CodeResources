@@ -36,6 +36,15 @@
 			<key>requirement</key>
 			<string>cdhash H"3b084313cab44abffc4fb4ed3f02f21979ac5081"</string>
 		</dict>
+		<key>MacOS/LegacyMetalCompat.dylib</key>
+		<dict>
+			<key>cdhash</key>
+			<data>
+			NdXLbCl6ZGgEosZEU7Sr5yez1No=
+			</data>
+			<key>requirement</key>
+			<string>cdhash H"35d5cb6c297a646804a2c64453b4abe727b3d4da"</string>
+		</dict>
 		<key>Resources/GeForceStatistics-analysis.js</key>
 		<dict>
 			<key>hash2</key>

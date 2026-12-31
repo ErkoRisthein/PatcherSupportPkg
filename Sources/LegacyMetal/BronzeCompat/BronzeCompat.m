@@ -1559,6 +1559,7 @@ static BOOL installFmaskLayersFix(const struct mach_header_64 *driver) {
 // first pixels, and it cut fractions off, which lost the last pixels. The rectangles are worked out anew after each change. (s132)
 enum { kMostViewports = 16, kLargestTarget = 16384 };
 typedef struct { uint32_t left, right, top, bottom; } PixelRectangle;  // the pixels at right and bottom aren't in it
+static const PixelRectangle kNoPixels = {1, 1, 1, 1};  // not 0: GCN 1.0 has a hardware bug with rectangles that end there, and Mesa writes the same
 enum { kViewportRectangles = 0x88, kViewportCount = 0x188, kChangedState = 0x2150, kRectanglesChanged = 1 };  // in the encoder's members
 static ptrdiff_t encoderMembers;
 
@@ -1571,7 +1572,7 @@ static PixelRectangle pixelsInViewport(const MTLViewport *v, BOOL isMultisampled
     const PixelRectangle pixels = {firstPixelFrom(fmin(v->originX, right), isMultisampled, NO), firstPixelFrom(fmax(v->originX, right), isMultisampled, YES),
                                    firstPixelFrom(fmin(v->originY, bottom), isMultisampled, NO), firstPixelFrom(fmax(v->originY, bottom), isMultisampled, YES)};
     const BOOL isEmpty = pixels.left >= pixels.right || pixels.top >= pixels.bottom;
-    return isEmpty ? (PixelRectangle){0} : pixels;
+    return isEmpty ? kNoPixels : pixels;
 }
 static void viewportsChanged(id encoder, const MTLViewport *viewports, NSUInteger count) {
     if (!viewports || !count) return;

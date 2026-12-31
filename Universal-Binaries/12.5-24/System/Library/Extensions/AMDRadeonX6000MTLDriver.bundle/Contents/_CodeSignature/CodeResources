@@ -31,6 +31,15 @@
 	</dict>
 	<key>files2</key>
 	<dict>
+		<key>MacOS/LegacyMetalCompat.dylib</key>
+		<dict>
+			<key>cdhash</key>
+			<data>
+			Ej7j461iQyAeLZ734otTrW5jTAU=
+			</data>
+			<key>requirement</key>
+			<string>cdhash H"123ee3e3ad6243201e2d9ef7e28b53ad6e634c05"</string>
+		</dict>
 		<key>MacOS/impostor.dylib</key>
 		<dict>
 			<key>cdhash</key>

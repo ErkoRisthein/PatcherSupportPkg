@@ -223,6 +223,15 @@
 	</dict>
 	<key>files2</key>
 	<dict>
+		<key>MacOS/LegacyMetalCompat.dylib</key>
+		<dict>
+			<key>cdhash</key>
+			<data>
+			FMN05CNS4vAvgS3HzkT5tADxIvc=
+			</data>
+			<key>requirement</key>
+			<string>cdhash H"14c374e42352e2f02f812dc7ce44f9b400f122f7"</string>
+		</dict>
 		<key>MacOS/libigdmd.dylib</key>
 		<dict>
 			<key>cdhash</key>

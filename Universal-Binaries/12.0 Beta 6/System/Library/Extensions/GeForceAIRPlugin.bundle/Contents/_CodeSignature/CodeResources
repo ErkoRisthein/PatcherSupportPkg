@@ -15,6 +15,15 @@
 	</dict>
 	<key>files2</key>
 	<dict>
+		<key>MacOS/GeForceAIRCompat.dylib</key>
+		<dict>
+			<key>cdhash</key>
+			<data>
+			QRARJMe3gMRCHinYpNKnJ6NxGYY=
+			</data>
+			<key>requirement</key>
+			<string>cdhash H"41101124c7b780c4421e29d8a4d2a727a3711986"</string>
+		</dict>
 		<key>Resources/metal_runtime.metallib</key>
 		<dict>
 			<key>hash2</key>
