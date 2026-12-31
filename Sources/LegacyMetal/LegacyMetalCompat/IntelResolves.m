@@ -8,10 +8,19 @@ enum { kPass = 0x990, kSamplesOfPass = kPass + 0x4ac, kState = kPass + 0x4bc, kD
 enum { kHasResolveOptions = 1u << 26, kSamplesShift = 28 };
 static const uint64_t kSamplesMask = 0x1fULL << kSamplesShift;
 typedef struct { uint64_t place, resource; } ResolveOptions;  // place: slice, level, samples; the rest isn't used here
-static ptrdiff_t encoderOffset = -1;  // of the pointer to it; -1: another driver
 static BOOL knowsLayout(Ivar encoder) {
     enum { kLengthOfAllFields = 13418 };  // the encoder's type encoding lists them
     return encoder && strlen(ivar_getTypeEncoding(encoder)) == kLengthOfAllFields;
+}
+char *driverEncoderOf(id<MTLRenderCommandEncoder> encoder) {
+    static ptrdiff_t offset = -1;  // of the pointer to it
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Ivar driverEncoder = class_getInstanceVariable(objc_getClass("MTLIGAccelRenderCommandEncoder"), "_pIGRenderEncoder");
+        if (knowsLayout(driverEncoder)) offset = ivar_getOffset(driverEncoder);
+        else report("the Intel driver's encoder layout isn't the known one");
+    });
+    return offset < 0 ? NULL : *(char **)((char *)(__bridge void *)encoder + offset);
 }
 
 static BOOL setSamples(ResolveOptions *options, uint32_t samples) {
@@ -19,8 +28,9 @@ static BOOL setSamples(ResolveOptions *options, uint32_t samples) {
     if (isFilled) options->place = (options->place & ~kSamplesMask) | (uint64_t)samples << kSamplesShift;
     return isFilled;
 }
+static BOOL isOn;
 void resolveAllSamples(id<MTLRenderCommandEncoder> encoder) {
-    char *driverEncoder = encoderOffset < 0 ? NULL : *(char **)((char *)(__bridge void *)encoder + encoderOffset);
+    char *driverEncoder = isOn ? driverEncoderOf(encoder) : NULL;
     if (!driverEncoder) return;
     const uint32_t samples = *(uint32_t *)(driverEncoder + kSamplesOfPass);
     if ((samples != 4 && samples != 8) || !(*(uint32_t *)(driverEncoder + kState) & kHasResolveOptions)) return;
@@ -29,8 +39,5 @@ void resolveAllSamples(id<MTLRenderCommandEncoder> encoder) {
 }
 
 void installIntelResolves(void) {
-    if (!isIvyBridgeDriver() || switchedOff("LEGACY_METAL_INTEL_RESOLVES")) return;
-    Ivar encoder = class_getInstanceVariable(objc_getClass("MTLIGAccelRenderCommandEncoder"), "_pIGRenderEncoder");
-    if (!knowsLayout(encoder)) return report("the Intel driver's encoder layout isn't the known one");
-    encoderOffset = ivar_getOffset(encoder);
+    isOn = isIvyBridgeDriver() && !switchedOff("LEGACY_METAL_INTEL_RESOLVES");
 }

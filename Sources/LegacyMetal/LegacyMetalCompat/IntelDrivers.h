@@ -99,3 +99,4 @@ void clearDepthWithDraw(IntelPass *pass, id<MTLRenderCommandEncoder> encoder);
 void attachOwnersOfViews(IntelPass *pass);
 // IntelResolves.m
 void resolveAllSamples(id<MTLRenderCommandEncoder> encoder);
+char *driverEncoderOf(id<MTLRenderCommandEncoder> encoder);  // Ivy Bridge: the C++ encoder behind it, NULL if its layout isn't the known one
