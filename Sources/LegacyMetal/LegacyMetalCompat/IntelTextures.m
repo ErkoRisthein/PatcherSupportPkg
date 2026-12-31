@@ -139,6 +139,14 @@ static void clearTextureInHeap(id<MTLCommandBuffer> commandBuffer, id<MTLTexture
     if (isUnused) clearWholeBlocks(commandBuffer, texture);
     else if (isNew) dropHiZ(texture);
 }
+// A view has the flags its texture had when it was made. A pass over several slices of one made before the texture's first pass prepared the HiZ
+// again, and all depth in it was lost.
+static void prepareOnce(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> view, id<MTLTexture> root) {
+    if (view == root || !(*infoBits(view, kFlags) & kNeedsHiZInit)) return;
+    if (*infoBits(root, kFlags) & kNeedsHiZInit) emptyPassOnFirstSlice(commandBuffer, root);  // in a heap: not prepared ahead
+    *infoBits(view, kFlags) &= ~(uint32_t)kNeedsHiZInit;
+    report("depth isn't prepared again for a view");
+}
 void prepareDepthLevel(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level, MTLLoadAction loadAction) {
     if (!hasHiZFlags || !isDepth(texture.pixelFormat)) return;
     NSUInteger slice = 0;
@@ -153,7 +161,8 @@ void prepareDepthLevel(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> textur
         settleDepth(commandBuffer, root);
         dropHiZ(root);
     }
-    if (!hasHiZ(root)) dropHiZ(texture);  // a view has the flags its texture had when it was made
+    prepareOnce(commandBuffer, texture, root);
+    if (!hasHiZ(root)) dropHiZ(texture);
 }
 static id makingWithoutHiZ(id<MTLDevice> device, MTLTextureDescriptor *descriptor, id (^make)(void)) NS_RETURNS_RETAINED;
 static id makingWithoutHiZ(id<MTLDevice> device, MTLTextureDescriptor *descriptor, id (^make)(void)) {
