@@ -20,6 +20,11 @@ static uint32_t singleAndFixed(uint32_t i) { return (texel(kSingle, i + 3) * 7 +
 static uint32_t sizeOfPicked(uint32_t i) { return (most(2, i) * 7 + texel(kSingle, i)) * 7 + kWidth; }
 static uint32_t squares(uint32_t i) { return ((few(0, i) * 7 + few(1, i)) * 7 + few(2, i)) * 7 + few(i, i + 4); }
 static uint32_t constantSquare(uint32_t i) { return ((few(0, i) * 7 + few(1, i)) * 7 + few(2, i)) * 7 + few(kPick, i); }
+static uint32_t besideLoop(uint32_t i) {
+    uint32_t r = texel(kSingle, i + 2) * 7 + most(kPick, i + 2);
+    for (int n = 0; n < 3; n++) r = r * 7 + texel(kSingle, i + 4);
+    return r * 7 + most(i >> 1, i + 2);
+}
 static uint32_t twoPlaces(uint32_t i) { return (few(i, i) * 7 + few(0, i)) * 7 + few(1, i ^ 1); }
 static const Way kWays[] = {
     {"two that a constant picks", kFew, "r = READ(pick, i) * 7 + READ(pick + 1, i);", constants},
@@ -32,6 +37,7 @@ static const Way kWays[] = {
     {"both, and the size of a picked one", kMost, "r = (READ(2, i) * 7 + ALONE(i)) * 7 + t[(i >> 1) % 4].get_width();", sizeOfPicked},
     {"a loop over 2D textures", kFew, "r = 0; for (uint n = 0; n < 3; n++) r = r * 7 + SQUARE(n, i); r = r * 7 + SQUARE(i, i + 4);", squares},
     {"a loop over 2D textures and a constant", kFew, "r = 0; for (uint n = 0; n < 3; n++) r = r * 7 + SQUARE(n, i); r = r * 7 + SQUARE(pick, i);", constantSquare},
+    {"one place worked out twice", kMost, "r = ALONE(i + 2) * 7 + apart(t, pick, i + 2); for (uint n = 0; n < 3; n++) r = r * 7 + ALONE(i + 4); r = r * 7 + READ(i >> 1, i + 2);", besideLoop},
     {"two places", kFew, "r = (READ(i, i) * 7 + READ(0, i)) * 7 + READ(1, i ^ 1);", twoPlaces},
 };
 static const char *const kTypes[] = {"uint", "float"};
@@ -39,6 +45,7 @@ static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace meta
     "#define READ(E, X) uint(t[(E) %% %u].read(uint((X) %% 64)).x)\n#define ALONE(X) uint(u.read(uint((X) %% 64)).x)\n"
     "#define SQUARE(E, X) uint(squares[(E) %% 3].read(uint2((X) %% 8, (X) / 8 %% 8)).x)\n"
     "#define ARGUMENTS texture_buffer<%s> u [[texture(9)]], array<texture_buffer<%s>, %u> t [[texture(4)]], array<texture2d<%s>, 3> squares [[texture(10)]], constant uint &pick [[buffer(1)]]\n"
+    "__attribute__((noinline)) static uint apart(thread const array<texture_buffer<%s>, %u> &t, uint e, uint x) { return READ(e, x); }\n"
     "struct Out { float4 p [[position]]; float size [[point_size]]; };\nstruct Corner { float4 p [[attribute(0)]]; };\nstruct Patch { patch_control_point<Corner> corners; };\n"
     "vertex Out run(uint i [[vertex_id]], ARGUMENTS, device uint *out [[buffer(0)]]) { uint r; %s out[i] = r; return {float4(0, 0, 0, 1), 1}; }\n"
     "[[patch(triangle, 3)]] vertex float4 tessellated(Patch patch [[stage_in]], uint i [[patch_id]], ARGUMENTS) { uint r; %s return patch.corners[0].p * r; }\n"
@@ -91,7 +98,7 @@ static void draw(id<MTLCommandQueue> queue, id<MTLRenderPipelineState> pipeline,
 }
 static NSString *faultOf(id<MTLCommandQueue> queue, Way way, const char *type) {
     NSError *error = nil;
-    NSString *source = [reproUniqueComment() stringByAppendingFormat:kSource, way.elements, type, type, way.elements, type, way.body, way.body];
+    NSString *source = [reproUniqueComment() stringByAppendingFormat:kSource, way.elements, type, type, way.elements, type, type, way.elements, way.body, way.body];
     id<MTLLibrary> library = [queue.device newLibraryWithSource:source options:nil error:&error];
     if (!library) return error.localizedDescription;
     id<MTLRenderPipelineState> pipeline = pipelineOf(library, @"run", &error);

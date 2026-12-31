@@ -36,13 +36,21 @@ static const Way kInnerWays[] = {
     {"two of an inner list or another one", "T c = u; if (pick & 2) { NOTE(5); if (pick & 1) c = g.inner[0]->l[1]; else c = g.inner[0]->l[0]; }" READ, {7, 7, 9, 10}},
     {"a picked inner buffer's", "T c = g.inner[pick & 1]->x;" READ, {8, 11, 8, 11}},
     {"one of a chosen inner buffer's list", "constant Inner *chosen = g.inner[0]; if (pick & 1) { chosen = g.inner[1]; NOTE(6); } T c = chosen->l[pick >> 1];" READ, {9, 12, 10, 13}},
+    // three choices each: with fewer, the compiler's passes leave no pointer that is chosen before the branch
+    {"a picked inner buffer's list, picked again in a branch",
+        "T c = g.inner[0]->l[pick & 1]; if (pick & 2) { NOTE(7); c = pick & 1 ? g.inner[pick & 1]->x : g.inner[other]->x; } r = NUMBER(c);"
+        " T d = pick & 1 ? g.inner[1]->l[other] : g.inner[pick & 1]->l[pick & 1]; r = r * 20 + NUMBER(d);"
+        " T e = g.inner[pick & 1]->l[other]; if (!other) e = g.inner[other]->l[0]; r = r * 20 + NUMBER(e);", {3789, 4249, 4590, 4673}},
+    {"a picked inner buffer's or the outer one's",
+        "T c = pick & 1 ? g.inner[0]->x : g.inner[1]->l[1]; r = NUMBER(c); T d = other ? g.a : g.inner[pick & 1]->l[pick & 1]; r = r * 20 + NUMBER(d);"
+        " T e = g.inner[pick & 1]->l[pick & 1]; if (pick != 3) { if (other) e = g.inner[pick & 1]->l[1]; else e = g.a; } r = r * 20 + NUMBER(e);", {5381, 3461, 5230, 3233}},
 };
 static const char *const kStages[] = {"kernel", "vertex", "fragment"};
 #define ARGUMENTS "constant Args &g [[buffer(2)]], T u [[texture(0)]], T levels [[texture(1)]], device uint *out [[buffer(0)]], constant uint *in [[buffer(1)]]"
-static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace metal;\ntypedef texture2d<float> T;\n#define NOTE(x) out[i + 64] = (x)\n"
+static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace metal;\ntypedef texture2d<float> T;\n#define NOTE(x) out[i + 64] = (x)\n#define NUMBER(c) uint(c.read(uint2(1)).x)\n"
     "struct Inner { T x [[id(0)]]; array<T, 2> l [[id(1)]]; };\nstruct Args { T a [[id(0)]]; T b [[id(1)]]; array<T, 4> t [[id(2)]]; sampler s [[id(6)]]; sampler p [[id(7)]]; array<sampler, 2> ss [[id(8)]]; "
     "constant uint *c0 [[id(10)]]; constant uint *c1 [[id(11)]];%s };\n"
-    "#define WORK const uint pick = in[i]; uint r = 0; %s out[i] = r;\nstruct Out { float4 p [[position]]; float size [[point_size]]; };\n"
+    "#define WORK const uint pick = in[i], other = in[i + 64]; uint r = 0; %s out[i] = r;\nstruct Out { float4 p [[position]]; float size [[point_size]]; };\n"
     "kernel void inKernel(uint i [[thread_position_in_grid]], " ARGUMENTS ") { WORK }\n"
     "vertex Out inVertex(uint i [[vertex_id]], " ARGUMENTS ") { WORK return {float4(0, 0, 0, 1), 1}; }\n"
     "vertex float4 whole(uint i [[vertex_id]]) { return float4(float(i & 1) * 4 - 1, float(i >> 1) * 4 - 1, 0, 1); }\n"
@@ -155,9 +163,9 @@ static NSString *faultOf(id<MTLCommandQueue> queue, Way way, int stage, BOOL has
     if (!pipeline) return [NSString stringWithFormat:@"doesn't build: %@", error.localizedDescription];
     const Args args = argumentsFor([library newFunctionWithName:nameOf(stage)], hasInner);
     for (int order = 0; order < kOrders; order++) {
-        id<MTLBuffer> picks = [queue.device newBufferWithLength:kThreads * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> picks = [queue.device newBufferWithLength:2 * kThreads * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> out = [queue.device newBufferWithLength:2 * kThreads * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-        for (uint32_t i = 0; i < kThreads; i++) ((uint32_t *)picks.contents)[i] = pickOf(i, order);
+        for (uint32_t i = 0; i < kThreads; i++) ((uint32_t *)picks.contents)[i] = pickOf(i, order), ((uint32_t *)picks.contents)[i + kThreads] = pickOf(i, order) >> 1;  // other: pick / 2, unknown to the compiler
         run(queue, pipeline, stage, args, picks, out);
         const uint32_t *values = out.contents;
         for (uint32_t i = 0; i < kThreads; i++) {
