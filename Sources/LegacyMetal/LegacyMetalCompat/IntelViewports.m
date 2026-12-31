@@ -23,8 +23,9 @@ static const Pixels kNone = {1, 0, 0, 0};            // as the driver has it
 static uint32_t targetWidth(const char *encoder) { return *(const uint32_t *)(encoder + places.width); }
 static uint32_t targetHeight(const char *encoder) { return *(const uint32_t *)(encoder + places.height); }
 
+static double within(double place, uint32_t size) { return place > 0 ? (place < size ? place : size) : 0; }  // NaN: 0, as with fmax, which takes longer
 static BOOL span(double from, double to, uint32_t size, uint16_t *first, uint16_t *last) {  // NO: nothing of it is in the target
-    from = fmin(fmax(from, 0), size), to = fmin(fmax(to, 0), size);
+    from = within(from, size), to = within(to, size);
     *first = (uint16_t)from, *last = (uint16_t)(to - 1);
     return from < to;
 }
@@ -68,8 +69,11 @@ static void scissorsChanged(id<MTLRenderCommandEncoder> self, const MTLScissorRe
     char *encoder = encoderWithTarget(self);
     if (!encoder || !scissors || !count) return;
     const BOOL isForAll = count == 1;  // viewports, also those set later
-    for (NSUInteger i = 0; i < (isForAll ? kMostViewports : MIN(count, (NSUInteger)kMostViewports)); i++)
-        ((Pixels *)(encoder + places.inScissors))[i] = pixelsInScissor(encoder, &scissors[isForAll ? 0 : i]);
+    Pixels inScissor = pixelsInScissor(encoder, scissors);
+    for (NSUInteger i = 0; i < (isForAll ? kMostViewports : MIN(count, (NSUInteger)kMostViewports)); i++) {
+        if (i && !isForAll) inScissor = pixelsInScissor(encoder, &scissors[i]);
+        ((Pixels *)(encoder + places.inScissors))[i] = inScissor;
+    }
     drawInsideBoth(encoder);
 }
 
