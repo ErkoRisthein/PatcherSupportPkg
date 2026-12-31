@@ -75,10 +75,10 @@ static void bindResources(id<MTLDevice> device, id<MTLComputeCommandEncoder> e, 
     [one replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&texel bytesPerRow:4];
     [e setTexture:one atIndex:7];
 }
-static BOOL isRight(id<MTLDevice> device, id<MTLLibrary> library, Way way) {
+static NSString *faultOf(id<MTLDevice> device, id<MTLLibrary> library, Way way) {
     NSError *error = nil;
     id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@(way.name)] error:&error];
-    if (!pipeline) return printf("%s: doesn't build: %s\n", way.name, error.localizedDescription.UTF8String), NO;
+    if (!pipeline) return [NSString stringWithFormat:@"%s doesn't build: %@", way.name, error.localizedDescription];
     id<MTLBuffer> out = [device newBufferWithLength:kThreads * 4 options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> commands = [[device newCommandQueue] commandBuffer];
     id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
@@ -91,21 +91,25 @@ static BOOL isRight(id<MTLDevice> device, id<MTLLibrary> library, Way way) {
     [commands commit];
     [commands waitUntilCompleted];
     const uint32_t *values = out.contents;
-    uint32_t wrong = 0, first = 0;
-    for (uint32_t i = kThreads; i-- > 0;) if (values[i] != way.expected(i)) wrong++, first = i;
-    if (wrong) printf("%s: %u of %u wrong, first thread %u: %u instead of %u\n", way.name, wrong, kThreads, first, values[first], way.expected(first));
-    return !wrong;
+    uint32_t wrong = 0;
+    for (uint32_t i = 0; i < kThreads; i++) wrong += values[i] != way.expected(i);
+    return wrong ? [NSString stringWithFormat:@"%s (%u of %u)", way.name, wrong, kThreads] : nil;
 }
 int main(int argc, char **argv) {
     @autoreleasepool {
+        const char *bug = "i139-intel-flags-beside-picks";
         id<MTLDevice> device = reproDevice(argc, argv, "Intel");
+        if (!device) return SKIP(bug, "no such GPU");
         NSError *error = nil;
-        id<MTLLibrary> library = [device newLibraryWithSource:kSource options:nil error:&error];
-        if (!library) return printf("FAIL: no library: %s\n", error.localizedDescription.UTF8String), 1;
-        const int count = sizeof kWays / sizeof *kWays;
-        int right = 0;
-        for (int k = 0; k < count; k++) right += isRight(device, library, kWays[k]);
-        printf("%s: %d of %d kernels right\n", right == count ? "PASS" : "FAIL", right, count);
-        return right != count;
+        id<MTLLibrary> library = [device newLibraryWithSource:[reproUniqueComment() stringByAppendingString:kSource] options:nil error:&error];
+        if (!library) return FAIL(bug, "%s: compile: %s", device.name.UTF8String, error.localizedDescription.UTF8String);
+        const unsigned count = sizeof kWays / sizeof *kWays;
+        NSMutableArray<NSString *> *faults = [NSMutableArray array];
+        for (unsigned k = 0; k < count; k++) {
+            NSString *fault = faultOf(device, library, kWays[k]);
+            if (fault) [faults addObject:fault];
+        }
+        if (faults.count) return FAIL(bug, "%s: %lu of %u kernels wrong: %s", device.name.UTF8String, faults.count, count, [faults componentsJoinedByString:@", "].UTF8String);
+        return PASS(bug, "%s: %u kernels that compare beside a picked texture or sampler right", device.name.UTF8String, count);
     }
 }
