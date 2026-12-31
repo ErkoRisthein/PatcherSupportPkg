@@ -8074,9 +8074,9 @@ static unsigned chooseBufferOffsets(LLVMModuleRef module) {
     return fixed;
 }
 
-// The plugin follows an array's textures and samplers through an index and through a select of their addresses, but a phi of them, as from a
-// choice in a choice, ended it (i121). Their load is done at a chosen index. The front end may pick between local copies of the elements, one
-// variable each: those variables become the elements first.
+// The plugin follows an array's textures and samplers through an index. A choice between their addresses ended it: a phi, as from a choice in a choice
+// (i121), and a select, as from any choice between two textures (i136). Their load is done at a chosen index. The front end may pick between local copies
+// of the elements, one variable each: those variables become the elements first.
 static bool isHandleArray(LLVMValueRef v) {
     LLVMTypeRef type = LLVMTypeOf(v), array = LLVMGetTypeKind(type) == kTypeKindPointer ? LLVMGetElementType(type) : type;
     return LLVMIsAArgument(v) && LLVMGetTypeKind(array) == kTypeKindArray && isHandleType(LLVMGetElementType(array));
@@ -8224,8 +8224,9 @@ static unsigned indexChosenHandles(LLVMModuleRef module) {
         std::vector<std::pair<LLVMValueRef, LLVMValueRef>> loads;  // and the array each reads
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
             for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
-                if (!loadsHandle(inst) || !choices::Offsets::isPickedByPhi(LLVMGetOperand(inst, 0))) continue;
-                std::vector<LLVMValueRef> arrays = choices::buffersOf(LLVMGetOperand(inst, 0));
+                LLVMValueRef address = loadsHandle(inst) ? LLVMGetOperand(inst, 0) : nullptr;
+                if (!address || !(choices::Offsets::isPickedByPhi(address) || choices::Offsets::isPickedBySelect(address))) continue;
+                std::vector<LLVMValueRef> arrays = choices::buffersOf(address);
                 if (arrays.size() == 1 && isHandleArray(arrays[0])) loads.push_back({inst, arrays[0]});
             }
         choices::Offsets offsets(b, layout, context);
