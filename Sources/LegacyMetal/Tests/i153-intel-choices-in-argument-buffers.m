@@ -28,6 +28,10 @@ static const Way kWays[] = {
     {"three samplers", "sampler c = g.ss[0]; if (pick & 1) { if (pick & 2) c = g.s; else c = g.p; NOTE(3); }" SAMPLE, {300, 200, 300, 100}},
     {"one of two buffers", "constant uint *c = pick & 1 ? g.c0 : g.c1; r = c[pick];", {60, 51, 62, 53}},
     {"one of two buffers, branches with more in them", "constant uint *c; if (pick & 1) { c = g.c0; NOTE(1); } else { c = g.c1; NOTE(2); } r = c[pick];", {60, 51, 62, 53}},
+    {"one of two textures, in a function of its own", "r = chosenIn(g, pick);", {2, 1, 2, 1}},
+    {"a picked one of a list or another", "T c = pick & 1 ? g.t[pick] : g.b;" READ, {2, 4, 2, 6}},
+    {"two textures that a loop swaps", "T c = g.a, d = g.b; for (uint k = 0; k <= pick; k++) { r = r * 10 + NUMBER(c); T e = c; c = d; d = e; }", {1, 12, 121, 1212}},
+    {"one that a loop picks anew", "T c = g.a; for (uint k = 0; k < 2; k++) { if ((pick >> k) & 1) c = g.t[k]; r = r * 10 + NUMBER(c); }", {11, 33, 14, 34}},
 };
 static const Way kInnerWays[] = {
     {"a texture or an inner one", "T c = pick & 1 ? g.a : g.inner[0]->x;" READ, {8, 1, 8, 1}},
@@ -54,6 +58,7 @@ static const char *const kStages[] = {"kernel", "vertex", "fragment"};
 static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace metal;\ntypedef texture2d<float> T;\n#define NOTE(x) out[i + 64] = (x)\n#define NUMBER(c) uint(c.read(uint2(1)).x)\n"
     "struct Inner { T x [[id(0)]]; array<T, 2> l [[id(1)]]; };\nstruct Args { T a [[id(0)]]; T b [[id(1)]]; array<T, 4> t [[id(2)]]; sampler s [[id(6)]]; sampler p [[id(7)]]; array<sampler, 2> ss [[id(8)]]; "
     "constant uint *c0 [[id(10)]]; constant uint *c1 [[id(11)]];%s };\n"
+    "__attribute__((noinline)) static uint chosenIn(constant Args &g, uint pick) { return NUMBER((pick & 1 ? g.a : g.b)); }\n"
     "#define WORK const uint pick = in[i], other = in[i + 64]; uint r = 0; %s out[i] = r;\nstruct Out { float4 p [[position]]; float size [[point_size]]; };\n"
     "kernel void inKernel(uint i [[thread_position_in_grid]], " ARGUMENTS ") { WORK }\n"
     "vertex Out inVertex(uint i [[vertex_id]], " ARGUMENTS ") { WORK return {float4(0, 0, 0, 1), 1}; }\n"
