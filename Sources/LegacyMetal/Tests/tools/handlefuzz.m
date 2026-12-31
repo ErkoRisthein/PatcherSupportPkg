@@ -1,17 +1,26 @@
 // handlefuzz: random ways to get at textures and samplers, in random kernels, vertex and fragment functions, compared with what the CPU put into them.
-// Single textures and arrays of them (2D, 2D array, 3D and cube, of integers and floats) at random places, read or sampled at an element that is fixed,
-// that a constant picks, that each thread picks or that a loop counts, in branches, in functions that get the array or the texture, and through a choice
-// between two. Shaders only read, and loops have fixed ends, so that a fault shows as a wrong number.
+// Single textures and arrays of them (2D, 2D array, 3D and cube, of integers, floats and depth, some with a second level) at random places, read, sampled,
+// gathered, compared or asked for their size at an element that is fixed, that a constant picks, that each thread picks or that a loop counts, in
+// branches, in functions that get the array or the texture, and through a choice between two. Shaders only read, and loops have fixed ends, so that a fault shows as a wrong number.
 // handlefuzz <first seed> <last seed> [GPU name] [SHOW=1: print the shaders] [BUILD=1: build them without running]
 #import "../repro.h"
 
 enum { kSide = 8, kThreads = kSide * kSide, kPick = 1, kMaxPlaces = 31 };
-typedef struct { const char *type; MTLTextureType metalType; MTLPixelFormat format; uint32_t side, slices, faces; BOOL isFloat; } Shape;  // slices: layers, or a 3D texture's depth
+typedef enum { kNumbers, kFloats, kDepth } Holds;
+typedef struct { const char *type; MTLTextureType metalType; MTLPixelFormat format; uint32_t side, slices, faces, levels; Holds holds; } Shape;  // slices: layers, or a 3D texture's depth
 static const Shape kShapes[] = {
-    {"texture2d<uint>", MTLTextureType2D, MTLPixelFormatR32Uint, 8, 1, 1, NO},           {"texture2d<float>", MTLTextureType2D, MTLPixelFormatR32Float, 8, 1, 1, YES},
-    {"texture2d<int>", MTLTextureType2D, MTLPixelFormatR32Sint, 8, 1, 1, NO},             {"texture2d_array<uint>", MTLTextureType2DArray, MTLPixelFormatR32Uint, 4, 3, 1, NO},
-    {"texture2d_array<float>", MTLTextureType2DArray, MTLPixelFormatR32Float, 4, 3, 1, YES}, {"texture3d<uint>", MTLTextureType3D, MTLPixelFormatR32Uint, 4, 4, 1, NO},
-    {"texture3d<float>", MTLTextureType3D, MTLPixelFormatR32Float, 4, 4, 1, YES},         {"texturecube<float>", MTLTextureTypeCube, MTLPixelFormatR32Float, 4, 1, 6, YES},
+    {"texture2d<uint>", MTLTextureType2D, MTLPixelFormatR32Uint, 8, 1, 1, 2, kNumbers},
+    {"texture2d<float>", MTLTextureType2D, MTLPixelFormatR32Float, 8, 1, 1, 2, kFloats},
+    {"texture2d<int>", MTLTextureType2D, MTLPixelFormatR32Sint, 8, 1, 1, 1, kNumbers},
+    {"texture2d<ushort>", MTLTextureType2D, MTLPixelFormatR16Uint, 8, 1, 1, 2, kNumbers},
+    {"texture2d_array<uint>", MTLTextureType2DArray, MTLPixelFormatR32Uint, 4, 3, 1, 1, kNumbers},
+    {"texture2d_array<float>", MTLTextureType2DArray, MTLPixelFormatR32Float, 4, 3, 1, 2, kFloats},
+    {"texture3d<uint>", MTLTextureType3D, MTLPixelFormatR32Uint, 4, 4, 1, 1, kNumbers},
+    {"texture3d<float>", MTLTextureType3D, MTLPixelFormatR32Float, 4, 4, 1, 1, kFloats},
+    {"texturecube<float>", MTLTextureTypeCube, MTLPixelFormatR32Float, 4, 1, 6, 1, kFloats},
+    {"texturecube<uint>", MTLTextureTypeCube, MTLPixelFormatR32Uint, 4, 1, 6, 1, kNumbers},
+    {"depth2d<float>", MTLTextureType2D, MTLPixelFormatDepth32Float, 8, 1, 1, 2, kDepth},
+    {"depth2d_array<float>", MTLTextureType2DArray, MTLPixelFormatDepth32Float, 4, 3, 1, 1, kDepth},
 };
 enum { kShapeCount = sizeof kShapes / sizeof *kShapes };
 
@@ -31,24 +40,42 @@ static uint32_t randomBelow(uint32_t limit) {
 }
 static BOOL isChance(uint32_t percent) { return randomBelow(100) < percent; }
 static uint32_t texel(uint32_t number, uint32_t place) { return (number + 1) * 1000 + place; }  // place: the texel's number in the texture
+enum { kSecondLevel = 500, kDepthRange = 1 << 16 };  // the first texel's place there; depth values are divided by this
+static uint32_t extraRows(const Shape *shape, uint32_t number) { return shape->metalType == MTLTextureType2D && shape->holds == kNumbers ? 4 * (number % 4) : 0; }  // sizes that differ
 
 static id<MTLDevice> device;
-static id<MTLTexture> newTexture(const Shape *shape, uint32_t number) {
+static uint32_t texelBits(const Shape *shape, uint32_t value) {
+    const float number = shape->holds == kDepth ? (float)value / kDepthRange : value;
+    uint32_t bits = value;
+    if (shape->holds != kNumbers) memcpy(&bits, &number, sizeof bits);
+    return bits;
+}
+static id<MTLBuffer> levelTexels(const Shape *shape, uint32_t number, uint32_t level) {  // slices one after the other, rows of 256 bytes
+    enum { kRow = 256 };
+    const uint32_t side = shape->side >> level, rows = side + (extraRows(shape, number) >> level), size = shape->format == MTLPixelFormatR16Uint ? 2 : 4;
+    id<MTLBuffer> buffer = [device newBufferWithLength:kRow * rows * shape->slices * shape->faces options:MTLResourceStorageModeShared];
+    for (uint32_t s = 0; s < shape->slices * shape->faces; s++)
+        for (uint32_t y = 0; y < side; y++)
+            for (uint32_t x = 0; x < side; x++) {
+                const uint32_t bits = texelBits(shape, texel(number, level * kSecondLevel + (s * side + y) * side + x));
+                memcpy((char *)buffer.contents + (s * rows + y) * kRow + x * size, &bits, size);
+            }
+    return buffer;
+}
+static id<MTLTexture> newTexture(const Shape *shape, uint32_t number, id<MTLBlitCommandEncoder> blit) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor new];
-    d.textureType = shape->metalType, d.pixelFormat = shape->format, d.width = d.height = shape->side, d.storageMode = MTLStorageModeManaged;
-    if (shape->metalType == MTLTextureType3D) d.depth = shape->slices;
+    const BOOL is3D = shape->metalType == MTLTextureType3D;
+    d.textureType = shape->metalType, d.pixelFormat = shape->format, d.width = shape->side, d.height = shape->side + extraRows(shape, number);
+    d.mipmapLevelCount = shape->levels, d.storageMode = MTLStorageModePrivate;
+    if (is3D) d.depth = shape->slices;
     else d.arrayLength = shape->slices;
     id<MTLTexture> texture = [device newTextureWithDescriptor:d];
-    const uint32_t area = shape->side * shape->side;
-    for (uint32_t s = 0; s < shape->slices * shape->faces; s++) {
-        uint32_t texels[64];
-        for (uint32_t i = 0; i < area; i++) {
-            const uint32_t value = texel(number, s * area + i);
-            if (shape->isFloat) ((float *)texels)[i] = value;
-            else texels[i] = value;
-        }
-        const BOOL is3D = shape->metalType == MTLTextureType3D;
-        [texture replaceRegion:MTLRegionMake3D(0, 0, is3D ? s : 0, shape->side, shape->side, 1) mipmapLevel:0 slice:is3D ? 0 : s withBytes:texels bytesPerRow:shape->side * 4 bytesPerImage:area * 4];
+    for (uint32_t level = 0; level < shape->levels; level++) {
+        id<MTLBuffer> texels = levelTexels(shape, number, level);
+        const NSUInteger width = shape->side >> level, height = d.height >> level, slices = is3D ? 1 : shape->slices * shape->faces;
+        for (NSUInteger s = 0; s < slices; s++)
+            [blit copyFromBuffer:texels sourceOffset:s * 256 * height sourceBytesPerRow:256 sourceBytesPerImage:256 * height sourceSize:MTLSizeMake(width, height, is3D ? shape->slices : 1)
+                       toTexture:texture destinationSlice:s destinationLevel:level destinationOrigin:MTLOriginMake(0, 0, 0)];
     }
     return texture;
 }
@@ -66,29 +93,68 @@ static Place randomPlace(uint32_t count, BOOL isInLoop) {
         default: return (Place){[NSString stringWithFormat:@"n %% %u", count], nil};
     }
 }
-// One read or sample of `texture`, an expression of the shape's type; the value depends on the element that `number` gives
+typedef struct {  // one access: the texel's x and y come from i + step, its layer, face or z from i / 2
+    const Shape *shape;
+    NSString *texture;  // an expression of the shape's type
+    Value number;       // of the texture that it gives
+    uint32_t side, level, step;
+} Access;
+static BOOL isLayered(const Shape *shape) { return shape->metalType == MTLTextureType2DArray || shape->metalType == MTLTextureTypeCube; }
+static uint32_t slicesOf(const Shape *shape) { return shape->slices * shape->faces; }
+static NSString *sliceText(const Shape *shape) { return isLayered(shape) ? [NSString stringWithFormat:@", (i >> 1) %% %u", slicesOf(shape)] : @""; }
+static NSString *spotText(Access a) { return [NSString stringWithFormat:@"spot(i + %u, %u)", a.step, a.side]; }
+static uint32_t placeAt(Access a, uint32_t i, uint32_t x, uint32_t y) { return a.level * kSecondLevel + ((i >> 1) % slicesOf(a.shape) * a.side + y) * a.side + x; }
+static uint32_t xAt(Access a, uint32_t i) { return (i + a.step) % a.side; }
+static uint32_t yAt(Access a, uint32_t i) { return (i + a.step) / a.side % a.side; }
+static NSString *asNumber(const Shape *shape, NSString *value) { return [NSString stringWithFormat:shape->holds == kDepth ? @"uint(%@ * 65536)" : @"uint(%@.x)", value]; }
+
+static Term readOf(Access a) {
+    const BOOL is3D = a.shape->metalType == MTLTextureType3D;
+    NSString *where = is3D ? [NSString stringWithFormat:@"uint3(%@, (i >> 1) %% %u)", spotText(a), a.shape->slices] : [spotText(a) stringByAppendingString:sliceText(a.shape)];
+    NSString *level = a.shape->levels > 1 ? [NSString stringWithFormat:@", %u", a.level] : @"";
+    return (Term){asNumber(a.shape, [NSString stringWithFormat:@"%@.read(%@%@)", a.texture, where, level]),
+                  ^(uint32_t i) { return texel(a.number(i), placeAt(a, i, xAt(a, i), yAt(a, i))); }};
+}
+static Term sampleOf(Access a) {  // sampler 1 clamps to zero, so that a place outside tells which sampler was used
+    const BOOL isOutside = isChance(25), isFixed = isChance(50);
+    const uint32_t sampler = randomBelow(3), used = isFixed ? sampler : (kPick + sampler) % 3, slices = a.shape->slices;
+    NSString *how = [NSString stringWithFormat:isFixed ? @"samplers[%u]" : @"samplers[(pick + %u) %% 3]", sampler];
+    NSString *where = [NSString stringWithFormat:isOutside ? @"(float2(%@) + 0.5) / %u + 2" : @"(float2(%@) + 0.5) / %u", spotText(a), a.side];
+    if (a.shape->metalType == MTLTextureType3D) where = [NSString stringWithFormat:@"float3(%@, (float((i >> 1) %% %u) + 0.5) / %u)", where, slices, slices];
+    // gradients that are a texel of the level long, one along each axis, choose exactly that level, too
+    const BOOL is3D = a.shape->metalType == MTLTextureType3D, isGradient = isChance(30);
+    NSString *gradients = [NSString stringWithFormat:is3D ? @"gradient3d(float3(1.0 / %u, 0, 0), float3(0, 1.0 / %u, 0))" : @"gradient2d(float2(1.0 / %u, 0), float2(0, 1.0 / %u))", a.side, a.side];
+    NSString *level = isGradient ? gradients : [NSString stringWithFormat:@"level(%u)", a.level];
+    return (Term){asNumber(a.shape, [NSString stringWithFormat:@"%@.sample(%@, %@%@, %@)", a.texture, how, where, sliceText(a.shape), level]), ^(uint32_t i) {
+        if (isOutside && used == 1) return 0u;
+        return texel(a.number(i), isOutside ? placeAt(a, i, a.side - 1, a.side - 1) : placeAt(a, i, xAt(a, i), yAt(a, i)));
+    }};
+}
+static Term gatherOf(Access a) {  // the 2x2 texels right of and below a texel, or the last ones of the row or column
+    static const struct { const char *name; uint32_t x, y; } kParts[] = {{"x", 0, 1}, {"y", 1, 1}, {"z", 1, 0}, {"w", 0, 0}};
+    const uint32_t part = randomBelow(4), last = a.side - 1, right = kParts[part].x, below = kParts[part].y;
+    NSString *four = [NSString stringWithFormat:@"%@.gather(samplers[2], (float2(%@) + 1) / %u%@)", a.texture, spotText(a), a.side, sliceText(a.shape)];
+    NSString *text = [NSString stringWithFormat:a.shape->holds == kDepth ? @"uint(%@.%s * 65536)" : @"uint(%@.%s)", four, kParts[part].name];
+    return (Term){text, ^(uint32_t i) { return texel(a.number(i), placeAt(a, i, MIN(xAt(a, i) + right, last), MIN(yAt(a, i) + below, last))); }};
+}
+static Term comparisonOf(Access a) {  // with a texel of the texture number `limit`
+    const uint32_t limit = texel(randomBelow(4), a.level * kSecondLevel + 10);
+    NSString *text = [NSString stringWithFormat:@"uint(%@.sample_compare(isBelow, (float2(%@) + 0.5) / %u%@, %u / 65536.0, level(%u)))", a.texture, spotText(a), a.side, sliceText(a.shape), limit, a.level];
+    return (Term){text, ^(uint32_t i) { return (uint32_t)(limit < texel(a.number(i), placeAt(a, i, xAt(a, i), yAt(a, i)))); }};
+}
+static Term heightOf(Access a) {
+    return (Term){[NSString stringWithFormat:@"%@.get_height()", a.texture], ^(uint32_t i) { return a.shape->side + extraRows(a.shape, a.number(i)); }};
+}
 static Term accessTo(const Shape *shape, NSString *texture, Value number) {
-    const uint32_t side = shape->side, area = side * side, slices = shape->slices * shape->faces, step = randomBelow(5), sampler = randomBelow(3);
-    const BOOL samples = shape->isFloat && shape->metalType != MTLTextureTypeCube && isChance(60), isLayered = shape->metalType == MTLTextureType2DArray || shape->metalType == MTLTextureTypeCube;
-    const Value at = ^(uint32_t i) { return (i + step) % area; }, slice = ^(uint32_t i) { return (i >> 1) % slices; };
-    NSString *spot = [NSString stringWithFormat:@"spot(i + %u, %u)", step, side], *text = nil;
-    if (samples) {
-        // sampler 1 clamps to zero, so that a place outside tells which sampler was used
-        const BOOL isOutside = isChance(25);
-        NSString *how = isChance(50) ? [NSString stringWithFormat:@"samplers[%u]", sampler] : [NSString stringWithFormat:@"samplers[(pick + %u) %% 3]", sampler];
-        const uint32_t used = [how hasSuffix:@"3]"] ? (kPick + sampler) % 3 : sampler;
-        NSString *where = [NSString stringWithFormat:isOutside ? @"(float2(%@) + 0.5) / %u + 2" : @"(float2(%@) + 0.5) / %u", spot, side];
-        if (shape->metalType == MTLTextureType3D) where = [NSString stringWithFormat:@"float3(%@, (float((i >> 1) %% %u) + 0.5) / %u)", where, slices, slices];
-        text = [NSString stringWithFormat:@"uint(%@.sample(%@, %@%@, level(0)).x)", texture, how, where, isLayered ? [NSString stringWithFormat:@", (i >> 1) %% %u", slices] : @""];
-        return (Term){text, ^(uint32_t i) {
-            if (isOutside && used == 1) return 0u;
-            return texel(number(i), slice(i) * area + (isOutside ? area - 1 : at(i)));
-        }};
-    }
-    if (shape->metalType == MTLTextureType2D) text = [NSString stringWithFormat:@"uint(%@.read(%@).x)", texture, spot];
-    else if (isLayered) text = [NSString stringWithFormat:@"uint(%@.read(%@, (i >> 1) %% %u).x)", texture, spot, slices];
-    else text = [NSString stringWithFormat:@"uint(%@.read(uint3(%@, (i >> 1) %% %u)).x)", texture, spot, slices];
-    return (Term){text, ^(uint32_t i) { return texel(number(i), slice(i) * area + at(i)); }};
+    const uint32_t level = randomBelow(shape->levels), side = shape->side >> level;
+    const Access a = {shape, texture, number, side, level, randomBelow(5)};
+    const BOOL isCube = shape->metalType == MTLTextureTypeCube, is3D = shape->metalType == MTLTextureType3D, isWhole = !extraRows(shape, 1), gathers = !isCube && !is3D && isWhole && !level;
+    const uint32_t way = randomBelow(100);
+    if (way < 10) return heightOf(a);
+    if (way < 25 && gathers) return gatherOf(a);
+    if (way < 45 && shape->holds == kDepth) return comparisonOf(a);
+    if (way < 75 && shape->holds != kNumbers && !isCube) return sampleOf(a);
+    return readOf(a);
 }
 static NSString *arrayType(Group *g) { return [NSString stringWithFormat:@"array<%s, %u>", g.shape->type, g.count]; }
 
@@ -151,6 +217,8 @@ static int runSeed(uint32_t seed) {  // the number of wrong threads, or -1
     NSMutableArray<Group *> *groups = [NSMutableArray array];
     NSMutableArray<id<MTLTexture>> *textures = [NSMutableArray array];
     NSMutableString *arguments = [NSMutableString string];
+    id<MTLCommandBuffer> commands = [[device newCommandQueue] commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
     uint32_t taken = 0;
     for (uint32_t g = 0, count = 1 + randomBelow(4); g < count; g++) {
         Group *group = [Group new];
@@ -158,10 +226,11 @@ static int runSeed(uint32_t seed) {  // the number of wrong threads, or -1
         const uint32_t mask = (1u << group.count) - 1;
         do group.place = randomBelow(kMaxPlaces + 1 - group.count); while (taken & mask << group.place);
         taken |= mask << group.place, group.firstNumber = (uint32_t)textures.count, group.name = [NSString stringWithFormat:@"t%u", g];
-        for (uint32_t e = 0; e < group.count; e++) [textures addObject:newTexture(group.shape, group.firstNumber + e)];
+        for (uint32_t e = 0; e < group.count; e++) [textures addObject:newTexture(group.shape, group.firstNumber + e, blit)];
         [arguments appendFormat:@"%@ %@ [[texture(%u)]], ", group.isArray ? arrayType(group) : @(group.shape->type), group.name, group.place];
         [groups addObject:group];
     }
+    [blit endEncoding];
     const uint32_t samplerPlace = randomBelow(14);
     [arguments appendFormat:@"array<sampler, 3> samplers [[sampler(%u)]], device uint *out [[buffer(0)]], constant uint &pick [[buffer(1)]]", samplerPlace];
     Shader shader = {[NSMutableString string], [NSMutableString string], [NSMutableArray array], 0};
@@ -169,7 +238,7 @@ static int runSeed(uint32_t seed) {  // the number of wrong threads, or -1
     NSString *format = stage == 0 ? @"kernel void run(uint i [[thread_position_in_grid]], %@) {\n    uint r = 0;\n%@    out[i] = r;\n}\n"
                        : stage == 1 ? @"fragment float4 run(float4 p [[position]], %@) {\n    const uint i = uint(p.y) * 8 + uint(p.x);\n    uint r = 0;\n%@    out[i] = r;\n    return 1;\n}\n"
                        : @"struct Out { float4 p [[position]]; float size [[point_size]]; };\nvertex Out run(uint i [[vertex_id]], %@) {\n    uint r = 0;\n%@    out[i] = r;\n    return {float4(0), 1};\n}\n";
-    NSString *source = [NSString stringWithFormat:@"%@#include <metal_stdlib>\nusing namespace metal;\nstatic uint2 spot(uint i, uint side) { return uint2(i %% side, i / side %% side); }\n%@%@"
+    NSString *source = [NSString stringWithFormat:@"%@#include <metal_stdlib>\nusing namespace metal;\nconstexpr sampler isBelow(compare_func::less, mip_filter::nearest);\nstatic uint2 spot(uint i, uint side) { return uint2(i %% side, i / side %% side); }\n%@%@"
         "vertex float4 whole(uint i [[vertex_id]]) { return float4(float(i & 1) * 4 - 1, float(i >> 1) * 4 - 1, 0, 1); }\nfragment float4 white() { return 1; }\n",
         reproUniqueComment(), shader.helpers, [NSString stringWithFormat:format, arguments, shader.body]];
     if (getenv("SHOW")) printf("%s\n", source.UTF8String);
@@ -187,11 +256,11 @@ static int runSeed(uint32_t seed) {  // the number of wrong threads, or -1
     const uint32_t pick = kPick;
     id<MTLSamplerState> samplers[3];
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+    sd.mipFilter = MTLSamplerMipFilterNearest;
     for (int s = 0; s < 3; s++) {
         sd.sAddressMode = sd.tAddressMode = sd.rAddressMode = s == 1 ? MTLSamplerAddressModeClampToZero : MTLSamplerAddressModeClampToEdge;
         samplers[s] = [device newSamplerStateWithDescriptor:sd];
     }
-    id<MTLCommandBuffer> commands = [[device newCommandQueue] commandBuffer];
     if (stage) {
         MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:kSide height:kSide mipmapped:NO];
         t.usage = MTLTextureUsageRenderTarget, t.storageMode = MTLStorageModePrivate;
