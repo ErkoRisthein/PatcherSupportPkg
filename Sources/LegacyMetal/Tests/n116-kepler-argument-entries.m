@@ -1,4 +1,4 @@
-// n116-kepler-argument-entries: an argument encoder's texture entries need a word of ours only for read_write textures of most formats (item 91) and for ones
+// n116-kepler-argument-entries: an argument encoder's texture entries need a word of ours only for read_write textures of most formats (n91) and for ones
 // with atomics (item 110). Finding out took ten times as long as the driver needs for the entry, for sampled textures too.
 // Checks: one encoder whose entries change between formats with and without that word, set one at a time and several at once; a sampled entry between them;
 // and the program's first texture with atomics, made when the encoder has been in use, in an entry that had an ordinary one before and has one again after it.
