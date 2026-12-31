@@ -1,6 +1,7 @@
 // s88-intel-32-vertex-inputs: vertex functions with 32 inputs must build on Ivy Bridge; its input walk never ended and
 // Metal aborted (WebKit's WebGPU). Fix: MetalOldCompat item 85 MTLSHIM_IVB_VERTEX_INPUTS.
-// Checks: 30 attributes plus vertex and instance ids (both orders), and 31, in a child. Argument: GPU name.
+// With 33 inputs, the most there can be, the last one was missing: the instance id, or the last attribute if the ids come first.
+// Checks: 30 and 31 attributes plus vertex and instance ids (both orders), and 31 plus the vertex id, in a child. Argument: GPU name.
 #import "repro.h"
 #include <spawn.h>
 #include <sys/wait.h>
@@ -85,6 +86,8 @@ int main(int argc, char **argv) {
             const char *wrong = draw(dev, 30, YES, NO, what, sizeof what);
             if (!wrong) wrong = draw(dev, 30, YES, YES, what, sizeof what);
             if (!wrong) wrong = draw(dev, 31, NO, NO, what, sizeof what);
+            if (!wrong) wrong = draw(dev, 31, YES, NO, what, sizeof what);
+            if (!wrong) wrong = draw(dev, 31, YES, YES, what, sizeof what);
             printf("s88 child: %s\n", wrong ? wrong : "right");
             return 0;
         }
@@ -113,6 +116,6 @@ int main(int argc, char **argv) {
         line += strlen("s88 child: ");
         line[strcspn(line, "\n")] = 0;
         if (strcmp(line, "right")) return FAIL(bug, "%s: %s", name, line);
-        return PASS(bug, "%s: vertex functions with 32 inputs (30 attributes + vertex_id + instance_id, before or after them; 31 + vertex_id) draw right", name);
+        return PASS(bug, "%s: vertex functions with 32 and 33 inputs (30 and 31 attributes + vertex_id + instance_id, before or after them; 31 + vertex_id) draw right", name);
     }
 }
