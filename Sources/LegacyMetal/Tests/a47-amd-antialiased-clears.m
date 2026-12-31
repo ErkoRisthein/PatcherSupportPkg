@@ -128,7 +128,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         id<MTLRenderPipelineState> drawsSome = drawing(library, format, kind, samples), drawsAll = drawing(library, format, kind, 1);
         if (!drawsSome || !drawsAll) return FAIL(bug, "%s: no pipeline for %s", name, kFormats[f].name);
         NSMutableArray *kept = [NSMutableArray array];
-        for (PlaceOf place = kOwn; place < (dev.isLowPower ? kArray : kPlaces); place++)  // Intel GPUs have no arrays of these
+        for (PlaceOf place = kOwn; place < ([dev supportsFamily:MTLGPUFamilyMac2] ? kPlaces : kArray); place++)  // other GPUs have no arrays of these
             for (int draws = 0; draws < 2; draws++) for (size_t c = 0; c < sizeof kColors / sizeof *kColors; c++, checks++) {
             const MTLClearColor color = {inFormat(kColors[c].red, kind), inFormat(kColors[c].green, kind), inFormat(kColors[c].blue, kind), inFormat(kColors[c].alpha, kind)};
             float drawn[kChannels];
