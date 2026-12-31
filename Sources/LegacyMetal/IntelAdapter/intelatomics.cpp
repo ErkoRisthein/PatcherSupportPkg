@@ -871,6 +871,44 @@ static unsigned readsOfWritableTextures(std::string &s) {
     return changed;
 }
 
+// ---- writes to arrays of cubes in kernels --------------------------------------------------------------------------------
+// The GPU can't write a cube. The plugin declares one that a kernel writes as a 2D array and works out the layer, but not the elements of an
+// array of cubes, u[r1.x], though their layers are worked out too: writes to them got lost on Ivy Bridge (i129).
+static void countCubesNotLayers(std::string &s) {  // a 2D array's size has its layers in z, a cube array's its cubes
+    static const std::string kSize = "\tRESINFO_UINT ", kElement = " u[", kShape = "CUBEARRAY;";
+    unsigned long last = 0;
+    if (s.find(kShape) == std::string::npos || sscanf(lineAt(s, std::min(s.find("DCL_TEMPS r0..r"), s.size())).c_str(), "DCL_TEMPS r0..r%lu", &last) != 1) return;
+    std::vector<std::string> out;
+    for (const std::string &line : splitLines(s)) {
+        out.push_back(line);
+        if (line.compare(0, kSize.size(), kSize) || line.find(kElement) == std::string::npos || line.find(kShape) == std::string::npos) continue;
+        const std::string layers = line.substr(kSize.size(), line.find(',') - kSize.size()) + ".z";
+        const std::string faces = "r" + std::to_string(last + 1) + ".x", cubes = "r" + std::to_string(last + 2) + ".x", rest = "r" + std::to_string(last + 3) + ".x";
+        last += 3;
+        out.push_back("\tMOV " + faces + ", 6;");
+        out.push_back("\tUDIV " + cubes + ", " + rest + ", " + layers + ", " + faces + ";");
+        out.push_back("\tMOV " + layers + ", " + cubes + ";");
+    }
+    s = joinLines(out);
+    declareTemporariesUpTo(s, last);
+}
+static unsigned writesToArraysOfCubes(std::string &s) {
+    static const std::string kDeclaration = "\tDCL_UAVTYPED ";
+    if (!ivyBridgePlugin || s.find("\tDCL_THREADGROUP") == std::string::npos || s.find("\tSTORE_UAV_TYPED_L u[") == std::string::npos) return 0;
+    if (disabled("INTEL_CUBE_ARRAY_WRITE_FIX")) return 0;
+    unsigned changed = 0;
+    for (size_t at = 0; (at = s.find(kDeclaration, at)) != std::string::npos; at++) {
+        const size_t name = at + kDeclaration.size(), comma = s.find(", ", name), shape = comma + 2, end = s.find(',', shape);
+        const std::string declared = s.substr(shape, end - shape);
+        if (declared != "CUBE" && declared != "CUBEARRAY") continue;
+        if (s.find(", " + s.substr(name, comma - name) + ", ") != std::string::npos) continue;  // a single cube that is asked for its size
+        s.replace(shape, declared.size(), "2D_ARRAY");
+        changed++;
+    }
+    if (changed) countCubesNotLayers(s);
+    return changed;
+}
+
 // ---- writes to buffer textures in vertex functions -----------------------------------------------------------------------
 // The plugin writes with STORE_UAV_TYPED there, which iCBE refuses for a texture declared as BUFFER (i124). As 1D the same texel gets written:
 // the GPU takes the kind of texture from the one that is bound. Kernels and fragment functions write with STORE_UAV_TYPED_L, which takes both.
@@ -1933,6 +1971,7 @@ static const IGILTextFix kIGILTextFixes[] = {
     {numberPartialGroups, "%u axis(es) of the group number corrected for partial groups"},
     {keepPixelCoordinates, "%u sample(s) in a kernel given their pixel coordinates as they are"},
     {readsOfWritableTextures, "%u read(s) of read_write textures done at their level and in their format"},
+    {writesToArraysOfCubes, "%u cube(s) of an array that a kernel writes declared as 2D arrays"},
     {vertexBufferWrites, "%u buffer texture(s) written in a vertex function declared as 1D"},
     {highHalvesOfSmallProducts, "%u product(s) with a small constant given their high half"},
     {privateMemoryByAddress, "%u access(es) to private memory done by byte address"},
@@ -5063,14 +5102,17 @@ static unsigned linearCubeGathers(LLVMModuleRef module) {
 }
 
 // ---- cube reads in vertex and fragment functions --------------------------------------------------------------------
-// The driver describes a cube that a kernel only reads to the hardware as a 2D array, but not one that a vertex or fragment function
-// reads (i99). Gen7's plain read (ld) of a cube takes its three coordinates for a direction to choose the face, as floats, and then the two
+// The driver describes a cube that a kernel reads to the hardware as a 2D array, but not one that a vertex or fragment function reads (i99), nor
+// on Ivy Bridge one that a kernel takes out of an array of cubes (i129). Gen7's plain read (ld) of a cube takes its three coordinates for a direction to choose the face, as floats, and then the two
 // that aren't on the face's axis for the texel, as integers. So the axis gets 1.0 or -1.0, larger than any texel's bits are as a float.
 // Haswell's modules reach the pass manager twice, so rewritten reads are marked. Textures with access::read_write are read another way,
 // which takes the texel and the face as they are.
 static bool readsWritable(LLVMValueRef read) {  // the last argument: access::sample 0, read 1, read_write 3
     LLVMValueRef access = LLVMGetOperand(read, LLVMGetNumArgOperands(read) - 1);
     return LLVMIsAConstantInt(access) && LLVMConstIntGetZExtValue(access) == 3;
+}
+static bool readsFlatCube(LLVMModuleRef module, LLVMValueRef read) {
+    return kernelOnly(module, callerOf(read)) && !(ivyBridgePlugin && LLVMIsALoadInst(LLVMGetOperand(read, 0)));
 }
 static unsigned cubeReads(LLVMModuleRef module) {
     if (disabled("INTEL_CUBE_READ_FIX") || runtimeNamesBound(module)) return 0;
@@ -5091,7 +5133,7 @@ static unsigned cubeReads(LLVMModuleRef module) {
         for (LLVMUseRef u = LLVMGetFirstUse(f); u; u = LLVMGetNextUse(u)) calls.push_back(LLVMGetUser(u));
         for (LLVMValueRef call : calls) {  // texture, [i32,] coordinates, face, level, i32
             const unsigned coordinates = isDepth ? 2 : 1, face = coordinates + 1;
-            if (!LLVMIsACallInst(call) || LLVMGetNumOperands(call) != (int)face + 4 || LLVMGetOperand(call, face + 3) != f || readsWritable(call) || kernelOnly(module, callerOf(call)) ||
+            if (!LLVMIsACallInst(call) || LLVMGetNumOperands(call) != (int)face + 4 || LLVMGetOperand(call, face + 3) != f || readsWritable(call) || readsFlatCube(module, call) ||
                 LLVMTypeOf(LLVMGetOperand(call, coordinates)) != LLVMVectorType(i32, 2) || LLVMGetMetadata(call, mark))
                 continue;
             LLVMPositionBuilderBefore(b, call);
@@ -5192,7 +5234,7 @@ static unsigned cubeArrayReads(LLVMModuleRef module) {
         for (LLVMValueRef call : calls) {  // texture, [i32,] texel, face, layer, level, i32
             const unsigned texel = isDepth ? 2 : 1;
             if (!LLVMIsACallInst(call) || LLVMGetNumOperands(call) != (int)texel + 6 || LLVMGetOperand(call, texel + 5) != read || readsWritable(call) ||
-                kernelOnly(module, callerOf(call)))
+                readsFlatCube(module, call))
                 continue;
             LLVMPositionBuilderBefore(b, call);
             LLVMValueRef texture = LLVMGetOperand(call, 0), side = LLVMGetOperand(call, texel + 1), layer = LLVMGetOperand(call, texel + 2);
@@ -9632,9 +9674,9 @@ static const ModuleFix kModuleFixes[] = {
     {packSignedFields, "%u snorm10a2 pack(s) done field by field"},
     {exactMadSat, "%u madsat / mulhi / madhi call(s) done with 32-bit operations"},
     {exact64BitMultiplies, "%u 64-bit multiply / mulhi / madhi call(s) built from 32-bit limbs"},
-    {cubeReads, "%u cube read(s) in vertex/fragment functions given the hardware's coordinates"},
+    {cubeReads, "%u cube read(s) given the hardware's coordinates"},
     {describeWritableReads, "%u read(s) of read_write textures given their level in x"},
-    {cubeArrayReads, "%u cube array read(s) in vertex/fragment functions done as samples"},
+    {cubeArrayReads, "%u cube array read(s) done as samples"},
     {wideGathers, "%u gather(s) of 16-bit integers done with 32 bits"},
     {wideCoordinates, "%u read(s) and write(s) at 16-bit texture coordinates done at 32-bit ones"},
     {shortCubesAsInt, "%u 16-bit integer cube(s) in a kernel called 32-bit ones"},
