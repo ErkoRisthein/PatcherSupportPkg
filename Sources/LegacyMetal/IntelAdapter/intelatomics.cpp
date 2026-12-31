@@ -7935,6 +7935,10 @@ public:
         LLVMValueRef indices[2] = {LLVMConstInt(i64, 0, false), LLVMBuildZExt(b, LLVMBuildLShr(b, chosen, constant(3), ""), i64, "")};
         return LLVMBuildLoad(b, LLVMBuildInBoundsGEP(b, array, indices, 2, ""), "");
     }
+    bool isAt(LLVMValueRef pointer, unsigned long long bytes) {
+        LLVMValueRef fixed = offset(pointer);
+        return LLVMIsAConstantInt(fixed) && LLVMConstIntGetZExtValue(fixed) == bytes;
+    }
     bool isAtFixedMultipleOf(LLVMValueRef pointer, unsigned bytes) {
         LLVMValueRef fixed = offset(pointer);
         return LLVMIsAConstantInt(fixed) && LLVMConstIntGetZExtValue(fixed) % bytes == 0;
@@ -8076,7 +8080,8 @@ static unsigned chooseBufferOffsets(LLVMModuleRef module) {
 
 // The plugin follows an array's textures and samplers through an index. A choice between their addresses ended it: a phi, as from a choice in a choice
 // (i121), and a select, as from any choice between two textures (i136). Their load is done at a chosen index. The front end may pick between local copies
-// of the elements, one variable each: those variables become the elements first.
+// of the elements, one variable each: those variables become the elements first. So does a copy of a whole array, as a function gets that takes it by value:
+// where a variable also picked from the array itself, what was read through the copy was 0 (i137).
 static bool isHandleArray(LLVMValueRef v) {
     LLVMTypeRef type = LLVMTypeOf(v), array = LLVMGetTypeKind(type) == kTypeKindPointer ? LLVMGetElementType(type) : type;
     return LLVMIsAArgument(v) && LLVMGetTypeKind(array) == kTypeKindArray && isHandleType(LLVMGetElementType(array));
@@ -8087,6 +8092,10 @@ static LLVMValueRef elementOfHandleArray(LLVMValueRef v) {  // the address v was
     for (unsigned k = 1; k < (unsigned)LLVMGetNumOperands(from); k++)
         if (!LLVMIsAConstantInt(LLVMGetOperand(from, k))) return nullptr;
     return from;
+}
+static unsigned long long placeOfHandle(LLVMValueRef load) {  // a load that elementOfHandleArray knows
+    LLVMValueRef address = LLVMGetOperand(load, 0);
+    return LLVMConstIntGetZExtValue(LLVMGetOperand(address, (unsigned)LLVMGetNumOperands(address) - 1));
 }
 // An atomic on an element that a variable picks is done on the chosen one: a branch for each, as the tag of step 1 names one texture (i130). So is
 // everything else with an array's writable textures on Ivy Bridge. The plugin looks the element's number up in private memory, and iCBE takes it from one
@@ -8155,6 +8164,11 @@ static void doForEachElement(LLVMBuilderRef b, LLVMContextRef context, LLVMValue
     LLVMInstructionEraseFromParent(access);
     if (!LLVMGetFirstUse(handle)) LLVMInstructionEraseFromParent(handle);
 }
+static bool loadsHandle(LLVMValueRef inst) {
+    if (!LLVMIsALoadInst(inst)) return false;
+    LLVMTypeRef type = LLVMTypeOf(inst);
+    return isHandleType(type) || (LLVMGetTypeKind(type) == kTypeKindInteger && LLVMGetIntTypeWidth(type) == 64);
+}
 struct HandleCopy { LLVMValueRef variable, element = nullptr; std::vector<LLVMValueRef> writes; bool isPicked = false; };  // writes: and lifetime marks
 static bool isLifetimeMark(LLVMValueRef inst) { return LLVMIsACallInst(inst) && coherent::hasPrefix(calledName(inst), "llvm.lifetime."); }
 static bool followCopy(LLVMValueRef pointer, HandleCopy &copy, std::set<LLVMValueRef> &seen) {  // false if it isn't one element's copy throughout
@@ -8194,6 +8208,30 @@ static void dropHandleCopies(LLVMBuilderRef b, LLVMValueRef f) {
         LLVMInstructionEraseFromParent(copy.variable);
     }
 }
+struct ArrayCopy { LLVMValueRef variable, array = nullptr; std::set<unsigned long long> places; std::vector<LLVMValueRef> loads, writes; };  // writes: and lifetime marks
+static bool followArrayCopy(choices::Offsets &offsets, LLVMValueRef pointer, ArrayCopy &copy) {  // false if anything but elements of one array, each at its own place, is put there
+    constexpr unsigned kHandleSize = 8;
+    for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
+        LLVMValueRef user = LLVMGetUser(u);
+        if (loadsHandle(user)) copy.loads.push_back(user);
+        else if (isLifetimeMark(user)) copy.writes.push_back(user);
+        else if (choices::isStep(user)) {
+            if (!followArrayCopy(offsets, user, copy)) return false;
+        } else {
+            LLVMValueRef element = LLVMIsAStoreInst(user) && LLVMGetOperand(user, 1) == pointer ? elementOfHandleArray(LLVMGetOperand(user, 0)) : nullptr;
+            LLVMValueRef array = element ? LLVMGetOperand(element, 0) : nullptr;
+            if (!array || (copy.array && copy.array != array)) return false;
+            const unsigned long long place = placeOfHandle(LLVMGetOperand(user, 0));
+            if (!offsets.isAt(pointer, place * kHandleSize)) return false;
+            copy.array = array, copy.places.insert(place), copy.writes.push_back(user);
+        }
+    }
+    return true;
+}
+static void eraseWithSteps(LLVMValueRef pointer) {
+    while (LLVMUseRef use = LLVMGetFirstUse(pointer)) eraseWithSteps(LLVMGetUser(use));
+    LLVMInstructionEraseFromParent(pointer);
+}
 // `load` may have loaded the handle as a number. In vertex and fragment functions the plugin takes a texture made from one for a writable one.
 static void replaceHandleLoad(LLVMBuilderRef b, LLVMValueRef load, LLVMValueRef handle) {
     if (LLVMTypeOf(load) == LLVMTypeOf(handle)) {
@@ -8207,10 +8245,21 @@ static void replaceHandleLoad(LLVMBuilderRef b, LLVMValueRef load, LLVMValueRef 
     }
     LLVMInstructionEraseFromParent(load);
 }
-static bool loadsHandle(LLVMValueRef inst) {
-    if (!LLVMIsALoadInst(inst)) return false;
-    LLVMTypeRef type = LLVMTypeOf(inst);
-    return isHandleType(type) || (LLVMGetTypeKind(type) == kTypeKindInteger && LLVMGetIntTypeWidth(type) == 64);
+static unsigned dropArrayCopies(LLVMBuilderRef b, LLVMTargetDataRef layout, LLVMValueRef f) {
+    choices::Offsets offsets(b, layout, LLVMGetTypeContext(LLVMTypeOf(f)));
+    std::vector<ArrayCopy> copies;
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+            ArrayCopy copy = {inst};
+            if (LLVMIsAAllocaInst(inst) && followArrayCopy(offsets, inst, copy) && copy.array && copy.places.size() == LLVMGetArrayLength(LLVMGetElementType(LLVMTypeOf(copy.array))))
+                copies.push_back(copy);
+        }
+    for (const ArrayCopy &copy : copies) {
+        for (LLVMValueRef load : copy.loads) replaceHandleLoad(b, load, offsets.elementFor(load, copy.array));
+        for (LLVMValueRef write : copy.writes) LLVMInstructionEraseFromParent(write);
+    }
+    for (const ArrayCopy &copy : copies) eraseWithSteps(copy.variable);  // last: `offsets` knows the steps by their addresses
+    return (unsigned)copies.size();
 }
 static unsigned indexChosenHandles(LLVMModuleRef module) {
     const char *dataLayout = LLVMGetDataLayoutStr(module);
@@ -8221,6 +8270,7 @@ static unsigned indexChosenHandles(LLVMModuleRef module) {
     unsigned fixed = 0;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
         dropHandleCopies(b, f);
+        fixed += dropArrayCopies(b, layout, f);
         std::vector<std::pair<LLVMValueRef, LLVMValueRef>> loads;  // and the array each reads
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
             for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
