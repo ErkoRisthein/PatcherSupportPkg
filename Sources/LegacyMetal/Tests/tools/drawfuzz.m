@@ -1,10 +1,12 @@
 // drawfuzz <first seed> <last seed> [GPU name]: passes with random draws, checked against a model kept by the CPU: all vertex formats and step functions,
 // instances, indices, indirect arguments, points, lists and strips, viewports, scissors, culling, depth and stencil tests, before and after the shader,
 // discarded pixels, sample masks, depths from the shader, one to four color targets with formats and blending of their own, all factors, channel masks,
-// 1 to 8 samples, shaded one by one or together, their resolved averages, alpha as coverage and counts of visible samples. State that a draw doesn't set
-// stays from the draw before. Prints a line for each check: seed.number, target | what: right, or what is wrong. Seeds always give the same draws, so
+// 1 to 8 samples, shaded one by one or together, their resolved averages, alpha as coverage and counts of visible samples, into levels, slices, faces and
+// planes, whose neighbors must stay as they were, in one or more passes and command buffers, or in parallel. State that a draw doesn't set stays from the
+// draw before. Prints a line for each check: seed.number, target | what: right, or what is wrong. Seeds always give the same draws, so
 // depthfuzz-compare.py compares two builds. SHOW=1 prints the draws, DRY=1 too, without running them. SAMPLES=n: only passes with n samples. Stops when
 // the GPU fails. SECOND_SOURCE=1 also names second sources where blending is off (s131).
+#include <float.h>
 #import "../repro.h"
 
 typedef enum { kNormalized, kSignedNormalized, kHalf, kFloat, kSmallFloat } Kind;
@@ -50,7 +52,7 @@ typedef struct {
 } State;
 typedef enum { kList, kStrip, kPoints } Primitive;
 
-static uint32_t randomState, width, height, samples, colorCount;
+static uint32_t randomState, width, height, samples, colorCount, seedNow, checksNow;
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static NSMutableDictionary *made;
@@ -133,7 +135,7 @@ static void widen(double *lo, double *hi, int channel, double steps) {  // by th
     *lo -= byLo * steps, *hi += byHi * steps;
     if (encodes) *lo = decodedFromSRGB(fmax(0, *lo)), *hi = decodedFromSRGB(fmin(1, *hi));
     *lo = clamped(*lo), *hi = clamped(*hi);
-    const double largest = format->kind == kHalf ? 65504 : format->kind == kSmallFloat ? (channel < 2 ? 65024 : 64512) : INFINITY;  // beyond it lies infinity
+    const double largest = format->kind == kHalf ? 65504 : format->kind == kSmallFloat ? (channel < 2 ? 65024 : 64512) : format->kind == kFloat ? FLT_MAX : INFINITY;  // beyond it lies infinity
     if (*hi > largest) *lo = fmin(*lo, largest), *hi = INFINITY;
     if (*lo < -largest) *lo = -INFINITY, *hi = fmax(*hi, -largest);
 }
@@ -149,16 +151,18 @@ static void blendInto(Range *pixel, const Blending *b, const double *source, con
         if (!format->bits[c] || !(b->mask & MTLColorWriteMaskRed >> c)) continue;
         double lo = INFINITY, hi = -INFINITY;
         const int part = c == 3;
+        BOOL isUnknown = isnan(before.lo[c]);
         const int parts = before.hi[c] - before.lo[c] > 1 / 64.0 && isfinite(before.hi[c] - before.lo[c]) ? 16 : 1;  // own * (1 - own) is largest in between
         for (int i = 0; i < 2 * (parts + 1); i++) {
             const double own = before.lo[c] + (i / 2 == parts ? before.hi[c] - before.lo[c] : (before.hi[c] - before.lo[c]) * (i / 2) / parts), alpha = c == 3 ? own : i & 1 ? before.hi[3] : before.lo[3];
             const double from = source[c] * factorOf(b->from[part], c, source, second, own, alpha), to = own * factorOf(b->to[part], c, source, second, own, alpha);
             const double result = !b->on ? source[c] : b->op[part] == MTLBlendOperationAdd ? from + to : b->op[part] == MTLBlendOperationSubtract ? from - to
                                   : b->op[part] == MTLBlendOperationReverseSubtract ? to - from : b->op[part] == MTLBlendOperationMin ? fmin(source[c], own) : fmax(source[c], own);
+            isUnknown |= isnan(result);  // after an overflow
             lo = fmin(lo, result), hi = fmax(hi, result);
         }
         widen(&lo, &hi, c, b->on ? 1.1 : 0.6);
-        pixel->lo[c] = lo, pixel->hi[c] = hi;
+        pixel->lo[c] = isUnknown ? NAN : lo, pixel->hi[c] = isUnknown ? NAN : hi;
     }
 }
 static double someChannel(void) {
@@ -570,7 +574,7 @@ static NSString *wrongColors(const uint8_t *found, NSUInteger bytes, const Range
     uint32_t wrong = 0;
     NSString *first = nil;
     for (uint32_t i = 0; i < width * height * samples; i++) for (int c = 0; c < 4; c++) {
-        if (!format->bits[c]) continue;
+        if (!format->bits[c] || isnan(want[i].lo[c])) continue;
         double got = bytes ? storedAt(found + i * bytes, c) : ((const float *)found)[i * 4 + c], least = got, most = got;
         if (isinf(got)) least = most = got;
         else if (bytes) least -= 1e-9 + fabs(got) * 1e-9, most += 1e-9 + fabs(got) * 1e-9;
@@ -594,6 +598,7 @@ static NSString *wrongAverages(const uint8_t *found, NSUInteger bytes, const Ran
             if (encodes) encodedLo += encodedForSRGB(one->lo[c]) / samples, encodedHi += encodedForSRGB(one->hi[c]) / samples;
         }
         if (encodes) lo = fmin(lo, decodedFromSRGB(encodedLo)), hi = fmax(hi, decodedFromSRGB(encodedHi));
+        if (isnan(lo)) continue;
         widen(&lo, &hi, c, 1.1);
         const double got = storedAt(found + i * bytes, c);
         if (got >= lo && got <= hi) continue;
@@ -642,17 +647,61 @@ static NSString *wrongStencils(const void *found) {
     return wrong ? [NSString stringWithFormat:@"%u of %u wrong, first %@", wrong, width * height * samples, first] : nil;
 }
 
-static id<MTLTexture> target(MTLPixelFormat f, uint32_t sampleCount) {
+typedef struct { id<MTLTexture> texture; NSUInteger level, slice, plane; } Target;  // a place of width x height texels
+typedef struct { Target place; NSUInteger bytes; id<MTLBuffer> before, after; NSString *what; } Neighbor;
+static Neighbor neighbors[2 * kTargets + 1];
+static uint32_t neighborCount;
+
+static NSUInteger sideAt(NSUInteger side, NSUInteger level) { return MAX(side >> level, 1ul); }
+static void copyPlace(id<MTLBlitCommandEncoder> blit, Target t, NSUInteger bytes, id<MTLBuffer> buffer, BOOL isIntoTexture, MTLBlitOption options) {
+    const NSUInteger w = sideAt(t.texture.width, t.level), h = sideAt(t.texture.height, t.level);
+    const MTLOrigin origin = MTLOriginMake(0, 0, t.plane);
+    if (isIntoTexture) [blit copyFromBuffer:buffer sourceOffset:0 sourceBytesPerRow:w * bytes sourceBytesPerImage:w * h * bytes sourceSize:MTLSizeMake(w, h, 1) toTexture:t.texture destinationSlice:t.slice
+                           destinationLevel:t.level destinationOrigin:origin options:options];
+    else [blit copyFromTexture:t.texture sourceSlice:t.slice sourceLevel:t.level sourceOrigin:origin sourceSize:MTLSizeMake(w, h, 1) toBuffer:buffer destinationOffset:0 destinationBytesPerRow:w * bytes
+            destinationBytesPerImage:w * h * bytes options:options];
+}
+static id<MTLBuffer> copied(id<MTLBlitCommandEncoder> blit, Target t, NSUInteger bytes, MTLBlitOption options) {
+    id<MTLBuffer> buffer = [device newBufferWithLength:sideAt(t.texture.width, t.level) * sideAt(t.texture.height, t.level) * bytes options:MTLResourceStorageModeShared];
+    copyPlace(blit, t, bytes, buffer, NO, options);
+    return buffer;
+}
+static void addNeighbor(Target t, NSUInteger bytes, NSString *what) {  // another slice, plane or level, if there is one
+    const NSUInteger planes = sideAt(t.texture.depth, t.level), slices = t.texture.textureType == MTLTextureTypeCube ? 6 : t.texture.arrayLength;
+    if (planes > 1) t.plane = (t.plane + 1) % planes;
+    else if (slices > 1 && chance(60)) t.slice = (t.slice + 1) % slices;
+    else if (t.level && chance(50)) t.level--;
+    else if (t.level + 1 < t.texture.mipmapLevelCount) t.level++, t.plane /= 2;
+    else return;
+    const NSUInteger length = sideAt(t.texture.width, t.level) * sideAt(t.texture.height, t.level) * bytes;
+    id<MTLBuffer> before = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
+    memset(before.contents, 0x3e, length);  // a number between 0 and 1 for all formats of depth, too
+    neighbors[neighborCount++] = (Neighbor){t, bytes, before, nil, [NSString stringWithFormat:@"level %lu, slice %lu, plane %lu beside %@", t.level, t.slice, t.plane, what]};
+}
+static Target target(MTLPixelFormat f, uint32_t sampleCount, NSUInteger bytes, NSString *what) {  // bytes: 0 without a check of the neighbors
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:width height:height mipmapped:NO];
     d.usage = MTLTextureUsageRenderTarget, d.storageMode = MTLStorageModePrivate;
-    if (sampleCount > 1) d.textureType = MTLTextureType2DMultisample, d.sampleCount = sampleCount, d.usage |= MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
-    return [device newTextureWithDescriptor:d];
+    if (sampleCount > 1) {
+        d.textureType = MTLTextureType2DMultisample, d.sampleCount = sampleCount, d.usage |= MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        return (Target){[device newTextureWithDescriptor:d], 0, 0, 0};
+    }
+    if (chance(50)) return (Target){[device newTextureWithDescriptor:d], 0, 0, 0};
+    const BOOL isDepth = f == MTLPixelFormatDepth32Float || f == MTLPixelFormatDepth16Unorm || f == MTLPixelFormatDepth32Float_Stencil8 || f == MTLPixelFormatStencil8;
+    const uint32_t kind = below(4), level = kind == 3 ? below(2) : below(4);
+    Target t = {.level = level};
+    d.width = (width << level) + (level ? below(1 << level) : 0), d.height = (height << level) + (level ? below(1 << level) : 0), d.mipmapLevelCount = level + 1 + below(3);
+    if (kind == 1) d.textureType = MTLTextureType2DArray, d.arrayLength = 1 + below(4), t.slice = below((uint32_t)d.arrayLength);
+    if (kind == 2 && width == height) d.textureType = MTLTextureTypeCube, d.height = d.width, t.slice = below(6);
+    if (kind == 3 && !isDepth) d.textureType = MTLTextureType3D, d.depth = (1 + below(4)) << level, t.plane = below((uint32_t)d.depth >> level);
+    t.texture = [device newTextureWithDescriptor:d];
+    step(@"%@: %s of %lux%lux%lu, %lu slices, %lu levels; level %lu, slice %lu, plane %lu", what, d.textureType == MTLTextureType3D ? "3D" : d.textureType == MTLTextureTypeCube ? "cube" : d.textureType == MTLTextureType2DArray ? "array" : "2D",
+         d.width, d.height, d.depth, d.arrayLength, d.mipmapLevelCount, t.level, t.slice, t.plane);
+    if (bytes) addNeighbor(t, bytes, what);
+    return t;
 }
-static id<MTLBuffer> copied(id<MTLBlitCommandEncoder> blit, id<MTLTexture> texture, NSUInteger bytes, MTLBlitOption options) {
-    id<MTLBuffer> buffer = [device newBufferWithLength:width * height * bytes options:MTLResourceStorageModeShared];
-    [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(width, height, 1) toBuffer:buffer destinationOffset:0
-        destinationBytesPerRow:width * bytes destinationBytesPerImage:width * height * bytes options:options];
-    return buffer;
+static void attach(MTLRenderPassAttachmentDescriptor *a, Target t) {
+    a.texture = t.texture, a.level = t.level, a.slice = t.slice, a.depthPlane = t.plane;
+    a.loadAction = MTLLoadActionClear, a.storeAction = MTLStoreActionStore;
 }
 static id<MTLBuffer> samplesOf(id<MTLCommandBuffer> commands, id<MTLTexture> texture, const char *type) {  // read by a kernel; depth: one float each, others: four numbers
     const BOOL isDepth = !strcmp(type, "depth");
@@ -678,18 +727,37 @@ static uint32_t someSampleCount(void) {
     const uint32_t count = chance(55) ? 1 : 2 << below(3);
     return [device supportsTextureSampleCount:count] ? count : 1;
 }
-static uint32_t seedNow, checksNow;
 static void report(NSString *what, NSString *wrong) {
     NSMutableString *title = [@(formats[0]->name) mutableCopy];
     for (uint32_t i = 1; i < colorCount; i++) [title appendFormat:@"+%s", formats[i]->name];
     if (samples > 1) [title appendFormat:@" %ux", samples];
     printf("%u.%d %s | %s: %s\n", seedNow, checksNow++, title.UTF8String, what.UTF8String, wrong ? wrong.UTF8String : "right");
 }
+static void resetState(void) {
+    state = (State){.viewport = {0, 0, width, height, 0, 1}, .scissor = {0, 0, width, height}, .compare = MTLCompareFunctionAlways, .sides = {{.compare = MTLCompareFunctionAlways}, {.compare = MTLCompareFunctionAlways}}};
+}
+static void loadInstead(MTLRenderPassDescriptor *pass) {
+    for (uint32_t i = 0; i < kTargets; i++) pass.colorAttachments[i].loadAction = MTLLoadActionLoad;
+    pass.depthAttachment.loadAction = pass.stencilAttachment.loadAction = MTLLoadActionLoad;
+}
+static void resolveToo(MTLRenderPassDescriptor *pass, const Target *averages) {
+    for (uint32_t i = 0; i < colorCount; i++) {
+        MTLRenderPassColorAttachmentDescriptor *a = pass.colorAttachments[i];
+        a.resolveTexture = averages[i].texture, a.resolveLevel = averages[i].level, a.resolveSlice = averages[i].slice, a.resolveDepthPlane = averages[i].plane;
+        a.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+    }
+}
+static id<MTLCommandBuffer> sent(id<MTLCommandBuffer> commands) {  // and a new one
+    [commands commit];
+    [commands waitUntilCompleted];
+    if (commands.error) printf("%u: the GPU failed: %s\n", seedNow, commands.error.description.UTF8String), exit(1);
+    return [queue commandBuffer];
+}
 static void run(uint32_t seed) {
     randomState = seed * 2654435761u;
     randomState ^= randomState >> 15, randomState *= 0x85ebca6bu, randomState ^= randomState >> 13;  // neighbors differ at once
     seedNow = seed, checksNow = 0;
-    width = 16 + below(kMostSide - 15), height = 16 + below(kMostSide - 15), samples = someSampleCount();
+    width = 16 + below(kMostSide - 15), height = chance(15) ? width : 16 + below(kMostSide - 15), neighborCount = 0, samples = someSampleCount();
     if (samples > 1) [device getDefaultSamplePositions:positions count:samples];
     else positions[0] = MTLSamplePositionMake(0.5, 0.5);
     hasNumbers = samples < 8 && chance(55), colorCount = hasNumbers || chance(50) ? 1 : 2 + below(3);
@@ -699,7 +767,7 @@ static void run(uint32_t seed) {
     const float clearDepth = below(5) / 4.0f;
     const uint8_t clearStencil = someStencil();
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    id<MTLTexture> targets[kTargets], averages[kTargets];
+    Target targets[kTargets], averages[kTargets];
     for (uint32_t t = 0; t < colorCount; t++) {
         do format = formats[t] = &kColorFormats[below(COUNT(kColorFormats))]; while (samples == 8 && bytesOfFormat() > 8);
         double clear[4];
@@ -710,40 +778,61 @@ static void run(uint32_t seed) {
             if (format->bits[c]) widen(&cleared.lo[c], &cleared.hi[c], c, 0.6);
         }
         for (uint32_t i = 0; i < width * height * samples; i++) colors[t][i] = cleared;
-        targets[t] = target(format->format, samples);
+        targets[t] = target(format->format, samples, bytesOfFormat(), [NSString stringWithFormat:@"color %u", t]);
         pass.colorAttachments[t].clearColor = MTLClearColorMake(clear[0], clear[1], clear[2], clear[3]);
         step(@"color %u: %s %ux%u, %u samples, cleared to %g %g %g %g%s", t, format->name, width, height, samples, clear[0], clear[1], clear[2], clear[3], resolves ? ", resolved" : "");
     }
-    for (int i = 1; hasNumbers && i < kTargets; i++) targets[i] = target(MTLPixelFormatRGBA32Uint, samples), pass.colorAttachments[i].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    for (int i = 1; hasNumbers && i < kTargets; i++) targets[i] = target(MTLPixelFormatRGBA32Uint, samples, 16, [NSString stringWithFormat:@"color %d", i]), pass.colorAttachments[i].clearColor = MTLClearColorMake(0, 0, 0, 0);
     const uint32_t targetCount = hasNumbers ? kTargets : colorCount;
     for (uint32_t i = 0; i < targetCount; i++) {
-        pass.colorAttachments[i].texture = targets[i], pass.colorAttachments[i].loadAction = MTLLoadActionClear, pass.colorAttachments[i].storeAction = MTLStoreActionStore;
+        attach(pass.colorAttachments[i], targets[i]);
         if (!resolves || i >= colorCount) continue;
-        pass.colorAttachments[i].resolveTexture = averages[i] = target(formats[i]->format, 1), pass.colorAttachments[i].storeAction = MTLStoreActionStoreAndMultisampleResolve;
+        format = formats[i], averages[i] = target(format->format, 1, bytesOfFormat(), [NSString stringWithFormat:@"resolved color %u", i]);
     }
     for (uint32_t i = 0; i < width * height * samples; i++) depths[i] = storedDepth(clearDepth), stencils[i] = clearStencil;
     memset(numbers, 0, sizeof numbers), memset(numberKinds, 0, sizeof numberKinds), memset(counts, 0, sizeof counts), memset(keptCounts, 0, sizeof keptCounts);
-    state = (State){.viewport = {0, 0, width, height, 0, 1}, .scissor = {0, 0, width, height}, .compare = MTLCompareFunctionAlways, .sides = {{.compare = MTLCompareFunctionAlways}, {.compare = MTLCompareFunctionAlways}}};
     const BOOL isCombined = depthFormat == MTLPixelFormatDepth32Float_Stencil8;
-    id<MTLTexture> depth = hasDepth ? target(depthFormat, samples) : nil, stencil = !hasStencil ? nil : isCombined ? depth : target(MTLPixelFormatStencil8, samples);
-    if (hasDepth) pass.depthAttachment.texture = depth, pass.depthAttachment.loadAction = MTLLoadActionClear, pass.depthAttachment.storeAction = MTLStoreActionStore, pass.depthAttachment.clearDepth = clearDepth;
-    if (hasStencil) pass.stencilAttachment.texture = stencil, pass.stencilAttachment.loadAction = MTLLoadActionClear, pass.stencilAttachment.storeAction = MTLStoreActionStore, pass.stencilAttachment.clearStencil = clearStencil;
+    const Target depth = hasDepth ? target(depthFormat, samples, isCombined ? 0 : depthFormat == MTLPixelFormatDepth16Unorm ? 2 : 4, @"depth") : (Target){0};
+    const Target stencil = !hasStencil ? (Target){0} : isCombined ? depth : target(MTLPixelFormatStencil8, samples, 1, @"stencil");
+    if (hasDepth) attach(pass.depthAttachment, depth), pass.depthAttachment.clearDepth = clearDepth;
+    if (hasStencil) attach(pass.stencilAttachment, stencil), pass.stencilAttachment.clearStencil = clearStencil;
     if (hasDepth) step(@"depth: %s, cleared to %g", depthFormat == MTLPixelFormatDepth16Unorm ? "Depth16Unorm" : isCombined ? "Depth32Float_Stencil8" : "Depth32Float", clearDepth);
     if (hasStencil) step(@"stencil: %s, cleared to %02x", isCombined ? "with the depth" : "Stencil8", clearStencil);
-    id<MTLBuffer> found = [device newBufferWithLength:kMostDraws * 8 options:MTLResourceStorageModeShared];
-    if (countsAny) pass.visibilityResultBuffer = found;
     id<MTLCommandBuffer> commands = [queue commandBuffer];
-    id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    if (neighborCount) {
+        id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+        for (uint32_t i = 0; i < neighborCount; i++) copyPlace(blit, neighbors[i].place, neighbors[i].bytes, neighbors[i].before, YES, 0);
+        [blit endEncoding];
+    }
     const uint32_t draws = 1 + below(kMostDraws);
+    const BOOL isParallel = chance(12), runs = !getenv("DRY");
     MTLVisibilityResultMode modes[kMostDraws] = {0};
-    for (uint32_t i = 0; i < draws; i++) encodeDraw(encoder, i, countsAny), modes[i] = state.counts;
-    [encoder endEncoding];
+    id<MTLBuffer> found[kMostDraws];  // one for each pass, where the draws have the places of their numbers
+    for (uint32_t i = 0; i < draws;) {
+        uint32_t end = i + 1;
+        while (end < draws && !chance(25)) end++;
+        id<MTLBuffer> results = countsAny ? [device newBufferWithLength:kMostDraws * 8 options:MTLResourceStorageModeShared] : nil;
+        pass.visibilityResultBuffer = results;
+        if (i) loadInstead(pass);
+        if (end == draws && resolves) resolveToo(pass, averages);
+        step(@"%s pass for draws %u to %u", isParallel ? "parallel" : "a", i, end - 1);
+        id<MTLParallelRenderCommandEncoder> parts = isParallel ? [commands parallelRenderCommandEncoderWithDescriptor:pass] : nil;
+        id<MTLRenderCommandEncoder> encoder = isParallel ? nil : [commands renderCommandEncoderWithDescriptor:pass];
+        resetState();
+        for (; i < end; i++) {
+            if (isParallel) encoder = [parts renderCommandEncoder], resetState();
+            encodeDraw(encoder, i, countsAny), modes[i] = state.counts, found[i] = results;
+            if (isParallel) [encoder endEncoding];
+        }
+        [isParallel ? (id<MTLCommandEncoder>)parts : encoder endEncoding];
+        if (end < draws && runs && chance(30)) commands = sent(commands), step(@"a new command buffer");
+    }
     if (getenv("DRY")) return;
     id<MTLBuffer> copies[kTargets], averageCopies[kTargets], depthCopy = nil, stencilCopy = nil;
     if (samples > 1) {
-        for (uint32_t i = 0; i < targetCount; i++) copies[i] = samplesOf(commands, targets[i], i < colorCount ? "float" : "uint");
-        if (hasDepth) depthCopy = samplesOf(commands, depth, "depth");
-        if (hasStencil) stencilCopy = samplesOf(commands, isCombined ? [stencil newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8] : stencil, "uint");
+        for (uint32_t i = 0; i < targetCount; i++) copies[i] = samplesOf(commands, targets[i].texture, i < colorCount ? "float" : "uint");
+        if (hasDepth) depthCopy = samplesOf(commands, depth.texture, "depth");
+        if (hasStencil) stencilCopy = samplesOf(commands, isCombined ? [stencil.texture newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8] : stencil.texture, "uint");
     }
     if (samples == 1 || resolves) {
         id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
@@ -754,6 +843,7 @@ static void run(uint32_t seed) {
         }
         if (samples == 1 && hasDepth) depthCopy = copied(blit, depth, depthFormat == MTLPixelFormatDepth16Unorm ? 2 : 4, isCombined ? MTLBlitOptionDepthFromDepthStencil : 0);
         if (samples == 1 && hasStencil) stencilCopy = copied(blit, stencil, 1, isCombined ? MTLBlitOptionStencilFromDepthStencil : 0);
+        for (uint32_t i = 0; i < neighborCount; i++) neighbors[i].after = copied(blit, neighbors[i].place, neighbors[i].bytes, 0);
         [blit endEncoding];
     }
     if (!reproRun(commands)) printf("%u: the GPU failed: %s\n", seed, commands.error.description.UTF8String), exit(1);
@@ -766,9 +856,17 @@ static void run(uint32_t seed) {
     for (int i = 0; hasNumbers && i < 3; i++) report(kWhats[i], wrongNumbers(copies[i + 1].contents, i));
     if (hasDepth) report(@"depth", wrongDepths(depthCopy.contents));
     if (hasStencil) report(@"stencil", wrongStencils(stencilCopy.contents));
+    for (uint32_t i = 0; i < neighborCount; i++) {
+        const Neighbor *n = &neighbors[i];
+        const uint8_t *before = n->before.contents, *after = n->after.contents;
+        NSUInteger changed = 0, first = 0;
+        for (NSUInteger k = 0; k < n->before.length; k++) if (before[k] != after[k] && !changed++) first = k / n->bytes;
+        const NSUInteger w = sideAt(n->place.texture.width, n->place.level);
+        report(n->what, changed ? [NSString stringWithFormat:@"changed in %lu of %lu bytes, first at %lu,%lu", changed, n->before.length, first % w, first / w] : nil);
+    }
     for (uint32_t i = 0; countsAny && i < draws; i++) {
         if (!modes[i]) continue;
-        const uint64_t got = ((const uint64_t *)found.contents)[i];
+        const uint64_t got = ((const uint64_t *)found[i].contents)[i];
         const BOOL isCount = modes[i] == MTLVisibilityResultModeCounting, isRight = isCount ? got == counts[i] || got == keptCounts[i] : !got == !counts[i] || !got == !keptCounts[i];  // which one is up to the GPU
         report([NSString stringWithFormat:@"%@ of draw %u", isCount ? @"visible samples" : @"visibility", i], isRight ? nil : [NSString stringWithFormat:@"wrong, %llu, not %llu", got, counts[i]]);
     }
