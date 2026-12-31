@@ -19,6 +19,7 @@ typedef struct {
 #define EACH_COLOR(i, pass) (uint32_t left = (pass)->colors, i; left && (i = (uint32_t)__builtin_ctz(left), YES); left &= left - 1)
 static inline MTLRenderPassDescriptor *currentPass(IntelPass *pass) { return pass->changed ?: pass->asked; }
 MTLRenderPassDescriptor *changePass(IntelPass *pass);
+id<MTLRenderCommandEncoder> driverEncoder(id<MTLCommandBuffer> commandBuffer, MTLRenderPassDescriptor *descriptor);  // without these changes
 void afterPass(IntelPass *pass, dispatch_block_t work);  // once its encoder has ended
 NSDictionary<NSNumber *, NSNumber *> *laterStoreActions(IntelPass *pass);  // complete once its encoder has ended
 
@@ -65,7 +66,7 @@ static inline NSUInteger depthBytes(MTLPixelFormat format) { return format == MT
 BOOL hasHiZ(id<MTLTexture> texture);
 id<MTLTexture> stencilOf(id<MTLTexture> texture, NSUInteger level, NSUInteger slice);  // a view that kernels can also write
 BOOL losesHiZ(id<MTLTexture> texture, NSUInteger level);  // whether using the level takes the HiZ from the texture, which isn't a view
-void prepareDepthLevel(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level);  // before each pass on it
+void prepareDepthLevel(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level, MTLLoadAction loadAction);  // before each pass on it
 // IntelBlitEnds.m: work after a blit encoder's end, in order. With `wait` the encoder's later commands run after it too.
 void afterBlit(id<MTLBlitCommandEncoder> blit, BOOL wait, void (^work)(id<MTLCommandBuffer> commandBuffer));
 void installIntelBlitEnds(void);

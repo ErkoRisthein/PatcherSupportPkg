@@ -79,7 +79,7 @@ static Place placeInTexture(id<MTLTexture> texture, NSUInteger slice, NSUInteger
 // on wait for the encoder's end.
 static BOOL waitsForHiZ(id self, Place place) {
     if (!losesHiZ(place.texture, place.level)) return NO;
-    afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) { prepareDepthLevel(commandBuffer, place.texture, place.level); });
+    afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) { prepareDepthLevel(commandBuffer, place.texture, place.level, MTLLoadActionLoad); });
     return YES;
 }
 

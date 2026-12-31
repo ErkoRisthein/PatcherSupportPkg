@@ -100,6 +100,10 @@ static const void *kAfterwardsKey = &kAfterwardsKey;
 static const void *kLaterStoreActionsKey = &kLaterStoreActionsKey;
 static _Atomic BOOL anyAfterwards, anyLaterStoreActions;  // most apps never have any: their encoders aren't asked
 static id (*originalEncoder)(id, SEL, MTLRenderPassDescriptor *);
+id<MTLRenderCommandEncoder> driverEncoder(id<MTLCommandBuffer> commandBuffer, MTLRenderPassDescriptor *descriptor) {
+    if (!originalEncoder) return [commandBuffer renderCommandEncoderWithDescriptor:descriptor];
+    return originalEncoder(commandBuffer, @selector(renderCommandEncoderWithDescriptor:), descriptor);
+}
 static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
     if (!descriptor) return originalEncoder(self, _cmd, descriptor);
     IntelPass pass = {.commandBuffer = self, .asked = descriptor, .hasDepth = descriptor.depthAttachment.texture != nil,
@@ -115,7 +119,7 @@ static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) 
     if (pass.hasDepth || depthAdded) {
         attachOwnersOfViews(&pass);
         MTLRenderPassDepthAttachmentDescriptor *depth = currentPass(&pass).depthAttachment;
-        prepareDepthLevel(self, depth.texture, depth.level);
+        prepareDepthLevel(self, depth.texture, depth.level, depth.loadAction);
         drawFirstFaceBefore(self, depth.texture, depth.level, depth.slice);
     }
     id<MTLRenderCommandEncoder> encoder = originalEncoder(self, _cmd, currentPass(&pass));
