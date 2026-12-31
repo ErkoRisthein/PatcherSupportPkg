@@ -2728,7 +2728,7 @@ static unsigned fixDepthChannels(LLVMModuleRef module, Gen &g) {
 // library's read functions go through the texture unit, which knows the format, when bit 33 of the handle is clear, so it's
 // cleared for textures of other formats: item 101 sets the last word of their records. Those reads don't see what the same
 // dispatch wrote before them, as the raw ones do. NVAIR_READ_WRITE_FORMATS. (n91)
-enum { kLevelTextures = 64, kLevelWords = 16, kTextureUnitWord = kLevelWords - 1, kLargestCopied = 4000 };  // the last: instructions
+enum { kLevelTextures = 128, kLevelWords = 16, kTextureUnitWord = kLevelWords - 1, kLargestCopied = 4000 };  // the last: instructions
 enum { kLevelCountBits = 4 };  // of a record's first word; above them: a bit of the last word of this record, the next one, ... (Metal takes 8 read_write textures)
 // i64 (record, handle, level): the handle of the level, or a negative number when there is no such level
 static LLVMValueRef levelHandleHelper(Gen &g, LLVMTypeRef record) {
