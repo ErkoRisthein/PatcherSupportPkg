@@ -8221,11 +8221,34 @@ static LLVMValueRef arrayPickedFrom(LLVMValueRef call, unsigned operand) {  // t
     std::vector<LLVMValueRef> arrays = choices::buffersOf(LLVMGetOperand(handle, 0));
     return arrays.size() == 1 && isHandleArray(arrays[0]) ? arrays[0] : nullptr;
 }
+struct PickedPlace { unsigned operand = 0, count = 0; };  // of an address in arrays and structs: the first index that isn't fixed, and how many elements it picks from
+static PickedPlace pickedPlaceIn(LLVMValueRef address) {
+    enum { kFirstOfPlaces = 1 };  // operand 0 is where the address starts, 1 steps over whole ones of that
+    if (!LLVMIsAGetElementPtrInst(address) || !LLVMIsAConstantInt(LLVMGetOperand(address, kFirstOfPlaces))) return {};
+    LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(LLVMGetOperand(address, 0)));
+    for (unsigned k = kFirstOfPlaces + 1, n = (unsigned)LLVMGetNumOperands(address); k < n; k++) {
+        LLVMValueRef index = LLVMGetOperand(address, k);
+        const bool isArray = LLVMGetTypeKind(type) == kTypeKindArray;
+        if (!LLVMIsAConstantInt(index)) return isArray ? PickedPlace{k, LLVMGetArrayLength(type)} : PickedPlace{};
+        if (!isArray && LLVMGetTypeKind(type) != kTypeKindStruct) return {};
+        type = isArray ? LLVMGetElementType(type) : LLVMStructGetTypeAtIndex(type, (unsigned)LLVMConstIntGetZExtValue(index));
+    }
+    return {};
+}
+static LLVMValueRef loadElement(LLVMBuilderRef b, LLVMValueRef address, unsigned picked, unsigned element) {
+    std::vector<LLVMValueRef> place;
+    for (unsigned i = 1, n = (unsigned)LLVMGetNumOperands(address); i < n; i++) {
+        LLVMValueRef index = LLVMGetOperand(address, i);
+        place.push_back(i == picked ? LLVMConstInt(LLVMTypeOf(index), element, false) : index);
+    }
+    return LLVMBuildLoad(b, LLVMBuildInBoundsGEP(b, LLVMGetOperand(address, 0), place.data(), (unsigned)place.size(), ""), "");
+}
 static void doForEachElement(LLVMBuilderRef b, LLVMContextRef context, LLVMValueRef access, unsigned operand) {
     enum { kIntEQ = 32 };
-    const LLVMValueRef handle = LLVMGetOperand(access, operand), address = LLVMGetOperand(handle, 0), array = LLVMGetOperand(address, 0);
-    const unsigned last = (unsigned)LLVMGetNumOperands(address) - 1, count = LLVMGetArrayLength(LLVMGetElementType(LLVMTypeOf(array)));
-    const LLVMValueRef index = LLVMGetOperand(address, last);
+    const LLVMValueRef handle = LLVMGetOperand(access, operand), address = LLVMGetOperand(handle, 0);
+    const auto [picked, count] = pickedPlaceIn(address);
+    if (!count) return;
+    const LLVMValueRef index = LLVMGetOperand(address, picked);
     LLVMBasicBlockRef asking = LLVMGetInstructionParent(access), after = int64::splitAt(b, context, access);
     std::vector<LLVMValueRef> results;
     std::vector<LLVMBasicBlockRef> blocks;
@@ -8240,9 +8263,7 @@ static void doForEachElement(LLVMBuilderRef b, LLVMContextRef context, LLVMValue
             asking = others;
         }
         LLVMPositionBuilderAtEnd(b, own);
-        std::vector<LLVMValueRef> place;
-        for (unsigned i = 1; i <= last; i++) place.push_back(i == last ? LLVMConstInt(LLVMTypeOf(index), k, false) : LLVMGetOperand(address, i));
-        LLVMValueRef element = LLVMBuildLoad(b, LLVMBuildInBoundsGEP(b, array, place.data(), (unsigned)place.size(), ""), ""), copy = LLVMInstructionClone(access);
+        LLVMValueRef element = loadElement(b, address, picked, k), copy = LLVMInstructionClone(access);
         LLVMInsertIntoBuilder(b, copy);
         LLVMSetOperand(copy, operand, element);
         LLVMBuildBr(b, after);
@@ -8439,6 +8460,56 @@ static unsigned indexChosenHandles(LLVMModuleRef module) {
         for (auto &[load, array] : loads) replaceHandleLoad(b, load, offsets.elementFor(load, array)), fixed++;
     }
     LLVMDisposeTargetData(layout);
+    LLVMDisposeBuilder(b);
+    return fixed;
+}
+// Haswell's plugin makes each element of an argument buffer's arrays an argument of its own, and ends the compiler service where a variable picks one, or
+// lets a write go to the first (s140). There every access to a texture or with a sampler that is picked is done with a branch for each element too, and a
+// picked buffer is chosen from all of them.
+static LLVMValueRef pickedInArgumentBuffer(LLVMValueRef load) {  // the address, if `load` gets a handle or a pointer from a place that isn't fixed
+    enum { kConstantMemory = 2 };
+    if (!LLVMIsALoadInst(load) || LLVMGetTypeKind(LLVMTypeOf(load)) != kTypeKindPointer) return nullptr;
+    LLVMValueRef address = LLVMGetOperand(load, 0);
+    const bool isInConstantMemory = LLVMGetPointerAddressSpace(LLVMTypeOf(address)) == kConstantMemory;
+    return isInConstantMemory && pickedPlaceIn(address).count ? address : nullptr;
+}
+static void chooseFromAllElements(LLVMBuilderRef b, LLVMValueRef load, LLVMValueRef address) {
+    enum { kIntEQ = 32 };
+    const auto [picked, count] = pickedPlaceIn(address);
+    LLVMValueRef index = LLVMGetOperand(address, picked);
+    LLVMPositionBuilderBefore(b, load);
+    LLVMValueRef chosen = loadElement(b, address, picked, count - 1);
+    for (unsigned k = count - 1; k-- > 0;)
+        chosen = LLVMBuildSelect(b, LLVMBuildICmp(b, kIntEQ, index, LLVMConstInt(LLVMTypeOf(index), k, false), ""), loadElement(b, address, picked, k), chosen, "");
+    LLVMReplaceAllUsesWith(load, chosen);
+    LLVMInstructionEraseFromParent(load);
+}
+static unsigned picksInArgumentBuffers(LLVMModuleRef module) {
+    if (disabled("INTEL_ARGUMENT_PICK_FIX")) return 0;
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    unsigned fixed = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        for (bool isDone = false; !isDone;) {  // an element's own members may be picked as well
+            std::vector<LLVMValueRef> buffers;
+            std::vector<PickedAccess> accesses;
+            for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+                for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                    if (!isHandleType(LLVMTypeOf(inst)) && pickedInArgumentBuffer(inst)) buffers.push_back(inst);
+                    for (unsigned k : {kTextureOperand, kSamplerOperand}) {
+                        if (!LLVMIsACallInst(inst) || LLVMGetNumOperands(inst) <= (int)k + 1) continue;
+                        LLVMValueRef handle = LLVMGetOperand(inst, k);
+                        if (!isHandleType(LLVMTypeOf(handle)) || !pickedInArgumentBuffer(handle)) continue;
+                        accesses.push_back({inst, handle, k});
+                        break;
+                    }
+                }
+            for (LLVMValueRef load : buffers) chooseFromAllElements(b, load, LLVMGetOperand(load, 0));
+            for (const PickedAccess &a : accesses) doForEachElement(b, context, a.call, a.operand);
+            fixed += (unsigned)(buffers.size() + accesses.size());
+            isDone = buffers.empty() && accesses.empty();
+        }
+    }
     LLVMDisposeBuilder(b);
     return fixed;
 }
@@ -10259,6 +10330,7 @@ static const ModuleFix kModuleFixes[] = {
     {exact64BitMultiplies, "%u 64-bit multiply / mulhi / madhi call(s) built from 32-bit limbs"},
     {inlineHandleArrayCallees, "%u function(s) that are passed textures or samplers of an array inlined"},  // before the rewrites that look at where a handle comes from
     {indexChosenHandles, "%u texture/sampler load(s) from a chosen place in an array done at a chosen index"},
+    {picksInArgumentBuffers, "%u use(s) of what a variable picks in an argument buffer done for each element", kHaswellOnly},
     {cubeReads, "%u cube read(s) given the hardware's coordinates"},
     {noteFlatCubes, "%u"},
     {describeWritableReads, "%u read(s) of read_write textures given their level in x"},
