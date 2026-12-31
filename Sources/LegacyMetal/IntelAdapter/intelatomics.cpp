@@ -1955,6 +1955,62 @@ static unsigned privateMemoryByAddress(std::string &s) {
     return (unsigned)accesses.size();
 }
 
+// ---- vectors of constants in memory instructions of vertex functions ------------------------------------------------------
+// iCBE keeps only x of a vector that has nothing but constants where a vertex function stores it, or writes or reads a writable texture at it:
+// `out[i] = uint4(5, 6, 7, 8)` stored 5, 0, 0, 0 (i133). One lane gets a zero added that iCBE can't foresee.
+static bool isConstantLane(const std::vector<std::string> &lines, size_t before, const std::string &lane) {
+    std::string opcode;
+    std::vector<std::string> operands;
+    if (definition(lines, before, operandRegister(lane), opcode, operands) < 0 || opcode != "MOV" || operands.size() != 2) return false;
+    const size_t start = operands[1].find_first_not_of(" -");
+    return start != std::string::npos && isdigit((unsigned char)operands[1][start]);
+}
+static long constantVector(const std::vector<std::string> &lines, size_t before, std::string reg) {  // the line that makes `reg` one, or -1
+    enum { kMostCopies = 4, kLanes = 4 };
+    std::string opcode;
+    std::vector<std::string> operands;
+    for (int copies = 0; copies < kMostCopies && !reg.empty(); copies++) {
+        const long at = definition(lines, before, reg, opcode, operands);
+        if (at < 0) return -1;
+        if (opcode == "MOV_SWZ" && operands.size() == 1 + kLanes)
+            return std::all_of(operands.begin() + 1, operands.end(), [&](const std::string &lane) { return isConstantLane(lines, (size_t)at, lane); }) ? at : -1;
+        if (opcode != "MOV" || operands.size() != 2 || operands[1].find('.') != std::string::npos) return -1;
+        reg = operandRegister(operands[1]), before = (size_t)at;
+    }
+    return -1;
+}
+static unsigned storedConstantVectors(std::string &s) {
+    static const struct { const char *instruction; unsigned vector; } kUses[] = {
+        {"STORE_RAW", 2}, {"STORE_RAW_PTR", 2}, {"STORE_UAV_TYPED", 1}, {"LD_UAV_TYPED", 1}};
+    const bool isDomain = s.find("\tDOMAINSHADER ") != std::string::npos, isVertex = s.find("\tVERTEXSHADER ") != std::string::npos;
+    const size_t temporaries = s.find("\tDCL_TEMPS r0..r");
+    if (!ivyBridgePlugin || (!isDomain && !isVertex) || temporaries == std::string::npos || disabled("INTEL_CONSTANT_VECTOR_FIX")) return 0;
+    std::vector<std::string> lines = splitLines(s);
+    std::set<long> vectors;
+    for (size_t at = 0; at < lines.size(); at++) {
+        std::string opcode;
+        const std::vector<std::string> operands = instructionOperands(lines[at], &opcode);
+        for (const auto &use : kUses)
+            if (opcode == use.instruction && operands.size() > use.vector) vectors.insert(constantVector(lines, at, operandRegister(operands[use.vector])));
+    }
+    vectors.erase(-1);
+    if (vectors.empty()) return 0;
+    unsigned long last = strtoul(s.c_str() + temporaries + 16, nullptr, 10);
+    for (const long at : vectors) {
+        const std::string lane = "r" + std::to_string(last + 1) + ".x", zero = "r" + std::to_string(last + 2) + ".x", odd = "r" + std::to_string(last + 3) + ".x";
+        last += 3;
+        std::string &line = lines[(size_t)at];
+        const size_t end = line.rfind(';'), start = line.rfind(' ', end) + 1;
+        const std::string before = line.substr(start, end - start);
+        line.replace(start, end - start, lane);
+        line = "\tAND " + odd + ", " + (isDomain ? "dom.x" : "i0.x") + ", 1;\n\tSHR " + zero + ", " + odd + ", 1;\n\tIADD " + lane + ", " + before + ", " + zero + ";\n" + line;
+    }
+    s = joinLines(lines);
+    declareTemporariesUpTo(s, last);
+    if (isVertex && s.find("\tDCL_INPUT i0.") == std::string::npos) s.insert(s.find("\tDCL_TEMPS "), "\tDCL_INPUT i0.x, VERTEXID;\n");
+    return (unsigned)vectors.size();
+}
+
 struct IGILTextFix {
     unsigned (*apply)(std::string &igil);
     const char *logFormat;  // with %u for the count
@@ -1978,6 +2034,7 @@ static const IGILTextFix kIGILTextFixes[] = {
     {readsOfWritableTextures, "%u read(s) of read_write textures done at their level and in their format"},
     {writesToArraysOfCubes, "%u cube(s) of an array that a kernel writes declared as 2D arrays"},
     {vertexBufferWrites, "%u buffer texture(s) written in a vertex function declared as 1D"},
+    {storedConstantVectors, "%u vector(s) of constants that a vertex function stores given a lane that isn't one"},
     {highHalvesOfSmallProducts, "%u product(s) with a small constant given their high half"},
     {privateMemoryByAddress, "%u access(es) to private memory done by byte address"},
 };
