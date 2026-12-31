@@ -1,6 +1,6 @@
-# wide-expressions.py <count> [seed], or: wide-expressions.py products
+# wide-expressions.py <count> [seed] [signs], or: wide-expressions.py products
 # Random 64-bit expressions, or sums and comparisons of all kinds of products with all kinds of values, for wide-expressions.mm: one F(...) a line, the same text in
-# Metal and C++. x and w are uints, y and z ulongs. The constants are the ones compilers rewrite: powers of two and their negatives, and the edges of 32 bits.
+# Metal and C++. signs: mostly one 32-bit value extended both ways. x and w are uints, y and z ulongs. The constants are the ones compilers rewrite: powers of two and their negatives, and the edges of 32 bits.
 import random, sys
 
 if sys.argv[1] == "products":
@@ -24,6 +24,7 @@ constants = ["1ull", "2ull", "3ull", "4ull", "5ull", "8ull", "12ull", "16ull", "
              "0xfffffffcull", "0x500000000ull", "0x7ffffffffull", "0xffffffff00000000ull", "0x8000000000000000ull", "255ull", "0xffffull"]
 shifts = [1, 2, 3, 4, 5, 8, 16, 24, 31, 32, 33, 40, 48, 63]
 variables = ["u64(x)", "u64(x)", "y", "z", "z", "u64(w)", "u64(i64(int(x)))", "u64(x & 3)"]
+if sys.argv[3:] == ["signs"]: variables = ["u64(x)", "u64(i64(int(x)))", "u64(x)", "u64(i64(int(x)))", "y"]
 
 def expression(depth):
     if depth == 0 or r.random() < .08: return r.choice(variables) if r.random() < .72 else r.choice(constants)

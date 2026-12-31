@@ -1,5 +1,5 @@
 // wide-expressions [GPU name (default: NVIDIA)]: the expressions of wide-expressions.py for 144 sets of values full of zeros and the edges of 32 and 64 bits, on the
-// GPU against the CPU. Six go into a kernel, or EACH=n; ONLY=n: that one alone. It found n95. 5,000 take about ten seconds on a GTX 770.
+// GPU against the CPU. Six go into a kernel, or EACH=n; ONLY=n: that one alone. It found n95's many forms and n96. 5,000 take about ten seconds on a GTX 770.
 //   python3 tools/wide-expressions.py 5000 1 > build/expressions.h    (5000 random ones of seed 1; products: a fixed list, best with EACH=1)
 //   clang++ -std=c++20 -fobjc-arc -O1 -fwrapv -Wno-everything -I. -Ibuild -framework Foundation -framework Metal -framework CoreGraphics tools/wide-expressions.mm -o build/wide-expressions
 #include "repro.h"
