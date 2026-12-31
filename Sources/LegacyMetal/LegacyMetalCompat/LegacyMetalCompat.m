@@ -46,6 +46,7 @@ static void installIntelFixes(void) {
     installIntelCopies();
     installIntelSampleCopies();
     installHaswellCubeViews();
+    installHaswellPatchArguments();
     installIntelSwizzledViews();
     installIntelCommandBuffers();
     installIntelFrameworks();

@@ -2289,6 +2289,27 @@ static void hookPrepareInputs(void *plugin) {
         originalPrepareInputs = (decltype(originalPrepareInputs))hookFunction((unsigned char *)entry, (void *)prepareInputs, kStart, sizeof kStart);
     if (logging()) fprintf(stderr, "[inteltex] prepareVSNOSData %s\n", originalPrepareInputs ? "hooked" : "NOT hooked");
 }
+// Haswell: a tessellated draw's vertex function becomes two shaders, domain and hull, and both results get the list of the
+// argument buffers' members. The plugin frees the list after the first and copies and frees it again for the second, which
+// ends the compiler service (s138; the stock compiler too): the second gets a list of its own.
+static bool (*originalCompileDomain)(char *compiler, void *program, void *output, unsigned options, void *messages);
+static bool compileDomainKeepingMembers(char *compiler, void *program, void *output, unsigned options, void *messages) {
+    enum { kMembers = 0x118, kMemberCount = 0x120, kMemberSize = 20 };
+    char *&members = *(char **)(compiler + kMembers);
+    const size_t size = (size_t)*(unsigned *)(compiler + kMemberCount) * kMemberSize;
+    char *forHull = members ? new char[size] : nullptr;
+    if (forHull) memcpy(forHull, members, size);
+    const bool failed = originalCompileDomain(compiler, program, output, options, messages);
+    if (failed) delete[] forHull;  // no hull shader follows
+    else members = forHull;
+    return failed;
+}
+static void hookCompileDomain(void *plugin) {
+    void *entry = dlsym(plugin, "_ZN16MTLIntelCompiler33compileDomainFunctionIGILtoBinaryEPN4iCBE11CProgramIfcERPN3AIR13Serialization25SSerializedCompilerOutputINS3_27SCompilerOutputDomainShaderEEEjRNSt3__112basic_stringIcNSA_11char_traitsIcEENSA_9allocatorIcEEEE");
+    if (entry && !ivyBridgePlugin && !disabled("INTEL_PATCH_MEMBERS_FIX"))
+        originalCompileDomain = (decltype(originalCompileDomain))hookFunction((unsigned char *)entry, (void *)compileDomainKeepingMembers);
+    if (logging()) fprintf(stderr, "[inteltex] compileDomainFunctionIGILtoBinary %s\n", originalCompileDomain ? "hooked" : "NOT hooked");
+}
 static void installIntoPlugin(bool redirectImport) {
     static bool done;
     if (done) return;
@@ -2312,6 +2333,7 @@ static void installIntoPlugin(bool redirectImport) {
         }
         textFixInstalled = count && hooks == count;
         if (textFixInstalled) hookPrepareInputs(h);
+        hookCompileDomain(h);
         hookBuildRequest(h);
         if (logging()) fprintf(stderr, "[inteltex] %s: %u import(s) redirected, %u IGIL entry point(s) hooked\n", name, imports, hooks);
     }
