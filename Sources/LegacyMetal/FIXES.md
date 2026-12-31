@@ -531,7 +531,7 @@ The rest of `LegacyMetalCompat/`: one file per subject, weak-loaded by the GPU's
 | Tests | GPUs | Problem | Fix |
 |---|---|---|---|
 | s87 | Ivy Bridge | Two threads that blit at once crash. | The driver gets one blit at a time. |
-| s65 | Ivy Bridge | A copy from or into a view ignores where the view starts. | It goes to the texture itself, offsets added. |
+| s65, i157 | Ivy Bridge | A copy from or into a view ignores where the view starts. | It goes to the texture itself, offsets added. |
 | s41, s46, s55 | Haswell | Stencil copied between a buffer and a level or slice above 0 is shifted or lost. | Through a temporary texture, unless offset and row length are multiples of 256. |
 | s37, s41, s43, s46, s48, s55, s90, s114, n59 | Ivy Bridge | The driver's copies put the stencil of levels and slices elsewhere than shaders look for it, or nowhere, and can clear the depth of deeper levels on the way. | Kernels copy that stencil: they reach it through a view of one level and slice, for writing as well. |
 | s62 | Ivy Bridge | Only the first row of stencil arrives in a buffer with padded rows. | Row by row. |
