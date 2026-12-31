@@ -89,7 +89,7 @@ void textureWrittenByBlit(id<MTLBlitCommandEncoder> blit, id<MTLTexture> texture
 void texturesWrittenByPass(IntelPass *pass);
 // IntelColorTargets.m
 void clearThroughTemporaries(IntelPass *pass);
-void clearFormatsApart(IntelPass *pass);
+void clearTargetsApart(IntelPass *pass);
 void resolveThroughTemporaries(IntelPass *pass);
 void render3DLevelsThroughTemporaries(IntelPass *pass);
 // IntelStencilTargets.m
