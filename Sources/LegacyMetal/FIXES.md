@@ -78,7 +78,7 @@ GCN 1.0 (Southern Islands) only; other GPU families are left alone:
 | a03 | A read right after a write to the same address can return stale data from SI's vector L1: black blocks behind glass and water in EEVEE. | Loads from buffers and images the shader also writes bypass L1. The test needs Blender. | `AMD_SI_L1_FIX=0` |
 | a04, r01 | libAMDIL902 adds the constant-data base to a threadgroup pointer's address, so loads through it miss (EEVEE's depth of field). | Compute shaders that declare LDS use the plain LDS offset. r01 guards the fix. | `AMD_LDS_BASE_FIX=0` |
 
-## 2. libAMDIL902 patches 1-8
+## 2. libAMDIL902 patches 1-9
 
 Binary patches to the AMD compiler library, made by `libAMDIL902/make_parser_fix.py` from the stock file; new code goes in the header padding. The off switches are for that script, at build time.
 
@@ -91,6 +91,7 @@ Binary patches to the AMD compiler library, made by `libAMDIL902/make_parser_fix
 | c05 | The bit-field-extract combine reads an operand of a node the DAG has folded into a constant, and the compiler service crashes. | Patch 6: the combine gives up there. The AMD adapter's list of known libAMDIL902 builds includes the patched ones. | `PARSERFIX_SKIP_BFE_GUARD=1` |
 | i115 | A texel offset calculated in the shader is ignored in a sample with explicit gradients (always -1, -1) or with a minimum level (mostly 0, 0); constant offsets are right. | Patch 7: the computed offset is found with the same count of arguments as a constant one. | `PARSERFIX_SKIP_COMPUTED_OFFSET=1` |
 | i115 | Trilinear samplers written in a shader blend only in the middle between two mip levels, as the app's did before s19. | Patch 8: the shortcut (`PERF_MIP`) stays off. | `PARSERFIX_SKIP_EXACT_TRILINEAR=1` |
+| a44, n77 | From a pointer that is chosen between two buffers, or walks through one (`p[-1]`, `*--p`), a negative index reads 0 and writes are lost: the index goes into the address as an unsigned 32-bit number. | Patch 9: an index that can be negative is added to the pointer first. | `PARSERFIX_SKIP_NEGATIVE_INDEX=1` (build) |
 
 riptidewave93 ported and tested patches 2-4 on a Mac Pro 6,1.
 
@@ -592,7 +593,7 @@ The rest of `LegacyMetalCompat/`: one file per subject, weak-loaded by the GPU's
 | R9 M370X (Tahoe) | A shader reading a `texture2d_ms_array` doesn't compile: OCLP's `libLLVM_helper` aborts converting it for the 14.2 compiler, with the stock files too. | Compiles on Sequoia; `depth2d_ms_array` works; the Iris Pro has no multisampled arrays |
 | GCN 1-3 | `pack_float_to_srgb_unorm4x8` and `pack_half_to_srgb_unorm4x8` round up instead of to the nearest value, so about half of the results are one step of 255 too high. | WebGL reads sRGB images into a buffer with them: 2 of 1,495 checks of Khronos' `pixelbufferobject` page fail; the same with OCLP 3.0.0's own files |
 | GCN 1-3 | `simd_shuffle_and_fill_up`/`_down` and `quad_shuffle_and_fill_up`/`_down` don't build. | Apple offers them from its Apple8 GPUs on, so n72 and n81 leave them out |
-| GCN 1-3 | A negative index from a pointer chosen between two buffers reads 0 in fragment functions. After a discard and dozens of conditional stores, the derivatives next to discarded pixels are wrong. | n77 and n78 fail, with plain OCLP 3.0.0 too |
+| GCN 1-3 | After a discard and dozens of conditional stores, the derivatives next to discarded pixels are wrong. | n78 fails, with plain OCLP 3.0.0 too |
 | R9 M370X | Bytes reinterpreted as halfwords and tested on a few bits can test too many: libAMDIL902's GCN code drops the `and` of an `as_type<short2>(char4(...))` with a 0/1 comparison among the bytes. | No real shader known; an adapter rewrite only moved the bug |
 | R9 M370X | A few MPS kernels crash the compiler service: one in `libAMDIL902` (on 13.x too), another in `libSC` (only seen on 14.2). | — |
 | R9 M370X (Tahoe) | c04 hasn't run on an installed Tahoe; the compiler can't run in a test process there, so it should report SKIP. | c04 |
