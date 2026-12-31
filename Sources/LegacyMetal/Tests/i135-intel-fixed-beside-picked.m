@@ -1,7 +1,7 @@
-// i135-intel-fixed-beside-picked: on Ivy Bridge, a function that reads two or more fixed elements of an array of textures or samplers, and one that a
+// i135-intel-fixed-beside-picked: on Ivy Bridge and Haswell, a function that reads two or more fixed elements of an array of textures or samplers, and one that a
 // variable picks, read 0 from the fixed ones.
-// Checks: reads and samples with fixed elements before, after and between picked ones, in all three kinds of functions. Fix: IntelTextureAtomics
-// (fixedElementsBesidePicked; INTEL_FIXED_ELEMENT_FIX=0). Argument: GPU name.
+// Checks: reads and samples with fixed elements before, after and between picked ones, also in a loop that the compiler unrolls, in all three kinds of
+// functions. Fix: IntelTextureAtomics (mergeLoads; INTEL_FIXED_ELEMENT_FIX=0). Argument: GPU name.
 #import "repro.h"
 
 enum { kThreads = 64, kSide = 8 };
@@ -13,6 +13,7 @@ static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace meta
     "#define READ(k) t[k].read(uint2(i % 8, i / 8)).x\n"
     "#define SAMPLE(texture, sampler) uint(f[texture].sample(s[sampler], PLACE, level(0)).x * 8)\n"
     "#define ARGUMENTS Samplers s [[sampler(1)]], Textures t [[texture(4)]], Floats f [[texture(1)]], constant uint &two [[buffer(1)]], device uint *out [[buffer(0)]]\n"
+    "static uint rounds(uint i, thread Textures &t) { uint r = 0; for (uint n = 0; n < 3; n++) r = r * 7 + READ(n % 2); return r; }\n"
     "#define EACH(name, ...) \\\n"
     "  static uint do_##name(uint i, thread Samplers &s, thread Textures &t, thread Floats &f, uint two) { return __VA_ARGS__; } \\\n"
     "  kernel void kernel_##name(uint i [[thread_position_in_grid]], ARGUMENTS) { out[i] = do_##name(i, s, t, f, two); } \\\n"
@@ -25,6 +26,8 @@ static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace meta
     "EACH(all, (((READ(0) * 7 + READ(1)) * 7 + READ(2)) * 7 + READ(3)) * 7 + READ(i % 4))\n"
     "EACH(branch, i % 2 ? READ(0) * 7 + READ(1) : READ(i % 4))\n"
     "EACH(one, READ(0) * 7 + READ(i % 4))\n"
+    "EACH(loop, rounds(i, t) * 7 + READ(i % 4))\n"
+    "EACH(sum, READ(0) + 10 * READ(1) + 100 * READ(i % 4))\n"
     "EACH(samplers, (SAMPLE(0, 0) * 10 + SAMPLE(0, 1)) * 10 + SAMPLE(0, i % 3))\n"
     "EACH(floats, (SAMPLE(0, 1) * 10 + SAMPLE(1, 1)) * 10 + SAMPLE(i % 2, 1))\n"
     "vertex Out whole(uint i [[vertex_id]]) { return {float4(float(i & 1) * 4 - 1, float(i >> 1) * 4 - 1, 0, 1), 1}; }\n"
@@ -67,6 +70,8 @@ static uint32_t wanted(NSString *way, uint32_t i) {
     if ([way isEqual:@"all"]) return (((first * 7 + second) * 7 + third) * 7 + fourth) * 7 + picked;
     if ([way isEqual:@"branch"]) return i % 2 ? first * 7 + second : picked;
     if ([way isEqual:@"one"]) return first * 7 + picked;
+    if ([way isEqual:@"loop"]) return ((first * 7 + second) * 7 + first) * 7 + picked;
+    if ([way isEqual:@"sum"]) return first + 10 * second + 100 * picked;
     if ([way isEqual:@"samplers"]) return kTexel[0] * 10 + (i % 3 == 1 ? kTexel[0] : 0);
     return kTexel[0] * 100 + kTexel[1] * 10 + kTexel[i % 2];
 }

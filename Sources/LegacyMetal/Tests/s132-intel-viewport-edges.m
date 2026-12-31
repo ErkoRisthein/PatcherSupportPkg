@@ -1,6 +1,6 @@
 // s132-intel-viewport-edges: a viewport entirely outside the target still drew into it (its last column or row, or its whole width), a viewport with a
 // fractional size lost its last ones, a scissor without width at 0 left the first column, and scissors set before their viewports got lost.
-// Fix: LegacyMetalCompat/IvyBridgeViewports.m. Checks: a triangle much larger than the viewport may only reach the pixels whose middle is inside
+// Fix: LegacyMetalCompat/IntelViewports.m. Checks: a triangle much larger than the viewport may only reach the pixels whose middle is inside
 // viewport and scissor; with 4 samples those entirely inside, and none entirely outside. Argument: GPU name.
 #import "repro.h"
 
