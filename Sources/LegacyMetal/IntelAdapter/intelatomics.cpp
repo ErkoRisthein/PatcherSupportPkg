@@ -2510,6 +2510,44 @@ static unsigned hookedGetDependency(void *self, const void *value) {
     return originalGetDependency(self, value);
 }
 
+// ---- IGILUniformAnalysis::updatePHIDepAtJoin (libIGIL-Metal) ----------------------------------------------------------
+// Where lanes take different sides of a branch, a value that depends on the side differs between them. The analysis only compares what comes from the blocks
+// inside the branch: in `c = t[0]; if (x) { c = t[2]; if (y) ...; else ...; }` c counted as the same for all lanes, and every lane got the first one's texture or
+// sampler (i149). What comes straight from the block of the branch is compared here.
+struct BranchRegion {  // libIGIL's BranchInfo; the blocks are a DenseSet's buckets
+    LLVMValueRef branch;
+    LLVMBasicBlockRef join, *blocks;
+    unsigned count, tombstones, buckets;
+    bool has(LLVMBasicBlockRef block) const { return std::find(blocks, blocks + buckets, block) != blocks + buckets; }
+};
+enum { kVariesByLane = 4 };
+static void (*originalPhisAtJoin)(void *self, LLVMBasicBlockRef join, const BranchRegion *region);
+static void (*updateUniformity)(void *self, LLVMValueRef inst, unsigned dependency);
+static bool isOtherValueInside(LLVMValueRef phi, LLVMValueRef straight, const BranchRegion &region) {
+    for (unsigned i = 0, n = LLVMCountIncoming(phi); i < n; i++) {
+        LLVMValueRef value = LLVMGetIncomingValue(phi, i);
+        if (value != straight && !LLVMIsUndef(value) && region.has(LLVMGetIncomingBlock(phi, i))) return true;
+    }
+    return false;
+}
+static void hookedPhisAtJoin(void *self, LLVMBasicBlockRef join, const BranchRegion *region) {
+    originalPhisAtJoin(self, join, region);
+    LLVMBasicBlockRef own = LLVMGetInstructionParent(region->branch);
+    for (LLVMValueRef phi = LLVMGetFirstInstruction(join); phi && LLVMIsAPHINode(phi); phi = LLVMGetNextInstruction(phi))
+        for (unsigned i = 0, n = LLVMCountIncoming(phi); i < n; i++) {
+            LLVMValueRef straight = LLVMGetIncomingValue(phi, i);
+            if (LLVMGetIncomingBlock(phi, i) != own || LLVMIsUndef(straight) || !isOtherValueInside(phi, straight, *region)) continue;
+            if (!uniformHasDependency(self, phi) || originalGetDependency(self, phi) != kVariesByLane) updateUniformity(self, phi, kVariesByLane);
+            break;
+        }
+}
+static void hookPhisAtJoin(void *igil) {
+    unsigned char *atJoin = (unsigned char *)dlsym(igil, "_ZN4llvm19IGILUniformAnalysis18updatePHIDepAtJoinEPNS_10BasicBlockEPNS_10BranchInfoE");
+    updateUniformity = (decltype(updateUniformity))dlsym(igil, "_ZN4llvm19IGILUniformAnalysis12updateDepMapEPKNS_11InstructionENS_11UABaseClass12UADependancyE");
+    if (atJoin && updateUniformity && originalGetDependency && !disabled("INTEL_UNIFORM_JOIN_FIX")) originalPhisAtJoin = (decltype(originalPhisAtJoin))hookFunction(atJoin, (void *)hookedPhisAtJoin);
+    if (logging()) fprintf(stderr, "[inteltex] libIGIL-Metal: updatePHIDepAtJoin %s\n", originalPhisAtJoin ? "hooked" : "NOT hooked");
+}
+
 // ---- IGILHelperFunctions::isValueUsed (Ivy Bridge libIGIL-Metal) ------------------------------------------------------
 // IGILair_ldst_handling's isValueUsed walk calls Use::getUser five times per step and allocates a std::set node per user:
 // Core Animation's uber shader took 26 s to compile, and WindowServer waited on it for up to a minute at the first boot
@@ -2730,6 +2768,7 @@ static bool installIntoBackEnd(void *igil) {
         originalGetDependency = (unsigned (*)(void *, const void *))hookFunction(dependency, (void *)hookedGetDependency,
                                                                                  kGetDependencyPrologue, sizeof kGetDependencyPrologue);
     if (logging()) fprintf(stderr, "[inteltex] libIGIL-Metal: getDependency %s\n", originalGetDependency ? "hooked" : "NOT hooked");
+    hookPhisAtJoin(igil);
     hookRecoverEndifBlock(igil);
     hookMergeLoads(igil);
     unsigned char *lower = (unsigned char *)dlsym(igil, "_ZNK4llvm18IGILTargetLowering16LowerImageAtomicEjNS_7SDValueERNS_12SelectionDAGE");
@@ -8708,7 +8747,8 @@ static unsigned inlineHandleArrayCallees(LLVMModuleRef module) {
 // front end picks between loaded handles, or between their addresses, with u in a variable of its own. What is done with the chosen one is done for each place
 // it can come from: arrays, and arguments of their own (i146).
 // If all come from one array, but the choice is between loaded handles and a variable picked one of them (textures that change places in a loop), writes went to
-// any of them. There the element's number is chosen instead.
+// any of them. There the element's number is chosen instead. So it is where handles were loaded as numbers and chosen after branches (`c = t[0]; if (x) { c = t[2];
+// ...}`): the plugin takes a texture made from a number for a writable one, and reads of it got lost (i149).
 static LLVMValueRef onlyHandleIn(LLVMValueRef variable) {  // an argument or a fixed element of an array, if nothing else is ever put there
     LLVMValueRef handle = nullptr;
     std::vector<LLVMValueRef> open = {variable};
@@ -8743,7 +8783,7 @@ struct HandlePlaces {
     std::vector<LLVMValueRef> all;
     std::map<LLVMValueRef, LLVMValueRef> source;  // of each: an array that is an argument, the load of a fixed element, or a handle that is an argument
     bool isMixed = false;  // several, and an array is among them
-    bool isPickedBefore = false;  // a variable picked an element of the only array, and the choice is between what was loaded there
+    bool isChosenLate = false;  // all come from one array, and the choice is between what was loaded there: with a picked element among it, or as numbers
 };
 static bool isPickedElement(LLVMValueRef load) {
     LLVMValueRef address = LLVMGetOperand(load, 0);
@@ -8754,12 +8794,13 @@ static HandlePlaces placesOf(choices::Offsets &offsets, LLVMValueRef handle) {  
     HandlePlaces places;
     std::vector<LLVMValueRef> open = {handle};
     std::set<LLVMValueRef> seen;
-    bool isChoiceOfHandles = false, hasPickedElement = false;
+    bool isChoiceOfHandles = false, isChoiceOfNumbers = false, hasPickedElement = false;
     while (!open.empty()) {
         LLVMValueRef v = open.back();
         open.pop_back();
         if (!seen.insert(v).second || choices::pointsNowhere(v)) continue;
         isChoiceOfHandles |= choices::isChoice(v) && isHandleType(LLVMTypeOf(v));
+        isChoiceOfNumbers |= choices::isChoice(v) && LLVMGetTypeKind(LLVMTypeOf(v)) == kTypeKindInteger;
         hasPickedElement |= LLVMIsALoadInst(v) && isPickedElement(v);
         if (choices::isChoice(v) || isHandleStep(v)) {
             choices::eachSource(v, [&](LLVMValueRef source) { open.push_back(source); });
@@ -8773,7 +8814,8 @@ static HandlePlaces placesOf(choices::Offsets &offsets, LLVMValueRef handle) {  
         places.isMixed |= isHandleArray(source) || LLVMIsALoadInst(source);
     }
     places.isMixed &= places.all.size() > 1;
-    places.isPickedBefore = places.all.size() == 1 && isHandleArray(places.source.at(places.all[0])) && isChoiceOfHandles && hasPickedElement;
+    const bool isOneArray = places.all.size() == 1 && isHandleArray(places.source.at(places.all[0]));
+    places.isChosenLate = isOneArray && ((isChoiceOfHandles && hasPickedElement) || isChoiceOfNumbers);
     return places;
 }
 // A number beside each phi and select that a handle comes through
@@ -8819,7 +8861,7 @@ static unsigned splitMixedChoices(LLVMBuilderRef b, LLVMTargetDataRef layout, LL
                 for (unsigned k = 0; LLVMIsACallInst(inst) && k + 1 < (unsigned)LLVMGetNumOperands(inst); k++) {
                     if (!isHandleType(LLVMTypeOf(LLVMGetOperand(inst, k)))) continue;
                     HandlePlaces places = placesOf(offsets, LLVMGetOperand(inst, k));
-                    if (!places.isMixed && !places.isPickedBefore) continue;
+                    if (!places.isMixed && !places.isChosenLate) continue;
                     access = {inst, k, places};
                     return true;
                 }
