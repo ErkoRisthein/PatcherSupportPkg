@@ -2,10 +2,26 @@
 #import "IntelDrivers.h"
 
 // Passes and blits disagree on stencil textures with several levels or slices: passes on them go through a temporary texture of the
-// subresource's size, copied in and out by blits. (s47)
+// subresource's size, copied in and out by blits (s47), layered passes through an array of one level (s129).
 static BOOL hasSeparateStencil(id<MTLTexture> texture) {
     return texture.pixelFormat == MTLPixelFormatStencil8 || texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
 }
+
+// A layered pass clears stencil in its first layer alone, unless it clears depth as well.
+static void clearEachLayer(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, uint32_t value) {
+    for (NSUInteger slice = 0; slice < texture.arrayLength; slice++) {
+        MTLRenderPassDescriptor *clear = [MTLRenderPassDescriptor renderPassDescriptor];
+        clear.stencilAttachment.texture = texture;
+        clear.stencilAttachment.slice = slice;
+        clear.stencilAttachment.loadAction = MTLLoadActionClear;
+        clear.stencilAttachment.storeAction = MTLStoreActionStore;
+        clear.stencilAttachment.clearStencil = value;
+        [driverEncoder(commandBuffer, clear) endEncoding];
+    }
+}
+
+// The driver and the GPU disagree on where the stencil of an array's slices lies when its height is one more than a multiple of 16.
+static NSUInteger heightForLayers(NSUInteger height, NSUInteger layers) { return layers > 1 && height % 16 == 1 ? height + 1 : height; }
 
 void renderStencilThroughTemporary(IntelPass *pass) {
     MTLRenderPassDescriptor *current = currentPass(pass);
@@ -19,11 +35,14 @@ void renderStencilThroughTemporary(IntelPass *pass) {
     id<MTLTexture> target = rootTexture(attached.texture, &level, &slice);
     if (!hasSeparateStencil(target) || !hasSeveralParts(target) || target.textureType == MTLTextureType3D) return;
     id<MTLCommandBuffer> commandBuffer = pass->commandBuffer;
+    const Subresource place = {level, slice, 0};
+    const NSUInteger layers = layersFrom(pass, target, place);
     id<MTLTexture> temporary =
-        temporaryTarget(commandBuffer.device, target.pixelFormat, widthAt(target, level), heightAt(target, level), target.sampleCount);
+        temporaryTarget(commandBuffer.device, target.pixelFormat, widthAt(target, level), heightForLayers(heightAt(target, level), layers), target.sampleCount, layers);
     if (!temporary) return;
-    Subresource place = {level, slice, 0};
-    BOOL loads = NO, stores = NO;
+    // Copies move both planes, so one that the pass leaves alone has to be in the temporary, too (s130)
+    const BOOL leavesPlaneAlone = target.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 && (!stencil.texture || !depth.texture);
+    BOOL loads = leavesPlaneAlone, stores = NO;
     for (MTLRenderPassAttachmentDescriptor *a in @[stencil, depth]) {
         loads |= a.texture && a.loadAction == MTLLoadActionLoad;
         stores |= a.texture && a.storeAction != MTLStoreActionDontCare && a.storeAction != MTLStoreActionMultisampleResolve;  // or may, later
@@ -35,6 +54,11 @@ void renderStencilThroughTemporary(IntelPass *pass) {
         if (!a.texture) continue;
         a.texture = temporary;
         a.level = a.slice = a.depthPlane = 0;
+    }
+    const BOOL clearsDepth = depth.texture && depth.loadAction == MTLLoadActionClear;
+    if (layers > 1 && stencil.texture && stencil.loadAction == MTLLoadActionClear && !clearsDepth) {
+        clearEachLayer(commandBuffer, temporary, stencil.clearStencil);
+        changed.stencilAttachment.loadAction = MTLLoadActionLoad;
     }
     report("stencil at level %lu, slice %lu rendered through a temporary texture", (unsigned long)level, (unsigned long)slice);
 }

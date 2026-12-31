@@ -55,24 +55,35 @@ id madeOnce(NSString *key, id (^make)(void)) {
     return object;
 }
 
-id<MTLTexture> temporaryTarget(id<MTLDevice> device, MTLPixelFormat format, NSUInteger width, NSUInteger height, NSUInteger samples) {
+NSUInteger layersFrom(IntelPass *pass, id<MTLTexture> texture, Subresource first) {
+    const NSUInteger asked = MAX(pass->asked.renderTargetArrayLength, 1ul);
+    if (texture.textureType == MTLTextureType3D) return MIN(asked, MAX(texture.depth >> first.level, 1ul) - first.plane);
+    return MIN(asked, texture.arrayLength * (isCube(texture) ? 6 : 1) - first.slice);
+}
+id<MTLTexture> temporaryTarget(id<MTLDevice> device, MTLPixelFormat format, NSUInteger width, NSUInteger height, NSUInteger samples, NSUInteger layers) {
     MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:width height:height mipmapped:NO];
     if (samples > 1) descriptor.textureType = MTLTextureType2DMultisample, descriptor.sampleCount = samples;
+    if (layers > 1) descriptor.textureType = MTLTextureType2DArray, descriptor.arrayLength = layers;  // there are no multisampled arrays
     descriptor.usage = MTLTextureUsageRenderTarget;
     descriptor.storageMode = MTLStorageModePrivate;
     return [device newTextureWithDescriptor:descriptor];
 }
-static void copyPlane(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> source, Subresource from, id<MTLTexture> target, Subresource to, MTLSize size) {
+static void advance(Subresource *place, id<MTLTexture> texture) { texture.textureType == MTLTextureType3D ? place->plane++ : place->slice++; }
+static void copyLayers(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> source, Subresource from, id<MTLTexture> target, Subresource to, MTLSize size,
+                       NSUInteger layers) {
     id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
-    [blit copyFromTexture:source sourceSlice:from.slice sourceLevel:from.level sourceOrigin:MTLOriginMake(0, 0, from.plane) sourceSize:size
-                toTexture:target destinationSlice:to.slice destinationLevel:to.level destinationOrigin:MTLOriginMake(0, 0, to.plane)];
+    for (; layers; layers--, advance(&from, source), advance(&to, target))
+        [blit copyFromTexture:source sourceSlice:from.slice sourceLevel:from.level sourceOrigin:MTLOriginMake(0, 0, from.plane) sourceSize:size
+                    toTexture:target destinationSlice:to.slice destinationLevel:to.level destinationOrigin:MTLOriginMake(0, 0, to.plane)];
     [blit endEncoding];
 }
 void copyIntoTemporary(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> source, Subresource from, id<MTLTexture> temporary) {
-    copyPlane(commandBuffer, source, from, temporary, (Subresource){0, 0, 0}, MTLSizeMake(temporary.width, temporary.height, 1));
+    copyLayers(commandBuffer, source, from, temporary, (Subresource){0, 0, 0}, MTLSizeMake(widthAt(source, from.level), heightAt(source, from.level), 1),
+               temporary.arrayLength);
 }
 void copyOutOfTemporary(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> temporary, id<MTLTexture> target, Subresource to) {
-    copyPlane(commandBuffer, temporary, (Subresource){0, 0, 0}, target, to, MTLSizeMake(widthAt(target, to.level), heightAt(target, to.level), 1));
+    copyLayers(commandBuffer, temporary, (Subresource){0, 0, 0}, target, to, MTLSizeMake(widthAt(target, to.level), heightAt(target, to.level), 1),
+               temporary.arrayLength);
 }
 
 // The drivers set the default viewport up for slot 0 only: primitives sent to slots 1-15 with [[viewport_array_index]] were dropped
