@@ -98,6 +98,7 @@ static void putStencil(id<MTLCommandBuffer> cb, const Kind *k, id<MTLTexture> t,
     if (way == kCopiedIn || way == kCornerCopiedIn) return copyIn(cb, k, t, p, w, part, seed, way == kCornerCopiedIn);
     MTLHeapDescriptor *d = [MTLHeapDescriptor new];
     d.storageMode = MTLStorageModePrivate;
+    d.hazardTrackingMode = MTLHazardTrackingModeTracked;
     d.size = 1 << 20;
     const BOOL inHeap = way == kCopiedFromHeap;
     const Part from = inHeap ? (Part){0, 0, p.width, p.height} : p;

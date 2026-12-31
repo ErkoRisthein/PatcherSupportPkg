@@ -22,6 +22,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
     hd.size = 1 << 16;
     hd.storageMode = MTLStorageModePrivate;
+    hd.hazardTrackingMode = MTLHazardTrackingModeTracked;
     id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
     if (!heap) return SKIP(bug, "%s has no heaps", name);
     id<MTLCommandQueue> queue = [dev newCommandQueue];

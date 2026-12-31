@@ -38,7 +38,7 @@ static MTLTextureDescriptor *descriptorOf(const Format *format, const Case *c) {
 // The heap has to live as long as its texture is used: the caller keeps it.
 static id<MTLTexture> textureInFilledMemory(id<MTLCommandQueue> queue, MTLTextureDescriptor *descriptor, uint8_t filling, id<MTLHeap> *heap) {
     MTLHeapDescriptor *d = [MTLHeapDescriptor new];
-    d.size = [queue.device heapTextureSizeAndAlignWithDescriptor:descriptor].size, d.storageMode = MTLStorageModePrivate;
+    d.size = [queue.device heapTextureSizeAndAlignWithDescriptor:descriptor].size, d.storageMode = MTLStorageModePrivate, d.hazardTrackingMode = MTLHazardTrackingModeTracked;
     *heap = [queue.device newHeapWithDescriptor:d];
     id<MTLBuffer> memory = [*heap newBufferWithLength:d.size options:MTLResourceStorageModePrivate];
     if (!memory) return nil;
