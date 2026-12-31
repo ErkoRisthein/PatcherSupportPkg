@@ -1,6 +1,7 @@
 // s67-intel-sample-mask-stencil: a fragment function writing [[sample_mask]] must write stencil with no depth attached;
 // Ivy Bridge wrote none. Fix: MetalOldCompat item 51 MTLSHIM_STENCIL_WITH_DEPTH.
-// Checks: 4x Stencil8 and stencil-only Depth32Float_Stencil8 (depth plane kept), a depth-test case. Argument: GPU name.
+// Checks: 4x Stencil8 and stencil-only Depth32Float_Stencil8 (depth plane kept), with all depth tests, which have to let everything through.
+// Argument: GPU name.
 #import "repro.h"
 
 static NSString *const src = @"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -95,9 +96,6 @@ int main(int argc, char **argv) {
         dsd.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
         dsd.backFaceStencil = dsd.frontFaceStencil;
         id<MTLDepthStencilState> replace = [dev newDepthStencilStateWithDescriptor:dsd];
-        dsd.depthCompareFunction = MTLCompareFunctionLess;
-        dsd.depthWriteEnabled = YES;
-        id<MTLDepthStencilState> replaceDepthLess = [dev newDepthStencilStateWithDescriptor:dsd];
 
         // 1. 4x Stencil8 with a 4x color target
         MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatStencil8 width:W height:H mipmapped:NO];
@@ -147,7 +145,7 @@ int main(int argc, char **argv) {
         uint32_t l1, r1;
         int wrong1 = wrongTexels(msOut.contents, &l1, &r1);
 
-        // 2. Depth32Float_Stencil8 as stencil only, plain replace state; 3. the same with Less and depth writes (Ivy Bridge)
+        // 2. Depth32Float_Stencil8 as stencil only, plain replace state; 3. the same with each depth test and depth writes (Ivy Bridge)
         pd = [MTLRenderPipelineDescriptor new];
         pd.vertexFunction = [lib newFunctionWithName:@"leftHalf"];
         pd.fragmentFunction = [lib newFunctionWithName:@"maskOnly"];
@@ -157,14 +155,20 @@ int main(int argc, char **argv) {
         Result r2 = {0}, r3 = {0};
         if (!stencilOnly(dev, queue, lib, dsPipeline, replace, &r2)) return FAIL(bug, "%s: command buffer failed", name);
         BOOL ivyBridge = [dev.name containsString:@"HD Graphics 4000"];
-        if (ivyBridge && !stencilOnly(dev, queue, lib, dsPipeline, replaceDepthLess, &r3)) return FAIL(bug, "%s: command buffer failed", name);
+        dsd.depthWriteEnabled = YES;
+        MTLCompareFunction test = MTLCompareFunctionNever;
+        for (; ivyBridge && test <= MTLCompareFunctionAlways; test++) {
+            dsd.depthCompareFunction = test;
+            if (!stencilOnly(dev, queue, lib, dsPipeline, [dev newDepthStencilStateWithDescriptor:dsd], &r3)) return FAIL(bug, "%s: command buffer failed", name);
+            if (r3.wrong || r3.depthWrong) break;
+        }
         if (wrong1 || r2.wrong || r2.depthWrong || r3.wrong || r3.depthWrong)
             return FAIL(bug, "%s: stencil drawn with a sample mask and no depth attachment: 4x Stencil8 %d of %d texels wrong (left %u right %u, "
                         "want 3 0); Depth32Float_Stencil8 %d wrong (left %u right %u), depth changed in %d (first %g, want 0.25); "
-                        "with a Less depth state and depth writes %d wrong, depth changed in %d (first %g)%s",
-                        name, wrong1, W * H, l1, r1, r2.wrong, r2.left, r2.right, r2.depthWrong, r2.depth0, r3.wrong, r3.depthWrong,
+                        "with depth test %d and depth writes %d wrong, depth changed in %d (first %g)%s",
+                        name, wrong1, W * H, l1, r1, r2.wrong, r2.left, r2.right, r2.depthWrong, r2.depth0, (int)test, r3.wrong, r3.depthWrong,
                         r3.depth0, ivyBridge ? "" : " (not run: Ivy Bridge only)");
         return PASS(bug, "%s: stencil drawn with a sample mask lands without a depth attachment, and the depth plane is left alone%s", name,
-                    ivyBridge ? ", also with a Less depth state and depth writes" : "");
+                    ivyBridge ? ", also with every depth test and depth writes" : "");
     }
 }

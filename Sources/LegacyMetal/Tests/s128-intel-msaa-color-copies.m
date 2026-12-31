@@ -1,10 +1,12 @@
 // s128-intel-msaa-color-copies: a copy between two multisampled color textures must copy all samples. Ivy Bridge's driver takes the samples of
 // 4x textures to lie further apart in memory than they do when the height, rounded up to 4 rows, isn't a multiple of 8: at half of all
 // heights some rows of some samples kept what they held. Fix: LegacyMetalCompat/IntelCopies.m. Checks: textures of 1 to 40 rows whose
-// samples all differ, copied by both of Metal's methods over textures of another color, then read in a kernel. Argument: GPU name.
+// samples all differ, copied by both of Metal's methods over textures of another color, whole, into a taller one, and in part, then read in a kernel:
+// what lies outside the copied part must stay as it was. Argument: GPU name.
 #import "repro.h"
 
-enum { kMostRows = 40, kMostSamples = 8 };
+enum { kMostRows = 40, kMostSamples = 8, kMoreRows = 9 };
+typedef struct { MTLOrigin from, to; MTLSize size; } Part;
 static NSString *const kSource =
     @"#include <metal_stdlib>\nusing namespace metal;\n"
     "vertex float4 full(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }\n"
@@ -16,6 +18,8 @@ static NSString *const kSource =
 typedef struct { MTLPixelFormat format; const char *name; } Format;
 static const Format kFormats[] = {{MTLPixelFormatR8Unorm, "R8Unorm"}, {MTLPixelFormatRGBA8Unorm, "RGBA8Unorm"}, {MTLPixelFormatRGBA32Float, "RGBA32Float"}};
 enum { kFormatCount = sizeof kFormats / sizeof *kFormats };
+
+enum { kWhole, kAsRegion, kIntoTaller, kPart, kWays };
 
 static id<MTLTexture> newTexture(id<MTLDevice> dev, MTLPixelFormat format, NSUInteger samples, NSUInteger width, NSUInteger height) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor new];
@@ -34,16 +38,16 @@ static void clearAndDraw(id<MTLCommandBuffer> cb, id<MTLTexture> texture, id<MTL
     }
     [encoder endEncoding];
 }
-static NSString *whatIsWrong(id<MTLCommandQueue> queue, id<MTLTexture> from, id<MTLTexture> to, id<MTLRenderPipelineState> draw, id<MTLComputePipelineState> readSamples, BOOL wholeTextures) {
+static NSString *whatIsWrong(id<MTLCommandQueue> queue, id<MTLTexture> from, id<MTLTexture> to, id<MTLRenderPipelineState> draw, id<MTLComputePipelineState> readSamples, const Part *part) {  // part: NULL for whole textures
     const NSUInteger width = to.width, height = to.height, samples = to.sampleCount;
     id<MTLBuffer> out = [queue.device newBufferWithLength:width * height * samples * sizeof(float) options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     clearAndDraw(cb, from, draw);
     clearAndDraw(cb, to, nil);
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-    if (wholeTextures) [blit copyFromTexture:from toTexture:to];
-    else [blit copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(width, height, 1)
-                     toTexture:to destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    if (!part) [blit copyFromTexture:from toTexture:to];
+    else [blit copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:part->from sourceSize:part->size
+                     toTexture:to destinationSlice:0 destinationLevel:0 destinationOrigin:part->to];
     [blit endEncoding];
     id<MTLComputeCommandEncoder> compute = [cb computeCommandEncoder];
     [compute setComputePipelineState:readSamples];
@@ -54,9 +58,10 @@ static NSString *whatIsWrong(id<MTLCommandQueue> queue, id<MTLTexture> from, id<
     if (!reproRun(cb)) return cb.error.localizedDescription ?: @"the commands failed";
     const float *found = out.contents;
     for (NSUInteger i = 0; i < width * height * samples; i++) {
-        const NSUInteger sample = i % samples, pixel = i / samples;
-        const float want = (sample + 1) / 16.f;
-        if (fabsf(found[i] - want) > 0.003f) return [NSString stringWithFormat:@"sample %lu of (%lu,%lu) is %.4f, want %.4f", sample, pixel % width, pixel / width, found[i], want];
+        const NSUInteger sample = i % samples, pixel = i / samples, x = pixel % width, y = pixel / width;
+        const BOOL isCopied = !part || (x >= part->to.x && x < part->to.x + part->size.width && y >= part->to.y && y < part->to.y + part->size.height);
+        const float want = isCopied ? (sample + 1) / 16.f : 1;
+        if (fabsf(found[i] - want) > 0.003f) return [NSString stringWithFormat:@"sample %lu of (%lu,%lu) is %.4f, want %.4f", sample, x, y, found[i], want];
     }
     return nil;
 }
@@ -79,13 +84,16 @@ int main(int argc, char **argv) { @autoreleasepool {
         p.colorAttachments[0].pixelFormat = kFormats[f].format, p.rasterSampleCount = samples;
         id<MTLRenderPipelineState> draw = [dev newRenderPipelineStateWithDescriptor:p error:&error];
         if (!draw) return FAIL(bug, "%s: %s", name, error.localizedDescription.UTF8String);
-        for (NSUInteger height = 1; height <= kMostRows; height++) for (int wholeTextures = 0; wholeTextures < 2; wholeTextures++, checks++) @autoreleasepool {
+        for (NSUInteger height = 1; height <= kMostRows; height++) for (int way = 0; way < kWays; way++, checks++) @autoreleasepool {
+            const BOOL isTaller = way >= kIntoTaller;
             const NSUInteger width = 1 + height * 13 % 90;
-            id<MTLTexture> from = newTexture(dev, kFormats[f].format, samples, width, height), to = newTexture(dev, kFormats[f].format, samples, width, height);
-            NSString *wrong = from && to ? whatIsWrong(queue, from, to, draw, readSamples, wholeTextures) : @"no texture";
-            if (wrong && !failures++) first = [NSString stringWithFormat:@"%s %lux %lux%lu: %@", kFormats[f].name, samples, width, height, wrong];
+            id<MTLTexture> from = newTexture(dev, kFormats[f].format, samples, width, height), to = newTexture(dev, kFormats[f].format, samples, width, height + (isTaller ? kMoreRows : 0));
+            const NSUInteger left = way == kPart ? width / 3 : 0, top = way == kPart ? height / 3 : 0;
+            const Part part = {{left, top, 0}, {left / 2, top + (way == kPart ? 2 : 0), 0}, {width - left, height - top, 1}};
+            NSString *wrong = from && to ? whatIsWrong(queue, from, to, draw, readSamples, way == kWhole ? NULL : &part) : @"no texture";
+            if (wrong && !failures++) first = [NSString stringWithFormat:@"%s %lux %lux%lu%s: %@", kFormats[f].name, samples, width, height, way == kPart ? " in part" : isTaller ? " into a taller one" : "", wrong];
         }
     }
     if (failures) return FAIL(bug, "%s: %d of %d copies wrong, first %s", name, failures, checks, first.UTF8String);
-    return PASS(bug, "%s: %d copies of multisampled textures of 1 to %d rows are complete", name, checks, kMostRows);
+    return PASS(bug, "%s: %d copies of multisampled textures of 1 to %d rows are right", name, checks, kMostRows);
 }}
