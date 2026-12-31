@@ -20,8 +20,8 @@ static BOOL usesBorder(const uint32_t *state) {
 
 static void keepNearestOnFace(uint32_t *state) {
     if (!isNearest(state)) return;
-    if (!usesBorder(state)) stayOnFace(state);
-    else if (isHaswellDriver()) addColorKey(state);
+    if (usesBorder(state)) addColorKey(state);
+    else stayOnFace(state);
 }
 
 static void (*originalInitState)(id, SEL, id);

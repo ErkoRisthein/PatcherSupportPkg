@@ -2197,11 +2197,35 @@ static unsigned fixedElementsByNumber(std::string &s) {
     return named;
 }
 
+// The plugin copies a tessellated vertex function into the hull shader, for all that is the same for a whole patch, and leaves out what it writes to buffers. It
+// forgot the writes to textures, which no hull shader can do. And in the domain shader, which does them, it asked for the instruction that takes a level, where in
+// other vertex functions it knows that iCBE only has the one for level 0 there. "Compilation failed" for both.
+static unsigned textureWritesOfPatches(std::string &s) {
+    static const std::string kWrite = "\tSTORE_UAV_TYPED", kWithLevel = kWrite + "_L ";
+    const bool isHull = s.find("\tHULLSHADER ") != std::string::npos, isDomain = s.find("\tDOMAINSHADER ") != std::string::npos;
+    if (disabled("INTEL_PATCH_WRITE_FIX") || (!isHull && !isDomain) || s.find(kWrite) == std::string::npos) return 0;
+    const std::vector<std::string> lines = splitLines(s);
+    const FixedNumbers numbers(lines);
+    std::vector<std::string> out;
+    unsigned changed = 0;
+    for (const std::string &line : lines) {
+        const bool isWrite = !line.compare(0, kWrite.size(), kWrite), hasLevel = !line.compare(0, kWithLevel.size(), kWithLevel);
+        const size_t level = line.rfind(',');
+        const bool isAtLevelZero = isDomain && hasLevel && numbers.in(operandRegister(line.substr(level + 2)), 'x') == "0";
+        changed += (isHull && isWrite) || isAtLevelZero;
+        if (isAtLevelZero) out.push_back(kWrite + " " + line.substr(kWithLevel.size(), level - kWithLevel.size()) + ";");
+        else if (!isHull || !isWrite) out.push_back(line);
+    }
+    if (changed) s = joinLines(out);
+    return changed;
+}
+
 struct IGILTextFix {
     unsigned (*apply)(std::string &igil);
     const char *logFormat;  // with %u for the count
 };
 static const IGILTextFix kIGILTextFixes[] = {
+    {textureWritesOfPatches, "%u texture write(s) of a tessellated function done as other vertex functions do"},
     {fineGradients, "%u derivative(s) made fine"},
     {narrowMasksThroughCopies, "%u AND 0xFFFF / 0xFF over a narrower AND done on 32 bits"},
     {narrowUnsignedDivides, "%u UBDIV / USDIV done as UDIV of masked copies"},
@@ -2267,7 +2291,7 @@ static void fixEachShader(std::string &s) {
 // The driver binds an array's writable textures in vertex and fragment functions by the array's index alone: every element was the first one (i132).
 // Each is declared as a texture at an index of its own.
 static void bindWritableElements(std::string &s) {
-    if (disabled("INTEL_WRITABLE_ELEMENT_FIX") || (s.find("\tPIXELSHADER ") == std::string::npos && s.find("\tVERTEXSHADER ") == std::string::npos)) return;
+    if (disabled("INTEL_WRITABLE_ELEMENT_FIX") || (s.find("\tPIXELSHADER ") == std::string::npos && s.find("\tVERTEXSHADER ") == std::string::npos && s.find("\tDOMAINSHADER ") == std::string::npos)) return;
     static const std::string kDeclaration = "\tDCL_UAVTYPED ", kPlace = "LOCATION_INDEX, ";
     for (size_t at = 0; (at = s.find(kDeclaration, at)) != std::string::npos; at++) {
         const size_t place = s.find(kPlace, at) + kPlace.size(), end = s.find(',', s.find(", ", place) + 1);
@@ -8979,6 +9003,18 @@ static unsigned picksInArgumentBuffers(LLVMModuleRef module) {
 // If a vertex function picks anything from an array of multisampled textures at run time, also a size, iCBE reads the last texture of all for each element,
 // fixed ones too: it never sets the register that should hold the number. (i142)
 static bool isMultisampled(LLVMValueRef access) { return calledName(access).find("_2d_ms") != std::string::npos; }
+// Of a tessellated function the plugin moves all that is the same for a whole patch into the hull shader, on Haswell also the choice of a texture. That
+// can't be handed over like a number, and its declaration, which names no components, ended the compiler service. (i150)
+static bool isTessellated(LLVMModuleRef module, LLVMValueRef function) {
+    bool isPatchFunction = false;
+    forEachEntryPoint(module, [&](const EntryPoint &entry) {
+        for (size_t k = 1; entry.function() == function && k < entry.operands.size(); k++) {
+            const std::vector<LLVMValueRef> parts = metadataOperands(entry.operands[k]);
+            isPatchFunction |= !parts.empty() && isString(parts[0], "air.patch");
+        }
+    });
+    return isPatchFunction;
+}
 static unsigned accessesToPickedElements(LLVMModuleRef module) {
     const char *dataLayout = LLVMGetDataLayoutStr(module);
     if (disabled("INTEL_PICKED_ELEMENT_FIX") || !dataLayout) return 0;
@@ -8988,11 +9024,11 @@ static unsigned accessesToPickedElements(LLVMModuleRef module) {
     unsigned fixed = 0;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
         std::vector<PickedAccess> accesses;
-        const bool isVertex = isEntry(module, "air.vertex", f);
+        const bool isVertex = isEntry(module, "air.vertex", f), mayMoveToHull = isVertex && !ivyBridgePlugin && isTessellated(module, f);
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
             for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
                 LLVMValueRef textures = arrayPickedFrom(inst, kTextureOperand), samplers = isVertex ? arrayPickedFrom(inst, kSamplerOperand) : nullptr;
-                if (textures && (isTextureAtomic(inst) || isWritableArray(module, textures) || (isVertex && isMultisampled(inst)))) accesses.push_back({inst, textures, kTextureOperand});
+                if (textures && (mayMoveToHull || isTextureAtomic(inst) || isWritableArray(module, textures) || (isVertex && isMultisampled(inst)))) accesses.push_back({inst, textures, kTextureOperand});
                 else if (samplers) accesses.push_back({inst, samplers, kSamplerOperand});
             }
         choices::Offsets offsets(b, layout, context);
@@ -9004,6 +9040,25 @@ static unsigned accessesToPickedElements(LLVMModuleRef module) {
     LLVMDisposeTargetData(layout);
     LLVMDisposeBuilder(b);
     return fixed;
+}
+
+// For that the plugin inlines a copy of the whole function into the hull shader. If the function writes anything, the inliner first copies the arrays of textures
+// and samplers it gets by value, and that copy in private memory ended the compiler service too. No shader can write to such an array: by reference it's the same.
+static bool isArrayByValue(LLVMValueRef argument) {
+    return LLVMGetTypeKind(LLVMTypeOf(argument)) == kTypeKindPointer && (LLVMGetAttribute(argument) & kByValAttribute) && holdsHandles(LLVMTypeOf(argument));
+}
+static unsigned patchArraysByReference(LLVMModuleRef module) {
+    if (disabled("INTEL_PATCH_ARRAY_FIX")) return 0;
+    unsigned changed = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        if (!isEntry(module, "air.vertex", f) || !isTessellated(module, f)) continue;
+        for (unsigned k = 0; k < LLVMCountParams(f); k++) {
+            if (!isArrayByValue(LLVMGetParam(f, k))) continue;
+            LLVMRemoveAttribute(LLVMGetParam(f, k), kByValAttribute);
+            changed++;
+        }
+    }
+    return changed;
 }
 
 // ---- reads of private memory after a store at a run-time index --------------------------------------------------------
@@ -10929,7 +10984,7 @@ static const ModuleFix kModuleFixes[] = {
     {selectBufferIndices, "%u select(s) of pointers into one buffer turned into a selected index or loads of both fields"},  // after flattenBranchChains, whose selects can pick pointers
     {splitBufferChoices, "%u access(es) through a pointer chosen between buffers done per buffer"},  // after the two rewrites above, which make and remove such selects
     {chooseBufferOffsets, "%u access(es) in a kernel through a pointer selected within a buffer done at a selected offset"},  // after the split, which leaves such pointers
-    {accessesToPickedElements, "%u call(s) with a writable or multisampled texture or a sampler that a variable picks from an array done with a branch for each"},  // after the loads at a chosen index
+    {accessesToPickedElements, "%u call(s) with a writable, multisampled or patch texture or a sampler that a variable picks from an array done with a branch for each"},  // after the loads at a chosen index
     {keepBufferSteps, "%u load(s) in a vertex/fragment function done at an offset in bytes from the buffer's start"},
     {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
     {volatilePrivateReloads, "%u load(s) from private variables that are copied and stored to at a run-time index made volatile"},
@@ -10943,6 +10998,7 @@ static const ModuleFix kModuleFixes[] = {
     {widenNarrowVectorCompares, "%u compare(s), select(s) and operation(s) on byte / halfword vectors in a vertex/fragment module done on 32-bit lanes"},
     {splitHalfwordBytes, "%u bitcast(s) of halfwords to bytes in a vertex/fragment module done lane by lane"},  // after the rewrites above, which see the module as before
     {packByteHalfwords, "%u bitcast(s) of bytes to halfwords put together lane by lane (Ivy Bridge)"},
+    {patchArraysByReference, "%u array(s) of textures or samplers passed to a tessellated function by reference"},  // last: other rewrites know such arrays by this
 };
 
 static bool appliesToThisPlugin(PluginScope scope) {

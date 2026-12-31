@@ -1164,6 +1164,7 @@ static BOOL ktaPixelsOn;
 static ptrdiff_t ktaSamplerAt = -1;  // NVMTLSamplerState's driver object, whose sampler record starts at 0x10
 static const void *kKTAPixelPairsKey = &kKTAPixelPairsKey;
 enum { kPixelCoordinates = 1 << 25 };  // in word 1 of a sampler's record
+enum { kCompares = 1 << 9, kSwitchedHighest = 0xEFE };  // in word 0, and the highest level in word 2 that asks for it (item 117)
 typedef struct {
     uint8_t stage, ownAt;            // ownAt: the index that the shader's own samplers with pixel coordinates now read it at, 0: there are none
     BOOL others;                     // it's also read at its own index without a sampler, or through one of the shader's with normalized coordinates
@@ -1238,10 +1239,11 @@ static BOOL ktaDeclares(NSArray<MTLArgument *> *arguments, NSUInteger texture) {
         if (a.type == MTLArgumentTypeTexture && a.active && texture >= a.index && texture < a.index + MAX(a.arrayLength, (NSUInteger)1)) return YES;
     return NO;
 }
+enum { kKTASamplers = 16 };
 // For each texture the code samples: through which samplers. The shader's own with pixel coordinates get an index of their own to read it at (*own: there
 // are some). arguments: of each stage; without them (nil) it only looks for the app's samplers.
 static NSData *ktaPixelPairs(id pipeline, NSArray *const __strong *arguments, BOOL *own) {
-    enum { kOwnAt = 0x8b0, kOwnSize = 0x28, kPairsAt = 0x930, kPairSize = 12, kBySamplerAt = 0x1150, kCountAt = 0x12e0, kSamplers = 16 };
+    enum { kOwnAt = 0x8b0, kOwnSize = 0x28, kPairsAt = 0x930, kPairSize = 12, kBySamplerAt = 0x1150, kCountAt = 0x12e0 };
     NSMutableData *all = [NSMutableData data];
     os_unfair_lock_lock(&ktaPairsLock);  // pipelines with the same code share these lists
     for (uint8_t stage = 0; stage < 3; stage++) {
@@ -1249,7 +1251,7 @@ static NSData *ktaPixelPairs(id pipeline, NSArray *const __strong *arguments, BO
         if (!code) continue;
         KTAPixelPairs found[kKTATextures] = {{0}};
         if (*(const uint16_t *)(code + kCountAt))
-            for (int sampler = 0; sampler < kSamplers; sampler++) {
+            for (int sampler = 0; sampler < kKTASamplers; sampler++) {
                 const uint32_t *const *range = (const uint32_t *const *)(code + kBySamplerAt + 24 * sampler);
                 for (const uint32_t *pair = range[0]; pair < range[1]; pair += 2)
                     if (pair[0] < kKTATextures) found[pair[0]].samplers |= 1 << sampler;
@@ -1258,11 +1260,12 @@ static NSData *ktaPixelPairs(id pipeline, NSArray *const __strong *arguments, BO
         uint8_t *pairs = *(uint8_t *const *)(code + kPairsAt);
         const size_t count = pairs ? malloc_size(pairs) / kPairSize : 0;
         for (const uint8_t *record = range[0]; record < range[1]; record += kOwnSize) {
+            const uint32_t *words = (const uint32_t *)record;
+            if ((words[2] >> 12 & 0xfff) == kSwitchedHighest) *(uint32_t *)record |= kCompares;  // item 117
             const uint16_t *at = (const uint16_t *)(record + 0x20);  // a place of its own, or the pair it belongs to
             if (at[0] || at[1] >= count) continue;
             uint32_t *texture = (uint32_t *)(pairs + at[1] * kPairSize + 4);
             if (*texture >= kKTATextures) continue;
-            const uint32_t *words = (const uint32_t *)record;
             // Reads without a sampler have such a record too, with 0 as the highest level.
             if (!(words[1] & kPixelCoordinates) || !words[2] || !arguments) {
                 found[*texture].others = YES;
@@ -1288,8 +1291,31 @@ static NSData *ktaPixelPairs(id pipeline, NSArray *const __strong *arguments, BO
     os_unfair_lock_unlock(&ktaPairsLock);
     return all;
 }
+// 117. A depth comparison at a level gave the depth instead: the driver's sampler records name the comparison, but don't have the GPU's switch for
+// it, which only lookups at a level need. With the switch, plain samples compare too, so only those comparisons get a sampler that has it. For the
+// shader's own, the adapter makes a copy whose highest level says so (ktaPixelPairs sets the switch). For the app's sampler at index n, below 8, the
+// shader has a hidden one at n + 8, where the same sampler with the switch is bound before a draw. Test: n109.
+enum { kHiddenSampler = 8 };
+static volatile BOOL ktaTwinTracking;  // a pipeline has hidden samplers
+static const void *kKTATwinKey = &kKTATwinKey, *kKTAHiddenSamplersKey = &kKTAHiddenSamplersKey;
+static uint32_t ktaHiddenSamplers(id pipeline, NSArray<MTLArgument *> *arguments, uint8_t stage) {  // a bit for each index: those the code uses without the app's knowledge
+    enum { kSamplersAt = 0x928 };  // the driver's list of the samplers the code uses
+    const uint8_t *code = ktaCode(pipeline, stage, kSamplersAt + 4);
+    uint32_t hidden = code ? *(const uint32_t *)(code + kSamplersAt) & 0xffff & ~0u << kHiddenSampler : 0;
+    for (MTLArgument *a in hidden ? arguments : nil)
+        if (a.type == MTLArgumentTypeSampler)
+            for (NSUInteger k = a.index; k < a.index + MAX(a.arrayLength, (NSUInteger)1) && k < kKTASamplers; k++) hidden &= ~(1u << k);
+    return hidden;
+}
 static void ktaAttach(id pipeline, NSArray *vertex, NSArray *fragment, NSArray *compute) {
     if (!pipeline) return;
+    const uint64_t hiddenSamplers = !ktaPixelsOn ? 0 : ktaHiddenSamplers(pipeline, vertex, 0) | (uint64_t)ktaHiddenSamplers(pipeline, fragment, 1) << 16 |
+                                                       (uint64_t)ktaHiddenSamplers(pipeline, compute, 2) << 32;
+    if (hiddenSamplers) {
+        objc_setAssociatedObject(pipeline, kKTAHiddenSamplersKey, @(hiddenSamplers), OBJC_ASSOCIATION_RETAIN);
+        ktaPixelTracking = ktaTwinTracking = YES;
+        report("comparisons at a level: pipeline with hidden samplers %llx", hiddenSamplers);
+    }
     NSMutableData *bindings = [NSMutableData data];
     ktaStageBindings(pipeline, vertex, 0, bindings);
     ktaStageBindings(pipeline, fragment, 1, bindings);
@@ -1401,6 +1427,10 @@ NAMED_FOR_DRIVER("KeplerBindingState")
     BOOL pixelsDue, pipelineChanged;         // something changed since the last draw or dispatch; the driver binds all again for a new pipeline
     struct { const void *texture, *view; } views[4];  // the last textures' (kept)
     unsigned nextView;
+    // item 117
+    struct KTASampler { const void *sampler; float low, high; BOOL isClamped; } *samplers;  // the app's, kept: 16 for each stage, once a pipeline needs them
+    uint16_t hiddenSamplers[3], twins[3];  // the pipeline's hidden indices, and those where a sampler with the switch is bound
+    BOOL twinsDue;
 }
 @end
 static inline void ktaKeep(const void **slot, __unsafe_unretained id object) {
@@ -1421,6 +1451,8 @@ static inline void ktaKeep(const void **slot, __unsafe_unretained id object) {
         ktaKeep(&views[i].texture, nil);
         ktaKeep(&views[i].view, nil);
     }
+    for (int i = 0; samplers && i < 3 * kKTASamplers; i++) ktaKeep(&samplers[i].sampler, nil);
+    free(samplers);
 }
 @end
 typedef __unsafe_unretained KeplerBindingState *KTAState;
@@ -1442,9 +1474,29 @@ static SEL ktaSetBufferSel[3], ktaSetBytesSel[3], ktaSetTextureSel[3];
 typedef id (*KTANewSamplerIMP)(id, SEL, MTLSamplerDescriptor *) RETURNS_RETAINED;
 static KTANewSamplerIMP ktaOrigNewSampler;
 static id ktaNewSampler(id self, SEL _cmd, MTLSamplerDescriptor *descriptor) RETURNS_RETAINED;
+static id ktaNewTwin(id device, MTLSamplerDescriptor *descriptor, __unsafe_unretained id sampler) {  // item 117: the same sampler with the switch
+    id twin = ktaOrigNewSampler(device, sel_registerName("newSamplerStateWithDescriptor:"), descriptor);
+    uint32_t *object = twin && twin != sampler ? *(uint32_t *const *)((const uint8_t *)(__bridge const void *)twin + ktaSamplerAt) : NULL;
+    if (!object) return nil;
+    object[4] |= kCompares;
+    return twin;
+}
+// The app's sampler with the switch; one that never passes, as most that don't compare say, has the same one as all others
+static id ktaTwin(__unsafe_unretained id sampler) {
+    id twin = objc_getAssociatedObject(sampler, kKTATwinKey);
+    if (twin || !sampler) return twin;
+    id device = [(id<MTLSamplerState>)sampler device];
+    @synchronized(device) {
+        twin = objc_getAssociatedObject(device, kKTATwinKey);
+        if (!twin) objc_setAssociatedObject(device, kKTATwinKey, twin = ktaNewTwin(device, [MTLSamplerDescriptor new], sampler), OBJC_ASSOCIATION_RETAIN);
+    }
+    return twin;
+}
 static id ktaNewSampler(id self, SEL _cmd, MTLSamplerDescriptor *descriptor) {
     id sampler = ktaOrigNewSampler(self, _cmd, descriptor);
     if (!descriptor.normalizedCoordinates && ktaIsPixelSampler(sampler)) ktaPixelTracking = YES;
+    if (sampler && descriptor.compareFunction != MTLCompareFunctionNever)
+        objc_setAssociatedObject(sampler, kKTATwinKey, ktaNewTwin(self, descriptor, sampler), OBJC_ASSOCIATION_RETAIN);
     return sampler;
 }
 static BOOL ktaDepthOrStencil(MTLPixelFormat f) {
@@ -1510,6 +1562,16 @@ static void ktaPixelTexture(__unsafe_unretained id encoder, int stage, NSUIntege
     if (s->textures[stage][index]) ktaKeep(&s->textures[stage][index], nil);
     s->pixelsDue = YES;
 }
+static void ktaTwinPipeline(__unsafe_unretained id encoder, __unsafe_unretained id pipeline) {  // item 117
+    const uint64_t hidden = [objc_getAssociatedObject(pipeline, kKTAHiddenSamplersKey) unsignedLongLongValue];
+    if (!hidden && !nvState(encoder)->bindings) return;
+    KTAState s = ktaState(encoder);
+    for (int stage = 0; stage < 3; stage++) {
+        const uint16_t now = (uint16_t)(hidden >> 16 * stage);
+        if (now != s->hiddenSamplers[stage]) s->twinsDue = YES;
+        s->hiddenSamplers[stage] = now;
+    }
+}
 static void ktaPixelPipeline(__unsafe_unretained id encoder, __unsafe_unretained id pipeline) {
     NVEncoderState state = nvState(encoder);
     if (state->pipeline == (__bridge const void *)pipeline) return;
@@ -1532,6 +1594,15 @@ static void ktaRecordSampler(__unsafe_unretained id encoder, int stage, __unsafe
     if (!s->pipeline) s->pipeline = (__bridge id)state->pipeline;
     s->pixelsDue = YES;
 }
+static void ktaRecordAppSampler(__unsafe_unretained id encoder, int stage, __unsafe_unretained id sampler, float low, float high, BOOL isClamped, NSUInteger index) {  // item 117
+    if (index >= kKTASamplers) return;
+    KTAState s = ktaState(encoder);
+    if (!s->samplers && !(s->samplers = calloc(3 * kKTASamplers, sizeof *s->samplers))) return;
+    struct KTASampler *slot = &s->samplers[stage * kKTASamplers + index];
+    if (slot->sampler != (__bridge const void *)sampler) ktaKeep(&slot->sampler, sampler);
+    slot->low = low, slot->high = high, slot->isClamped = isClamped;
+    s->twinsDue = YES;
+}
 typedef void (*KTASetSamplerIMP)(id, SEL, id, NSUInteger);
 typedef void (*KTASetSamplersIMP)(id, SEL, const id __unsafe_unretained *, NSRange);
 typedef void (*KTASetSamplerLodIMP)(id, SEL, id, float, float, NSUInteger);
@@ -1543,20 +1614,24 @@ static KTASetSamplersLodIMP ktaOrigSetSamplersLod[3];
 #define KTA_SAMPLER_HOOKS(name, stage)                                                                                  \
     static void ktaSetSampler##name(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id sampler, NSUInteger index) {               \
         if (ktaPixelTracking) ktaRecordSampler(self, stage, sampler, index);                                                  \
+        if (ktaTwinTracking) ktaRecordAppSampler(self, stage, sampler, 0, 0, NO, index);                                 \
         NVO(ktaOrigSetSampler[stage])(self, _cmd, sampler, index);                                                       \
     }                                                                                                                    \
     static void ktaSetSamplers##name(__unsafe_unretained id self, SEL _cmd, const id __unsafe_unretained *samplers, NSRange range) {         \
         for (NSUInteger i = 0; ktaPixelTracking && i < range.length; i++) ktaRecordSampler(self, stage, samplers[i], range.location + i); \
+        for (NSUInteger i = 0; ktaTwinTracking && i < range.length; i++) ktaRecordAppSampler(self, stage, samplers[i], 0, 0, NO, range.location + i); \
         NVO(ktaOrigSetSamplers[stage])(self, _cmd, samplers, range);                                                     \
     }                                                                                                                    \
     static void ktaSetSamplerLod##name(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id sampler, float low, float high,         \
                                        NSUInteger index) {                                                               \
         if (ktaPixelTracking) ktaRecordSampler(self, stage, sampler, index);                                                  \
+        if (ktaTwinTracking) ktaRecordAppSampler(self, stage, sampler, low, high, YES, index);                           \
         NVO(ktaOrigSetSamplerLod[stage])(self, _cmd, sampler, low, high, index);                                         \
     }                                                                                                                    \
     static void ktaSetSamplersLod##name(__unsafe_unretained id self, SEL _cmd, const id __unsafe_unretained *samplers, const float *low,     \
                                         const float *high, NSRange range) {                                              \
         for (NSUInteger i = 0; ktaPixelTracking && i < range.length; i++) ktaRecordSampler(self, stage, samplers[i], range.location + i); \
+        for (NSUInteger i = 0; ktaTwinTracking && i < range.length; i++) ktaRecordAppSampler(self, stage, samplers[i], low[i], high[i], YES, range.location + i); \
         NVO(ktaOrigSetSamplersLod[stage])(self, _cmd, samplers, low, high, range);                                       \
     }
 KTA_SAMPLER_HOOKS(Vertex, 0)
@@ -1820,7 +1895,8 @@ static __attribute__((noinline)) void ktaBindFlat(__unsafe_unretained id encoder
         for (NSUInteger i = 0; i < s->pixelPairs.length / sizeof *pairs; i++) {
             const int stage = pairs[i].stage, index = pairs[i].texture, own = pairs[i].ownAt;
             const uint16_t samplers = pairs[i].samplers;
-            const BOOL isForApp = samplers && !(samplers & ~s->pixelSamplers[stage]) && !pairs[i].others;
+            const uint16_t twins = (uint16_t)(s->pixelSamplers[stage] << kHiddenSampler) & s->hiddenSamplers[stage];  // item 117's
+            const BOOL isForApp = samplers && !(samplers & ~(s->pixelSamplers[stage] | twins)) && !pairs[i].others;
             if (!own && !isForApp) continue;
             id texture = ktaAppTexture(encoder, s, stage, index);
             if (!texture) continue;
@@ -1882,11 +1958,13 @@ static void ktaRecordPipeline(__unsafe_unretained id encoder, __unsafe_unretaine
 static void ktaSetRenderPipeline(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id pipeline) {
     if (ktaTracking) ktaRecordPipeline(self, pipeline);
     else if (ktaPixelTracking) ktaPixelPipeline(self, pipeline);
+    if (ktaTwinTracking) ktaTwinPipeline(self, pipeline);
     NVO(ktaOrigSetRenderPipeline)(self, _cmd, pipeline);
 }
 static void ktaSetComputePipeline(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id pipeline) {
     if (ktaTracking) ktaRecordPipeline(self, pipeline);
     else if (ktaPixelTracking) ktaPixelPipeline(self, pipeline);
+    if (ktaTwinTracking) ktaTwinPipeline(self, pipeline);
     NVO(ktaOrigSetComputePipeline)(self, _cmd, pipeline);
 }
 // tessellated draws (n60)
@@ -1896,12 +1974,32 @@ static const char kDrawPatches[] = "drawPatches:patchStart:patchCount:patchIndex
                             "controlPointIndexBufferOffset:instanceCount:baseInstance:",
     kDrawIndexedPatchesIndirect[] = "drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:"
                                     "controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset:";
+static const char *const kSetSampler[3] = {"setVertexSamplerState:atIndex:", "setFragmentSamplerState:atIndex:", "setSamplerState:atIndex:"};
+static const char *const kSetSamplerLod[3] = {"setVertexSamplerState:lodMinClamp:lodMaxClamp:atIndex:", "setFragmentSamplerState:lodMinClamp:lodMaxClamp:atIndex:",
+                                              "setSamplerState:lodMinClamp:lodMaxClamp:atIndex:"};
+static __attribute__((noinline)) void ktaBindTwins(__unsafe_unretained id encoder, KTAState s) {  // item 117
+    for (int stage = 0; s->samplers && stage < 3; stage++) {
+        for (uint32_t due = s->hiddenSamplers[stage] | s->twins[stage]; due; due &= due - 1) {
+            const int index = __builtin_ctz(due);
+            const BOOL isHidden = s->hiddenSamplers[stage] >> index & 1;  // else what the app has there goes back
+            const struct KTASampler *app = &s->samplers[stage * kKTASamplers + index - (isHidden ? kHiddenSampler : 0)];
+            id sampler = (__bridge id)app->sampler;
+            if (isHidden) sampler = ktaTwin(sampler) ?: sampler;
+            if (!sampler) continue;
+            if (app->isClamped) NVOR(ktaOrigSetSamplerLod[stage], encoder)(encoder, sel_registerName(kSetSamplerLod[stage]), sampler, app->low, app->high, (NSUInteger)index);
+            else NVOR(ktaOrigSetSampler[stage], encoder)(encoder, sel_registerName(kSetSampler[stage]), sampler, (NSUInteger)index);
+        }
+        s->twins[stage] = s->hiddenSamplers[stage];
+    }
+    s->twinsDue = NO;
+}
 static inline void ktaBeforeDraw(__unsafe_unretained id encoder) {
     if (!ktaTracking && !ktaPixelTracking) return;
     KTAState s = nvState(encoder)->bindings;
     if (!s) return;
     if (s->bindings && !s->bound) ktaBind(encoder, s);
     if (s->pixelsDue) ktaBindFlat(encoder, s);
+    if (s->twinsDue) ktaBindTwins(encoder, s);
 }
 #define KTA_DRAW(name, params, args)                                                                                    \
     typedef void (*KTADraw##name##IMP) params;                                                                           \
