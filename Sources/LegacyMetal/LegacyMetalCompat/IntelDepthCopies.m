@@ -125,7 +125,7 @@ static id<MTLDepthStencilState> writing(id<MTLDevice> device, uint32_t stencilBi
         return [device newDepthStencilStateWithDescriptor:descriptor];
     });
 }
-static id<MTLRenderCommandEncoder> passOn(id<MTLCommandBuffer> commandBuffer, Place to, MTLSize size, Rows from) {
+static id<MTLRenderCommandEncoder> passOn(id<MTLCommandBuffer> commandBuffer, Place to, MTLSize size, Rows from, MTLLoadAction depthLoadAction) {
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     MTLPixelFormat format = to.texture.pixelFormat;
     MTLRenderPassAttachmentDescriptor *attachments[] = {format != MTLPixelFormatStencil8 ? pass.depthAttachment : nil,
@@ -137,6 +137,7 @@ static id<MTLRenderCommandEncoder> passOn(id<MTLCommandBuffer> commandBuffer, Pl
         attachments[i].loadAction = MTLLoadActionLoad;
         attachments[i].storeAction = MTLStoreActionStore;
     }
+    pass.depthAttachment.loadAction = depthLoadAction;
     id<MTLRenderCommandEncoder> encoder = [commandBuffer renderCommandEncoderWithDescriptor:pass];
     const Region where = region(to, from);
     [encoder setScissorRect:(MTLScissorRect){to.origin.x, to.origin.y, size.width, size.height}];
@@ -144,12 +145,16 @@ static id<MTLRenderCommandEncoder> passOn(id<MTLCommandBuffer> commandBuffer, Pl
     [encoder setFragmentBuffer:from.buffer offset:0 atIndex:1];
     return encoder;
 }
+// Others may have used the memory of a texture from a heap before a copy that fills it: its pass needs nothing of what is there. (s126)
+static BOOL fillsTextureInHeap(MTLSize size, Place to) {
+    return to.texture.heap && !to.level && size.width == to.texture.width && size.height == to.texture.height;
+}
 static void drawDepth(id<MTLCommandBuffer> commandBuffer, Rows from, MTLSize size, Place to) {
     id<MTLDevice> device = commandBuffer.device;
     MTLPixelFormat format = to.texture.pixelFormat;
     id<MTLRenderPipelineState> pipeline = writer(device, format, depthBytes(format) == 2 ? @"writeDepth2" : @"writeDepth4");
     if (!pipeline) return;
-    id<MTLRenderCommandEncoder> encoder = passOn(commandBuffer, to, size, from);
+    id<MTLRenderCommandEncoder> encoder = passOn(commandBuffer, to, size, from, fillsTextureInHeap(size, to) ? MTLLoadActionClear : MTLLoadActionLoad);
     [encoder setRenderPipelineState:pipeline];
     [encoder setDepthStencilState:writing(device, 0)];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -159,7 +164,7 @@ static void drawStencil(id<MTLCommandBuffer> commandBuffer, Rows from, MTLSize s
     id<MTLDevice> device = commandBuffer.device;
     id<MTLRenderPipelineState> pipeline = writer(device, to.texture.pixelFormat, @"writeStencilBit");
     if (!pipeline) return;
-    id<MTLRenderCommandEncoder> encoder = passOn(commandBuffer, to, size, from);
+    id<MTLRenderCommandEncoder> encoder = passOn(commandBuffer, to, size, from, MTLLoadActionLoad);
     [encoder setRenderPipelineState:pipeline];
     for (uint32_t bit = 0; bit < 0x100; bit = bit ? bit << 1 : 1) {  // 0: every texel becomes 0, then each bit goes where the rows have it
         [encoder setDepthStencilState:writing(device, bit ?: 0xff)];

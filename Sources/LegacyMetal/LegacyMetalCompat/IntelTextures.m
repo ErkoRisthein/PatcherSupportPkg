@@ -84,14 +84,16 @@ static void runNow(id<MTLTexture> texture, id<MTLCommandBuffer> before, void (^e
     commitCounted(commandBuffer, oursNotScheduled);
     report("HiZ of a depth texture prepared or written out ahead of the passes not committed yet");
 }
-// With 16-bit depth Ivy Bridge GPUs write a HiZ block of 8x4 texels only when a draw covers more than its first two rows. A texture whose
-// height leaves one or two rows over had those tested against what the memory held before. So the HiZ of a new one is cleared through a view
-// that says it has whole blocks, for which there is room. (s126)
+// Ivy Bridge GPUs write a HiZ block of 8x4 texels only when a draw covers more than its first two rows: always with 16-bit depth, with 32-bit
+// depth where the block holds the byte 0xfe. A texture whose height leaves one or two rows over had those tested against what the memory held
+// before. So the HiZ of a new one is cleared through a view that says it has whole blocks, for which there is room. (s126)
+// LEGACY_METAL_INTEL_LAST_DEPTH_ROWS=0 turns it off for 32-bit depth.
+static BOOL clears32BitBlocks;
 enum { kBlockWidth = 8, kBlockHeight = 4, kDepthSize = 0x4c };  // the last in m_Info: from bit 4 on the width - 1, from bit 18 on the height - 1
 static BOOL endsInHalfBlock(id<MTLTexture> texture) {
     const NSUInteger rowsLeft = texture.height % kBlockHeight;
-    return hasHiZFlags && rowsLeft && rowsLeft <= kBlockHeight / 2 && texture.pixelFormat == MTLPixelFormatDepth16Unorm && texture.sampleCount == 1 &&
-           hasHiZ(texture);
+    if (!hasHiZFlags || !rowsLeft || rowsLeft > kBlockHeight / 2 || texture.sampleCount > 1) return NO;
+    return (texture.pixelFormat == MTLPixelFormatDepth16Unorm || (clears32BitBlocks && isDepth(texture.pixelFormat))) && hasHiZ(texture);
 }
 static NSUInteger *side(id<MTLTexture> texture, const char *name) {
     return (NSUInteger *)((char *)(__bridge void *)texture + ivar_getOffset(class_getInstanceVariable(object_getClass(texture), name)));
@@ -113,25 +115,32 @@ static void clearWholeBlocks(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> 
         clear.depthAttachment.slice = slice;
         [driverEncoder(commandBuffer, clear) endEncoding];
     }
-    report("HiZ of a 16-bit depth texture cleared in whole blocks");
+    report("HiZ of a depth texture cleared in whole blocks");
 }
 static void clearNewTexture(id<MTLTexture> texture) {
     if (endsInHalfBlock(texture)) runNow(texture, nil, ^(id<MTLCommandBuffer> now) { clearWholeBlocks(now, texture); });
 }
-// Another texture may still use the memory of a new one from a heap: that waits for its first pass, or goes without HiZ if that needs what is
-// already in the texture.
+// Others may use the memory of a texture from a heap, before its first pass and between any two: so its blocks are cleared right before each
+// pass that needs nothing of what is in the texture. It goes without HiZ if its first pass does. After that one, the driver's clears leave out
+// all blocks that a side cuts off, with 16-bit depth.
+static BOOL cutsBlocks(id<MTLTexture> texture) {
+    return hasHiZFlags && (texture.width % kBlockWidth || texture.height % kBlockHeight) && texture.pixelFormat == MTLPixelFormatDepth16Unorm &&
+           texture.sampleCount == 1 && hasHiZ(texture);
+}
 static void clearTextureInHeap(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, MTLLoadAction loadAction) {
-    if (!texture.heap || !endsInHalfBlock(texture)) return;
+    if (!texture.heap) return;
+    const BOOL isNew = (*infoBits(texture, kFlags) & kNeedsHiZInit) != 0;
+    if (!endsInHalfBlock(texture) && (isNew || !cutsBlocks(texture))) return;
     const BOOL isUnused = loadAction != MTLLoadActionLoad && !hasMoreThanOnePlane(texture.textureType, texture.mipmapLevelCount, texture.arrayLength);
     if (isUnused) clearWholeBlocks(commandBuffer, texture);
-    else dropHiZ(texture);
+    else if (isNew) dropHiZ(texture);
 }
 void prepareDepthLevel(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level, MTLLoadAction loadAction) {
     if (!hasHiZFlags || !isDepth(texture.pixelFormat)) return;
     NSUInteger slice = 0;
     id<MTLTexture> root = rootTexture(texture, &level, &slice);
+    clearTextureInHeap(commandBuffer, root, loadAction);
     if (*infoBits(root, kFlags) & kNeedsHiZInit) {
-        clearTextureInHeap(commandBuffer, root, loadAction);
         runNow(root, commandBuffer, ^(id<MTLCommandBuffer> now) { emptyPassOnFirstSlice(now, root); });
     }
     if (losesHiZ(root, level)) {
@@ -350,4 +359,5 @@ void installIntelTextures(void) {
     appsNotScheduled = dispatch_group_create();
     originalCommit = (void *)replaceMethod("MTLIGAccelCommandBuffer", "commit", (IMP)commitAfterHiZ);
     hasHiZFlags = originalCommit != NULL;
+    clears32BitBlocks = !switchedOff("LEGACY_METAL_INTEL_LAST_DEPTH_ROWS");
 }

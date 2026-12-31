@@ -5,8 +5,8 @@ static BOOL isIntel(id<MTLDevice> device) {
     return [device isKindOfClass:objc_getClass("MTLIGAccelDevice")] && (isHaswellDriver() || isIvyBridgeDriver());
 }
 
-// A pipeline without a fragment function leaves a depth attachment that later passes can't use: Equal passes nowhere. With an empty
-// fragment function it writes the right depth. (s21, i85) LEGACY_METAL_DEPTH_ONLY=0 turns it off.
+// A pipeline without a fragment function leaves a depth attachment that later passes can't use: Equal passes nowhere. Without a depth attachment
+// its samples aren't counted. With an empty fragment function both are right. (s21, i85, n103) LEGACY_METAL_DEPTH_ONLY=0 turns it off.
 static id<MTLFunction> emptyFragmentFunction(id<MTLDevice> device) {
     static const void *kEmptyKey = &kEmptyKey;
     @synchronized((id)device) {
@@ -21,16 +21,12 @@ static id<MTLFunction> emptyFragmentFunction(id<MTLDevice> device) {
 }
 
 MTLRenderPipelineDescriptor *pipelineWithFragmentFunction(id<MTLDevice> device, MTLRenderPipelineDescriptor *descriptor) {
-    if (descriptor.fragmentFunction || !descriptor.rasterizationEnabled || !isIntel(device) || switchedOff("LEGACY_METAL_DEPTH_ONLY") ||
-        (descriptor.depthAttachmentPixelFormat == MTLPixelFormatInvalid && descriptor.stencilAttachmentPixelFormat == MTLPixelFormatInvalid))
-        return descriptor;
-    for (NSUInteger i = 0; i < kColorAttachments; i++)
-        if (descriptor.colorAttachments[i].pixelFormat != MTLPixelFormatInvalid) return descriptor;
+    if (descriptor.fragmentFunction || !descriptor.rasterizationEnabled || !isIntel(device) || switchedOff("LEGACY_METAL_DEPTH_ONLY")) return descriptor;
     id<MTLFunction> empty = emptyFragmentFunction(device);
     if (!empty) return descriptor;
     MTLRenderPipelineDescriptor *changed = [descriptor copy];
     changed.fragmentFunction = empty;
-    report("depth-only render pipeline: got an empty fragment function");
+    report("render pipeline without a fragment function: got an empty one");
     return changed;
 }
 

@@ -130,9 +130,7 @@ weak() {  # <stock file> <dylib beside it>
     codesign --remove-signature "$B/$1.unsigned"
     case $1 in
         GeForceMTLDriver-*) python3 -I "$HERE/tools/fix_kepler_driver.py" "$B/$1.unsigned" ;;
-        AppleIntelHD5000GraphicsMTLDriver-*)
-            python3 -I "$HERE/tools/fix_haswell_scratch.py" "$B/$1.unsigned"
-            python3 -I "$HERE/tools/fix_intel_buffer_rows.py" "$B/$1.unsigned" ;;
+        AppleIntelHD5000GraphicsMTLDriver-*) python3 -I "$HERE/tools/fix_haswell_scratch.py" "$B/$1.unsigned" ;;
         AppleIntelHD4000GraphicsMTLDriver-*)
             python3 -I "$HERE/tools/fix_intel_buffer_rows.py" "$B/$1.unsigned"
             python3 -I "$HERE/tools/fix_ivy_bridge_patch_memory.py" "$B/$1.unsigned" ;;
@@ -220,5 +218,10 @@ if [ "${PAYLOAD:-1}" = 1 ]; then
         cp AMDTextureAtomics.dylib "$UB/$set/$AMD_COMPILER/MacOS/"
         cp "libAMDIL902-$set.dylib" "$UB/$set/$AMD_COMPILER/PlugIns/libAMDIL902.dylib"
     done
+    changed_bundles() {
+        find "$UB" -path "*.bundle/Contents/MacOS/*" \( -name LegacyMetalCompat.dylib -o -name "*TextureAtomics.dylib" -o -name GeForceAIRCompat.dylib \) |
+            sed 's|/Contents/MacOS/.*||' | sort -u
+    }
+    changed_bundles | tr '\n' '\0' | xargs -0 -n 1 -P 4 codesign -f -s - 2>/dev/null  # last: a bundle's signature covers all of its files
 fi
 shasum -a 256 */LegacyMetalCompat.dylib "${DRIVERS[@]/\//-}" IntelTextureAtomics.dylib GeForceAIRCompat.dylib haswell-plugin ivy-bridge-plugin kepler-plugin "${BRONZE_FILES[@]}"

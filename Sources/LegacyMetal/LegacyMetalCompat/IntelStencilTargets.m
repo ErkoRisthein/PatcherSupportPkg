@@ -96,8 +96,12 @@ static void drawStencilIntoLayers(id<MTLCommandBuffer> commandBuffer, id<MTLText
     report("stencil of %lu layers drawn for a layered pass that loads it", (unsigned long)layers);
 }
 
-// The driver and the GPU disagree on where the stencil of an array's slices lies when its height is one more than a multiple of 16.
-static NSUInteger heightForLayers(NSUInteger height, NSUInteger layers) { return layers > 1 && height % 16 == 1 ? height + 1 : height; }
+// A temporary has whole blocks of coarse depth (HiZ), so that its last rows are never tested against what the memory held before (s126). And the
+// driver and the GPU disagree on where the stencil of an array's slices lies when its height is one more than a multiple of 16.
+static NSUInteger wholeBlocks(NSUInteger height) {
+    enum { kBlockHeight = 4 };
+    return (height + kBlockHeight - 1) / kBlockHeight * kBlockHeight;
+}
 
 void renderStencilThroughTemporary(IntelPass *pass) {
     MTLRenderPassDescriptor *current = currentPass(pass);
@@ -115,7 +119,7 @@ void renderStencilThroughTemporary(IntelPass *pass) {
     const Subresource place = {level, slice, 0};
     const NSUInteger layers = layersFrom(pass, target, place);
     id<MTLTexture> temporary =
-        temporaryTarget(commandBuffer.device, target.pixelFormat, widthAt(target, level), heightForLayers(heightAt(target, level), layers), target.sampleCount, layers);
+        temporaryTarget(commandBuffer.device, target.pixelFormat, widthAt(target, level), wholeBlocks(heightAt(target, level)), target.sampleCount, layers);
     if (!temporary) return;
     // Copies move both planes, so one that the pass leaves alone has to be in the temporary, too (s130)
     const BOOL leavesPlaneAlone = target.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 && (!stencil.texture || !depth.texture);

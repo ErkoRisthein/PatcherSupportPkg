@@ -32,6 +32,12 @@ id<MTLTexture> temporaryTarget(id<MTLDevice> device, MTLPixelFormat format, NSUI
 void copyIntoTemporary(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> source, Subresource from, id<MTLTexture> temporary);
 void copyOutOfTemporary(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> temporary, id<MTLTexture> target, Subresource to);
 
+// Whether the start of a driver's function has this code, before a fix relies on places that only this build of it has.
+static inline BOOL containsCode(const void *function, const uint8_t *code, size_t length) {
+    enum { kStartOfFunction = 192 };
+    return function && memmem(function, kStartOfFunction, code, length);
+}
+
 // `make`'s object for the key, made once: these drivers have one device.
 id madeOnce(NSString *key, id (^make)(void));
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fix_intel_buffer_rows.py <AppleIntelHD4000GraphicsMTLDriver or AppleIntelHD5000GraphicsMTLDriver>: describes device buffers with rows of 16 bytes (i154).
+"""fix_intel_buffer_rows.py <AppleIntelHD4000GraphicsMTLDriver>: describes device buffers with rows of 16 bytes (i154).
 
 For draws, the driver keeps one description of each buffer that is bound at offset 0, and shares it between constants and device buffers. The two
 differ in one thing, the rows: 16 bytes for constants, 5 for device buffers, whose reads and writes don't look at them. So constants of a buffer that

@@ -27,6 +27,15 @@
 	</dict>
 	<key>files2</key>
 	<dict>
+		<key>MacOS/LegacyMetalCompat.dylib</key>
+		<dict>
+			<key>cdhash</key>
+			<data>
+			dJRlmd9oEl0L/4EUTt99H4quvEo=
+			</data>
+			<key>requirement</key>
+			<string>cdhash H"74946599df68125d0bff81144edf7d1f8aaebc4a"</string>
+		</dict>
 		<key>Resources/GFX9Statistics-analysis.js</key>
 		<dict>
 			<key>hash2</key>
