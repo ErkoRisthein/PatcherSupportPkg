@@ -119,13 +119,18 @@ static const unsigned char *driverCode(const struct mach_header_64 *driver, cons
 
 // What this library keeps about a Kepler encoder: viewports and scissors (item 69), hidden bindings (58, 62), visibility results (59).
 // Every setter and draw asks for it, and an associated object takes longer to find than the driver needs for a draw: each thread
-// remembers its last encoder's. When one goes away all threads forget theirs, since a new encoder can get its address.
+// remembers its last encoder's. When one goes away all threads forget theirs, since a new encoder can get its address. Every encoder gets one
+// of these objects, so it's small, and the tables few need are made when something is first written to them.
+enum { kNVClips = 16, kNVConstants = 32 };
 typedef struct {
-    MTLViewport viewports[16];
-    MTLScissorRect scissors[16];
+    MTLViewport viewport;
+    MTLScissorRect scissor;
+    struct { MTLViewport viewports[kNVClips]; MTLScissorRect scissors[kNVClips]; } *several;  // in place of these, for a count above 1
     NSUInteger viewportCount, scissorCount;  // 0: not set by the app
     BOOL clampsDepth;                        // MTLDepthClipModeClamp (item 95)
 } NVClipState;
+static inline const MTLViewport *nvViewports(const NVClipState *st) { return st->viewportCount > 1 ? st->several->viewports : &st->viewport; }
+static inline const MTLScissorRect *nvScissors(const NVClipState *st) { return st->scissorCount > 1 ? st->several->scissors : &st->scissor; }
 typedef struct {
     uint64_t at[4];  // two addresses, the size, the offset
     uint32_t more;
@@ -142,12 +147,15 @@ NAMED_FOR_DRIVER("KeplerEncoderState")
     BOOL tessellates;                 // the pipeline set last (item 114)
     uint32_t slots, kinds;            // of its vertex function (item 118)
     uint32_t constantsKnown[2];       // which of these the GPU has:
-    NVConstants constants[2][32];     // by the GPU's slot, without and with tessellation, which is for another stage
+    NVConstants *constants[2];        // kNVConstants by the GPU's slot, without and with tessellation, which is for another stage
 }
 @end
 @implementation KeplerEncoderState
 - (void)dealloc {  // when its encoder goes, before the encoder's memory is free
     atomic_fetch_add(&nvEncodersGone, 1);
+    free(clip.several);
+    free(constants[0]);
+    free(constants[1]);
 }
 @end
 static __thread struct { const void *encoder, *state; uint64_t gone; } nvLast;
@@ -2447,14 +2455,16 @@ static uint32_t nvChangedConstants(NVEncoderState state, char *renderer, const c
     else
         for (uint32_t left = state->slots; left; left &= left - 1) {
             const NVConstants c = nvConstantsIn(renderer, __builtin_ctz(left), &to);
-            if (to > 31) continue;
-            state->constants[state->tessellates][to] = c;
+            if (to >= kNVConstants) continue;
+            NVConstants **const table = &state->constants[state->tessellates];
+            if (!*table) *table = calloc(kNVConstants, sizeof **table);
+            (*table)[to] = c;
             state->constantsKnown[state->tessellates] |= 1u << to;
         }
     for (int i = 0; i < kNVBuffers; i++) renderer[kNVBuffersAt + i * kNVBufferSize + 0x27] = function[kGPUSlots + i];
     for (uint32_t left = slots; left; left &= left - 1) {
         const NVConstants c = nvConstantsIn(renderer, __builtin_ctz(left), &to);
-        if (to > 31 || !(state->constantsKnown[tessellates] >> to & 1) || !nvSameConstants(&c, &state->constants[tessellates][to])) changed |= left & -left;
+        if (to >= kNVConstants || !(state->constantsKnown[tessellates] >> to & 1) || !nvSameConstants(&c, &state->constants[tessellates][to])) changed |= left & -left;
     }
     *slotsNoted = state->slots = slots;
     *kindsNoted = state->kinds = kinds;
@@ -2861,12 +2871,14 @@ static void nvClipSpan(double origin, double size, NSUInteger *lo, NSUInteger *h
 static void nvClipApply(__unsafe_unretained id self, const NVClipState *st) {
     MTLScissorRect out[16];
     NSUInteger n = st->viewportCount;
+    const MTLViewport *viewports = nvViewports(st);
+    const MTLScissorRect *scissors = nvScissors(st);
     for (NSUInteger i = 0; i < n; i++) {
         NSUInteger x0, x1, y0, y1;
-        nvClipSpan(st->viewports[i].originX, st->viewports[i].width, &x0, &x1);
-        nvClipSpan(st->viewports[i].originY, st->viewports[i].height, &y0, &y1);
+        nvClipSpan(viewports[i].originX, viewports[i].width, &x0, &x1);
+        nvClipSpan(viewports[i].originY, viewports[i].height, &y0, &y1);
         if (st->scissorCount) {  // a single app rectangle serves every viewport, as the driver repeats slot 0
-            MTLScissorRect r = st->scissors[i < st->scissorCount ? i : st->scissorCount - 1];
+            MTLScissorRect r = scissors[i < st->scissorCount ? i : st->scissorCount - 1];
             x0 = MAX(x0, r.x), y0 = MAX(y0, r.y), x1 = MIN(x1, r.x + r.width), y1 = MIN(y1, r.y + r.height);
         }
         out[i] = (MTLScissorRect){x0, y0, x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0};
@@ -2878,7 +2890,7 @@ static void nvDepthRange(__unsafe_unretained id self, const NVClipState *st);
 static void clipSetViewport(__unsafe_unretained id self, SEL _cmd, MTLViewport viewport) {
     NVO(origClipSetViewport)(self, _cmd, viewport);
     NVClipState *st = &nvState(self)->clip;
-    st->viewports[0] = viewport, st->viewportCount = 1;
+    st->viewport = viewport, st->viewportCount = 1;
     nvClipApply(self, st);
     if (st->clampsDepth) nvDepthRange(self, st);
 }
@@ -2886,22 +2898,24 @@ static void clipSetViewports(__unsafe_unretained id self, SEL _cmd, const MTLVie
     NVO(origClipSetViewports)(self, _cmd, viewports, count);
     if (!viewports || !count) return;
     NVClipState *st = &nvState(self)->clip;
-    st->viewportCount = MIN(count, (NSUInteger)16);
-    memcpy(st->viewports, viewports, st->viewportCount * sizeof *viewports);
+    if (count > 1 && !st->several) st->several = calloc(1, sizeof *st->several);
+    st->viewportCount = MIN(count, (NSUInteger)kNVClips);
+    memcpy((MTLViewport *)nvViewports(st), viewports, st->viewportCount * sizeof *viewports);
     nvClipApply(self, st);
     if (st->clampsDepth) nvDepthRange(self, st);
 }
 static void clipSetScissor(__unsafe_unretained id self, SEL _cmd, MTLScissorRect rect) {
     NVClipState *st = &nvState(self)->clip;
-    st->scissors[0] = rect, st->scissorCount = 1;
+    st->scissor = rect, st->scissorCount = 1;
     if (st->viewportCount) nvClipApply(self, st);
     else NVO(origClipSetScissor)(self, _cmd, rect);
 }
 static void clipSetScissors(__unsafe_unretained id self, SEL _cmd, const MTLScissorRect *rects, NSUInteger count) {
     NVClipState *st = &nvState(self)->clip;
     if (rects && count) {
-        st->scissorCount = MIN(count, (NSUInteger)16);
-        memcpy(st->scissors, rects, st->scissorCount * sizeof *rects);
+        if (count > 1 && !st->several) st->several = calloc(1, sizeof *st->several);
+        st->scissorCount = MIN(count, (NSUInteger)kNVClips);
+        memcpy((MTLScissorRect *)nvScissors(st), rects, st->scissorCount * sizeof *rects);
     }
     if (st->viewportCount && rects && count) nvClipApply(self, st);
     else NVO(origClipSetScissors)(self, _cmd, rects, count);
@@ -3013,9 +3027,10 @@ static void nvDepthRange(__unsafe_unretained id self, const NVClipState *st) {
     char *state = nvMakeRoom && offset >= 0 ? *(char **)((char *)(__bridge void *)self + offset) : NULL;
     if (!state) return;
     enum { kViewports = 16, kWords = 3 * kViewports, kDraw = 0x1000 };
+    const MTLViewport *const viewports = nvViewports(st);
     BOOL whole = YES;
     for (NSUInteger i = 0; i < st->viewportCount; i++)
-        whole &= fmin(st->viewports[i].znear, st->viewports[i].zfar) == 0 && fmax(st->viewports[i].znear, st->viewports[i].zfar) == 1;
+        whole &= fmin(viewports[i].znear, viewports[i].zfar) == 0 && fmax(viewports[i].znear, viewports[i].zfar) == 1;
     uint32_t *const mode = (uint32_t *)(state + 0xad0);
     *mode = whole ? *mode & ~1u : *mode | 1;
     state[0x940] |= 1;  // the next draw sends the clip control again
@@ -3024,7 +3039,7 @@ static void nvDepthRange(__unsafe_unretained id self, const NVClipState *st) {
     if (*(char **)commands + kWords * 4 + kDraw >= *(char **)(commands + 0x88)) nvMakeRoom(commands);
     uint32_t *words = *(uint32_t **)commands;
     for (uint32_t i = 0; i < kViewports; i++) {  // the driver repeats viewport 0 in the slots that aren't set
-        const MTLViewport *v = &st->viewports[i < st->viewportCount ? i : 0];
+        const MTLViewport *v = &viewports[i < st->viewportCount ? i : 0];
         const float range[2] = {(float)fmin(v->znear, v->zfar), (float)fmax(v->znear, v->zfar)};
         *words++ = 0x20020000 | (0xc08 + 16 * i) / 4;
         memcpy(words, range, sizeof range);
