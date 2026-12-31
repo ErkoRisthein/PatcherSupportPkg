@@ -2411,7 +2411,7 @@ static uint64_t fnv1a(const unsigned char *p, size_t n) {
 // instead, and the compiler crashed, or filled the memory until the Mac restarted (i113; the stock compiler too). So such sides are
 // turned round before the pass sees them.
 static bool (*originalRecoverEndifBlock)(void *pass, void *loop, void *manager);
-enum { kLoopBlocks = 0x20, kDeletePass = 1, kRunOnLoop = 17 };  // the loop's list of blocks, its start first; the pass's virtual functions
+enum { kLoopBlocks = 0x20, kDeletePass = 1, kRunOnLoop = 17, kRunOnFunction = 17 };  // the loop's list of blocks, its start first; the pass's virtual functions
 static LLVMValueRef onlyBranchTo(LLVMBasicBlockRef block) {
     LLVMUseRef use = LLVMGetFirstUse(LLVMBasicBlockAsValue(block));
     return use && !LLVMGetNextUse(use) ? LLVMIsABranchInst(LLVMGetUser(use)) : nullptr;
@@ -2456,6 +2456,32 @@ static void hookRecoverEndifBlock(void *igil) {  // the function has no exported
     if (logging()) fprintf(stderr, "[inteltex] libIGIL-Metal: IGILEndifBlockRecovery %s\n", originalRecoverEndifBlock ? "hooked" : "NOT hooked");
 }
 
+// ---- IGILMergeLoads (libIGIL-Metal) ------------------------------------------------------------------------------------
+// This pass makes one read of two neighbouring ones, of textures and samplers too, after which the plugin knew neither: what was read from them was 0. Such
+// reads are left where a variable picks from an array of them, next to elements at fixed places, also those of a loop that was unrolled (i135). The pass leaves
+// reads that aren't aligned, so these aren't while it runs.
+static bool (*originalMergeLoads)(void *pass, LLVMValueRef f);
+static bool isHandleType(LLVMTypeRef type);
+static bool mergeLoads(void *pass, LLVMValueRef f) {
+    std::vector<std::pair<LLVMValueRef, unsigned>> alignments;
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst))
+            if (LLVMIsALoadInst(inst) && isHandleType(LLVMTypeOf(inst))) alignments.push_back({inst, LLVMGetAlignment(inst)}), LLVMSetAlignment(inst, 1);
+    const bool changed = originalMergeLoads(pass, f);
+    for (const auto &[load, alignment] : alignments) LLVMSetAlignment(load, alignment);
+    if (alignments.size() > 1 && logging()) fprintf(stderr, "[inteltex] %zu load(s) of textures or samplers kept from IGILMergeLoads\n", alignments.size());
+    return changed;
+}
+static void hookMergeLoads(void *igil) {
+    void *(*makePass)(void *) = (void *(*)(void *))dlsym(igil, "_Z24createIGILMergeLoadsPassPN4llvm19AnnotationBlockInfoE");
+    if (makePass && !disabled("INTEL_FIXED_ELEMENT_FIX")) {
+        void *pass = makePass(nullptr), **functions = *(void ***)pass;
+        originalMergeLoads = (decltype(originalMergeLoads))hookFunction((unsigned char *)functions[kRunOnFunction], (void *)mergeLoads);
+        ((void (*)(void *))functions[kDeletePass])(pass);
+    }
+    if (logging()) fprintf(stderr, "[inteltex] libIGIL-Metal: IGILMergeLoads %s\n", originalMergeLoads ? "hooked" : "NOT hooked");
+}
+
 // The back-end hooks, once libIGIL-Metal is loaded (the plugin loads it on demand).
 static bool installIntoBackEnd(void *igil) {
     unsigned char *valueUsed = (unsigned char *)dlsym(igil, "_ZN19IGILHelperFunctions11isValueUsedERNSt3__13setIPN4llvm5ValueENS0_4lessIS4_EENS0_9allocatorIS4_EEEEPKS3_SC_NS3_17use_iterator_implIKNS2_3UseEEESG_");
@@ -2469,6 +2495,7 @@ static bool installIntoBackEnd(void *igil) {
                                                                                  kGetDependencyPrologue, sizeof kGetDependencyPrologue);
     if (logging()) fprintf(stderr, "[inteltex] libIGIL-Metal: getDependency %s\n", originalGetDependency ? "hooked" : "NOT hooked");
     hookRecoverEndifBlock(igil);
+    hookMergeLoads(igil);
     unsigned char *lower = (unsigned char *)dlsym(igil, "_ZNK4llvm18IGILTargetLowering16LowerImageAtomicEjNS_7SDValueERNS_12SelectionDAGE");
     unsigned char *print = (unsigned char *)dlsym(igil, "_ZN4llvm14IGILUAVSurface12PrintOperandERNS_11raw_ostreamEjPNS_16IGILRegisterInfoE");
     constantValue = (uint64_t(*)(const void *, const SDValue &, void *, bool &))dlsym(
@@ -8235,49 +8262,6 @@ static unsigned accessesToPickedElements(LLVMModuleRef module) {
     return fixed;
 }
 
-// ---- fixed elements of an array beside picked ones -------------------------------------------------------------------
-// Where a variable picks from an array of textures, the plugin reads all of the array's handles from private memory. It made one read of two handles whose
-// places follow each other, after which it knew neither texture, and what was read from them was 0 (i135). It doesn't where the later place is read first.
-static bool isPickedFrom(LLVMValueRef array) {
-    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(LLVMGetParamParent(array)); bb; bb = LLVMGetNextBasicBlock(bb))
-        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
-            if (!loadsHandle(inst) || elementOfHandleArray(inst)) continue;
-            const std::vector<LLVMValueRef> arrays = choices::buffersOf(LLVMGetOperand(inst, 0));
-            if (std::find(arrays.begin(), arrays.end(), array) != arrays.end()) return true;
-        }
-    return false;
-}
-static unsigned long long placeOfHandle(LLVMValueRef load) {
-    LLVMValueRef address = LLVMGetOperand(load, 0);
-    return LLVMConstIntGetZExtValue(LLVMGetOperand(address, (unsigned)LLVMGetNumOperands(address) - 1));
-}
-static void loadLastPlaceFirst(LLVMBuilderRef b, std::vector<LLVMValueRef> loads) {  // of one array, in one block
-    LLVMPositionBuilderBefore(b, loads[0]);
-    std::stable_sort(loads.begin(), loads.end(), [](LLVMValueRef one, LLVMValueRef other) { return placeOfHandle(one) > placeOfHandle(other); });
-    for (LLVMValueRef load : loads) {
-        LLVMValueRef address = LLVMInstructionClone(LLVMGetOperand(load, 0)), moved = LLVMInstructionClone(load);
-        LLVMInsertIntoBuilder(b, address), LLVMInsertIntoBuilder(b, moved);
-        LLVMSetOperand(moved, 0, address);
-        LLVMReplaceAllUsesWith(load, moved);
-    }
-    for (LLVMValueRef load : loads) LLVMInstructionEraseFromParent(load);
-}
-static unsigned fixedElementsBesidePicked(LLVMModuleRef module) {
-    if (disabled("INTEL_FIXED_ELEMENT_FIX")) return 0;
-    LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
-    unsigned moved = 0;
-    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
-        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb)) {
-            std::map<LLVMValueRef, std::vector<LLVMValueRef>> fixedLoads;  // of each array
-            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst))
-                if (LLVMValueRef address = LLVMIsALoadInst(inst) ? elementOfHandleArray(inst) : nullptr) fixedLoads[LLVMGetOperand(address, 0)].push_back(inst);
-            for (const auto &[array, loads] : fixedLoads)
-                if (loads.size() > 1 && isPickedFrom(array)) loadLastPlaceFirst(b, loads), moved += (unsigned)loads.size();
-        }
-    LLVMDisposeBuilder(b);
-    return moved;
-}
-
 // ---- reads of private memory after a store at a run-time index --------------------------------------------------------
 // After a copy between two private structs the plugin took what the copy had stored for what the variable holds, past a later store at a run-time index, so
 // that store was missing from every element read afterwards (i127: `S o = s; o.t[i] = a;`). So it did in padded structs, whose fields are reached through a
@@ -10081,7 +10065,6 @@ static const ModuleFix kModuleFixes[] = {
     {chooseBufferOffsets, "%u access(es) in a kernel through a pointer selected within a buffer done at a selected offset"},  // after the split, which leaves such pointers
     {indexChosenHandles, "%u texture/sampler load(s) from a chosen place in an array done at a chosen index"},
     {accessesToPickedElements, "%u call(s) with a writable texture or a sampler that a variable picks from an array done with a branch for each"},  // after the loads at a chosen index
-    {fixedElementsBesidePicked, "%u load(s) of textures or samplers at fixed places in arrays that a variable picks from too done last place first", kIvyBridgeOnly},  // after those that still pick
     {keepBufferSteps, "%u load(s) in a vertex/fragment function done at an offset in bytes from the buffer's start"},
     {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
     {volatilePrivateReloads, "%u load(s) from private variables that are copied and stored to at a run-time index made volatile"},
