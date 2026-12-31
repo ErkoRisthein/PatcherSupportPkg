@@ -125,9 +125,11 @@ static double encodedForSRGB(double v) { return v <= 0.0031308 ? v * 12.92 : 1.0
 static double decodedFromSRGB(double v) { return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4); }
 static BOOL isFixed(void) { return format->kind == kNormalized || format->kind == kSignedNormalized; }
 static double clamped(double v) { return isFixed() ? fmin(1, fmax(format->kind == kNormalized ? 0 : -1, v)) : format->kind == kSmallFloat ? fmax(0, v) : v; }
+static BOOL isNvidia(void) { return [device.name containsString:@"NVIDIA"]; }
 static void widen(double *lo, double *hi, int channel, double steps) {  // by the format's precision
     const uint32_t bits = format->bits[channel];
     const BOOL encodes = format->srgb && channel < 3;
+    if (encodes && isNvidia()) *lo -= 0x1p-14, *hi += 0x1p-14;  // it blends linear values this exactly, which shows near 0
     *lo = clamped(*lo), *hi = clamped(*hi);
     if (encodes) *lo = encodedForSRGB(*lo), *hi = encodedForSRGB(*hi);
     const double relative = format->kind == kHalf ? 0x1p-10 : format->kind == kFloat ? 0x1p-21 : bits == 10 ? 0x1p-5 : 0x1p-6;
@@ -601,6 +603,15 @@ static NSString *wrongColors(const uint8_t *found, NSUInteger bytes, const Range
     }
     return wrong ? [NSString stringWithFormat:@"%u of %u wrong, first %@", wrong, width * height * samples, first] : nil;
 }
+// Kepler's average of 8 samples, as measured: samples 2 and 6 count a little less, and samples 3 and 7 of the neighbors in the row a little instead. At the
+// left and right edges the pixel's own samples 0 and 5 take their places.
+static void includeKeplerAverage(double *lo, double *hi, const Range *want, uint32_t pixel, int c) {
+    enum { kSamples = 8 };
+    const uint32_t x = pixel % width;
+    const Range *own = &want[pixel * kSamples], *right = x + 1 < width ? own + kSamples + 3 : own + 5, *left = x ? own - kSamples + 7 : own;
+    const double least = *lo + (right->lo[c] + left->lo[c] - own[2].hi[c] - own[6].hi[c]) / 512, most = *hi + (right->hi[c] + left->hi[c] - own[2].lo[c] - own[6].lo[c]) / 512;
+    *lo = fmin(*lo, least), *hi = fmax(*hi, most);
+}
 static NSString *wrongAverages(const uint8_t *found, NSUInteger bytes, const Range *want) {  // of resolved colors: of the stored or of the linear values
     uint32_t wrong = 0;
     NSString *first = nil;
@@ -615,6 +626,7 @@ static NSString *wrongAverages(const uint8_t *found, NSUInteger bytes, const Ran
         }
         if (encodes) lo = fmin(lo, decodedFromSRGB(encodedLo)), hi = fmax(hi, decodedFromSRGB(encodedHi));
         if (isnan(lo)) continue;
+        if (samples == 8 && isNvidia()) includeKeplerAverage(&lo, &hi, want, i, c);
         widen(&lo, &hi, c, samples == 8 ? 1.6 : 1.1);  // NVIDIA's GPUs round more than once among eight
         const double got = storedAt(found + i * bytes, c);
         if (got >= lo && got <= hi) continue;
