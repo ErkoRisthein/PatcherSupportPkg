@@ -2,7 +2,8 @@
 // off for a store in it and doesn't turn them on again: derivatives after it, and the level a sample picks by them, are wrong along every edge of a
 // triangle, and next to all discarded pixels. Fix: AMDTextureAtomics, AMD_HELPER_PIXEL_FIX. Checks, for kinds of stores in kinds of branches, with
 // and without a discard before them: the derivatives in all drawn pixels, the level of a sample, and that those pixels stored, and no others.
-// Argument: GPU name (default: AMD).
+// Kepler is right with its own fix for discards (n10), Intel without any. Don't run it on a Kepler with plain OCLP 3.0.0: its driver can stop at loops
+// in a fragment function that use a device buffer. Argument: GPU name (default: AMD).
 #import "repro.h"
 
 static const char *const bug = "a51-amd-helper-pixels-after-stores";
