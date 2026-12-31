@@ -144,6 +144,7 @@ LLVMTypeRef LLVMFunctionType(LLVMTypeRef, LLVMTypeRef *, unsigned, int);
 unsigned LLVMGetAlignment(LLVMValueRef);
 LLVMTypeRef LLVMGetAllocatedType(LLVMValueRef);
 unsigned LLVMGetArrayLength(LLVMTypeRef);
+void LLVMRemoveAttribute(LLVMValueRef, int);
 int LLVMGetAttribute(LLVMValueRef);  // LLVMAttribute bits of an argument; LLVMByValAttribute = 1 << 7
 LLVMValueRef LLVMGetBasicBlockParent(LLVMBasicBlockRef);
 LLVMValueRef LLVMGetBasicBlockTerminator(LLVMBasicBlockRef);
