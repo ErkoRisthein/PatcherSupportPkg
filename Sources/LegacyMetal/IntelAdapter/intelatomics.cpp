@@ -889,6 +889,39 @@ static unsigned vertexBufferWrites(std::string &s) {
     return changed;
 }
 
+// ---- vertex attributes with 10 + 10 + 10 + 2 bits ------------------------------------------------------------------------
+// The GPU can't fetch these signed: iCBE's code extends the signs, of the inputs that the plugin names. The plugin takes attribute n for
+// input n, but the inputs are the attributes that the shader uses, in the order it declares them: another input got the signs (i128).
+struct VertexFormats {  // in an MTLIntelCompilerInput, by attribute
+    enum { kOffset = 0x24, kCount = 31 };
+    uint32_t values[kCount];
+    bool given;
+};
+static thread_local std::vector<unsigned> attributeOfInput;  // in the vertex function iCBE compiles next on this thread
+static std::vector<unsigned> attributesByInput(const std::string &s) {
+    static const std::string kInput = "\tDCL_INPUT i", kAttribute = "LOCATION_INDEX, ";
+    std::vector<unsigned> attributes;
+    for (size_t at = 0; (at = s.find(kInput, at)) != std::string::npos; at++) {
+        const size_t end = s.find('\n', at), place = s.find(kAttribute, at);
+        if (s.find(", UNKNOWN =", at) > end || place == std::string::npos) continue;  // the vertex's number, for one
+        const unsigned long input = strtoul(&s[at + kInput.size()], nullptr, 10), attribute = strtoul(&s[place + kAttribute.size()], nullptr, 10);
+        if (input >= VertexFormats::kCount || attribute >= VertexFormats::kCount) return {};
+        if (attributes.size() <= input) attributes.resize(input + 1, VertexFormats::kCount);
+        attributes[input] = (unsigned)attribute;
+    }
+    return attributes;
+}
+static void (*originalPrepareInputs)(void *state, const void *request);
+static void prepareInputs(void *state, const void *request) {
+    VertexFormats asked;
+    memcpy(&asked, (const char *)request + VertexFormats::kOffset, sizeof asked);
+    struct { char before[VertexFormats::kOffset]; VertexFormats formats; } ordered = {};  // all that the original reads
+    ordered.formats.given = asked.given;
+    for (size_t input = 0; input < attributeOfInput.size(); input++)
+        if (attributeOfInput[input] < VertexFormats::kCount) ordered.formats.values[input] = asked.values[attributeOfInput[input]];
+    originalPrepareInputs(state, &ordered);
+}
+
 // ---- immediates assembled into vectors with per-pixel values ---------------------------------------------------------
 // In a long fragment function iCBE gets the immediate lanes of a MOV_SWZ that mixes immediates and per-pixel values
 // right in only one pixel of eight (i11). FMAX(FMIN(p, -inf), c) is c for any per-pixel p, so those lanes are computed
@@ -1774,6 +1807,7 @@ extern "C" void intelatomicsFixIGIL(std::string *text) {
     eightPixelsAtATime = divideInBranch(s) || asksForItsGroup(s);
     if (eightPixelsAtATime && logging()) fprintf(stderr, "[inteltex] pixel shader with an integer divide in a branch or group instructions: SIMD8 only\n");
     asksForActiveLanes = s.find("\tACTIVECHANNELMASK ") != std::string::npos;
+    attributeOfInput = attributesByInput(s);
     dumpText("INTELTEX_DUMP", "igil-after", false, ".txt", s);
     bindImageAtomics(s);
 }
@@ -1926,6 +1960,13 @@ static bool defines(uint32_t image, void *handle, const char *symbol) {
     void *address = dlsym(handle, symbol);
     return address && dladdr(address, &info) && info.dli_fbase == (const void *)_dyld_get_image_header(image);
 }
+static void hookPrepareInputs(void *plugin) {
+    static const unsigned char kStart[13] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x49, 0x89, 0xf6, 0x48, 0x89, 0xfb};
+    void *entry = dlsym(plugin, "_ZN16MTLIntelCompiler16prepareVSNOSDataEPN3USC37SCompilerInputStateVertexShaderOpenGLEP21MTLIntelCompilerInput");
+    if (entry && !disabled("INTEL_PACKED_VERTEX_FIX"))
+        originalPrepareInputs = (decltype(originalPrepareInputs))hookFunction((unsigned char *)entry, (void *)prepareInputs, kStart, sizeof kStart);
+    if (logging()) fprintf(stderr, "[inteltex] prepareVSNOSData %s\n", originalPrepareInputs ? "hooked" : "NOT hooked");
+}
 static void installIntoPlugin(bool redirectImport) {
     static bool done;
     if (done) return;
@@ -1948,6 +1989,7 @@ static void installIntoPlugin(bool redirectImport) {
             if (entry && hookIGILEntry(entry)) hooks++;
         }
         textFixInstalled = count && hooks == count;
+        if (textFixInstalled) hookPrepareInputs(h);
         hookBuildRequest(h);
         if (logging()) fprintf(stderr, "[inteltex] %s: %u import(s) redirected, %u IGIL entry point(s) hooked\n", name, imports, hooks);
     }

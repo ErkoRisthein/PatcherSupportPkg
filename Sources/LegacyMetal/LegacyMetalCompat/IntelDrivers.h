@@ -102,4 +102,5 @@ void drawFirstFaceBefore(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> text
 void installIntelDepthTargets(void);
 // IntelResolves.m
 void resolveAllSamples(id<MTLRenderCommandEncoder> encoder);
+uint32_t samplesOfPass(const char *driverEncoder);
 char *driverEncoderOf(id<MTLRenderCommandEncoder> encoder);  // Ivy Bridge: the C++ encoder behind it, NULL if its layout isn't the known one

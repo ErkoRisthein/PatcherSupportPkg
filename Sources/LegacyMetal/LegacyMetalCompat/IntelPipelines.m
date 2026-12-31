@@ -34,6 +34,27 @@ MTLRenderPipelineDescriptor *pipelineWithFragmentFunction(id<MTLDevice> device, 
     return changed;
 }
 
+// The drivers turn on blending with two sources when a factor names the second one, also where blending is off, and that can hang the GPU.
+// Factors mean nothing then, so they go back to the defaults. (s131) LEGACY_METAL_SECOND_SOURCE=0 turns it off.
+static BOOL namesSecondSource(MTLBlendFactor factor) { return factor >= MTLBlendFactorSource1Color && factor <= MTLBlendFactorOneMinusSource1Alpha; }
+static BOOL hasUnusedSecondSource(MTLRenderPipelineColorAttachmentDescriptor *color) {
+    return !color.blendingEnabled && (namesSecondSource(color.sourceRGBBlendFactor) || namesSecondSource(color.destinationRGBBlendFactor) ||
+                                      namesSecondSource(color.sourceAlphaBlendFactor) || namesSecondSource(color.destinationAlphaBlendFactor));
+}
+MTLRenderPipelineDescriptor *pipelineWithoutUnusedSecondSource(id<MTLDevice> device, MTLRenderPipelineDescriptor *descriptor) {
+    if (!isIntel(device) || switchedOff("LEGACY_METAL_SECOND_SOURCE")) return descriptor;
+    MTLRenderPipelineDescriptor *changed = descriptor;
+    for (NSUInteger i = 0; i < kColorAttachments; i++) {
+        if (!hasUnusedSecondSource(descriptor.colorAttachments[i])) continue;
+        if (changed == descriptor) changed = [descriptor copy];
+        MTLRenderPipelineColorAttachmentDescriptor *color = changed.colorAttachments[i];
+        color.sourceRGBBlendFactor = color.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        color.destinationRGBBlendFactor = color.destinationAlphaBlendFactor = MTLBlendFactorZero;
+        report("render pipeline without blending: dropped factors that name a second source");
+    }
+    return changed;
+}
+
 // WebKit's WebGPU sets the pipeline's sample mask, and the drivers take 0 for no mask: every sample is drawn. A bit past the last sample
 // covers none. (s30) LEGACY_METAL_SAMPLE_MASK=0 turns it off.
 @interface MTLRenderPipelineDescriptor (LegacyMetalSampleMask)

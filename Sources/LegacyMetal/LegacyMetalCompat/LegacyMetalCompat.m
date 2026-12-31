@@ -49,6 +49,7 @@ static void installIntelFixes(void) {
     installIntelFrameworks();
     installIvyBridgeDraws();
     installIvyBridgeWaits();
+    installIvyBridgeViewports();
 }
 
 __attribute__((visibility("default"))) void installLegacyMetalFixes(void) {
