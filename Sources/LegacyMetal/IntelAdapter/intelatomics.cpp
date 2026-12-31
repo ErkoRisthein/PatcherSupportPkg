@@ -1254,8 +1254,11 @@ static unsigned sampleLodOperands(std::string &s) {
 // iCBE takes a cube array's SAMPLE_LC level from rC.w, the array index, so layer n compared at level n (i79). The
 // projective SAMPLE_PLC takes the level as an operand but divides coordinates and reference by rC.w, so they are first
 // multiplied by max(index, 2^-8); the reference can come back one ulp off (FIXES.md, known limitations). In vertex functions,
-// tessellated ones too, it doesn't divide, so nothing is multiplied there, but there a plain cube's SAMPLE_LC loses its level too.
-static unsigned cubeCompareLevelsOf(const char *shape, bool divides, std::string &s) {
+// tessellated ones too, it doesn't divide the reference, so nothing is multiplied there, but there a plain cube's SAMPLE_LC
+// loses its level too. A plain cube has no index: its rC.w becomes 1.
+enum CubeCompare { kArrayDivided, kArrayAsItIs, kPlainCube };
+static unsigned cubeCompareLevelsOf(CubeCompare kind, std::string &s) {
+    const char *const shape = kind == kPlainCube ? ", CUBE;" : ", CUBEARRAY;";
     if (disabled("INTEL_CUBE_ARRAY_LEVEL_FIX") || s.find(shape) == std::string::npos) return 0;
     const size_t shapeLength = strlen(shape);
     size_t decl = s.find("\tDCL_TEMPS r0..r");
@@ -1281,10 +1284,17 @@ static unsigned cubeCompareLevelsOf(const char *shape, bool divides, std::string
                 std::string offsets = tail.substr(0, close), resources = tail.substr(close + 3, refStart - (close + 3));
                 std::string ref = tail.substr(refStart + 2, refEnd - (refStart + 2));
                 auto r = [](unsigned k) { return "r" + std::to_string(k); };
-                std::string scaled = "\tFMAX " + r(a) + ".w, " + r(c) + ".wwww, 0x3B800000;\n\tFMUL " + r(a) + ".xyz, " + r(c) + ".xyzx, " + r(a) +
-                                     ".wwww;\n\tFMUL " + r(b) + ".x, " + ref + ", " + r(a) + ".w;\n";
-                std::string rest = (divides ? scaled : "") + "\tSAMPLE_PLC " + r(d) + ", " + r(divides ? a : c) + "(" + offsets + "), " + resources + ", " +
-                                   r(d) + ".w, " + (divides ? r(b) + ".x" : ref) + shape;
+                std::string prepared, coordinates = r(a);
+                if (kind == kArrayDivided) {
+                    prepared = "\tFMAX " + r(a) + ".w, " + r(c) + ".wwww, 0x3B800000;\n\tFMUL " + r(a) + ".xyz, " + r(c) + ".xyzx, " + r(a) +
+                               ".wwww;\n\tFMUL " + r(b) + ".x, " + ref + ", " + r(a) + ".w;\n";
+                    ref = r(b) + ".x";
+                } else if (kind == kPlainCube) {
+                    prepared = "\tMOV " + r(a) + ".xyz, " + r(c) + ".xyzx;\n\tMOV " + r(a) + ".w, 0x3F800000;\n";
+                } else {
+                    coordinates = r(c);
+                }
+                std::string rest = prepared + "\tSAMPLE_PLC " + r(d) + ", " + coordinates + "(" + offsets + "), " + resources + ", " + r(d) + ".w, " + ref + shape;
                 s.replace(pos, eol - pos, rest);
                 eol = s.find('\n', pos + rest.size() - 1);
                 if (eol == std::string::npos) eol = s.size();
@@ -1302,10 +1312,10 @@ static unsigned cubeCompareLevelsOf(const char *shape, bool divides, std::string
     return n;
 }
 static unsigned cubeCompareLevels(std::string &s) {
-    const bool divides = s.find("\tVERTEXSHADER ") == std::string::npos && s.find("\tDOMAINSHADER ") == std::string::npos;
-    unsigned n = cubeCompareLevelsOf(", CUBEARRAY;", divides, s);
-    if (!divides) n += cubeCompareLevelsOf(", CUBE;", divides, s);
-    return n;
+    const bool isVertex = s.find("\tVERTEXSHADER ") != std::string::npos || s.find("\tDOMAINSHADER ") != std::string::npos;
+    if (!isVertex) return cubeCompareLevelsOf(kArrayDivided, s);
+    const unsigned arrays = cubeCompareLevelsOf(kArrayAsItIs, s);
+    return arrays + cubeCompareLevelsOf(kPlainCube, s);
 }
 
 // ---- a narrow mask after a narrower one --------------------------------------------------------------------------------
