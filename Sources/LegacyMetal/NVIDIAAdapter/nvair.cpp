@@ -3811,15 +3811,33 @@ static unsigned rewriteSubtractedNots(LLVMModuleRef module, Gen &g) {
 // ---- a constant minus a shifted 64-bit value ------------------------------------------------------------------------
 // For C - (x << n), and C + x * k where k's low half is -(1 << n), the back end negates the shifted value's low half while it
 // adds it, which carries for 0 where C + 0 doesn't: the high half comes out 1 too large, an address 4 GB off, whenever the low
-// half is 0. x * k < C and the like go wrong the same way. That half goes through the opaque min, so that the product stays an
-// instruction of its own. NVAIR_SHIFTED_BORROW_FIX. (n95)
+// half is 0. x * k < C and the like go wrong the same way, and it's enough that C's low half is a constant. The product's goes
+// through the opaque min, so that the product stays an instruction of its own. NVAIR_SHIFTED_BORROW_FIX. (n95)
 static unsigned hideShiftedSubtrahends(LLVMModuleRef module, Gen &g) {
-    enum { kAdd = 8, kSub = 10, kMul = 12, kShl = 20, kAnd = 23, kOr = 24, kTrunc = 30, kZExt = 31, kSExt = 32, kICmp = 42, kSelect = 46, kUnequal = 33 };
-    // the constant in a lane of v's second operand, 0 if there is none
-    auto constantOf = [](LLVMValueRef v, unsigned lane) -> unsigned long long {
-        LLVMValueRef c = LLVMGetOperand(v, 1);
+    enum { kAdd = 8, kSub = 10, kMul = 12, kShl = 20, kAnd = 23, kOr = 24, kXor = 25, kTrunc = 30, kZExt = 31, kSExt = 32, kICmp = 42, kSelect = 46, kUnequal = 33 };
+    // a lane of a constant, if it is one
+    auto constantLane = [](LLVMValueRef c, unsigned lane, unsigned long long &k) {
         c = LLVMIsAConstantDataVector(c) ? LLVMGetElementAsConstant(c, lane) : LLVMIsAConstantVector(c) ? LLVMGetOperand(c, lane) : c;
-        return LLVMIsAConstantInt(c) ? LLVMConstIntGetZExtValue(c) : 0;
+        if (LLVMIsAConstantInt(c)) k = LLVMConstIntGetZExtValue(c);
+        return LLVMIsAConstantInt(c) != nullptr;
+    };
+    auto constantOf = [&](LLVMValueRef v, unsigned lane) {  // the one in v's second operand, 0 if there is none
+        unsigned long long k = 0;
+        constantLane(LLVMGetOperand(v, 1), lane, k);
+        return k;
+    };
+    // whether the low half of a lane of v is a constant, as that of (y << 48) + 1
+    std::function<bool(LLVMValueRef, unsigned, int)> lowIsConstant = [&](LLVMValueRef v, unsigned lane, int depth) {
+        if (LLVMIsAConstant(v)) return true;
+        if (!LLVMIsAInstruction(v) || depth > 8) return false;
+        const int op = LLVMGetInstructionOpcode(v);
+        if (op != kAdd && op != kSub && op != kMul && op != kShl && op != kAnd && op != kOr && op != kXor) return false;
+        unsigned long long k;
+        if (constantLane(LLVMGetOperand(v, 1), lane, k)) {
+            if (op == kShl ? k >= 32 : (op == kMul || op == kAnd) && !(unsigned)k) return true;
+            if (op == kOr && (unsigned)k == ~0u) return true;
+        }
+        return lowIsConstant(LLVMGetOperand(v, 0), lane, depth + 1) && lowIsConstant(LLVMGetOperand(v, 1), lane, depth + 1);
     };
     // whether a lane of v is x times such a k, or for a negative one takes its low half from there
     std::function<bool(LLVMValueRef, unsigned, bool, int)> isProduct = [&](LLVMValueRef v, unsigned lane, bool negative, int depth) {
@@ -3844,12 +3862,13 @@ static unsigned hideShiftedSubtrahends(LLVMModuleRef module, Gen &g) {
                 const int op = LLVMGetInstructionOpcode(inst);
                 if (op != kAdd && op != kSub && (op != kICmp || LLVMGetICmpPredicate(inst) <= kUnequal)) continue;
                 const unsigned lanes = intLanes(LLVMTypeOf(LLVMGetOperand(inst, 0)), 64);
-                const unsigned at = LLVMIsAConstant(LLVMGetOperand(inst, 0)) != nullptr;  // the product's place
-                LLVMValueRef v = LLVMGetOperand(inst, at);
-                if (!lanes || (op == kSub && !at) || !LLVMIsAConstant(LLVMGetOperand(inst, !at))) continue;
-                bool any = false;
-                for (unsigned i = 0; i < lanes; i++) any |= isProduct(v, i, true, 0) || (op == kSub && isProduct(v, i, false, 0));
-                if (any) todo.push_back({inst, at});
+                for (unsigned at = 0; at < 2; at++) {  // the product's place
+                    LLVMValueRef v = LLVMGetOperand(inst, at), other = LLVMGetOperand(inst, !at);
+                    bool any = false;
+                    for (unsigned i = 0; i < lanes && !any; i++)
+                        any = lowIsConstant(other, i, 0) && (isProduct(v, i, true, 0) || (op == kSub && at && isProduct(v, i, false, 0)));
+                    if (any) { todo.push_back({inst, at}); break; }
+                }
             }
     if (todo.empty()) return 0;
     LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
@@ -3868,6 +3887,36 @@ static unsigned hideShiftedSubtrahends(LLVMModuleRef module, Gen &g) {
         for (unsigned i = 0, n = LLVMGetVectorSize(LLVMTypeOf(v)); i < n; i++)
             lanes = LLVMBuildInsertElement(b, lanes, hidden(LLVMBuildExtractElement(b, v, g.c32(i), "")), g.c32(i), "");
         LLVMSetOperand(inst, at, lanes);
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)todo.size();
+}
+
+// ---- one 32-bit value extended to 64 bits both ways -----------------------------------------------------------------
+// The high half of zext(x) << n and that of sext(x) are both x shifted right by 32 - n or 31, and the back end took the signed
+// one for both: 2 * ulong(x) >= y - int(x) compared a negative number. The zero-extended x goes through the opaque min, so
+// that they're two values. NVAIR_BOTH_EXTENSIONS_FIX. (n96)
+static unsigned hideSecondExtensions(LLVMModuleRef module, Gen &g) {
+    enum { kZExt = 31, kSExt = 32 };
+    std::vector<LLVMValueRef> todo;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                if (LLVMGetInstructionOpcode(inst) != kZExt || !isInt(LLVMTypeOf(inst), 64)) continue;
+                LLVMValueRef x = LLVMGetOperand(inst, 0);
+                if (!isInt(LLVMTypeOf(x), 32) || LLVMIsAConstant(x)) continue;
+                for (LLVMUseRef u = LLVMGetFirstUse(x); u; u = LLVMGetNextUse(u)) {
+                    LLVMValueRef user = LLVMGetUser(u);
+                    if (!LLVMIsAInstruction(user) || LLVMGetInstructionOpcode(user) != kSExt) continue;
+                    todo.push_back(inst);
+                    break;
+                }
+            }
+    if (todo.empty()) return 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    for (LLVMValueRef inst : todo) {
+        LLVMPositionBuilderBefore(b, inst);
+        LLVMSetOperand(inst, 0, g.opaqueMin(b, LLVMGetOperand(inst, 0), g.c32(~0u)));
     }
     LLVMDisposeBuilder(b);
     return (unsigned)todo.size();
@@ -4455,6 +4504,7 @@ static const ModuleFix kModuleFixes[] = {
     {"NVAIR_SEXT_DIVIDEND_FIX", hideSignExtendedDividends, "[nvair] %u unsigned division(s) of a sign-extended value given an opaque dividend\n", false},
     {"NVAIR_SUB_NOT_FIX", rewriteSubtractedNots, "[nvair] %u subtraction(s) of a bitwise not made x + (y + 1)\n", false},
     {"NVAIR_SHIFTED_BORROW_FIX", hideShiftedSubtrahends, "[nvair] %u 64-bit product(s) added to or compared with a constant made opaque\n", false},
+    {"NVAIR_BOTH_EXTENSIONS_FIX", hideSecondExtensions, "[nvair] %u zero-extended value(s) that are also sign-extended made opaque\n", false},
     {"NVAIR_SATURATED_PRODUCT_FIX", hideSaturatedProducts, "[nvair] %u product(s) given to a saturating add/subtract through an opaque value\n", false},
     {"NVAIR_NARROW_VECTOR_FIX", scalarizeNarrowVectors, "[nvair] %u operation(s) on 2-4 lane 8/16-bit vectors done lane by lane\n", false},
     {"NVAIR_NARROW_DIVISION_FIX", widenNarrowDivisions, "[nvair] %u division(s)/remainder(s) of 8/16-bit values made 32-bit\n", false},
