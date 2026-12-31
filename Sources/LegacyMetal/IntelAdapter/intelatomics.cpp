@@ -8932,6 +8932,18 @@ static unsigned picksInArgumentBuffers(LLVMModuleRef module) {
 // If a vertex function picks anything from an array of multisampled textures at run time, also a size, iCBE reads the last texture of all for each element,
 // fixed ones too: it never sets the register that should hold the number. (i142)
 static bool isMultisampled(LLVMValueRef access) { return calledName(access).find("_2d_ms") != std::string::npos; }
+// Of a tessellated function the plugin moves all that is the same for a whole patch into the hull shader, on Haswell also the choice of a texture. That
+// can't be handed over like a number, and its declaration, which names no components, ended the compiler service. (i145)
+static bool isTessellated(LLVMModuleRef module, LLVMValueRef function) {
+    bool isPatchFunction = false;
+    forEachEntryPoint(module, [&](const EntryPoint &entry) {
+        for (size_t k = 1; entry.function() == function && k < entry.operands.size(); k++) {
+            const std::vector<LLVMValueRef> parts = metadataOperands(entry.operands[k]);
+            isPatchFunction |= !parts.empty() && isString(parts[0], "air.patch");
+        }
+    });
+    return isPatchFunction;
+}
 static unsigned accessesToPickedElements(LLVMModuleRef module) {
     const char *dataLayout = LLVMGetDataLayoutStr(module);
     if (disabled("INTEL_PICKED_ELEMENT_FIX") || !dataLayout) return 0;
@@ -8941,11 +8953,11 @@ static unsigned accessesToPickedElements(LLVMModuleRef module) {
     unsigned fixed = 0;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
         std::vector<PickedAccess> accesses;
-        const bool isVertex = isEntry(module, "air.vertex", f);
+        const bool isVertex = isEntry(module, "air.vertex", f), mayMoveToHull = isVertex && !ivyBridgePlugin && isTessellated(module, f);
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
             for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
                 LLVMValueRef textures = arrayPickedFrom(inst, kTextureOperand), samplers = isVertex ? arrayPickedFrom(inst, kSamplerOperand) : nullptr;
-                if (textures && (isTextureAtomic(inst) || isWritableArray(module, textures) || (isVertex && isMultisampled(inst)))) accesses.push_back({inst, textures, kTextureOperand});
+                if (textures && (mayMoveToHull || isTextureAtomic(inst) || isWritableArray(module, textures) || (isVertex && isMultisampled(inst)))) accesses.push_back({inst, textures, kTextureOperand});
                 else if (samplers) accesses.push_back({inst, samplers, kSamplerOperand});
             }
         choices::Offsets offsets(b, layout, context);
