@@ -36,6 +36,7 @@ typedef struct { id<MTLTexture> texture; NSUInteger slice, level; MTLOrigin orig
 typedef struct { id<MTLBuffer> buffer; NSUInteger offset, bytesPerRow, bytesPerImage; } Rows;
 void copyToTexture(id<MTLBlitCommandEncoder> blit, Rows from, MTLSize size, Place to, MTLBlitOption options);
 void copyToBuffer(id<MTLBlitCommandEncoder> blit, Place from, MTLSize size, Rows to, MTLBlitOption options);
+void driverToBuffer(id<MTLBlitCommandEncoder> blit, Place from, MTLSize size, Rows to, MTLBlitOption options);  // without what this library adds
 void copyBetween(id<MTLBlitCommandEncoder> blit, Place from, MTLSize size, Place to);
 static inline BOOL holdsStencil(MTLPixelFormat format, MTLBlitOption options) {  // the bytes a copy with these options moves
     return format == MTLPixelFormatStencil8 || (format == MTLPixelFormatDepth32Float_Stencil8 && (options & MTLBlitOptionStencilFromDepthStencil));
@@ -72,6 +73,7 @@ void installIntelBlitEnds(void);
 // IntelDepthCopies.m
 void rewriteCopied(id<MTLBlitCommandEncoder> blit, Place to, MTLSize size, MTLBlitOption options);
 BOOL copiesFaceTooEarly(Place from);
+BOOL losesFacesToCopies(id<MTLTexture> into);
 void copyAfterEmptyPass(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> cube, void (^copy)(id<MTLBlitCommandEncoder> encoder));
 void emptyPassOnFirstSlice(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture);
 void settleDepth(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture);

@@ -50,7 +50,7 @@ static NSUInteger columnsToSplitOff(Place from, MTLSize size) {
     const BOOL goesWrong = inBlock % 2 && size.width >= kBlock && inBlock + size.width < 2 * kBlock;
     return goesWrong && from.texture.pixelFormat == MTLPixelFormatDepth16Unorm && isIvyBridgeDriver() ? kBlock - inBlock : 0;
 }
-static void driverToBuffer(id blit, Place from, MTLSize size, Rows to, MTLBlitOption options) {
+void driverToBuffer(id<MTLBlitCommandEncoder> blit, Place from, MTLSize size, Rows to, MTLBlitOption options) {
     const NSUInteger columns = columnsToSplitOff(from, size);
     if (columns) {
         driverToBuffer(blit, from, MTLSizeMake(columns, size.height, size.depth), to, options);
@@ -114,9 +114,13 @@ static void toTexture(id self, SEL _cmd, id buffer, NSUInteger offset, NSUIntege
         copyToTexture(self, from, size, startOf(temporary), options);  // not driverToTexture: the copy before may have to wait
         return copyBetween(self, startOf(temporary), size, to);
     }
-    driverToTexture(self, from, size, to, options);
-    rewriteCopied(self, to, size, options);
-    textureWrittenByBlit(self, to.texture);
+    void (^copy)(id<MTLBlitCommandEncoder>) = ^(id<MTLBlitCommandEncoder> encoder) {
+        driverToTexture(encoder, from, size, to, options);
+        rewriteCopied(encoder, to, size, options);
+        textureWrittenByBlit(encoder, to.texture);
+    };
+    if (!losesFacesToCopies(to.texture)) return copy(self);
+    afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) { copyAfterEmptyPass(commandBuffer, to.texture, copy); });
 }
 
 // On Ivy Bridge only the first row of stencil arrives in a buffer whose rows are longer than the region's: rows go one by one. (n49, s62)
@@ -216,8 +220,8 @@ static void between(id self, SEL _cmd, id source, NSUInteger sourceSlice, NSUInt
     if (waitsForHiZ(self, from) || waitsForHiZ(self, to))
         return afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) { copyInNextEncoder(commandBuffer, options); });
     const BOOL onlyStencil = options & MTLBlitOptionStencilFromDepthStencil, isCombined = to.texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
+    const BOOL depthInRows = !onlyStencil && writesPastDepth(to, size);
     void (^copy)(id<MTLBlitCommandEncoder>) = ^(id<MTLBlitCommandEncoder> encoder) {
-        const BOOL depthInRows = !onlyStencil && writesPastDepth(to, size);
         if (depthInRows) copyDepthRows(encoder, from, size, to);
         if (depthInRows && (onlyDepth || !isCombined)) return;
         const MTLBlitOption planes = depthInRows ? MTLBlitOptionStencilFromDepthStencil : options;
@@ -225,8 +229,12 @@ static void between(id self, SEL _cmd, id source, NSUInteger sourceSlice, NSUInt
         rewriteCopied(encoder, to, size, planes);
         textureWrittenByBlit(encoder, to.texture);
     };
-    if (!copiesFaceTooEarly(from)) return copy(self);
-    afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) { copyAfterEmptyPass(commandBuffer, from.texture, copy); });
+    const BOOL losesTarget = !depthInRows && losesFacesToCopies(to.texture);  // rows come through toTexture
+    if (!copiesFaceTooEarly(from) && !losesTarget) return copy(self);
+    afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) {
+        if (losesTarget && copiesFaceTooEarly(from)) emptyPassOnFirstSlice(commandBuffer, from.texture);
+        copyAfterEmptyPass(commandBuffer, losesTarget ? to.texture : from.texture, copy);
+    });
 }
 
 // The methods without options do in the driver what those with options do for MTLBlitOptionNone, so they go there.
