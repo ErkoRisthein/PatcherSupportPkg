@@ -1,8 +1,10 @@
 // s104-intel-depth-cube-copies: a copy out of a depth cube's face must hold what was last drawn into it. Ivy Bridge's driver brings a cube
 // up to date for copies only when its first face was drawn as well: a face drawn alone was copied as it was before (Chrome's
-// blitFramebuffer out of a cube map). Fix: LegacyMetalCompat/IntelDepthCopies.m. Checks: every face of cubes and cube arrays, with one and
-// four mip levels, drawn alone after a clear of that face or of all, copied into a texture and a buffer; and stencil of faces drawn alone,
-// into and out of buffers whose rows aren't aligned, which goes through a temporary texture (s41). Argument: GPU name.
+// blitFramebuffer out of a cube map), and lost by a copy into the first face; a copy into the drawn face was lost itself. Fix:
+// LegacyMetalCompat/IntelDepthCopies.m. Checks: every face of cubes and cube arrays, with one and four mip levels, drawn alone after a clear
+// of that face or of all, copied into a texture and a buffer; every face drawn alone before a copy into any face, of all or a part of it,
+// from a buffer and a texture; and stencil of faces drawn alone, into and out of buffers whose rows aren't aligned, which goes through a
+// temporary texture (s41). Argument: GPU name.
 #import "repro.h"
 
 enum { kSize = 16 };
@@ -20,6 +22,56 @@ static void pass(id<MTLCommandBuffer> cb, id<MTLTexture> texture, NSUInteger sli
     id<MTLRenderCommandEncoder> encoder = [cb renderCommandEncoderWithDescriptor:d];
     if (draw) draw(encoder);
     [encoder endEncoding];
+}
+
+// A face drawn alone, then a copy into one of the cube's faces: what both hold.
+static NSString *drawingOrCopyLost(id<MTLCommandQueue> queue, MTLPixelFormat format, id<MTLRenderPipelineState> pipeline, id<MTLDepthStencilState> writes, NSUInteger drawn,
+                                   NSUInteger copied, BOOL fromTexture, NSUInteger side) {
+    id<MTLDevice> dev = queue.device;
+    const float cleared = 1, isDrawn = 0.5f, isCopied = 0.25f;
+    const NSUInteger texel = format == MTLPixelFormatDepth16Unorm ? 2 : 4, bytesPerRow = kSize * texel, corner = (kSize - side) / 2;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:format size:kSize mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate, d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> cube = [dev newTextureWithDescriptor:d];
+    d.textureType = MTLTextureType2D;
+    id<MTLTexture> source = [dev newTextureWithDescriptor:d];
+    id<MTLBuffer> texels = [dev newBufferWithLength:bytesPerRow * kSize options:MTLResourceStorageModeShared], out[2];
+    for (NSUInteger i = 0; i < kSize * kSize; i++) texel == 2 ? (((uint16_t *)texels.contents)[i] = lrintf(isCopied * 65535)) : (((float *)texels.contents)[i] = isCopied);
+    const MTLOrigin origin = MTLOriginMake(0, 0, 0), place = MTLOriginMake(corner, corner, 0);
+    const MTLSize all = MTLSizeMake(kSize, kSize, 1), part = MTLSizeMake(side, side, 1);
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    for (NSUInteger i = 0; i < 6; i++) pass(cb, cube, i, MTLLoadActionClear, nil);
+    pass(cb, cube, drawn, MTLLoadActionLoad, ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder setRenderPipelineState:pipeline];
+        [encoder setDepthStencilState:writes];
+        [encoder setVertexBytes:&isDrawn length:sizeof isDrawn atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    });
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (fromTexture) {
+        [blit copyFromBuffer:texels sourceOffset:0 sourceBytesPerRow:bytesPerRow sourceBytesPerImage:bytesPerRow * kSize sourceSize:all toTexture:source
+            destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
+        [blit copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:part toTexture:cube destinationSlice:copied destinationLevel:0
+            destinationOrigin:place];
+    } else {
+        [blit copyFromBuffer:texels sourceOffset:0 sourceBytesPerRow:bytesPerRow sourceBytesPerImage:bytesPerRow * kSize sourceSize:part toTexture:cube
+            destinationSlice:copied destinationLevel:0 destinationOrigin:place];
+    }
+    for (int i = 0; i < 2; i++) {
+        out[i] = [dev newBufferWithLength:bytesPerRow * kSize options:MTLResourceStorageModeShared];
+        [blit copyFromTexture:cube sourceSlice:i ? copied : drawn sourceLevel:0 sourceOrigin:origin sourceSize:all toBuffer:out[i] destinationOffset:0
+            destinationBytesPerRow:bytesPerRow destinationBytesPerImage:bytesPerRow * kSize];
+    }
+    [blit endEncoding];
+    if (!reproRun(cb)) return cb.error.localizedDescription ?: @"the commands failed";
+    for (int i = 0; i < 2; i++) for (NSUInteger y = 0; y < kSize; y++) for (NSUInteger x = 0; x < kSize; x++) {
+        const NSUInteger face = i ? copied : drawn, at = y * kSize + x;
+        const BOOL inCopy = face == copied && x >= corner && x < corner + side && y >= corner && y < corner + side;
+        const float want = inCopy ? isCopied : face == drawn ? isDrawn : cleared;
+        const float got = texel == 2 ? ((uint16_t *)out[i].contents)[at] / 65535.f : ((float *)out[i].contents)[at];
+        if (fabsf(got - want) > 1e-4f) return [NSString stringWithFormat:@"face %lu (%lu,%lu) is %.4f, want %.4f", face, x, y, got, want];
+    }
+    return nil;
 }
 
 // Stencil of a face drawn alone, copied into a buffer, replaced from another and read back, with rows that aren't a multiple of 256.
@@ -132,10 +184,22 @@ int main(int argc, char **argv) { @autoreleasepool {
             checks++;
         }
     }
+    for (int f = 0; f < 2; f++) {
+        MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+        p.vertexFunction = [library newFunctionWithName:@"full"], p.depthAttachmentPixelFormat = formats[f];
+        id<MTLRenderPipelineState> pipeline = [dev newRenderPipelineStateWithDescriptor:p error:&error];
+        if (!pipeline) return FAIL(bug, "%s: %s", name, error.localizedDescription.UTF8String);
+        for (NSUInteger drawn = 0; drawn < 6; drawn++) for (NSUInteger copied = 0; copied < 6; copied++) for (int kind = 0; kind < 4; kind++, checks++) @autoreleasepool {
+            const BOOL fromTexture = kind & 1, whole = kind & 2;
+            NSString *wrong = drawingOrCopyLost(queue, formats[f], pipeline, writes, drawn, copied, fromTexture, whole ? kSize : 6);
+            if (wrong) return FAIL(bug, "%s: %s cube, face %lu drawn alone, then a %s copied into %s of face %lu: %s", name, f ? "Depth16Unorm" : "Depth32Float", drawn,
+                                   fromTexture ? "texture" : "buffer", whole ? "all" : "a part", copied, wrong.UTF8String);
+        }
+    }
     const MTLPixelFormat packed[] = {MTLPixelFormatDepth32Float_Stencil8, MTLPixelFormatDepth24Unorm_Stencil8};
     for (int f = 0; f < 1 + dev.depth24Stencil8PixelFormatSupported; f++) for (int s = 0; s < 2; s++) for (NSUInteger slice = 0; slice < shapes[s].slices; slice++, checks++) {
         NSString *wrong = stencilWrong(queue, packed[f], shapes[s], slice);
         if (wrong) return FAIL(bug, "%s: %s %s, slice %lu: %s", name, f ? "Depth24Unorm_Stencil8" : "Depth32Float_Stencil8", shapes[s].name, slice, wrong.UTF8String);
     }
-    return PASS(bug, "%s: %d copies of faces drawn alone hold what was drawn", name, checks);
+    return PASS(bug, "%s: %d copies out of and into cubes with a face drawn alone hold what they should", name, checks);
 }}
