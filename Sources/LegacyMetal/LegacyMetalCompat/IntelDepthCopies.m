@@ -143,7 +143,7 @@ void rewriteCopied(id<MTLBlitCommandEncoder> encoder, Place to, MTLSize size, MT
     afterBlit(encoder, NO, ^(id<MTLCommandBuffer> commandBuffer) {
         Rows depthRows = tightRows(texture.device, size, depthBytes(format)), stencilRows = tightRows(texture.device, size, 1);
         blit(commandBuffer, ^(id<MTLBlitCommandEncoder> copies) {
-            if (depth) driverToBuffer(copies, to, size, depthRows, depthOnly(format));  // an empty pass here would draw over what was copied (s104)
+            if (depth) copyToBuffer(copies, to, size, depthRows, depthOnly(format));
             if (stencil) copyToBuffer(copies, to, size, stencilRows, stencilOnly(format));
         });
         if (depth) drawDepth(commandBuffer, depthRows, size, to);
@@ -152,26 +152,12 @@ void rewriteCopied(id<MTLBlitCommandEncoder> encoder, Place to, MTLSize size, MT
     });
 }
 
-// On Ivy Bridge the driver brings a cube's depth up to date for a copy only when its first face was drawn since the last time: a face drawn
-// alone is copied as it was before, and lost by a copy into the first face. An empty pass on the first face before the copy helps. (s104)
-static BOOL updatesWithFirstFace(id<MTLTexture> texture) {
-    return isCube(texture) && isIvyBridgeDriver() && hasHiZ(texture) && texture.pixelFormat != MTLPixelFormatStencil8 &&
-           (texture.usage & MTLTextureUsageRenderTarget) && !texture.parentTexture;
-}
-BOOL copiesFaceTooEarly(Place from) { return from.slice && updatesWithFirstFace(from.texture); }
-// Not with stencil: passes on such a cube draw into a temporary, which is copied into it, so none of its faces has a drawing to lose.
-BOOL losesFacesToCopies(id<MTLTexture> into) { return into.pixelFormat != MTLPixelFormatDepth32Float_Stencil8 && updatesWithFirstFace(into); }
 void emptyPassOnFirstSlice(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture) {
     MTLRenderPassDescriptor *empty = [MTLRenderPassDescriptor renderPassDescriptor];
     empty.depthAttachment.texture = texture;
     empty.depthAttachment.loadAction = MTLLoadActionLoad;
     empty.depthAttachment.storeAction = MTLStoreActionStore;
     [[commandBuffer renderCommandEncoderWithDescriptor:empty] endEncoding];
-}
-void copyAfterEmptyPass(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> cube, void (^copy)(id<MTLBlitCommandEncoder> encoder)) {
-    emptyPassOnFirstSlice(commandBuffer, cube);
-    blit(commandBuffer, copy);
-    report("empty pass on a depth cube's first face before a copy");
 }
 
 // Before the next copy or compute read of a texture the kernel driver writes what passes left in the HiZ out, over all levels: a copy of

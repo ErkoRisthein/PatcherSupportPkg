@@ -114,7 +114,9 @@ static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) 
     BOOL depthAdded = pass.hasStencil && !pass.hasDepth && attachDepthWithStencil(&pass);
     if (pass.hasDepth || depthAdded) {
         attachOwnersOfViews(&pass);
-        prepareDepthLevel(self, currentPass(&pass).depthAttachment.texture, currentPass(&pass).depthAttachment.level);
+        MTLRenderPassDepthAttachmentDescriptor *depth = currentPass(&pass).depthAttachment;
+        prepareDepthLevel(self, depth.texture, depth.level);
+        drawFirstFaceBefore(self, depth.texture, depth.level, depth.slice);
     }
     id<MTLRenderCommandEncoder> encoder = originalEncoder(self, _cmd, currentPass(&pass));
     if (!encoder) return nil;
@@ -176,6 +178,7 @@ static void makeParts(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
 void installIntelRenderPasses(void) {
     if (originalEncoder || !objc_getClass(kCommandBuffer) || switchedOff("LEGACY_METAL_INTEL_PASSES")) return;
     installIntelStencilTargets();
+    installIntelDepthTargets();
     originalEncoder = (void *)replaceMethod(kCommandBuffer, "renderCommandEncoderWithDescriptor:", (IMP)renderEncoder);
     originalEndEncoding = (void *)replaceMethod(kEncoder, "endEncoding", (IMP)endEncoding);
     originalSetColorStoreAction = (void *)replaceMethod(kEncoder, "setColorStoreAction:atIndex:", (IMP)setColorStoreAction);

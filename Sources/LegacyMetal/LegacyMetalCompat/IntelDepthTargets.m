@@ -94,3 +94,36 @@ void attachOwnersOfViews(IntelPass *pass) {
     if (pass->hasStencil) attachOwner(changed.stencilAttachment);
     report("depth attached as the texture that a view shows");
 }
+
+// On Ivy Bridge copies and kernels find a depth cube as it was before, unless its first face was drawn since the last of them: only then does
+// the kernel driver write out what is still in the HiZ. So the first face gets an empty pass before a pass on another. (s104)
+static const void *kFirstFaceDrawnKey = &kFirstFaceDrawnKey;  // of a command buffer: the cubes, since its last copy or compute encoder
+static _Atomic BOOL anyDepthCubes;  // most apps never have any
+void drawFirstFaceBefore(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level, NSUInteger slice) {
+    id<MTLTexture> cube = rootTexture(texture, &level, &slice);
+    if (!isIvyBridgeDriver() || !isCube(cube) || cube.pixelFormat == MTLPixelFormatStencil8 || !hasHiZ(cube)) return;
+    NSHashTable *drawn = objc_getAssociatedObject(commandBuffer, kFirstFaceDrawnKey);
+    if (slice && ![drawn containsObject:cube]) {
+        report("empty pass on a depth cube's first face before one on another");
+        return emptyPassOnFirstSlice(commandBuffer, cube);  // comes here, too
+    }
+    if (slice) return;
+    if (!drawn) drawn = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+    [drawn addObject:cube];
+    objc_setAssociatedObject(commandBuffer, kFirstFaceDrawnKey, drawn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    anyDepthCubes = YES;
+}
+static void forgetFirstFacesAt(const char *selector) {
+    Method method = class_getInstanceMethod(objc_getClass("MTLIGAccelCommandBuffer"), sel_registerName(selector));
+    if (!method) return;
+    SEL _cmd = method_getName(method);
+    id (*original)(id, SEL) = (void *)method_getImplementation(method);
+    method_setImplementation(method, imp_implementationWithBlock(^(id self) {
+        if (anyDepthCubes) objc_setAssociatedObject(self, kFirstFaceDrawnKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return original(self, _cmd);
+    }));
+}
+void installIntelDepthTargets(void) {
+    forgetFirstFacesAt("blitCommandEncoder");
+    forgetFirstFacesAt("computeCommandEncoder");
+}
