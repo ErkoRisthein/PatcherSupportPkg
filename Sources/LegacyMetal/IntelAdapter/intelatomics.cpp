@@ -8925,6 +8925,25 @@ static void hookMayMove(void *iCBE) {
     if (entry) originalMayMove = (decltype(originalMayMove))hookFunction(entry, (void *)mayMove, prologue, sizeof prologue);
     if (logging()) fprintf(stderr, "[inteltex] iCBE CanBeSinked %s\n", originalMayMove ? "hooked" : "NOT hooked");
 }
+// iCBE's last step reorders the finished instructions (USC::ISAScheduler). It notes the flags an instruction uses in groups of eight lanes: of a
+// copy from or to a whole flag register, one lane wide itself, only the first group. A kernel that picks a texture or a sampler at run time saves
+// the flags, finds the first lane and puts them back; a comparison of the other lanes went past the save, its result was lost and older flags
+// decided for those lanes (i139). Now such a copy uses all four groups. A register range: its first group, their number and their type.
+enum { kRangeStart = 8, kRangeCount = 9, kRangeType = 10, kFlagGroups = 0x1a, kGroupsOfFlagRegister = 4 };
+static void (*originalNoteRegisters)(unsigned char *operand, int which, const void *instruction, void *decoder);
+static void noteRegisters(unsigned char *operand, int which, const void *instruction, void *decoder) {
+    originalNoteRegisters(operand, which, instruction, decoder);
+    if (operand[kRangeType] != kFlagGroups) return;
+    operand[kRangeStart] &= ~(kGroupsOfFlagRegister - 1);
+    operand[kRangeCount] = kGroupsOfFlagRegister;
+}
+static void hookNoteRegisters(void *iCBE) {
+    if (disabled("INTEL_FLAG_COPY_FIX")) return;
+    unsigned char *entry = (unsigned char *)dlsym(iCBE, "_ZN3USC12ISAScheduler9COpndInfo21InitializeRegIteratorENS0_11OpndRegTypeEPKNS0_9CInstInfoERNS_"
+                                                        "25CGen6EUInstructionDecoderE");
+    if (entry) originalNoteRegisters = (decltype(originalNoteRegisters))hookFunction(entry, (void *)noteRegisters);
+    if (logging()) fprintf(stderr, "[inteltex] iCBE InitializeRegIterator %s\n", originalNoteRegisters ? "hooked" : "NOT hooked");
+}
 static void installICBEHook() {
     static bool done;
     if (done) return;
@@ -8934,7 +8953,7 @@ static void installICBEHook() {
         void *h = dlopen(path, RTLD_NOLOAD | RTLD_LAZY);
         if (!h) h = dlopen(path, RTLD_LAZY);
         unsigned char *entry = h ? (unsigned char *)dlsym(h, "CompilePixelShaderOpenGL") : nullptr;
-        if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h);
+        if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h);
         if (entry) originalCompilePixelShaderIVB = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShaderIVB);
         if (logging()) fprintf(stderr, "[inteltex] Ivy Bridge iCBE CompilePixelShaderOpenGL %s\n", originalCompilePixelShaderIVB ? "hooked" : "NOT hooked");
         return;
@@ -8944,7 +8963,7 @@ static void installICBEHook() {
     for (const char *path : kICBEPaths) if ((h = dlopen(path, RTLD_NOLOAD | RTLD_LAZY))) break;
     for (const char *path : kICBEPaths) if (!h && (h = dlopen(path, RTLD_LAZY))) break;  // the plugin loads it on demand
     unsigned char *entry = h ? (unsigned char *)dlsym(h, "CompilePixelShaderOpenGL") : nullptr;
-    if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h);
+    if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h);
     if (entry) originalCompilePixelShader = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShader);
     if (logging()) fprintf(stderr, "[inteltex] iCBE CompilePixelShaderOpenGL %s\n", originalCompilePixelShader ? "hooked" : "NOT hooked");
 }
