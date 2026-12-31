@@ -91,7 +91,7 @@ Binary patches to the AMD compiler library, made by `libAMDIL902/make_parser_fix
 | c05 | The bit-field-extract combine reads an operand of a node the DAG has folded into a constant, and the compiler service crashes. | Patch 6: the combine gives up there. The AMD adapter's list of known libAMDIL902 builds includes the patched ones. | `PARSERFIX_SKIP_BFE_GUARD=1` |
 | i115 | A texel offset calculated in the shader is ignored in a sample with explicit gradients (always -1, -1) or with a minimum level (mostly 0, 0); constant offsets are right. | Patch 7: the computed offset is found with the same count of arguments as a constant one. | `PARSERFIX_SKIP_COMPUTED_OFFSET=1` |
 | i115 | Trilinear samplers written in a shader blend only in the middle between two mip levels, as the app's did before s19. | Patch 8: the shortcut (`PERF_MIP`) stays off. | `PARSERFIX_SKIP_EXACT_TRILINEAR=1` |
-| a44, n77 | From a pointer that is chosen between two buffers, or walks through one (`p[-1]`, `*--p`), a negative index reads 0 and writes are lost: the index goes into the address as an unsigned 32-bit number. | Patch 9: an index that can be negative is added to the pointer first. | `PARSERFIX_SKIP_NEGATIVE_INDEX=1` (build) |
+| a44, n77 | From a pointer that is chosen between two buffers, or walks through one (`p[-1]`, `*--p`), a negative index reads 0 and writes are lost: the index goes into the address as an unsigned 32-bit number. | Patch 9: an index that can be negative is added to the pointer first. | `PARSERFIX_SKIP_NEGATIVE_INDEX=1` |
 
 riptidewave93 ported and tested patches 2-4 on a Mac Pro 6,1.
 
