@@ -2414,6 +2414,112 @@ static LLVMValueRef bytesBefore(Gen &g, LLVMBuilderRef b, LLVMValueRef pointer) 
     }
     return bytes;
 }
+// ---- copies of arrays of textures ----------------------------------------------------------------------------------------
+// A function that takes an array of textures by value (or `array<...> t = u;`) copies its handles into a variable, and an element at a
+// computed place is read from there. The fixes below look for the argument: levels and formats of such textures stayed wrong, and
+// atomics on them didn't compile. The argument never changes and each store puts back what it has at the same place, so the
+// variable is the argument. Only for writable textures. NVAIR_TEXTURE_ARRAY_COPIES. (n108, n113)
+static bool onlyHandles(LLVMTypeRef type) {
+    if (LLVMGetTypeKind(type) == LLVMPointerTypeKind) return LLVMGetPointerAddressSpace(type) == 1;
+    if (LLVMGetTypeKind(type) == LLVMArrayTypeKind) return onlyHandles(LLVMGetElementType(type));
+    if (LLVMGetTypeKind(type) != LLVMStructTypeKind || !LLVMCountStructElementTypes(type)) return false;
+    for (unsigned i = 0; i < LLVMCountStructElementTypes(type); i++)
+        if (!onlyHandles(LLVMStructGetTypeAtIndex(type, i))) return false;
+    return true;
+}
+static LLVMValueRef variableAt(LLVMValueRef pointer, long long *bytes) {  // what it points into and how far, -1: not a constant
+    *bytes = 0;
+    for (; LLVMIsAGetElementPtrInst(pointer) || LLVMIsACastInst(pointer); pointer = LLVMGetOperand(pointer, 0)) {
+        if (!LLVMIsAGetElementPtrInst(pointer)) continue;
+        LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(LLVMGetOperand(pointer, 0)));
+        for (int i = 1; i < LLVMGetNumOperands(pointer); i++) {
+            LLVMValueRef index = LLVMGetOperand(pointer, (unsigned)i);
+            const bool isConstant = LLVMIsAConstantInt(index) && LLVMConstIntGetZExtValue(index) < 4096;
+            const unsigned at = isConstant ? (unsigned)LLVMConstIntGetZExtValue(index) : 0;
+            if (!isConstant) *bytes = -1;
+            if (i > 1 && LLVMGetTypeKind(type) == LLVMStructTypeKind) {
+                for (unsigned k = 0; k < at && *bytes >= 0; k++) *bytes += bytesOfHandles(LLVMStructGetTypeAtIndex(type, k));
+                type = LLVMStructGetTypeAtIndex(type, at);
+                continue;
+            }
+            if (i > 1) type = LLVMGetElementType(type);
+            if (*bytes >= 0) *bytes += at * (long long)bytesOfHandles(type);
+        }
+    }
+    return pointer;
+}
+// The array that a variable is a copy of, or null; for one of `arrays` itself (copies: null) that array, if it's only read. copies: the
+// instructions that fill the variable
+static LLVMValueRef onlyCopyOf(LLVMValueRef variable, const std::set<LLVMValueRef> &arrays, std::vector<LLVMValueRef> *copies) {
+    LLVMValueRef original = copies ? nullptr : variable;
+    std::vector<LLVMValueRef> pointers = {variable};
+    std::set<LLVMValueRef> seen = {variable};
+    const auto isSame = [&](LLVMValueRef to, LLVMValueRef from) {
+        long long toBytes, fromBytes;
+        LLVMValueRef source = variableAt(from, &fromBytes);
+        if (!copies || variableAt(to, &toBytes) != variable || toBytes < 0 || toBytes != fromBytes || !arrays.count(source) || (original && original != source)) return false;
+        original = source;
+        return true;
+    };
+    for (size_t i = 0; i < pointers.size(); i++)
+        for (LLVMUseRef u = LLVMGetFirstUse(pointers[i]); u; u = LLVMGetNextUse(u)) {
+            LLVMValueRef user = LLVMGetUser(u), callee = LLVMIsACallInst(user) ? calledFunction(user) : nullptr;
+            const char *name = callee ? LLVMGetValueName(callee) : "";
+            if (LLVMIsALoadInst(user)) continue;
+            if (LLVMIsAGetElementPtrInst(user) || LLVMIsACastInst(user) || LLVMIsAPHINode(user) || LLVMIsASelectInst(user)) {
+                if (LLVMGetTypeKind(LLVMTypeOf(user)) != LLVMPointerTypeKind) return nullptr;
+                if (seen.insert(user).second) pointers.push_back(user);
+            } else if (LLVMIsAStoreInst(user)) {
+                LLVMValueRef value = LLVMGetOperand(user, 0);
+                while (LLVMIsACastInst(value)) value = LLVMGetOperand(value, 0);
+                if (value == pointers[i] || !LLVMIsALoadInst(value) || !onlyHandles(LLVMTypeOf(value)) || !isSame(LLVMGetOperand(user, 1), LLVMGetOperand(value, 0))) return nullptr;
+                copies->push_back(user);
+            } else if (startsWith(name, "llvm.memcpy.") || startsWith(name, "llvm.memmove.")) {
+                if (LLVMGetOperand(user, 0) != pointers[i]) continue;  // copied from here
+                if (!isSame(LLVMGetOperand(user, 0), LLVMGetOperand(user, 1))) return nullptr;
+                copies->push_back(user);
+            } else if (startsWith(name, "llvm.lifetime.")) {
+                if (copies) copies->push_back(user);
+            } else return nullptr;
+        }
+    return original;
+}
+static unsigned readArraysNotCopies(LLVMModuleRef module, Gen &g) {
+    unsigned fixed = 0;
+    for (const char *list : {"air.kernel", "air.fragment", "air.vertex"})
+        for (EntryPoint &entry : entryPoints(module, list)) {
+            if (isDriversOwn(entry.function)) continue;
+            std::set<LLVMValueRef> arrays;
+            for (LLVMValueRef arg : entry.args) {
+                std::vector<LLVMValueRef> f = metadataOperands(arg);
+                if (f.size() < 2 || !LLVMIsAConstantInt(f[0]) || !isString(f[1], "air.texture") || metadataFieldAfter(f, "air.location_index", 2) < 2) continue;
+                if (std::none_of(f.begin(), f.end(), [](LLVMValueRef v) { return isString(v, "air.write") || isString(v, "air.read_write"); })) continue;
+                LLVMValueRef array = LLVMGetParam(entry.function, (unsigned)LLVMConstIntGetZExtValue(f[0]));
+                LLVMTypeRef type = LLVMTypeOf(array);
+                if (LLVMGetTypeKind(type) == LLVMPointerTypeKind && !LLVMGetPointerAddressSpace(type) && onlyHandles(LLVMGetElementType(type)) && onlyCopyOf(array, arrays, nullptr)) arrays.insert(array);
+            }
+            for (bool again = !arrays.empty(); again;) {  // a copy of a copy is one of the array after that
+                again = false;
+                std::vector<LLVMValueRef> variables;
+                for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(entry.function); bb; bb = LLVMGetNextBasicBlock(bb))
+                    for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst))
+                        if (LLVMIsAAllocaInst(inst) && onlyHandles(LLVMGetAllocatedType(inst))) variables.push_back(inst);
+                for (LLVMValueRef variable : variables) {
+                    std::vector<LLVMValueRef> copies;
+                    LLVMValueRef array = onlyCopyOf(variable, arrays, &copies);
+                    if (!array || bytesOfHandles(LLVMGetAllocatedType(variable)) != bytesOfHandles(LLVMGetElementType(LLVMTypeOf(array)))) continue;
+                    for (LLVMValueRef copy : copies) LLVMInstructionEraseFromParent(copy);
+                    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+                    LLVMPositionBuilderBefore(b, variable);
+                    LLVMReplaceAllUsesWith(variable, LLVMBuildBitCast(b, array, LLVMTypeOf(variable), ""));
+                    LLVMDisposeBuilder(b);
+                    LLVMInstructionEraseFromParent(variable);
+                    fixed++, again = true;
+                }
+            }
+        }
+    return fixed;
+}
 // An array's hidden buffer has a description for each element. This is the one of the element at `pointer`.
 static LLVMValueRef elementDescription(Gen &g, LLVMBuilderRef b, LLVMValueRef descriptions, LLVMValueRef pointer) {
     LLVMValueRef word = LLVMBuildMul(b, LLVMBuildLShr(b, bytesBefore(g, b, pointer), g.c64(3), ""), g.c64(kTexAtomicWords), "");
@@ -5058,6 +5164,7 @@ static const ModuleFix kModuleFixes[] = {
     {"NVAIR_SIMD_GROUPS", buildGroupFunctions, "[nvair] %u SIMD-group function(s) built from votes\n", true},
     {"NVAIR_CALL_CHAIN_LOOP", rollCallChains, "[nvair] %u chain(s) of calls to a large function made loops\n", true},
     {"NVAIR_INLINE_ASM_FIX", [](LLVMModuleRef m, Gen &) { return dropUnusedInlineAsmCalls(m); }, "[nvair] %u inline asm call(s) dropped\n", false},
+    {"NVAIR_TEXTURE_ARRAY_COPIES", readArraysNotCopies, "[nvair] %u copied array(s) of textures read from the argument\n", false},  // before the next two
     {"NVAIR_HELPER_ARRAYS_FIX", keepArraysInRegisters, "[nvair] %u small private array(s) kept in registers\n", false},  // before the next, which leaves casts
     {"NVAIR_ARRAY_STRUCT_FIX", unwrapArrayStructs, "[nvair] %u private array(s) in a struct (metal::array) made plain arrays\n", false},  // before the private-array fixes
     {"NVAIR_LARGE_CONSTANT_FIX", moveLargeConstants, "[nvair] %u constant pointer(s) made device pointers\n", false},  // before the hidden arguments
