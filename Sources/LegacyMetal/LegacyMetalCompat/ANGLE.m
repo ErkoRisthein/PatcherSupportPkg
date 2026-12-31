@@ -79,9 +79,10 @@ static BOOL isForSubgroupsOrSwizzles(MTLGPUFamily family, const void *caller) {
 
 static BOOL (*originalSupportsFamily)(id, SEL, MTLGPUFamily);
 // Whatever other GPUs the Mac has: the browser has chosen this one already. In Safari on a MacBook Pro with two it is the integrated one.
-static BOOL supportsFamily(id self, SEL _cmd, MTLGPUFamily family) {
+static BOOL supportsFamily(__unsafe_unretained id self, SEL _cmd, MTLGPUFamily family) {
     const void *address = __builtin_return_address(0);
     const Asker asker = askerAt(address);
+    if (!asker) return originalSupportsFamily(self, _cmd, family);
     const BOOL forDawnsExtras = asker & AskedByChromium && isForSubgroupsOrSwizzles(family, address);
     if (asker & AskedByANGLE) chooseFeatures(asker, !originalSupportsFamily(self, _cmd, MTLGPUFamilyMac2));
     if (originalSupportsFamily(self, _cmd, family)) return YES;

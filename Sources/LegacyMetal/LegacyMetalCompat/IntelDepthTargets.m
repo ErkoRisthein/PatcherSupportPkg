@@ -22,14 +22,17 @@ static BOOL needsMoreMantissa(double depth) {
 }
 static BOOL clearGoesWrong(MTLRenderPassDescriptor *pass) {
     MTLRenderPassDepthAttachmentDescriptor *depth = pass.depthAttachment;
-    if (!depth.texture || depth.loadAction != MTLLoadActionClear || pass.renderTargetArrayLength > 1) return NO;
+    if (depth.loadAction != MTLLoadActionClear) return NO;
+    const BOOL needsMore = needsMoreMantissa(depth.clearDepth);
+    if (!needsMore && !depth.slice && !depth.texture.parentTexture) return NO;  // most clears
+    if (pass.renderTargetArrayLength > 1) return NO;
     NSUInteger level = depth.level, slice = depth.slice;
     id<MTLTexture> target = rootTexture(depth.texture, &level, &slice);
     MTLPixelFormat format = target.pixelFormat;
     BOOL isFloat = format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth32Float_Stencil8;
     if ((!isFloat && format != MTLPixelFormatDepth16Unorm) || !hasHiZ(target)) return NO;
     BOOL losesClear = isIvyBridgeDriver() && slice && (isCube(target) || target.mipmapLevelCount > 1);
-    return losesClear || (isFloat && needsMoreMantissa(depth.clearDepth));
+    return losesClear || (isFloat && needsMore);
 }
 
 static id<MTLRenderPipelineState> clearPipeline(id<MTLDevice> device, MTLRenderPassDescriptor *pass) {

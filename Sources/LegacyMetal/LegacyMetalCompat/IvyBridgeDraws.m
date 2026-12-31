@@ -110,14 +110,19 @@ static void drawIndexedPatchesIndirect(id self, SEL _cmd, NSUInteger controlPoin
 }
 
 // generate3DStateVF: walks a vertex function's inputs while their bit is set in a 32-bit mask that it reads again for each, and with all
-// 32 set it never stops. Bit 0 is cleared once the walk is past the first input. 33 inputs still draw wrong. (s88)
-enum { kInputMask = 0x3d99 };  // in the compiled vertex function
+// 32 set it never stops: after input 31 it asks for bit 0 again. That bit is cleared once the walk is past the first two inputs, or bit 1 if
+// there's an input 32 (31 attributes and both IDs, the most there can be), so that the walk takes it too. (s88)
+enum { kInputMask = 0x3d99, kInputs = 0x3d9d };  // in the compiled vertex function
+typedef struct __attribute__((packed)) { uint32_t attribute, columns, kind; uint8_t isInteger; } VertexInput;  // attribute and columns are -1 for IDs
 static ptrdiff_t vertexStageOffset;
-static __thread uint8_t *fullMask;  // that of the function this thread's driver is walking
+static __thread uint8_t *fullMask, bitToClear;  // of the function this thread's driver is walking
+static __thread uint32_t firstAttribute;
 static id (*originalAttribute)(id, SEL, NSUInteger);
 static id attributeAtIndex(id self, SEL _cmd, NSUInteger index) {
-    if (fullMask) *fullMask &= ~1;
-    fullMask = NULL;
+    if (fullMask && index != firstAttribute) {
+        *fullMask &= ~bitToClear;
+        fullMask = NULL;
+    }
     return originalAttribute(self, _cmd, index);
 }
 static BOOL (*originalVertexFetch)(id, SEL, void *);
@@ -131,12 +136,14 @@ static BOOL generateVertexFetch(id self, SEL _cmd, void *state) {
         os_unfair_lock_unlock(&lock);
         return originalVertexFetch(self, _cmd, state);
     }
+    const VertexInput *inputs = (const VertexInput *)(function + kInputs);
+    firstAttribute = inputs[0].attribute, bitToClear = inputs[32].columns ? 1 << 1 : 1 << 0;
     fullMask = function + kInputMask;
     BOOL generated = originalVertexFetch(self, _cmd, state);
     fullMask = NULL;
     memcpy(function + kInputMask, &mask, sizeof mask);
     os_unfair_lock_unlock(&lock);
-    report("vertex function with 32 inputs");
+    report("vertex function with 32 or 33 inputs");
     return generated;
 }
 

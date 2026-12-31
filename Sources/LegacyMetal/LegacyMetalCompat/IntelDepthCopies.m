@@ -1,5 +1,6 @@
 // Copies into and out of depth and stencil textures on the Haswell and Ivy Bridge drivers.
 #import "IntelDrivers.h"
+#include <os/lock.h>
 
 static NSString *const kSource =
     @"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -38,9 +39,85 @@ static id<MTLFunction> function(id<MTLDevice> device, NSString *name) {
     id<MTLLibrary> library = madeOnce(@"depth copies", ^id { return [device newLibraryWithSource:kSource options:nil error:nil]; });
     return [library newFunctionWithName:name];
 }
-static Rows tightRows(id<MTLDevice> device, MTLSize size, NSUInteger bytesPerTexel) {
-    NSUInteger bytesPerRow = size.width * bytesPerTexel, bytes = bytesPerRow * size.height;
-    return (Rows){[device newBufferWithLength:bytes options:MTLResourceStorageModePrivate], 0, bytesPerRow, bytes};
+
+// The rows of a step in between go into a private buffer. Making one takes longer than the copy it's for (90 us for 1 MB, 600 for 4), so they
+// are used again once their command buffer is done, also if it failed. A few are kept, for a second at most; one whose command buffer is never
+// committed goes with it. The copies of a command buffer share one, each with a part of its own: the second half of a copy may have to wait for
+// others, asked for later, that take the HiZ of its level first. Once both halves are encoded the next copy gets the same part on Ivy Bridge,
+// whose driver ends every copy and encoder with a full wait. Haswell's has some copies made by another engine of the GPU, beside the drawing.
+enum { kMostIdleBuffers = 4, kMostIdleBytes = 64 << 20, kLeastBufferBytes = 64 << 10, kMostSharedBytes = 4 << 20, kPartAlignment = 256 };
+static NSMutableArray<id<MTLBuffer>> *idleBuffers;
+static uint64_t timesGivenBack;
+static os_unfair_lock idleLock = OS_UNFAIR_LOCK_INIT;
+static id<MTLBuffer> takeIdleBuffer(id<MTLDevice> device, NSUInteger bytes) {
+    id<MTLBuffer> found;
+    os_unfair_lock_lock(&idleLock);
+    for (id<MTLBuffer> each in idleBuffers)
+        if (each.device == device && each.length >= bytes && each.length <= MAX(2 * bytes, (NSUInteger)kLeastBufferBytes)) found = each;
+    if (found) [idleBuffers removeObjectIdenticalTo:found];
+    os_unfair_lock_unlock(&idleLock);
+    return found;
+}
+static void dropIdleBuffers(uint64_t unlessGivenBackSince) {
+    os_unfair_lock_lock(&idleLock);
+    if (timesGivenBack == unlessGivenBackSince) idleBuffers = nil;
+    os_unfair_lock_unlock(&idleLock);
+}
+static void giveBack(id<MTLBuffer> buffer) {
+    os_unfair_lock_lock(&idleLock);
+    if (!idleBuffers) idleBuffers = [NSMutableArray array];
+    NSUInteger bytes = buffer.length;
+    for (id<MTLBuffer> each in idleBuffers) bytes += each.length;
+    if (idleBuffers.count < kMostIdleBuffers && bytes <= kMostIdleBytes) [idleBuffers addObject:buffer];
+    const uint64_t now = ++timesGivenBack;
+    os_unfair_lock_unlock(&idleLock);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ dropIdleBuffers(now); });
+}
+@interface IntelSharedRows : NSObject {
+    @public
+    id<MTLBuffer> buffer;
+    NSUInteger used;
+}
+@end
+@implementation IntelSharedRows
+@end
+static const void *kSharedRowsKey = &kSharedRowsKey;  // on a command buffer: the one it takes parts of
+static IntelSharedRows *shareRows(id<MTLCommandBuffer> commandBuffer, NSUInteger bytes) {
+    id<MTLDevice> device = commandBuffer.device;
+    id<MTLBuffer> buffer = takeIdleBuffer(device, bytes) ?: [device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    if (!buffer) return nil;
+    IntelSharedRows *shared = [IntelSharedRows new];
+    shared->buffer = buffer;
+    objc_setAssociatedObject(commandBuffer, kSharedRowsKey, shared, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> done) { giveBack(buffer); }];
+    return shared;
+}
+static id<MTLBuffer> bufferBetween(id<MTLCommandBuffer> commandBuffer, NSUInteger bytes, NSUInteger *offset) {
+    IntelSharedRows *shared = objc_getAssociatedObject(commandBuffer, kSharedRowsKey);
+    const NSUInteger length = shared ? shared->buffer.length : 0;
+    if (shared && shared->used + bytes > length) shared = nil;  // full: the next one has room for more copies
+    if (!shared) shared = shareRows(commandBuffer, MAX(bytes, length ? MIN(2 * length, (NSUInteger)kMostSharedBytes) : kLeastBufferBytes));
+    if (!shared) return nil;
+    *offset = shared->used;
+    shared->used += (bytes + kPartAlignment - 1) / kPartAlignment * kPartAlignment;
+    return shared->buffer;
+}
+static Rows tightRows(id<MTLBuffer> buffer, NSUInteger offset, MTLSize size, NSUInteger bytesPerTexel) {
+    return (Rows){buffer, offset, size.width * bytesPerTexel, size.width * bytesPerTexel * size.height};
+}
+static Rows rowsBetween(id<MTLCommandBuffer> commandBuffer, MTLSize size, NSUInteger bytesPerTexel) {
+    NSUInteger offset = 0;
+    id<MTLBuffer> buffer = bufferBetween(commandBuffer, size.width * bytesPerTexel * size.height, &offset);
+    return tightRows(buffer, offset, size, bytesPerTexel);
+}
+typedef struct { IntelSharedRows *shared; NSUInteger used; } Mark;
+static Mark markOfRows(id<MTLCommandBuffer> commandBuffer) {
+    IntelSharedRows *shared = objc_getAssociatedObject(commandBuffer, kSharedRowsKey);
+    return (Mark){shared, shared ? shared->used : 0};
+}
+static void reuseRowsSince(Mark mark, id<MTLCommandBuffer> commandBuffer) {
+    IntelSharedRows *shared = objc_getAssociatedObject(commandBuffer, kSharedRowsKey);
+    if (shared && isIvyBridgeDriver()) shared->used = shared == mark.shared ? mark.used : 0;
 }
 static MTLBlitOption depthOnly(MTLPixelFormat format) {
     return format == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
@@ -146,13 +223,16 @@ void rewriteCopied(id<MTLBlitCommandEncoder> encoder, Place to, MTLSize size, MT
         texture.textureType == MTLTextureType3D || !size.width || !size.height)
         return;
     afterBlit(encoder, NO, ^(id<MTLCommandBuffer> commandBuffer) {
-        Rows depthRows = tightRows(texture.device, size, depthBytes(format)), stencilRows = tightRows(texture.device, size, 1);
+        const Mark mark = markOfRows(commandBuffer);
+        const Rows depthRows = depth ? rowsBetween(commandBuffer, size, depthBytes(format)) : (Rows){0};
+        const Rows stencilRows = stencil ? rowsBetween(commandBuffer, size, 1) : (Rows){0};
         blit(commandBuffer, ^(id<MTLBlitCommandEncoder> copies) {
             if (depth) copyToBuffer(copies, to, size, depthRows, depthOnly(format));
             if (stencil) copyToBuffer(copies, to, size, stencilRows, stencilOnly(format));
         });
         if (depth) drawDepth(commandBuffer, depthRows, size, to);
         if (stencil) drawStencil(commandBuffer, stencilRows, size, to);
+        reuseRowsSince(mark, commandBuffer);
         report("copied %s written again by a pass", depth && stencil ? "depth and stencil" : depth ? "depth" : "stencil");
     });
 }
@@ -215,13 +295,18 @@ void copyStencilWithKernel(id<MTLBlitCommandEncoder> encoder, Place place, MTLSi
 }
 void copyDepthRows(id<MTLBlitCommandEncoder> encoder, Place from, MTLSize size, Place to) {
     if (!size.width || !size.height) return;
-    Rows rows = tightRows(to.texture.device, size, depthBytes(to.texture.pixelFormat));
+    id<MTLCommandBuffer> commandBuffer = [(id)encoder commandBuffer];
+    const Mark mark = markOfRows(commandBuffer);
+    Rows rows = rowsBetween(commandBuffer, size, depthBytes(to.texture.pixelFormat));
     copyToBuffer(encoder, from, size, rows, depthOnly(from.texture.pixelFormat));
     copyToTexture(encoder, rows, size, to, depthOnly(to.texture.pixelFormat));
+    if (!commandsWait(encoder)) reuseRowsSince(mark, commandBuffer);
 }
 // The driver's copy between textures writes stencil even when told to copy depth only, which clears the depth of deeper levels. (s90)
 void copyDepthThroughBuffer(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize size, Place to) {
+    const Mark mark = markOfRows(commandBuffer);
     blit(commandBuffer, ^(id<MTLBlitCommandEncoder> encoder) { copyDepthRows(encoder, from, size, to); });
+    reuseRowsSince(mark, commandBuffer);
 }
 // On Ivy Bridge the driver's copy of depth between textures takes the columns in fours, and twice as many as asked for: it writes over what is
 // to the right of the region. Beyond the edge of level 1 that's the smaller levels, beyond the other levels' it's nothing. (s118)
@@ -242,7 +327,8 @@ void copyStencilBetween(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize 
             [compute setTexture:stencilOf(to.texture, to.level, to.slice) atIndex:1];
             [compute setBytes:corners length:sizeof corners atIndex:0];
         });
-    Rows rows = tightRows(to.texture.device, size, 1);
+    const Mark mark = markOfRows(commandBuffer);
+    Rows rows = rowsBetween(commandBuffer, size, 1);
     const MTLBlitOption stencil = stencilOnly(to.texture.pixelFormat);
     if (readsWithKernel) runStencilKernelOnRows(commandBuffer, @"readStencil", from, size, rows);
     else blit(commandBuffer, ^(id<MTLBlitCommandEncoder> encoder) { copyToBuffer(encoder, from, size, rows, stencil); });
@@ -250,4 +336,5 @@ void copyStencilBetween(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize 
     if (writesWithKernel) runStencilKernelOnRows(commandBuffer, @"writeStencil", to, size, rows);
     else if (to.texture.usage & MTLTextureUsageRenderTarget) drawStencil(commandBuffer, rows, size, to);
     else blit(commandBuffer, ^(id<MTLBlitCommandEncoder> encoder) { copyToTexture(encoder, rows, size, to, stencil); });
+    reuseRowsSince(mark, commandBuffer);
 }

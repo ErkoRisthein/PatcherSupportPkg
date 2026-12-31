@@ -107,13 +107,14 @@ void renderStencilThroughTemporary(IntelPass *pass) {
     MTLRenderPassDescriptor *current = currentPass(pass);
     MTLRenderPassStencilAttachmentDescriptor *stencil = current.stencilAttachment;
     MTLRenderPassDepthAttachmentDescriptor *depth = current.depthAttachment;
-    MTLRenderPassAttachmentDescriptor *attached = stencil.texture ? stencil : depth;
-    if (!attached.texture) return;
-    BOOL sameTexture = depth.texture == attached.texture && depth.level == attached.level && depth.slice == attached.slice;
-    if (depth.texture && !sameTexture) return;
+    MTLRenderPassAttachmentDescriptor *attached = pass->hasStencil ? stencil : depth;
+    id<MTLTexture> texture = attached.texture;
+    if (!hasSeparateStencil(texture)) return;
     NSUInteger level = attached.level, slice = attached.slice;
-    id<MTLTexture> target = rootTexture(attached.texture, &level, &slice);
-    if (!hasSeparateStencil(target) || !hasSeveralParts(target) || target.textureType == MTLTextureType3D) return;
+    id<MTLTexture> target = rootTexture(texture, &level, &slice);
+    if (!hasSeveralParts(target) || target.textureType == MTLTextureType3D) return;  // most targets
+    const BOOL sameTexture = depth.texture == texture && depth.level == attached.level && depth.slice == attached.slice;
+    if (pass->hasDepth && !sameTexture) return;
     id<MTLCommandBuffer> commandBuffer = pass->commandBuffer;
     const Subresource place = {level, slice, 0};
     const NSUInteger layers = layersFrom(pass, target, place);
