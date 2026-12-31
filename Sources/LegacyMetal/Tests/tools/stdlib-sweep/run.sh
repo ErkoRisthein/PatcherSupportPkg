@@ -6,7 +6,13 @@
 # results with the CPU's, those of texture functions with each other's too (wrong.txt). A function whose compile takes more than LIMIT
 # seconds (60) counts as a crash with "no answer". After a crash of the compiler service macOS can wait 30 seconds before the next compile,
 # so many crashes take long; with the plugin loaded into the process, by the command given last, they don't.
-[ "${2:-all}" != all ] || { gpu=$1; shift; shift; for kind in kernel vertex fragment; do echo "== $kind"; "$0" "${gpu:?GPU name}" $kind "$@"; done; exit; }
+if [ "${2:-all}" = all ]; then
+    gpu=${1:?GPU name}; shift; shift; b=$(cd "$(dirname "$0")" && pwd)/build/${SET:-stdlib}
+    rm -f "${b:?}"-{kernel,vertex,fragment}/[0-3].out  # results of an earlier build: the kinds are compared with each other
+    for kind in kernel vertex fragment; do echo "== $kind"; "$0" "$gpu" $kind "$@"; done
+    [ "$SET" = textures ] && [ -n "$VALUES" ] && for kind in kernel vertex; do echo "== $kind, with the others' results there"; python3 "$(dirname "$b")/../texture_values.py" check "$b-$kind"; done
+    exit
+fi
 export LIMIT=${LIMIT:-60}; gpu=${1:?GPU name}; kind=$2; shift; shift; cd "$(dirname "$0")" && mkdir -p build || exit 2
 [ build/compile -nt compile.m ] || clang -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -O1 -Wall -Wextra -framework Foundation -framework Metal -framework CoreGraphics -o build/compile compile.m || exit 2
 set=${SET:-stdlib}; o=$PWD/build/$set-$kind; generator=gen.py checker=values.py; [ "$set" = textures ] && generator=gen_textures.py checker=texture_values.py
