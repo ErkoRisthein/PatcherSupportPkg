@@ -9094,8 +9094,37 @@ static void loadOnceAfterBranches(LLVMBuilderRef b, LLVMValueRef f) {
         }
     }
 }
+// The front end may copy a whole array at once. expandConstantCopies made numbers of the handles there, which ended the compiler service (n108, n113).
+static void copyHandleByHandle(LLVMBuilderRef b, choices::Offsets &offsets, LLVMValueRef f) {
+    enum { kHandleSize = kWordsOfHandle * kCopiedWord };
+    struct WholeCopy { LLVMValueRef call, array; unsigned handles; };
+    std::vector<WholeCopy> copies;
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+            if (!copyCall(inst) || !LLVMIsAConstantInt(LLVMGetOperand(inst, 2))) continue;
+            LLVMValueRef array = LLVMGetOperand(inst, 1);
+            while (choices::isStep(array)) array = LLVMGetOperand(array, 0);
+            const unsigned long long bytes = LLVMConstIntGetZExtValue(LLVMGetOperand(inst, 2));
+            if (!isHandleArray(array) || !offsets.isAt(LLVMGetOperand(inst, 1), 0) || bytes % kHandleSize) continue;
+            if (bytes > kHandleSize * LLVMGetArrayLength(LLVMGetElementType(LLVMTypeOf(array)))) continue;
+            copies.push_back({inst, array, (unsigned)(bytes / kHandleSize)});
+        }
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(LLVMGetTypeContext(LLVMTypeOf(f)));
+    for (const WholeCopy &copy : copies) {
+        LLVMPositionBuilderBefore(b, copy.call);
+        LLVMValueRef to = LLVMGetOperand(copy.call, 0);
+        const unsigned space = LLVMGetPointerAddressSpace(LLVMTypeOf(to));
+        for (unsigned k = 0; k < copy.handles; k++) {
+            LLVMValueRef element[] = {LLVMConstInt(i32, 0, false), LLVMConstInt(i32, k, false)}, byte = LLVMConstInt(i32, k * kHandleSize, false);
+            LLVMValueRef handle = LLVMBuildLoad(b, LLVMBuildInBoundsGEP(b, copy.array, element, 2, ""), "");
+            LLVMBuildStore(b, handle, LLVMBuildBitCast(b, LLVMBuildGEP(b, to, &byte, 1, ""), LLVMPointerType(LLVMTypeOf(handle), space), ""));
+        }
+        LLVMInstructionEraseFromParent(copy.call);
+    }
+}
 static unsigned dropArrayCopies(LLVMBuilderRef b, LLVMTargetDataRef layout, LLVMValueRef f) {
     choices::Offsets offsets(b, layout, LLVMGetTypeContext(LLVMTypeOf(f)));
+    copyHandleByHandle(b, offsets, f);
     std::vector<ArrayCopy> copies;
     for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
         for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
