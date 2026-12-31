@@ -870,12 +870,16 @@ static volatile BOOL ktaPixelTracking;  // a sampler with pixel coordinates does
 static const uint32_t kKTAMagic = 0x4154564E;  // "NVTA", as GeForceAIRCompat's kTexAtomicMagic
 static const void *kKTABufferKey = &kKTABufferKey, *kKTABindingsKey = &kKTABindingsKey,
                   *kKTADummyKey = &kKTADummyKey, *kKTAQueueKey = &kKTAQueueKey;
-typedef struct { uint8_t stage, hidden; uint16_t texture; } KTABinding;  // stage: 0 vertex, 1 fragment, 2 compute
+enum { kLevelTextures = 128, kLevelWords = 16, kTextureUnitWord = kLevelWords - 1, kLevelCountBits = 4 };  // as in the Kepler adapter (NVAIR_TEXTURE_LEVELS)
+typedef struct {
+    uint8_t stage, hidden;  // stage: 0 vertex, 1 fragment, 2 compute
+    uint16_t texture;
+    uint32_t written[kLevelTextures / 32];  // for the table of levels: the textures that the code may write, a bit each. The adapter looks up no others.
+} KTABinding;
 enum { kKTADepthMask = 0xFFFF,    // KTABinding.texture of item 62's depth / stencil mask
        kKTALevelTable = 0xFF00,   // of item 101's table of texture levels, + the highest texture index in it
        kKTAArray = 0x8000,        // and of item 112's table for an array of textures, + its first index + 128 * (its length - 1)
        kKTAArrayMost = 64 };
-enum { kLevelTextures = 128, kLevelWords = 16, kTextureUnitWord = kLevelWords - 1, kLevelCountBits = 4 };  // as in the Kepler adapter (NVAIR_TEXTURE_LEVELS)
 enum { kLevelRecords = 16 };  // enough for the arrays that write all levels of a texture
 static BOOL ktaLevelViews;         // item 101 on
 static BOOL ktaReadFormats;        // and its reads by format
@@ -1212,7 +1216,7 @@ static void ktaStageBindings(id pipeline, NSArray<MTLArgument *> *arguments, uin
         while (next >= lowest && used[next]) next--;
         if (next < lowest) return;  // the adapter left this function alone
         const BOOL isArray = t.arrayLength > 1 && t.index < 128;
-        KTABinding b = {stage, (uint8_t)next--, (uint16_t)(isArray ? kKTAArray + t.index + 128 * (MIN(t.arrayLength, (NSUInteger)kKTAArrayMost) - 1) : t.index)};
+        KTABinding b = {stage, (uint8_t)next--, (uint16_t)(isArray ? kKTAArray + t.index + 128 * (MIN(t.arrayLength, (NSUInteger)kKTAArrayMost) - 1) : t.index), {0}};
         [bindings appendBytes:&b length:sizeof b];
     }
     // item 62: an ANGLE function (its ANGLE_angleUniforms argument) with a texture argument that isn't a depth texture
@@ -1225,18 +1229,22 @@ static void ktaStageBindings(id pipeline, NSArray<MTLArgument *> *arguments, uin
         }
         while (angle && texture && next >= lowest && used[next]) next--;
         if (angle && texture && next >= lowest) {
-            KTABinding b = {stage, (uint8_t)next--, kKTADepthMask};
+            KTABinding b = {stage, (uint8_t)next--, kKTADepthMask, {0}};
             [bindings appendBytes:&b length:sizeof b];
         }
     }
     NSInteger highest = -1;  // item 101, at the next index
-    for (MTLArgument *a in arguments)
-        if (a.type == MTLArgumentTypeTexture && a.access != MTLArgumentAccessReadOnly && a.index + MAX(a.arrayLength, (NSUInteger)1) <= kLevelTextures)
-            highest = MAX(highest, (NSInteger)(a.index + MAX(a.arrayLength, (NSUInteger)1)) - 1);
+    KTABinding table = {stage, 0, 0, {0}};
+    for (MTLArgument *a in arguments) {
+        const NSUInteger end = a.index + MAX(a.arrayLength, (NSUInteger)1);
+        if (a.type != MTLArgumentTypeTexture || a.access == MTLArgumentAccessReadOnly || end > kLevelTextures) continue;
+        highest = MAX(highest, (NSInteger)end - 1);
+        for (NSUInteger n = a.index; n < end; n++) table.written[n / 32] |= 1u << (n % 32);
+    }
     while (highest >= 0 && next >= lowest && used[next]) next--;
     if (highest >= 0 && next >= lowest && ktaCodeWrites(pipeline, stage, next)) {
-        KTABinding b = {stage, (uint8_t)next, (uint16_t)(kKTALevelTable + highest)};
-        [bindings appendBytes:&b length:sizeof b];
+        table.hidden = (uint8_t)next, table.texture = (uint16_t)(kKTALevelTable + highest);
+        [bindings appendBytes:&table length:sizeof table];
         report("texture levels: pipeline with a table at hidden buffer index %d", next);
     }
     [out appendData:bindings];
@@ -1684,7 +1692,35 @@ static id<MTLBuffer> ktaDummy(id<MTLDevice> device) {  // zeros: no magic
         return d;
     });
 }
-// Item 101's record of a texture: how many levels it has and the handles of views of those above 0
+// Item 101's views and records, made once for each texture that a command buffer's encoders need them for, until it's done.
+// (A texture can't keep them itself: each view keeps its texture.)
+NAMED_FOR_DRIVER("KeplerLevelViews")
+@interface KeplerLevelViews : NSObject {
+  @public
+    os_unfair_lock lock;  // a precaution: a parallel encoder's encoders have a command buffer each, which lives until the real one is done
+    NSMapTable<id<MTLTexture>, NSData *> *records;
+    NSMutableArray<id<MTLTexture>> *views;
+}
+@end
+@implementation KeplerLevelViews
+@end
+static KeplerLevelViews *ktaLevelViewsOf(id<MTLCommandBuffer> commandBuffer) {
+    static const void *kKey = &kKey;
+    return ktaDeviceObject(commandBuffer, kKey, ^id {
+        KeplerLevelViews *all = [KeplerLevelViews new];
+        all->lock = OS_UNFAIR_LOCK_INIT;
+        all->records = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality valueOptions:NSPointerFunctionsStrongMemory];
+        all->views = [NSMutableArray array];
+        [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {  // the app may keep the command buffer
+            os_unfair_lock_lock(&all->lock);
+            [all->records removeAllObjects];
+            [all->views removeAllObjects];
+            os_unfair_lock_unlock(&all->lock);
+        }];
+        return all;
+    });
+}
+// The record of a texture: how many levels it has and the handles of views of those above 0
 static const uint32_t *ktaLevelRecord(__unsafe_unretained id encoder, KTAState s, __unsafe_unretained id<MTLTexture> texture) {
     for (int i = 0; i < kLevelRecords; i++)
         if (s->levels[i].texture == (__bridge const void *)texture) return s->levels[i].record;
@@ -1699,12 +1735,15 @@ static const uint32_t *ktaLevelRecord(__unsafe_unretained id encoder, KTAState s
     record[kTextureUnitWord] = ktaReadFormats && !ktaReadsRaw(texture);
     if (levels < 2 || !ktaLevelViews) return record;
     if (!(type == MTLTextureType2D || type == MTLTextureType2DArray || type == MTLTextureType3D || isCube)) return record;
-    NSMutableArray<id<MTLTexture>> *views = [NSMutableArray arrayWithCapacity:levels];
-    for (NSUInteger level = 1; level < levels; level++) {
+    KeplerLevelViews *all = ktaLevelViewsOf(((id (*)(id, SEL))objc_msgSend)(encoder, @selector(commandBuffer)));
+    os_unfair_lock_lock(&all->lock);
+    NSData *known = [all->records objectForKey:texture];
+    if (known) memcpy(record, known.bytes, sizeof s->levels[slot].record);
+    for (NSUInteger level = 1; !known && level < levels; level++) {
         id<MTLTexture> view = [texture newTextureViewWithPixelFormat:texture.pixelFormat textureType:type levels:NSMakeRange(level, 1)
                                                               slices:NSMakeRange(0, texture.arrayLength * (isCube ? 6 : 1))];
         if (!view) break;
-        [views addObject:view];
+        [all->views addObject:view];
         if (@available(macOS 13.0, *)) {
             const MTLResourceID handle = view.gpuResourceID;
             memcpy(&record[level], &handle, sizeof record[level]);  // the index, in the lower half
@@ -1712,16 +1751,16 @@ static const uint32_t *ktaLevelRecord(__unsafe_unretained id encoder, KTAState s
         if (!record[level]) break;
         record[0] = (uint32_t)level + 1;
     }
-    id<MTLCommandBuffer> commandBuffer = ((id (*)(id, SEL))objc_msgSend)(encoder, @selector(commandBuffer));
-    [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> completed) { [views removeAllObjects]; }];
+    if (!known) [all->records setObject:[NSData dataWithBytes:record length:sizeof s->levels[slot].record] forKey:texture];
+    os_unfair_lock_unlock(&all->lock);
     return record;
 }
-static void ktaBindLevels(__unsafe_unretained id encoder, KTAState s, int stage, int highest, int hidden) {
+static void ktaBindLevels(__unsafe_unretained id encoder, KTAState s, int stage, int highest, const uint32_t *written, int hidden) {
     uint32_t table[kLevelTextures][kLevelWords];
     memset(table, 0, (size_t)(highest + 1) * sizeof table[0]);
     uint32_t units = 0;  // a bit for each texture from n on whose last word is 1, for arrays: above the number of levels
     for (int n = highest; n >= 0; n--) {
-        if (s->textures[stage][n]) memcpy(table[n], ktaLevelRecord(encoder, s, (__bridge id)s->textures[stage][n]), sizeof table[n]);
+        if (s->textures[stage][n] && written[n / 32] & 1u << (n % 32)) memcpy(table[n], ktaLevelRecord(encoder, s, (__bridge id)s->textures[stage][n]), sizeof table[n]);
         units = (units << 1 | table[n][kTextureUnitWord]) & 0x7FFFFFF;  // no word is 0xFFFFFFFF, where the adapter's store would run
         table[n][0] |= units << kLevelCountBits;
     }
@@ -1763,7 +1802,7 @@ static void ktaBind(__unsafe_unretained id encoder, KTAState s) {
             continue;
         }
         if (b[k].texture >= kKTALevelTable) {
-            ktaBindLevels(encoder, s, st, b[k].texture - kKTALevelTable, h);
+            ktaBindLevels(encoder, s, st, b[k].texture - kKTALevelTable, b[k].written, h);
             continue;
         }
         if (b[k].texture >= kKTAArray) {
