@@ -28,6 +28,7 @@
 #include <vector>
 #include <set>
 #include <map>
+#include <exception>
 #include <functional>
 #include <algorithm>
 #include <atomic>
@@ -718,8 +719,8 @@ private:
             alike = kind;
             blocks.push_back({kind, text.substr(open, text.find_last_not_of("\n\t ", close - 1) + 1 - open)});
         }
-        const std::string shape = alike.substr(2, alike.find(',', 2) - 2), format = alike.substr(alike.rfind(' ') + 1);
         if (blocks.empty() || !writableReads.cubes.empty() || !writableReads.cubeArrays.empty()) return;
+        const std::string shape = alike.substr(2, alike.find(',', 2) - 2), format = alike.substr(alike.rfind(' ') + 1);
         twin.firstOfArray = nextResource;
         for (const auto &block : blocks) declare(shape, format, block.second);
         twin.name = "t[]", twin.shape = shape;
@@ -2039,6 +2040,18 @@ static const IGILTextFix kIGILTextFixes[] = {
     {privateMemoryByAddress, "%u access(es) to private memory done by byte address"},
 };
 
+// A fix that throws would end the compiler service, where the plugin at worst reports an error. Its shader is left as it was then.
+static unsigned applyOrLeave(const IGILTextFix &fix, std::string &s) {
+    const std::string before = s;
+    try {
+        return fix.apply(s);
+    } catch (const std::exception &error) {
+        if (logging()) fprintf(stderr, "[inteltex] a text fix failed (%s) and is left out: ", error.what()), logCount(fix.logFormat, 0);
+        s = before;
+        return 0;
+    }
+}
+
 static void fixShaderText(std::string &s) {
     if (s.find("PIXELSHADER") != std::string::npos) {
         unsigned n = perPixelSwizzleImmediates(s);
@@ -2047,7 +2060,7 @@ static void fixShaderText(std::string &s) {
     }
     if (declareBaseVertex(s) && logging()) fprintf(stderr, "[inteltex] vertex shader reads VERTEXID: BASE_VERTEX_ID declared\n");
     for (const IGILTextFix &fix : kIGILTextFixes)
-        if (unsigned n = fix.apply(s); n && logging()) logCount(fix.logFormat, n);
+        if (unsigned n = applyOrLeave(fix, s); n && logging()) logCount(fix.logFormat, n);
 }
 
 // A tessellated vertex function comes as two shaders, the hull first on Haswell and the domain first on Ivy Bridge, each with a DCL_TEMPS of its own. A fix
