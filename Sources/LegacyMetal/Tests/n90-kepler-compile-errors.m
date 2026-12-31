@@ -4,8 +4,8 @@
 // 2. A texture function its library has no code for (atomics on texture buffers; before n105 also on 3D, 1D and array textures)
 //    crashes it, and with it the compiler service, which macOS starts again only after 10 seconds: each such shader kept the app
 //    waiting for 20.
-// 3. A call through a function table crashes Intel's in the same way.
-// Fix: GeForceAIRCompat passes all twelve, and NVAIR_REFUSE_MISSING; IntelTextureAtomics, INTEL_REFUSE_TABLES_FIX. Checks: both kinds
+// 3. A call through a function table crashes Intel's and AMD's in the same way.
+// Fix: GeForceAIRCompat passes all twelve, and NVAIR_REFUSE_MISSING; IntelTextureAtomics, INTEL_REFUSE_TABLES_FIX; AMDTextureAtomics, AMD_REFUSE_TABLES_FIX. Checks: both kinds
 // fail within seconds with the function's or argument's name, or build; the same call in code that is never reached is fine, and the
 // shader after each compiles.
 // Argument: GPU name (default: NVIDIA).

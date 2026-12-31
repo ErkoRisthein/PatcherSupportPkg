@@ -3,7 +3,7 @@
 // 128 KB is also overtaken by depth drawn before it into another texture in the same memory. Fixes: LegacyMetalCompat/IntelTextures.m,
 // IntelCopies.m. Checks, for five shapes of Depth32Float and Depth16Unorm: depth read by a fragment function in the next pass and in the next
 // command buffer, by a compute function, and by the pass that tests it; and that what a copy puts into the memory of a depth texture that is
-// done with (makeAliasable) stays there: from a buffer or texture, into a buffer or texture. Argument: GPU name.
+// done with (makeAliasable) stays there: from a buffer or texture, into a buffer or texture, and a fill. Argument: GPU name.
 #import "repro.h"
 
 static const char *const bug = "s112-intel-heap-depth-reads";
@@ -100,9 +100,9 @@ static NSString *wrongRead(id<MTLCommandQueue> queue, States s, Shape shape, id<
     return isRight(out.contents, depths) ? nil : [NSString stringWithFormat:@"%s doesn't see the depth drawn into slice %lu", kReads[read], slice];
 }
 // A depth texture is drawn and given up; then a copy fills something else in its memory. Nothing of the depth may land there afterwards.
-enum { kSide = 256, kRow = kSide * 4, kFilled = kSide * kRow };  // 256 KB
-enum { BufferToBuffer, TextureToBuffer, BufferToTexture, TextureToTexture, Copies };
-static const char *const kCopies[] = {"buffer to buffer", "texture to buffer", "buffer to texture", "texture to texture"};
+enum { kSide = 256, kRow = kSide * 4, kFilled = kSide * kRow, kFilling = 0x5a };  // 256 KB
+enum { BufferToBuffer, TextureToBuffer, BufferToTexture, TextureToTexture, Fill, Copies };
+static const char *const kCopies[] = {"buffer to buffer", "texture to buffer", "buffer to texture", "texture to texture", "nowhere, a fill,"};
 static const MTLSize kAll = {kSide, kSide, 1};
 static const MTLOrigin kStart = {0, 0, 0};
 static void upload(id<MTLBlitCommandEncoder> blit, id<MTLBuffer> from, id<MTLTexture> to) {
@@ -124,7 +124,7 @@ static NSString *overwritten(id<MTLCommandQueue> queue, States s, Shape shape, M
     h.size = 8 * kFilled, h.storageMode = MTLStorageModePrivate, h.hazardTrackingMode = MTLHazardTrackingModeTracked;
     id<MTLHeap> heap = [dev newHeapWithDescriptor:h];
     id<MTLBuffer> wanted = [dev newBufferWithLength:kFilled options:0], got = [dev newBufferWithLength:kFilled options:0];
-    memset(wanted.contents, 0x5a, kFilled);
+    memset(wanted.contents, kFilling, kFilled);
     id<MTLTexture> source = [dev newTextureWithDescriptor:colors()];
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
@@ -135,13 +135,14 @@ static NSString *overwritten(id<MTLCommandQueue> queue, States s, Shape shape, M
     id<MTLTexture> texture = [heap newTextureWithDescriptor:depthTexture(shape, format)];
     drawHalf(cb, s, texture, 0, depths);
     [texture makeAliasable];
-    const BOOL intoBuffer = copy == BufferToBuffer || copy == TextureToBuffer;
+    const BOOL intoBuffer = copy == BufferToBuffer || copy == TextureToBuffer || copy == Fill;
     id<MTLBuffer> buffer = intoBuffer ? [heap newBufferWithLength:kFilled options:MTLResourceStorageModePrivate] : nil;
     id<MTLTexture> target = intoBuffer ? nil : [heap newTextureWithDescriptor:colors()];
     if (!buffer && !target) return @"nothing fits into the memory of a texture that was given up";
     blit = [cb blitCommandEncoder];
     if (copy == BufferToBuffer) [blit copyFromBuffer:wanted sourceOffset:0 toBuffer:buffer destinationOffset:0 size:kFilled];
     if (copy == TextureToBuffer) download(blit, source, buffer);
+    if (copy == Fill) [blit fillBuffer:buffer range:NSMakeRange(0, kFilled) value:kFilling];
     if (copy == BufferToTexture) upload(blit, wanted, target);
     if (copy == TextureToTexture)
         [blit copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:kStart sourceSize:kAll toTexture:target destinationSlice:0 destinationLevel:0 destinationOrigin:kStart];
