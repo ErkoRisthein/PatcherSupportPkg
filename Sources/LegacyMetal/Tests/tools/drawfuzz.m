@@ -145,7 +145,7 @@ static double factorOf(MTLBlendFactor f, int channel, const double *source, cons
                              state.constant[channel], 1 - state.constant[channel], state.constant[3], 1 - state.constant[3], second[channel], 1 - second[channel], second[3], 1 - second[3]};
     return values[f];
 }
-static void blendInto(Range *pixel, const Blending *b, const double *source, const double *second) {
+static void blendAsGiven(Range *pixel, const Blending *b, const double *source, const double *second) {
     const Range before = *pixel;
     for (int c = 0; c < 4; c++) {
         if (!format->bits[c] || !(b->mask & MTLColorWriteMaskRed >> c)) continue;
@@ -163,6 +163,19 @@ static void blendInto(Range *pixel, const Blending *b, const double *source, con
         }
         widen(&lo, &hi, c, b->on ? 1.1 : 0.6);
         pixel->lo[c] = isUnknown ? NAN : lo, pixel->hi[c] = isUnknown ? NAN : hi;
+    }
+}
+// Small floats have no sign. Intel's GPUs drop a negative source before blending, NVIDIA's blend with it and drop the sign of the result: both count.
+static void blendInto(Range *pixel, const Blending *b, const double *source, const double *second) {
+    Range early = *pixel;
+    blendAsGiven(pixel, b, source, second);
+    if (format->kind != kSmallFloat) return;
+    double positive[4], secondPositive[4];
+    for (int c = 0; c < 4; c++) positive[c] = clamped(source[c]), secondPositive[c] = clamped(second[c]);
+    blendAsGiven(&early, b, positive, secondPositive);
+    for (int c = 0; c < 4; c++) {
+        const BOOL isUnknown = isnan(pixel->lo[c]) || isnan(early.lo[c]);
+        pixel->lo[c] = isUnknown ? NAN : fmin(pixel->lo[c], early.lo[c]), pixel->hi[c] = isUnknown ? NAN : fmax(pixel->hi[c], early.hi[c]);
     }
 }
 static double someChannel(void) {
@@ -440,7 +453,10 @@ static void drawInModel(const Draw *d, Data *data, Box quad, uint32_t vertex, ui
         for (uint32_t t = 0; t < colorCount; t++) {
             format = formats[t];
             double source[4], second[4];
-            for (uint32_t c = 0; c < 4; c++) source[c] = clamped(color[isTurned ? 3 - (c + t) % 4 : (c + t) % 4]);
+            for (uint32_t c = 0; c < 4; c++) {
+                const double given = color[isTurned ? 3 - (c + t) % 4 : (c + t) % 4];
+                source[c] = format->kind == kSmallFloat ? given : clamped(given);
+            }
             for (int c = 0; c < 4; c++) second[c] = source[3 - c];
             if (d->alphaToOne) source[3] = 1;
             blendInto(&colors[t][i], &d->blending[t], source, second);
@@ -599,7 +615,7 @@ static NSString *wrongAverages(const uint8_t *found, NSUInteger bytes, const Ran
         }
         if (encodes) lo = fmin(lo, decodedFromSRGB(encodedLo)), hi = fmax(hi, decodedFromSRGB(encodedHi));
         if (isnan(lo)) continue;
-        widen(&lo, &hi, c, 1.1);
+        widen(&lo, &hi, c, samples == 8 ? 1.6 : 1.1);  // NVIDIA's GPUs round more than once among eight
         const double got = storedAt(found + i * bytes, c);
         if (got >= lo && got <= hi) continue;
         if (!wrong++) first = [NSString stringWithFormat:@"%c at %u,%u is %g, not %g to %g", "rgba"[c], i % width, i / width, got, lo, hi];
