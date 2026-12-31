@@ -215,6 +215,69 @@ static const void *kPendingResolveCopies = &kPendingResolveCopies;
 
 typedef id (*RenderEncoderIMP)(id, SEL, MTLRenderPassDescriptor *);
 
+// What of a pass the hooks on making its encoder have to do something about; nearly every pass has none of it. The outermost hook (nvSeenEncoder) looks
+// once, and what it saw holds for that call and descriptor only: apps change their descriptors and use them again, and a hook that changes the
+// pass hands on a copy, which is looked at again. The attachments are read where Metal keeps them, since asking for one makes it.
+enum { kPassHasRows = 1, kPassHasLevelResolve = 2, kPassHasDepthLevels = 4, kPassHasCounts = 8 };
+typedef const void *NVRaw;  // an object without ARC's retains
+static __thread struct { NVRaw pass; uint32_t has; } nvSeen;
+static ptrdiff_t nvAttachments = -1;  // in the object with the color attachments: 8 of them, depth and stencil; -1: not where we think
+static inline NVRaw nvGet(NVRaw object, SEL selector) { return ((NVRaw (*)(NVRaw, SEL))objc_msgSend)(object, selector); }
+static inline NSUInteger nvNumber(NVRaw object, SEL selector) { return ((NSUInteger (*)(NVRaw, SEL))objc_msgSend)(object, selector); }
+static inline NVRaw nvRootTexture(NVRaw texture) {
+    for (NVRaw parent; (parent = nvGet(texture, @selector(parentTexture))); ) texture = parent;
+    return texture;
+}
+static BOOL nvHasLevelsOrLayers(NVRaw texture) {
+    const NVRaw root = nvRootTexture(texture);
+    const NSUInteger type = nvNumber(root, @selector(textureType));
+    return type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray || nvNumber(root, @selector(mipmapLevelCount)) > 1 || nvNumber(root, @selector(arrayLength)) > 1;
+}
+static uint32_t nvLookAtPass(NVRaw pass) {
+    enum { kColors = 8, kAll = 10 };
+    const NVRaw colors = pass ? nvGet(pass, @selector(colorAttachments)) : NULL;
+    NVRaw all[kAll] = {NULL};
+    uint32_t has = 0;
+    if (!colors) return 0;
+    if (nvAttachments >= 0) memcpy(all, (const char *)colors + nvAttachments, sizeof all);
+    else {
+        for (NSUInteger i = 0; i < kColors; i++) all[i] = ((NVRaw (*)(NVRaw, SEL, NSUInteger))objc_msgSend)(colors, @selector(objectAtIndexedSubscript:), i);
+        all[kColors] = nvGet(pass, @selector(depthAttachment)), all[kColors + 1] = nvGet(pass, @selector(stencilAttachment));
+    }
+    for (int i = 0; i < kColors; i++) {
+        const NVRaw texture = all[i] ? nvGet(all[i], @selector(texture)) : NULL, resolve = texture ? nvGet(all[i], @selector(resolveTexture)) : NULL;
+        if (texture && nvGet(nvRootTexture(texture), @selector(buffer))) has |= kPassHasRows;
+        if (resolve && (nvNumber(all[i], @selector(resolveLevel)) || nvGet(resolve, @selector(parentTexture)))) has |= kPassHasLevelResolve;
+    }
+    const NVRaw depth = all[kColors] ? nvGet(all[kColors], @selector(texture)) : NULL, stencil = all[kColors + 1] ? nvGet(all[kColors + 1], @selector(texture)) : NULL;
+    if ((depth && nvHasLevelsOrLayers(depth)) || (stencil && stencil != depth && nvHasLevelsOrLayers(stencil))) has |= kPassHasDepthLevels;
+    return nvGet(pass, @selector(visibilityResultBuffer)) ? has | kPassHasCounts : has;
+}
+static inline uint32_t nvPassHas(__unsafe_unretained MTLRenderPassDescriptor *pass) {
+    return nvSeen.pass == (__bridge NVRaw)pass ? nvSeen.has : nvLookAtPass((__bridge NVRaw)pass);
+}
+static RenderEncoderIMP origNVSeenEncoder, origNVSeenParallelEncoder;
+static id nvSeenWith(RenderEncoderIMP make, __unsafe_unretained id self, SEL _cmd, __unsafe_unretained MTLRenderPassDescriptor *pass) {
+    nvSeen.has = nvLookAtPass((__bridge NVRaw)pass);
+    nvSeen.pass = (__bridge NVRaw)pass;
+    id encoder = make(self, _cmd, pass);
+    nvSeen.pass = NULL;
+    return encoder;
+}
+static id nvSeenEncoder(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained MTLRenderPassDescriptor *pass) { return nvSeenWith(origNVSeenEncoder, self, _cmd, pass); }
+static id nvSeenParallelEncoder(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained MTLRenderPassDescriptor *pass) { return nvSeenWith(origNVSeenParallelEncoder, self, _cmd, pass); }
+static void keplerSeenPasses(void) {  // after the hooks that ask, so that it's outside of them; without it each of them looks for itself
+    static const char *const kBuffer = "NVMTLCommandBuffer", *const kOne = "renderCommandEncoderWithDescriptor:", *const kParallel = "parallelRenderCommandEncoderWithDescriptor:";
+    if (origNVSeenEncoder || !definesMethod(kBuffer, kOne)) return;
+    Class array = objc_getClass("MTLRenderPassColorAttachmentDescriptorArrayInternal");
+    Ivar colors = class_getInstanceVariable(array, "_color_descriptors"), depth = class_getInstanceVariable(array, "_depth_descriptor"), stencil = class_getInstanceVariable(array, "_stencil_descriptor");
+    if (colors && depth && stencil && !strncmp(ivar_getTypeEncoding(colors), "[8@", 3) && ivar_getOffset(depth) == ivar_getOffset(colors) + 64 &&
+        ivar_getOffset(stencil) == ivar_getOffset(depth) + 8)
+        nvAttachments = ivar_getOffset(colors);
+    origNVSeenEncoder = (RenderEncoderIMP)replaceMethod(kBuffer, kOne, (IMP)nvSeenEncoder);
+    if (definesMethod(kBuffer, kParallel)) origNVSeenParallelEncoder = (RenderEncoderIMP)replaceMethod(kBuffer, kParallel, (IMP)nvSeenParallelEncoder);
+}
+
 // Copies each {temporary, destination, level, slice, depth plane, attachment, view of the temporary} of an encoder's pending list to its destination, but for
 // the attachments in its third part, which don't resolve (item 55) or store (item 105).
 static void copyOutOfTemporaries(NSArray *pending) {
@@ -330,9 +393,11 @@ static id nvEncoderWithTemporaries(id<MTLCommandBuffer> commandBuffer, MTLRender
     return encoder;
 }
 static id nvRenderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+    if (!(nvPassHas(descriptor) & (kPassHasRows | kPassHasLevelResolve))) return origNVRenderEncoder(self, _cmd, descriptor);
     return nvEncoderWithTemporaries(self, descriptor, ^id(MTLRenderPassDescriptor *d) { return origNVRenderEncoder(self, _cmd, d); });
 }
 static id nvParallelEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+    if (!(nvPassHas(descriptor) & (kPassHasRows | kPassHasLevelResolve))) return origNVParallelEncoder(self, _cmd, descriptor);
     return nvEncoderWithTemporaries(self, descriptor, ^id(MTLRenderPassDescriptor *d) { return origNVParallelEncoder(self, _cmd, d); });
 }
 static void nvStoreActionSet(id encoder, MTLStoreAction action, NSUInteger index) {
@@ -2322,8 +2387,8 @@ static KeplerVisibilityState *visNewState(id commandBuffer, id<MTLBuffer> app, K
     return state;
 }
 static id visRenderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+    if (!(nvPassHas(descriptor) & kPassHasCounts)) return visOrigEncoder(self, _cmd, descriptor);
     id<MTLBuffer> app = descriptor.visibilityResultBuffer;
-    if (!app) return visOrigEncoder(self, _cmd, descriptor);
     KeplerVisibilityBuffers *buffers = visTakeBuffers(((id<MTLCommandBuffer>)self).device, app);
     if (!buffers) return visOrigEncoder(self, _cmd, descriptor);
     MTLRenderPassDescriptor *redirected = [descriptor copy];
@@ -3082,6 +3147,7 @@ static void nvEmptyDepthRegion(id<MTLTexture> texture) {
     if (object && !(__atomic_load_n(object + 0x371, __ATOMIC_RELAXED) & 4)) __atomic_fetch_or(object + 0x371, 4, __ATOMIC_RELAXED);
 }
 static void nvEmptyDepthRegions(MTLRenderPassDescriptor *pass) {
+    if (!(nvPassHas(pass) & kPassHasDepthLevels)) return;
     nvEmptyDepthRegion(pass.depthAttachment.texture);
     nvEmptyDepthRegion(pass.stencilAttachment.texture);
 }
@@ -3433,6 +3499,7 @@ void installKeplerFixes(void) {
         keplerVisibilitySums();
         keplerTessellationBindings();
         keplerDepthLevels();
+        keplerSeenPasses();
         keplerParallelDepth();
         keplerParallelClears();
         keplerParallelParts();
