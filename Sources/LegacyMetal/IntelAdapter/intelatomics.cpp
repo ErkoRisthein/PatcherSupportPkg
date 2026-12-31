@@ -9242,8 +9242,9 @@ static void hookCubeSamplers(void *iCBE) {
 }
 // A vertex function reads a multisampled texture with two messages: LD_MCS fetches the texel's sample table, LD2DMS reads the sample. The last source of
 // such an instruction is the message's header, a copy of r0. But CGen7CPSampleInstruction::Initialize plans four sources for LD2DMS where it needs five (for
-// newer chips it does), so the table was the last one, and the sampler took texel offsets and a channel mask from it. In a branch a lane that isn't taken has no
-// table: its register holds what the thread before left there, and the read got 0 or garbage (i144). The fifth source is the header of the LD_MCS before it.
+// newer chips it does), so the table was the last one, and the sampler took texel offsets and a channel mask from it. The table fills only a
+// part of its register, and none of it for a lane that a branch leaves out: the rest is what the thread before left there, and the read got 0 or garbage
+// (i144). The fifth source is the header of the LD_MCS before it.
 enum { kInstructionSources = 0x20, kInstructionSourceCount = 0x30, kOpcodeFetchSampleTable = 0x100, kOpcodeReadSample = 0xd2, kSourcesOfFetch = 2, kPlannedSources = 4 };
 struct LIRSource { uint32_t reg; uint8_t rest[4]; };
 static const void *vertexTextureInstruction;  // the vtable of USC::CGen7CPSampleInstruction
@@ -9291,7 +9292,7 @@ static void installICBEHook() {
         void *h = dlopen(path, RTLD_NOLOAD | RTLD_LAZY);
         if (!h) h = dlopen(path, RTLD_LAZY);
         unsigned char *entry = h ? (unsigned char *)dlsym(h, "CompilePixelShaderOpenGL") : nullptr;
-        if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h), hookPickedNumbers(h), hookCubeSamplers(h);
+        if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h), hookPickedNumbers(h), hookCubeSamplers(h), hookSampleReads(h);
         if (entry) originalCompilePixelShaderIVB = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShaderIVB);
         if (logging()) fprintf(stderr, "[inteltex] Ivy Bridge iCBE CompilePixelShaderOpenGL %s\n", originalCompilePixelShaderIVB ? "hooked" : "NOT hooked");
         return;
