@@ -3,7 +3,7 @@
 // HiZ holds the byte 0xfe. In a texture whose height leaves one or two rows over, those were tested against what the memory held before. Fix:
 // LegacyMetalCompat/IntelTextures.m and IntelDepthCopies.m. Checks: textures of 13 to 16 rows, cleared or filled by a copy, then one draw that
 // passes or fails everywhere; in memory of a heap filled with a byte before the first pass, or after it, one slice or the last of three, and
-// textures without a heap. Argument: GPU name.
+// textures without a heap. Only for Intel GPUs, and several slices only on Ivy Bridge: a Haswell GPU hung on such leftovers. Argument: GPU name.
 #import "repro.h"
 
 enum { kBytesPerRow = 256, kMostRows = 16, kUntilReused = 600 };
@@ -108,6 +108,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLDevice> dev = reproDevice(argc, argv, "Intel");
     if (!dev) return SKIP(bug, "no such GPU");
     const char *name = dev.name.UTF8String;
+    if (![dev.name containsString:@"Intel"]) return SKIP(bug, "%s: leftovers in the coarse depth can hang a GPU, this is only for Intel ones", name);
+    const NSUInteger mostSlices = [dev.name containsString:@"HD Graphics 4000"] ? 3 : 1;
     NSError *error = nil;
     id<MTLLibrary> library = [dev newLibraryWithSource:kSource options:nil error:&error];
     if (!library) return FAIL(bug, "%s: %s", name, error.localizedDescription.UTF8String);
@@ -130,7 +132,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         format->pipeline = [dev newRenderPipelineStateWithDescriptor:p error:&error];
         if (!format->pipeline) return FAIL(bug, "%s: %s", name, error.localizedDescription.UTF8String);
         id<MTLBuffer> before = filledTexels(dev, format, kBefore);
-        for (NSUInteger height = 13; height <= kMostRows; height++) for (NSUInteger width = 24; width <= 27; width += 3) for (NSUInteger slices = 1; slices <= 3; slices += 2)
+        for (NSUInteger height = 13; height <= kMostRows; height++) for (NSUInteger width = 24; width <= 27; width += 3) for (NSUInteger slices = 1; slices <= mostSlices; slices += 2)
         for (int isCopied = 0; isCopied < 2; isCopied++) for (int i = 0; i < kDrawCount; i++) for (size_t b = 0; b < sizeof kFillings; b++)
         for (int isUsed = 0; isUsed <= (slices == 1); isUsed++) @autoreleasepool {
             const Case c = {width, height, slices, isCopied, &kDraws[i]};
