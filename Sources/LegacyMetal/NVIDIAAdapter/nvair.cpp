@@ -3808,6 +3808,65 @@ static unsigned rewriteSubtractedNots(LLVMModuleRef module, Gen &g) {
     return (unsigned)subs.size();
 }
 
+// ---- a constant minus a shifted 64-bit value ------------------------------------------------------------------------
+// For C - (x << n), and C + x * -(1 << n), the back end negates the shifted value's low half while it adds it, which carries
+// for 0 where C + 0 doesn't: the high half comes out 1 too large, an address 4 GB off, whenever the low half is 0. That half
+// goes through the opaque min, so that the shift stays an instruction of its own; vectors, which the back end takes apart
+// later, lane by lane. NVAIR_SHIFTED_BORROW_FIX. (n95)
+static unsigned hideShiftedSubtrahends(LLVMModuleRef module, Gen &g) {
+    enum { kAdd = 8, kSub = 10, kMul = 12, kShl = 20 };
+    auto constantLane = [](LLVMValueRef c, unsigned lane) {  // 0 if it's undefined
+        LLVMValueRef v = LLVMIsAConstantDataVector(c) ? LLVMGetElementAsConstant(c, lane) : LLVMIsAConstantVector(c) ? LLVMGetOperand(c, lane) : c;
+        return LLVMIsAConstantInt(v) ? LLVMConstIntGetZExtValue(v) : 0;
+    };
+    // n if a lane of v is x << n (or x * -(1 << n) when asked for the negative), from 1 to 31; else 0
+    auto shift = [&](LLVMValueRef v, unsigned lane, bool negative) -> unsigned {
+        unsigned long long k = constantLane(LLVMGetOperand(v, 1), lane);
+        if (LLVMGetInstructionOpcode(v) == kShl) k = k < 64 ? 1ull << k : 0;
+        if (negative) k = -k;
+        return k < 2 || k & (k - 1) || k >> 32 ? 0 : __builtin_ctzll(k);
+    };
+    struct Todo { LLVMValueRef inst, constant, v; unsigned lanes; bool sum; };
+    std::vector<Todo> todo;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                const int op = LLVMGetInstructionOpcode(inst);
+                const unsigned lanes = op == kAdd || op == kSub ? intLanes(LLVMTypeOf(inst), 64) : 0;
+                if (!lanes) continue;
+                LLVMValueRef constant = LLVMGetOperand(inst, op == kAdd), v = LLVMGetOperand(inst, op != kAdd);
+                if (!LLVMIsAConstant(constant) || !LLVMIsAInstruction(v) || !LLVMIsAConstant(LLVMGetOperand(v, 1 % LLVMGetNumOperands(v)))) continue;
+                if (LLVMGetInstructionOpcode(v) != kMul && LLVMGetInstructionOpcode(v) != kShl) continue;
+                bool any = false;
+                for (unsigned i = 0; i < lanes; i++) any |= shift(v, i, op == kAdd) != 0;
+                if (any) todo.push_back({inst, constant, v, lanes, op == kAdd});
+            }
+    if (todo.empty()) return 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    for (const Todo &t : todo) {
+        LLVMPositionBuilderBefore(b, t.inst);
+        const bool vector = LLVMGetTypeKind(LLVMTypeOf(t.inst)) == LLVMVectorTypeKind;
+        auto lane = [&](LLVMValueRef v, unsigned i) { return vector ? LLVMBuildExtractElement(b, v, g.c32(i), "") : v; };
+        LLVMValueRef result = vector ? LLVMGetUndef(LLVMTypeOf(t.inst)) : nullptr;
+        for (unsigned i = 0; i < t.lanes; i++) {
+            LLVMValueRef r;
+            if (const unsigned n = shift(t.v, i, t.sum)) {
+                LLVMValueRef v = LLVMBuildShl(b, lane(LLVMGetOperand(t.v, 0), i), g.c64(n), "");
+                LLVMValueRef low = LLVMBuildZExt(b, g.opaqueMin(b, LLVMBuildTrunc(b, v, g.i32, ""), g.c32(~0u)), g.i64, "");
+                LLVMValueRef high = LLVMBuildAnd(b, v, g.c64(~0ull << 32), "");
+                r = LLVMBuildSub(b, lane(t.constant, i), LLVMBuildOr(b, high, low, ""), "");
+            } else {
+                r = (t.sum ? LLVMBuildAdd : LLVMBuildSub)(b, lane(t.constant, i), lane(t.v, i), "");
+            }
+            result = vector ? LLVMBuildInsertElement(b, result, r, g.c32(i), "") : r;
+        }
+        LLVMReplaceAllUsesWith(t.inst, result);
+        LLVMInstructionEraseFromParent(t.inst);
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)todo.size();
+}
+
 // ---- an unsigned division of a sign-extended 8- or 16-bit value -----------------------------------------------------
 // The back end divides an unsigned division of a sign-extended i8/i16 in floating point as if it had 16 significant
 // bits, wrong for negative values: the dividend goes through the opaque min, hiding the sext. NVAIR_SEXT_DIVIDEND_FIX.
@@ -4389,6 +4448,7 @@ static const ModuleFix kModuleFixes[] = {
     {"NVAIR_DIVISOR_ONE_FIX", guardDivisorOne, "[nvair] %u remainder(s) guarded for a divisor of 1\n", false},
     {"NVAIR_SEXT_DIVIDEND_FIX", hideSignExtendedDividends, "[nvair] %u unsigned division(s) of a sign-extended value given an opaque dividend\n", false},
     {"NVAIR_SUB_NOT_FIX", rewriteSubtractedNots, "[nvair] %u subtraction(s) of a bitwise not made x + (y + 1)\n", false},
+    {"NVAIR_SHIFTED_BORROW_FIX", hideShiftedSubtrahends, "[nvair] %u constant(s) less a shifted 64-bit value done with that value opaque\n", false},
     {"NVAIR_SATURATED_PRODUCT_FIX", hideSaturatedProducts, "[nvair] %u product(s) given to a saturating add/subtract through an opaque value\n", false},
     {"NVAIR_NARROW_VECTOR_FIX", scalarizeNarrowVectors, "[nvair] %u operation(s) on 2-4 lane 8/16-bit vectors done lane by lane\n", false},
     {"NVAIR_NARROW_DIVISION_FIX", widenNarrowDivisions, "[nvair] %u division(s)/remainder(s) of 8/16-bit values made 32-bit\n", false},
