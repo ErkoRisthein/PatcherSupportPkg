@@ -109,4 +109,4 @@ id<MTLTexture> flatHalf(id<MTLTexture> texture);                     // what to 
 // IntelResolves.m
 void resolveAllSamples(id<MTLRenderCommandEncoder> encoder);
 uint32_t samplesOfPass(const char *driverEncoder);
-char *driverEncoderOf(id<MTLRenderCommandEncoder> encoder);  // Ivy Bridge: the C++ encoder behind it, NULL if its layout isn't the known one
+char *driverEncoderOf(id<MTLRenderCommandEncoder> encoder);  // the C++ encoder behind it, NULL if its layout isn't the known one
