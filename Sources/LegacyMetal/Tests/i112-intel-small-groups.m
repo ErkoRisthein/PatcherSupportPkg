@@ -1,6 +1,8 @@
 // i112-intel-small-groups: small shaders that ask which threads of their SIMD group take part. In small kernels, 32 threads a group, Intel's
 // back end told 16 of them; in small fragment functions, 16 a group, only 8; and when both sides of an if ask, one got the other's answer.
-// Fix: IntelTextureAtomics, INTEL_SIMD_GROUP_FIX.
+// NVIDIA's back end unrolled the loop, and lanes with different numbers of turns got each other's masks. On AMD, LLVM made one call of two equal
+// ones on both sides of an if, before it, so that all threads answered. (macOS 15's front end does the same, so these shapes run from macOS 26 on.)
+// Fix: IntelTextureAtomics, INTEL_SIMD_GROUP_FIX; GeForceAIRCompat, NVAIR_VOTE_LOOPS (n92); AMDTextureAtomics, AMD_GROUP_CALL_FIX.
 // Checks: ballots, masks in an if and in a loop, and sums of the threads that leave a loop together, each in a kernel and in a fragment
 // function of its own (in a big shader the groups are smaller). Every thread tells who is in its group, and the CPU works out the rest.
 // Argument: GPU name.
@@ -9,21 +11,25 @@
 static const char *const bug = "i112-intel-small-groups";
 enum { kSide = 16, kThreads = kSide * kSide, kLanes = 64, kLane = kLanes, kSize, kResult, kResultHigh, kFields };
 typedef enum { SameSide, AllWithBit, StillLooping, SameValue } Partners;  // which threads of the group a shape's mask or sum has
-typedef struct { const char *body; Partners partners; bool sums; } Shape;
+typedef struct { const char *body; Partners partners; bool sums, asksTheSame; } Shape;
 static const Shape kShapes[] = {
-    {"if (c) r = mask(); else r = mask();", SameSide, false},
+    {"if (c) r = mask(); else r = everyone();", SameSide, false},
     {"r = bits(simd_ballot(c));", AllWithBit, false},
-    {"ulong a = mask(), b = mask(); if (c) r = mask(); else r = b ^ mask(); r ^= a ^ b;", AllWithBit, false},
+    {"ulong a = mask(), b = mask(); if (c) r = mask(); else r = b ^ everyone(); r ^= a ^ b;", AllWithBit, false},
     {"for (uint turn = 0; turn < v; turn++) r = mask();", StillLooping, false},
     {"for (uint turn = 0; turn < 64; turn++) if (simd_broadcast_first(v) == v) { r = mask(); break; }", SameValue, false},
     {"for (uint turn = 0; turn < 64; turn++) if (simd_broadcast_first(v) == v) { r = simd_sum(x); break; }", SameValue, true},
-    {"if (c) r = simd_sum(x); else r = simd_sum(x);", SameSide, true},
+    {"if (c) r = simd_sum(x); else r = uint(simd_sum(int(x)));", SameSide, true},
+    {"if (c) r = mask(); else r = mask();", SameSide, false, true},  // the same call on both sides
+    {"ulong a = mask(), b = mask(); if (c) r = mask(); else r = b ^ mask(); r ^= a ^ b;", AllWithBit, false, true},
+    {"if (c) r = simd_sum(x); else r = simd_sum(x);", SameSide, true, true},
 };
 static uint32_t dataOf(uint32_t thread) { return (thread * 2654435761u >> 9) % 1000; }
 
 static NSString *source(const char *body) {
     return [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
         "static ulong bits(simd_vote v) { return ulong(simd_vote::vote_t(v)); }\nstatic ulong mask() { return bits(simd_active_threads_mask()); }\n"
+        "static ulong everyone() { return bits(simd_ballot(true)); }  // the same, by another name: the front end of macOS 15 makes one call of two equal ones in an if\n"
         "static ulong shape(uint x) { ulong r = 0; uint v = x %% 5; bool c = (x & 2) != 0; %s return r; }\n"
         "static void tell(device uint *out, uint i, uint lane, uint size, ulong r) {\n"
         "    out += i * %d; out[%d] = lane; out[%d] = size; out[%d] = uint(r); out[%d] = uint(r >> 32); for (uint n = 0; n < size; n++) out[n] = simd_shuffle(i, ushort(n)); }\n"
@@ -98,6 +104,7 @@ int main(int argc, char **argv) {
         int wrong = 0, checked = 0;
         NSString *first = nil;
         for (const Shape *shape = kShapes; shape < kShapes + sizeof kShapes / sizeof *kShapes; shape++) {
+            if (@available(macOS 26, *)) {} else if (shape->asksTheSame) continue;
             NSString *why = nil;
             id<MTLComputePipelineState> kernel = reproComputePipeline(dev, source(shape->body), nil, &why);
             memset(out.contents, 0xee, out.length);
