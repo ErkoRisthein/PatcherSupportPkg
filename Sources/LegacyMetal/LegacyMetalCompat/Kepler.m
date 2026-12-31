@@ -1955,6 +1955,39 @@ static void visSetMode(__unsafe_unretained id self, SEL _cmd, MTLVisibilityResul
     if (mode == MTLVisibilityResultModeDisabled) NVO(visOrigMode)(self, _cmd, mode, 0);  // the draws set their slots
     else [state->touched addIndex:offset / 8];
 }
+static const unsigned char *driverCode(const struct mach_header_64 *driver, const char *bytes, size_t length) {  // where it first is, or NULL
+    unsigned long size = 0;
+    const unsigned char *text = getsectiondata(driver, "__TEXT", "__text", &size);
+    return text ? memmem(text, size, bytes, length) : NULL;
+}
+// The driver's function that makes room for more commands
+static void (*nvRoomFunction(const struct mach_header_64 *driver))(void *) {
+    // movl $0x1000, %eax; addq (%rdi), %rax; cmpq 0x88(%rdi), %rax; jb over the call; callq: a draw's check, with the commands in %rdi
+    static const char kRoom[] = "\xb8\x00\x10\x00\x00\x48\x03\x07\x48\x3b\x87\x88\x00\x00\x00\x72\x05\xe8";
+    const unsigned char *call = driverCode(driver, kRoom, sizeof kRoom - 1);
+    if (!call) return NULL;
+    call += sizeof kRoom - 1;
+    int32_t distance;
+    memcpy(&distance, call, 4);
+    return (void (*)(void *))(uintptr_t)(call + 4 + distance);
+}
+// 109. While Kepler tests after the fragment function, it doesn't count the samples of a draw that writes nothing (no color, in a pass
+// without depth or stencil), except in 16x16 tiles the draw covers. A clear can switch it to that, and it switches back only after 512
+// pixels of draws (SET_OPPORTUNISTIC_EARLY_Z_HYSTERESIS, method 0x204, value 6), so small draws after it counted 0. Counted draws of such
+// passes get the value 0, at once. After each of them the driver sets 6 again, which is looked for in its code.
+// LEGACY_METAL_KEPLER_VISIBILITY_EARLY=0 leaves the driver's. Test: n103.
+static ptrdiff_t visRendererOffset = -1;
+static void (*visMakeRoom)(void *commands);
+static inline void visTestEarly(__unsafe_unretained id self) {
+    enum { kCommands = 0x20, kDepth = 0xde0, kStencil = 0xe40, kRoomEnd = 0x88, kAtOnce = 0x80000000 | 0x204 / 4 };
+    if (visRendererOffset < 0) return;
+    const char *renderer = *(const char *const *)((const char *)(__bridge const void *)self + visRendererOffset);
+    if (!renderer || *(const void *const *)(renderer + kDepth) || *(const void *const *)(renderer + kStencil)) return;
+    char *commands = *(char *const *)(renderer + kCommands);
+    if (!commands) return;
+    if (*(char **)commands + 4 >= *(char **)(commands + kRoomEnd)) visMakeRoom(commands);
+    *(*(uint32_t **)commands)++ = (uint32_t)kAtOnce;
+}
 static inline void visBeforeDraw(__unsafe_unretained id self) {
     __unsafe_unretained KeplerVisibilityState *state = visTracking ? nvState(self)->visibility : nil;
     if (!state || state->mode == MTLVisibilityResultModeDisabled) return;
@@ -1962,6 +1995,7 @@ static inline void visBeforeDraw(__unsafe_unretained id self) {
     NSUInteger appSlot = state->appOffset / 8, slot = state->pass ? __atomic_fetch_add(&owner->used, 1, __ATOMIC_RELAXED) : owner->used++;
     if (slot >= kVisSlots) slot = kVisSlots + MIN(appSlot, kVisLateSlots - 1);
     NVO(visOrigMode)(self, @selector(setVisibilityResultMode:offset:), state->mode, slot * 8);
+    visTestEarly(self);
     if (slot >= kVisSlots) {  // no slots left: of the draws from here on each app slot gets the last one's count, as the driver has it (n79)
         BOOL counted;
         @synchronized(owner) {
@@ -2339,11 +2373,6 @@ static void clipSetScissors(__unsafe_unretained id self, SEL _cmd, const MTLScis
 // seams run the fragment function once per part with part of the samples, and wide points centered outside are culled whole. The driver
 // file is changed to a guard band 256 times the viewport, as nouveau has it (tools/fix_kepler_driver.py). The driver kept drawing inside
 // the viewport only through the tight one: the scissors above do that now, and go in only with a changed driver. (n20, n23, n24)
-static const unsigned char *driverCode(const struct mach_header_64 *driver, const char *bytes, size_t length) {  // where it first is, or NULL
-    unsigned long size = 0;
-    const unsigned char *text = getsectiondata(driver, "__TEXT", "__text", &size);
-    return text ? memmem(text, size, bytes, length) : NULL;
-}
 static BOOL hasWideGuardBands(const struct mach_header_64 *driver) {
     // movl $0x1d, %eax; orl 0xad0(%rdi), %eax, or xorl for item 95
     return driverCode(driver, "\xb8\x1d\x00\x00\x00\x0b\x87", 7) || driverCode(driver, "\xb8\x1d\x00\x00\x00\x33\x87", 7);
@@ -2482,19 +2511,14 @@ static void keplerDepthRange(void) {
     done = YES;
     const struct mach_header_64 *driver = (const struct mach_header_64 *)info.dli_fbase;
     if (!driverCode(driver, "\xb8\x1d\x00\x00\x00\x33\x87", 7)) return;
-    // movl $0x1000, %eax; addq (%rdi), %rax; cmpq 0x88(%rdi), %rax; jb over the call; callq: a draw's check, with the commands in %rdi
-    static const char kRoom[] = "\xb8\x00\x10\x00\x00\x48\x03\x07\x48\x3b\x87\x88\x00\x00\x00\x72\x05\xe8";
-    const unsigned char *call = driverCode(driver, kRoom, sizeof kRoom - 1);
-    if (!call) return;
-    call += sizeof kRoom - 1;
-    int32_t distance;
-    memcpy(&distance, call, 4);
+    void (*const makeRoom)(void *) = nvRoomFunction(driver);
+    if (!makeRoom) return;
     // movl %esi, 0xad0(%rax), with the next instructions' first bytes
     static const unsigned char kMode[1][9] = {{0x89, 0xb0, 0xd0, 0x0a, 0x00, 0x00, 0xff, 0xc9, 0x75}};
     nvClipStateOffset = nvSetterStateOffset(kClass, kSet, 0x3e, kMode, 1);
     if (nvClipStateOffset < 0) return;
     nvClipStateOffsetB = nvSetterStateOffset(kClassB, kSet, 0x3e, kMode, 1);
-    nvMakeRoom = (void (*)(void *))(uintptr_t)(call + 4 + distance);
+    nvMakeRoom = makeRoom;
     origNVSetDepthClipMode = (NVSetDepthClipModeIMP)keplerSwizzle(kClass, kSet, (IMP)nvSetDepthClipMode);
     report("Kepler depth clamp: to the viewports' depth ranges");
 }
@@ -2552,6 +2576,16 @@ static void keplerVisibilitySums(void) {
     visOrigEndEncoding = (EndEncodingIMP)keplerSwizzle(kRender, "endEncoding", (IMP)visEndEncoding);
     visOrigEncoder = (RenderEncoderIMP)replaceMethod(kBuffer, "renderCommandEncoderWithDescriptor:", (IMP)visRenderEncoder);
     report("Kepler visibility results: per-draw slots summed at the end of each pass");
+    // the end of a count: movabsq $0x12001054c, %rcx (CLEAR_REPORT_VALUE); movq %rcx, 0x28(%rax); movl $0x80060081, 0x30(%rax)
+    static const char kCounted[] = "\x48\xb9\x4c\x05\x01\x20\x01\x00\x00\x00\x48\x89\x48\x28\xc7\x40\x30\x81\x00\x06\x80";
+    Dl_info info;
+    Ivar renderer = class_getInstanceVariable(objc_getClass(kRender), "m_renderer");
+    if (renderer && !switchedOff("LEGACY_METAL_KEPLER_VISIBILITY_EARLY") && dladdr((__bridge const void *)objc_getClass(kRender), &info) &&
+        driverCode((const struct mach_header_64 *)info.dli_fbase, kCounted, sizeof kCounted - 1) &&
+        (visMakeRoom = nvRoomFunction((const struct mach_header_64 *)info.dli_fbase))) {
+        visRendererOffset = ivar_getOffset(renderer);
+        report("Kepler visibility results: draws that write nothing are counted before the fragment function");
+    }
     static const char *const kParallel = "NVMTLParallelRenderCommandEncoder_KEPLER_A", *const kMake = "parallelRenderCommandEncoderWithDescriptor:";
     if (switchedOff("LEGACY_METAL_KEPLER_PARALLEL_VISIBILITY") || !definesMethod(kBuffer, kMake) || !definesMethod(kParallel, "renderCommandEncoder") ||
         !definesMethod(kParallel, "endEncoding"))
