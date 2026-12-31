@@ -40,7 +40,9 @@ void renderStencilThroughTemporary(IntelPass *pass) {
     id<MTLTexture> temporary =
         temporaryTarget(commandBuffer.device, target.pixelFormat, widthAt(target, level), heightForLayers(heightAt(target, level), layers), target.sampleCount, layers);
     if (!temporary) return;
-    BOOL loads = NO, stores = NO;
+    // Copies move both planes, so one that the pass leaves alone has to be in the temporary, too (s130)
+    const BOOL leavesPlaneAlone = target.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 && (!stencil.texture || !depth.texture);
+    BOOL loads = leavesPlaneAlone, stores = NO;
     for (MTLRenderPassAttachmentDescriptor *a in @[stencil, depth]) {
         loads |= a.texture && a.loadAction == MTLLoadActionLoad;
         stores |= a.texture && a.storeAction != MTLStoreActionDontCare && a.storeAction != MTLStoreActionMultisampleResolve;  // or may, later
