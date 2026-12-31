@@ -1,4 +1,4 @@
-"""fix_bronze_driver.py <AMDMTLBronzeDriver>: three fixes to the 12.5 Bronze driver, in place.
+"""fix_bronze_driver.py <AMDMTLBronzeDriver>: four fixes to the 12.5 Bronze driver, in place.
 
 1. Reversed viewport depth ranges (n21). amdMtlBronzeSetViewports (BronzeRenderCmdEncoderMembersRec *, const MTLViewport *,
 unsigned) sets the depth scale to zfar - znear and the offset to znear, which also works for a reversed range (znear >
@@ -52,6 +52,13 @@ mode take it. Shifting 32 bits instead of 64 makes room for the test:
     movq     %rax, %rcx; shrq $17, %rcx            movl     %eax, %ecx; shrl $17, %ecx
     andb     $7, %cl; shrq %cl, %r9                andb     $7, %cl; shrq %cl, %r9
 
+4. Multisample views of an array's later layers (a47). Shaders look up in a texture's FMASK where a sample lies. The FMASK's descriptor, which
+amdMtlBronzeTextureCommonPostInit fills in, takes over the color's last layer, bits 13 to 25 of its word 5, but not the first one, bits 0 to 12. So
+shaders that read a view of layer 2 looked the samples up in layer 0. Now it takes over both:
+
+    movl     $0x3ffe000, %eax                      movl     $0x3ffffff, %eax
+    andl     0x14(%r15), %eax                      andl     0x14(%r15), %eax
+
 Each function is found through the symbol table and its old bytes must appear exactly once inside it; a file that already
 has the new bytes is refused. Run before signing (build.sh signs the driver afterwards).
 """
@@ -61,6 +68,7 @@ import sys
 SET_VIEWPORTS = b"__ZL24amdMtlBronzeSetViewportsP32BronzeRenderCmdEncoderMembersRecPK11MTLViewportj"
 INIT_HW_CTX = b"__Z38amdMtlBronzeInitRenderEncoderHwCtxRegsP31BronzeRenderEncoderHwCtxRegsRecjjPK21Bronze_DeviceSettingsPK15BronzeHwInfoRec"
 BASE_ARRAY_MODE = b"__ZL35amdBronzeMtlAddrLibGetBaseArrayModePK18ati_si_format_infoPK27MTLTextureDescriptorPrivatePK15BronzeHwInfoRec"
+TEXTURE_POST_INIT = b"__ZL33amdMtlBronzeTextureCommonPostInitP16BronzeMtlTexturey"
 FIXES = [  # function, old bytes, new bytes, what
     (SET_VIEWPORTS,
      "0f57e4 f20f5a640620 f3420f11a4e3f0030000 0f57c9 f20f5a4c0628 f3420f118ce3f4030000",
@@ -78,6 +86,7 @@ FIXES = [  # function, old bytes, new bytes, what
      "4889c1 48c1e90e 80e107 4c8b4610 4c8b4e18 49d3e8 4889c1 48c1e911 80e107 49d3e9",
      "a8c0 756e 89c1 c1e90e 80e107 4c8b4610 4c8b4e18 49d3e8 89c1 c1e911 80e107 49d3e9",
      "depth and stencil 2D tiled at every size"),
+    (TEXTURE_POST_INIT, "b800e0ff03 41234714", "b8ffffff03 41234714", "FMASK of views starts at their first layer"),
 ]
 LC_SEGMENT_64, LC_SYMTAB, MH_MAGIC_64, CPU_TYPE_X86_64 = 0x19, 0x2, 0xFEEDFACF, 0x01000007
 
