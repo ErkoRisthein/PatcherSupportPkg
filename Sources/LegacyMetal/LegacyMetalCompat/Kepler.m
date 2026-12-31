@@ -843,14 +843,16 @@ static void keplerViewsOfViews(void) {
 
 // 58. Texture atomics on Kepler, which GeForceAIRPlugin can't compile (a01; Blender assumes them on macOS 14+), are
 // done as global atomics on texels in a buffer: each one-level, single-sample R32Uint / R32Sint 2D texture created with
-// kUsageShaderAtomic and no render-target use is made linear in a buffer
-// of its own, after a 256-byte header {magic, row pitch in words, width, height}. The Kepler adapter
+// kUsageShaderAtomic is made linear in a buffer of its own, after a 256-byte header {magic, row pitch in words, width, height}. The Kepler adapter
 // (NVAIR_TEXTURE_ATOMICS) turns each texture atomic into a global atomic on a hidden buffer parameter: each read_write
 // texture2d<uint> / <int> argument, in index order, gets one, counted down from 30 over free buffer indices (vertex
 // functions keep 0-16). Before each draw or dispatch the texture's buffer (or a header-less dummy for other textures)
 // is bound there, if that changed since the last one; the app's binding is put back when another pipeline is set. Not
 // covered: arrays, 3D, 1D and heap textures (their atomics do nothing). Encoders track bindings only once such a pipeline
 // exists. Test: a01, n04 and n58 on the GTX 770.
+// 110. For textures in argument buffers there is no such parameter. A texture's handle there is its index and a word with the
+// access, 1 to 3, whose upper 28 bits nothing looks at: they get the header's address / 4096, which the adapter's atomics take
+// from the handle. The header starts at the first multiple of 4096 in the buffer. Test: n104.
 static BOOL ktaOn;
 static volatile BOOL ktaTracking;  // a pipeline with hidden bindings exists
 static volatile BOOL ktaPixelTracking;  // a sampler with pixel coordinates does (item 103)
@@ -881,6 +883,13 @@ static id ktaDeviceObject(id device, const void *key, id (^make)(void)) {  // on
     os_unfair_lock_unlock(&lock);
     return object;
 }
+enum { kHeaderAlignment = 4096 };
+static uint64_t ktaAddress(id<MTLBuffer> buffer) {
+    if (@available(macOS 13.0, *)) return buffer.gpuAddress;
+    return 0;
+}
+static NSUInteger ktaHeaderAt(id<MTLBuffer> buffer) { return (NSUInteger)(-ktaAddress(buffer) & (kHeaderAlignment - 1)); }
+static volatile BOOL ktaHasLinear;  // a linear texture exists
 static id<MTLBuffer> ktaBacking(id<MTLTexture> texture) {  // the buffer item 58 made for it, or for the texture it views
     for (id<MTLTexture> t = texture; t; t = t.parentTexture) {
         id<MTLBuffer> buffer = objc_getAssociatedObject(t, kKTABufferKey);
@@ -893,32 +902,37 @@ typedef id (*KTANewTextureIMP)(id, SEL, MTLTextureDescriptor *) RETURNS_RETAINED
 static KTANewTextureIMP ktaOrigNewTexture;
 static id ktaNewTexture(id self, SEL _cmd, MTLTextureDescriptor *d) RETURNS_RETAINED;
 static id ktaNewTexture(id self, SEL _cmd, MTLTextureDescriptor *d) {
-    if (!ktaOn || !(d.usage & kUsageShaderAtomic) || d.textureType != MTLTextureType2D || d.mipmapLevelCount != 1 ||
-        d.sampleCount != 1 || (d.usage & MTLTextureUsageRenderTarget) || !d.width || !d.height ||
-        (d.pixelFormat != MTLPixelFormatR32Uint && d.pixelFormat != MTLPixelFormatR32Sint))
+    if (!ktaOn || !(d.usage & kUsageShaderAtomic)) return ktaOrigNewTexture(self, _cmd, d);
+    if (d.textureType != MTLTextureType2D || d.mipmapLevelCount != 1 || d.sampleCount != 1 || !d.width || !d.height ||
+        ((d.usage & MTLTextureUsageRenderTarget) && !nvLinearTargets) ||  // item 105 has passes draw into it
+        (d.pixelFormat != MTLPixelFormatR32Uint && d.pixelFormat != MTLPixelFormatR32Sint)) {
+        report("texture atomics: do nothing on a texture of type %lu, format %lu", (unsigned long)d.textureType, (unsigned long)d.pixelFormat);
         return ktaOrigNewTexture(self, _cmd, d);
+    }
     id<MTLDevice> device = self;
     NSUInteger align = MAX([device minimumLinearTextureAlignmentForPixelFormat:d.pixelFormat], (NSUInteger)4);
     NSUInteger row = (d.width * 4 + align - 1) / align * align, header = MAX(align, (NSUInteger)256);
     MTLStorageMode mode = d.storageMode == MTLStorageModeMemoryless ? MTLStorageModePrivate : d.storageMode;
     MTLResourceOptions options = (d.resourceOptions & ~MTLResourceStorageModeMask) | (mode << MTLResourceStorageModeShift);
     id<MTLBuffer> buffer = [device newBufferWithLength:header + row * d.height options:options];
+    if (buffer && ktaHeaderAt(buffer)) buffer = [device newBufferWithLength:kHeaderAlignment + header + row * d.height options:options];
+    const NSUInteger at = buffer ? ktaHeaderAt(buffer) : 0;
     MTLTextureDescriptor *linear = [d copy];
     linear.usage = (d.usage & ~kUsageShaderAtomic) | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     linear.storageMode = mode;
-    id<MTLTexture> texture = buffer ? [buffer newTextureWithDescriptor:linear offset:header bytesPerRow:row] : nil;
+    id<MTLTexture> texture = buffer ? [buffer newTextureWithDescriptor:linear offset:at + header bytesPerRow:row] : nil;
     const uint32_t words[4] = {kKTAMagic, (uint32_t)(row / 4), (uint32_t)d.width, (uint32_t)d.height};
     BOOL written = NO;
     if (texture && mode != MTLStorageModePrivate) {
-        memcpy(buffer.contents, words, sizeof words);
-        if (mode == MTLStorageModeManaged) [buffer didModifyRange:NSMakeRange(0, sizeof words)];
+        memcpy((char *)buffer.contents + at, words, sizeof words);
+        if (mode == MTLStorageModeManaged) [buffer didModifyRange:NSMakeRange(at, sizeof words)];
         written = YES;
     } else if (texture) {  // private: a blit from a shared copy, finished before the app can use the texture
         id<MTLCommandQueue> queue = ktaDeviceObject(device, kKTAQueueKey, ^id { return [device newCommandQueue]; });
         id<MTLBuffer> staging = [device newBufferWithBytes:words length:sizeof words options:MTLResourceStorageModeShared];
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        [blit copyFromBuffer:staging sourceOffset:0 toBuffer:buffer destinationOffset:0 size:sizeof words];
+        [blit copyFromBuffer:staging sourceOffset:0 toBuffer:buffer destinationOffset:at size:sizeof words];
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -930,6 +944,7 @@ static id ktaNewTexture(id self, SEL _cmd, MTLTextureDescriptor *d) {
         return ktaOrigNewTexture(self, _cmd, d);
     }
     objc_setAssociatedObject(texture, kKTABufferKey, buffer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    ktaHasLinear = YES;
     report("texture atomics: %lux%lu texture made linear (%lu bytes a row)",
                                            (unsigned long)d.width, (unsigned long)d.height, (unsigned long)row);
     return texture;
@@ -954,22 +969,41 @@ static BOOL ktaReadsRaw(id<MTLTexture> texture) {
 }
 static void (*origNVArgumentTexture)(id, SEL, id, NSUInteger);
 static void (*origNVArgumentTextures)(id, SEL, const id __unsafe_unretained *, NSRange);
-static void nvReadByFormat(id encoder, id<MTLTexture> texture, NSUInteger index) {
-    if (!texture || ktaReadsRaw(texture)) return;
+static BOOL nvReadsByFormat;
+static uint32_t nvHandleWord(id<MTLTexture> texture, uint32_t word) {  // the second word of a texture's handle: the access, and item 110's address
+    if (nvReadsByFormat && word == 3 && !ktaReadsRaw(texture)) word = 1;
+    id<MTLBuffer> buffer = ktaHasLinear ? ktaBacking(texture) : nil;
+    return buffer ? (word & 15) | (uint32_t)((ktaAddress(buffer) + ktaHeaderAt(buffer)) / kHeaderAlignment) << 4 : word;
+}
+// Apps may also store a texture's gpuResourceID themselves, which is just the index.
+static uint64_t (*origNVResourceID)(id, SEL);  // an MTLResourceID, macOS 13's
+static uint64_t nvResourceID(id self, SEL _cmd) {
+    const uint64_t handle = origNVResourceID(self, _cmd);
+    return ktaHasLinear ? (uint32_t)handle | (uint64_t)nvHandleWord(self, (uint32_t)(handle >> 32)) << 32 : handle;
+}
+static void nvArgumentWord(id encoder, id<MTLTexture> texture, NSUInteger index) {
+    if (!texture || (!ktaHasLinear && ktaReadsRaw(texture))) return;
     uint32_t *slot = [(id<MTLArgumentEncoder>)encoder constantDataAtIndex:index];
-    if (slot && slot[1] == 3) slot[1] = 1;
+    if (slot) slot[1] = nvHandleWord(texture, slot[1]);
 }
 static void nvArgumentTexture(id self, SEL _cmd, id texture, NSUInteger index) {
     origNVArgumentTexture(self, _cmd, texture, index);
-    nvReadByFormat(self, texture, index);
+    nvArgumentWord(self, texture, index);
 }
 static void nvArgumentTextures(id self, SEL _cmd, const id __unsafe_unretained *textures, NSRange range) {
     origNVArgumentTextures(self, _cmd, textures, range);
-    for (NSUInteger i = 0; i < range.length; i++) nvReadByFormat(self, textures[i], range.location + i);
+    for (NSUInteger i = 0; i < range.length; i++) nvArgumentWord(self, textures[i], range.location + i);
 }
 static void keplerArgumentReadFormats(void) {
     static const char *const kEncoder = "NVMTLIndirectArgumentEncoder", *const kOne = "setTexture:atIndex:", *const kSeveral = "setTextures:withRange:";
-    if (origNVArgumentTexture || switchedOff("LEGACY_METAL_KEPLER_READ_WRITE_FORMATS") || !definesMethod(kEncoder, kOne) || !definesMethod(kEncoder, kSeveral) ||
+    nvReadsByFormat = !switchedOff("LEGACY_METAL_KEPLER_READ_WRITE_FORMATS");
+    Class texture = objc_getClass("NVMTLTexture");
+    Method inherited = class_getInstanceMethod(texture, sel_registerName("gpuResourceID"));  // MTLIOAccelTexture's, which other GPUs' textures have too
+    if (ktaOn && inherited && !origNVResourceID) {
+        origNVResourceID = (uint64_t (*)(id, SEL))method_getImplementation(inherited);
+        class_addMethod(texture, method_getName(inherited), (IMP)nvResourceID, method_getTypeEncoding(inherited));
+    }
+    if (origNVArgumentTexture || !(nvReadsByFormat || ktaOn) || !definesMethod(kEncoder, kOne) || !definesMethod(kEncoder, kSeveral) ||
         !definesMethod(kEncoder, "constantDataAtIndex:"))
         return;
     origNVArgumentTexture = (void (*)(id, SEL, id, NSUInteger))replaceMethod(kEncoder, kOne, (IMP)nvArgumentTexture);
@@ -1498,8 +1532,9 @@ static void ktaBind(__unsafe_unretained id encoder, KTAState s) {
             continue;
         }
         id<MTLBuffer> buffer = b[k].texture < kKTATextures ? ktaBacking((__bridge id)s->textures[st][b[k].texture]) : nil;  // (beyond: not tracked)
+        const NSUInteger at = buffer ? ktaHeaderAt(buffer) : 0;
         if (!buffer) buffer = ktaDummy([encoder device]);
-        if (buffer) NVOR(ktaOrigSetBuffer[st], encoder)(encoder, ktaSetBufferSel[st], buffer, 0, h);
+        if (buffer) NVOR(ktaOrigSetBuffer[st], encoder)(encoder, ktaSetBufferSel[st], buffer, at, h);
     }
     s->bound = YES;
 }

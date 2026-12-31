@@ -2206,12 +2206,68 @@ static void lowerTextureAtomic(Gen &g, LLVMBuilderRef b, const TexAtomicCall &at
     }
     LLVMInstructionEraseFromParent(call);
 }
+// Whether a texture's handle is read from an argument buffer (constant or device memory), on all ways to `v`
+static bool isFromArgumentBuffer(LLVMValueRef v, int depth = 0) {
+    if (LLVMIsALoadInst(v)) {
+        const unsigned space = LLVMGetPointerAddressSpace(LLVMTypeOf(LLVMGetOperand(v, 0)));
+        return space == 1 || space == 2;
+    }
+    if (depth > 8) return false;
+    if (LLVMIsAExtractValueInst(v) || LLVMIsAExtractElementInst(v) || LLVMIsACastInst(v))
+        return isFromArgumentBuffer(LLVMGetOperand(v, 0), depth + 1);
+    if (LLVMIsASelectInst(v)) return isFromArgumentBuffer(LLVMGetOperand(v, 1), depth + 1) && isFromArgumentBuffer(LLVMGetOperand(v, 2), depth + 1);
+    if (!LLVMIsAPHINode(v)) return false;
+    for (unsigned i = 0; i < LLVMCountIncoming(v); i++)
+        if (!isFromArgumentBuffer(LLVMGetIncomingValue(v, i), depth + 1)) return false;
+    return true;
+}
+// `atomic`'s function on a texture whose handle has its linear buffer's address / 4096 in the upper 28 bits, where
+// Kepler.m puts it in argument buffers. Without one nothing is done and the result is 0.
+static LLVMValueRef atomicByHandle(Gen &g, const TexAtomicCall &atomic) {
+    LLVMValueRef callee = calledFunction(atomic.call);
+    const std::string name = std::string("nvair.linear.") + LLVMGetValueName(callee);
+    if (LLVMValueRef f = LLVMGetNamedFunction(g.module, name.c_str())) return f;
+    LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(callee)), result = LLVMGetReturnType(type);
+    const bool returns = result != LLVMVoidTypeInContext(g.context);
+    LLVMValueRef f = LLVMAddFunction(g.module, name.c_str(), type);
+    markInline(g.context, f);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(g.context, f, "entry"), linear = LLVMAppendBasicBlockInContext(g.context, f, "linear"),
+                      done = LLVMAppendBasicBlockInContext(g.context, f, "done");
+    LLVMPositionBuilderAtEnd(b, entry);
+    LLVMValueRef handle = LLVMBuildPtrToInt(b, LLVMGetParam(f, 0), g.i64, "");
+    LLVMValueRef address = LLVMBuildShl(b, LLVMBuildLShr(b, handle, g.c64(36), ""), g.c64(12), "");
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, address, g.c64(0), ""), done, linear);
+    LLVMPositionBuilderAtEnd(b, linear);
+    std::vector<LLVMValueRef> args(LLVMCountParams(f));
+    for (unsigned i = 0; i < args.size(); i++) args[i] = LLVMGetParam(f, i);
+    LLVMValueRef base = LLVMBuildIntToPtr(b, address, LLVMPointerType(g.i32, 1), "");
+    TexAtomicCall own = {LLVMBuildCall(b, callee, args.data(), (unsigned)args.size(), ""), atomic.op, atomic.isSigned};
+    LLVMValueRef end = LLVMBuildBr(b, done);
+    LLVMPositionBuilderAtEnd(b, done);
+    if (returns) {
+        LLVMValueRef phi = LLVMBuildPhi(b, result, ""), values[2] = {LLVMConstNull(result), own.call};
+        LLVMBasicBlockRef from[2] = {entry, LLVMGetInstructionParent(end)};
+        LLVMAddIncoming(phi, values, from, 2);
+        LLVMBuildRet(b, phi);
+    } else LLVMBuildRetVoid(b);
+    lowerTextureAtomic(g, b, own, base);
+    LLVMDisposeBuilder(b);
+    return f;
+}
 static unsigned lowerTextureAtomics(LLVMModuleRef module, Gen &g) {
-    std::vector<TexAtomicCall> calls = textureAtomicCalls(module);
-    if (calls.empty()) return 0;
+    std::vector<TexAtomicCall> all = textureAtomicCalls(module), calls;
+    unsigned byHandle = 0;
+    for (TexAtomicCall &c : all) {
+        if (!isFromArgumentBuffer(LLVMGetOperand(c.call, 0))) { calls.push_back(c); continue; }
+        LLVMSetOperand(c.call, LLVMGetNumArgOperands(c.call), atomicByHandle(g, c));
+        byHandle++;
+    }
+    if (byHandle && logging()) fprintf(stderr, "[nvair] %u texture atomic(s) on textures of argument buffers\n", byHandle);
+    if (calls.empty()) return byHandle;
     LLVMTypeRef global = LLVMPointerType(g.i32, 1);
     LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
-    unsigned lowered = 0;
+    unsigned lowered = byHandle;
     for (const char *list : {"air.kernel", "air.fragment", "air.vertex"})
         for (EntryPoint &entry : entryPoints(module, list)) {
             LLVMValueRef function = entry.function;
