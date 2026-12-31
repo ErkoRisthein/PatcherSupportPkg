@@ -65,7 +65,7 @@ static void addMethods(Class c, const char *what, const MethodEntry *methods, si
 // with the same hook and returns the _A original. A hook calls its original through NVO(orig) (NVOR(orig, receiver) for
 // another receiver), which is the _B twin's for a _B encoder.
 typedef struct { IMP a, b; } NVTwin;
-enum { kNVTwins = 128 };  // 78 used
+enum { kNVTwins = 128 };  // 80 used
 static NVTwin nvTwins[kNVTwins];
 static int nvTwinCount;
 static Class nvTwinClasses[8];
@@ -2604,6 +2604,55 @@ static void keplerDepthLevels(void) {
     report("Kepler depth textures with levels or layers: passes start with an empty ZCULL region");
 }
 
+// 108. An encoder with depth or stencil stores its texture's ZCULL region when it ends, and the next one loads it. The driver leaves that
+// out for the parts of a parallel pass, so each part, and every pass after it, was tested against the region as it was before the pass:
+// farther objects covered nearer ones, or nearer ones were missing. Parts store it too, in the same way (STORE_ZCULL, method 0x1464, and
+// PIPE_NOP), once the driver's code that leaves it out has been found. LEGACY_METAL_KEPLER_PARALLEL_DEPTH=0 leaves it. Test: n102.
+static EndEncodingIMP origNVDepthPartEnd;
+static ptrdiff_t nvDepthRendererOffset = -1;
+static void (*nvDepthMakeRoom)(void *commands);
+static void nvDepthPartEnd(id self, SEL _cmd) {
+    enum { kObject = 0x18, kCommands = 0x20, kDepth = 0xde0, kStencil = 0xe40, kIsPart = 0xa61, kRegion = 0x2d8, kStored = 4, kRoomEnd = 0x88 };
+    const char *renderer = *(const char *const *)((const char *)(__bridge const void *)self + nvDepthRendererOffset);
+    const char *object = renderer ? *(const char *const *)(renderer + kObject) : NULL;
+    if (object && object[kIsPart]) {
+        static const uint32_t kStore[4] = {0x20010000 | 0x1464 / 4, 0, 0x20010000 | 0x1a2c / 4, 0};
+        const char *texture = *(const char *const *)(renderer + kDepth) ?: *(const char *const *)(renderer + kStencil);
+        char *region = texture ? *(char *const *)(texture + kRegion) : NULL, *commands = *(char *const *)(renderer + kCommands);
+        if (region && commands) {
+            if (*(char **)commands + sizeof kStore >= *(char **)(commands + kRoomEnd)) nvDepthMakeRoom(commands);
+            memcpy(*(char **)commands, kStore, sizeof kStore);
+            *(char **)commands += sizeof kStore;
+            __atomic_store_n(region + kStored, 1, __ATOMIC_RELAXED);
+        }
+    }
+    NVO(origNVDepthPartEnd)(self, _cmd);
+}
+static void keplerParallelDepth(void) {
+    static const char *const kRender = "NVMTLRenderCommandEncoder_KEPLER_A";
+    // the end of an encoder: movq 0x18(%r12), %rax; cmpb $0, 0xa61(%rax); jne; then from kStoreAt the depth texture (0xde0) or the stencil's
+    // (0xe40), its region (0x2d8), the commands (0x20(%r12)) and their room; callq at kCallAt; movb $1, 4(%rbx) at kStoredAt
+    static const char kPart[] = "\x49\x8b\x44\x24\x18\x80\xb8\x61\x0a\x00\x00\x00\x0f\x85",
+                      kStore[] = "\x49\x8b\x84\x24\xe0\x0d\x00\x00\x48\x85\xc0\x74\x0a\x4d\x8d\xbc\x24\xe0\x0d\x00\x00\xeb\x14\x4d\x8d\xbc\x24\x40\x0e\x00\x00"
+                                 "\x49\x8b\x07\x48\x85\xc0\x0f\x84\x94\x00\x00\x00\x48\x8b\x98\xd8\x02\x00\x00\x48\x85\xdb\x74\x37\x49\x8b\x7c\x24\x20"
+                                 "\x48\x8b\x07\x48\x8d\x48\x10\x48\x3b\x8f\x88\x00\x00\x00\x72\x0d\xe8",
+                      kStored[] = "\x48\x83\xc0\x10\x48\x89\x07\xc6\x43\x04\x01";
+    enum { kStoreAt = 18, kCallAt = kStoreAt + sizeof kStore - 1, kStoredAt = kCallAt + 4 + 18 };
+    Dl_info info;
+    Ivar renderer = class_getInstanceVariable(objc_getClass(kRender), "m_renderer");
+    if (origNVDepthPartEnd || !renderer || switchedOff("LEGACY_METAL_KEPLER_PARALLEL_DEPTH") || !definesMethod(kRender, "endEncoding") ||
+        !dladdr((__bridge const void *)objc_getClass(kRender), &info))
+        return;
+    const unsigned char *code = driverCode((const struct mach_header_64 *)info.dli_fbase, kPart, sizeof kPart - 1);
+    if (!code || memcmp(code + kStoreAt, kStore, sizeof kStore - 1) || memcmp(code + kStoredAt, kStored, sizeof kStored - 1)) return;
+    int32_t distance;
+    memcpy(&distance, code + kCallAt, 4);
+    nvDepthMakeRoom = (void (*)(void *))(uintptr_t)(code + kCallAt + 4 + distance);
+    nvDepthRendererOffset = ivar_getOffset(renderer);
+    origNVDepthPartEnd = (EndEncodingIMP)keplerSwizzle(kRender, "endEncoding", (IMP)nvDepthPartEnd);
+    report("Kepler parallel passes with depth: parts store their ZCULL region");
+}
+
 // 91. Kepler's driver clears a pass's attachments only in the pass's first part, which it knows by the number of sub-encoders
 // made before it. But that counts all parallel encoders of the command buffer, so after a parallel pass with a sub-encoder
 // every later pass, parallel or not, keeps what its attachments held where it should clear them. While an encoder is made, the
@@ -2702,6 +2751,41 @@ static void keplerParallelParts(void) {
     nvQueueSemaphoreOffset = ivar_getOffset(places);
     origNVPartSlot = (id (*)(id, SEL))keplerSwizzle(kParallel, kPart, (IMP)nvPartSlot);
     report("Kepler parallel passes: parts don't count as the queue's command buffers");
+}
+
+// 107. The samplers written in a shader are put into a store of the command buffer's when it is used, behind a copy of all the app's,
+// and the GPU is told a store's address when one is started. The parts of a parallel pass have stores of their own, so whatever came
+// after such a pass in the command buffer read its own samplers from the last part's: textures lost their mip levels, for one. The app's
+// samplers have the same places in every store. A command buffer starts a new store when the app has made samplers since, which the
+// driver sees by their number: with an impossible one, the encoder that ends the pass starts one and tells the GPU.
+// LEGACY_METAL_KEPLER_PARALLEL_SAMPLERS=0 leaves it. Test: n101.
+enum { kNVCommands = 0x130, kNVSamplersCopied = 0x294 };  // in the driver's command buffer object; in the object with its commands
+static EndEncodingIMP origNVParallelSamplersEnd;
+static void nvParallelSamplersEnd(id self, SEL _cmd) {
+    const char *buffer = *(const char *const *)((const char *)(__bridge const void *)self + nvParallelBufferOffset);
+    const char *object = buffer ? *(const char *const *)(buffer + nvBufferObjectOffset) : NULL;
+    char *commands = object ? *(char *const *)(object + kNVCommands) : NULL;
+    if (commands) *(uint32_t *)(commands + kNVSamplersCopied) = UINT32_MAX;
+    NVO(origNVParallelSamplersEnd)(self, _cmd);
+}
+static void keplerParallelSamplers(void) {
+    static const char *const kParallel = "NVMTLParallelRenderCommandEncoder_KEPLER_A";
+    // an encoder takes the command buffer's object and its commands (movq %r14, 0x18(%rbx); movq 0x130(%r14), %rax; movq %rax, 0x20(%rbx)),
+    // and the numbers are compared (movl 0x294(%rbx), %eax; movq 0x10(%rbx), %rcx; cmpl 0xaf8(%rcx), %eax)
+    static const char kTake[] = "\x4c\x89\x73\x18\x49\x8b\x86\x30\x01\x00\x00\x48\x89\x43\x20",
+                      kCompare[] = "\x8b\x83\x94\x02\x00\x00\x48\x8b\x4b\x10\x3b\x81\xf8\x0a\x00\x00";
+    Dl_info info;
+    Ivar object = class_getInstanceVariable(objc_getClass("NVMTLCommandBuffer"), "_cmdbuf"),
+         buffer = class_getInstanceVariable(objc_getClass(kParallel), "_commandBuffer");
+    if (origNVParallelSamplersEnd || !object || !buffer || switchedOff("LEGACY_METAL_KEPLER_PARALLEL_SAMPLERS") || !definesMethod(kParallel, "endEncoding") ||
+        !dladdr((__bridge const void *)objc_getClass(kParallel), &info))
+        return;
+    const struct mach_header_64 *driver = (const struct mach_header_64 *)info.dli_fbase;
+    if (!driverCode(driver, kTake, sizeof kTake - 1) || !driverCode(driver, kCompare, sizeof kCompare - 1)) return;
+    nvBufferObjectOffset = ivar_getOffset(object);
+    nvParallelBufferOffset = ivar_getOffset(buffer);
+    origNVParallelSamplersEnd = (EndEncodingIMP)keplerSwizzle(kParallel, "endEncoding", (IMP)nvParallelSamplersEnd);
+    report("Kepler parallel passes: the shaders' own samplers after them");
 }
 
 // 89. Kepler binds a buffer in the constant address space at offsets in 256-byte steps (the driver rounds an offset
@@ -2842,8 +2926,10 @@ void installKeplerFixes(void) {
         keplerTextureAtomics();
         keplerVisibilitySums();
         keplerDepthLevels();
+        keplerParallelDepth();
         keplerParallelClears();
         keplerParallelParts();
+        keplerParallelSamplers();
         keplerZeroBuffers();
         keplerModifiedRetain();
         keplerArgumentAlignment();
