@@ -252,7 +252,7 @@ void correctRowsOfSamples(id<MTLTexture> texture) {
     if (infoOffset && isIvyBridgeDriver() && *infoBits(texture, kRows) > rows) *infoBits(texture, kRows) = rows;
 }
 
-// Ivy Bridge's kernel driver finds what a pass has left to write out for shaders by the id of a texture from a heap. A view gets an id of
+// The kernel driver finds what a pass has left to write out for shaders by the id of a texture from a heap. A view gets an id of
 // its own, by which there was nothing to find: it shares the texture's. (Ids are only counted up, so no other texture gets it.) (s112, s115)
 enum { kTopLevelResourceID = 0xf0, kResourceID = 0x108, kIsFromHeap = 1 << 20 };  // in m_Info
 static uint64_t *resourceID(void *texture, ptrdiff_t field) { return (uint64_t *)((char *)texture + infoOffset + field); }
@@ -261,7 +261,8 @@ static BOOL hasIDInHeap(void *texture) {
     return (*infoBits((__bridge id)texture, kFlags) & kIsFromHeap) && resource && resource == *resourceID(texture, kTopLevelResourceID);
 }
 static void shareIDInHeap(void *view, void *parent) {
-    if (!isIvyBridgeDriver() || !hasIDInHeap(view) || !hasIDInHeap(parent) || !holdsDepthOrStencil(((__bridge id<MTLTexture>)parent).pixelFormat)) return;
+    const BOOL hasKnownLayout = isIvyBridgeDriver() || isHaswellDriver();
+    if (!hasKnownLayout || !hasIDInHeap(view) || !hasIDInHeap(parent) || !holdsDepthOrStencil(((__bridge id<MTLTexture>)parent).pixelFormat)) return;
     *resourceID(view, kTopLevelResourceID) = *resourceID(view, kResourceID) = *resourceID(parent, kResourceID);
     report("view of a depth or stencil texture in a heap shares its id");
 }
