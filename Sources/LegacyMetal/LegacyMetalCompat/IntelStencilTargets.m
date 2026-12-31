@@ -64,8 +64,8 @@ void renderStencilThroughTemporary(IntelPass *pass) {
 }
 
 // On Ivy Bridge a fragment function that writes [[sample_mask]] (ANGLE's do whenever multisampled) writes no stencil in a pass without
-// depth. A combined depth and stencil texture is attached as depth too, with depth/stencil states that neither test nor write depth
-// (Never stays Never), as passes without depth behave. A Stencil8 texture can't be attached as depth and stays as it was. (s67)
+// depth. A combined depth and stencil texture is attached as depth too, with depth/stencil states that neither test nor write depth, as
+// passes without depth behave. A Stencil8 texture can't be attached as depth and stays as it was. (s67)
 BOOL attachDepthWithStencil(IntelPass *pass) {
     MTLRenderPassStencilAttachmentDescriptor *stencil = currentPass(pass).stencilAttachment;
     MTLPixelFormat format = stencil.texture.pixelFormat;
@@ -103,9 +103,8 @@ static id withoutDepth(id<MTLDepthStencilState> state, id<MTLDevice> device) {  
     id known = objc_getAssociatedObject(state, kWithoutDepthKey);
     if (known) return known;
     MTLDepthStencilDescriptor *descriptor = [objc_getAssociatedObject(state, kDescriptorKey) copy];
-    BOOL never = descriptor.depthCompareFunction == MTLCompareFunctionNever;
-    if (!descriptor || (!descriptor.depthWriteEnabled && (never || descriptor.depthCompareFunction == MTLCompareFunctionAlways))) return state;
-    if (!never) descriptor.depthCompareFunction = MTLCompareFunctionAlways;
+    if (!descriptor || (!descriptor.depthWriteEnabled && descriptor.depthCompareFunction == MTLCompareFunctionAlways)) return state;
+    descriptor.depthCompareFunction = MTLCompareFunctionAlways;
     descriptor.depthWriteEnabled = NO;
     id<MTLDepthStencilState> changed = [device newDepthStencilStateWithDescriptor:descriptor];
     if (changed) objc_setAssociatedObject(state, kWithoutDepthKey, changed, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
