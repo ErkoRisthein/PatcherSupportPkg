@@ -23,6 +23,7 @@
 //  82. managed buffers / textures freed before the commit that uploads them crashed it: kept until then
 //  88. swizzled texture views were nil (MoltenVK: Godot's L8 / LA8 and font textures): swizzled in the header
 //  89. argument encoders said 8-byte alignment, constant buffers bind in 256-byte steps (Godot's glow): 256
+// 103. samplers with pixel coordinates read textures with mip levels at normalized ones (Apple's image filters): a view of one level
 #import "KeepUntilCompleted.h"
 #import "LegacyMetalCompat.h"
 #import <IOKit/IOKitLib.h>
@@ -64,7 +65,7 @@ static void addMethods(Class c, const char *what, const MethodEntry *methods, si
 // with the same hook and returns the _A original. A hook calls its original through NVO(orig) (NVOR(orig, receiver) for
 // another receiver), which is the _B twin's for a _B encoder.
 typedef struct { IMP a, b; } NVTwin;
-enum { kNVTwins = 128 };  // 66 used
+enum { kNVTwins = 128 };  // 78 used
 static NVTwin nvTwins[kNVTwins];
 static int nvTwinCount;
 static Class nvTwinClasses[8];
@@ -127,6 +128,7 @@ NAMED_FOR_DRIVER("KeplerEncoderState")
   @public
     NVClipState clip;
     KeplerBindingState *bindings;
+    const void *pipeline;             // the one set last, not kept (item 103)
     KeplerVisibilityState *visibility;
 }
 @end
@@ -217,7 +219,8 @@ static void copyOutOfTemporaries(NSArray *pending) {
 
 // 55. On the Kepler driver an MSAA resolve into mip level 1+ takes one sample instead of their average after a pass that draws
 // (clear-only passes and level 0 are right). It resolves into a temporary 2D texture that a blit copies to the level when the encoder
-// ends; with a store action that comes later (MTLStoreActionUnknown), only if that one resolves. Test: s25, n61 on the GTX 770.
+// ends; with a store action that comes later (MTLStoreActionUnknown), only if that one resolves. One layer is enough: this GPU has no
+// multisampled arrays. Test: s25, n61 on the GTX 770.
 static RenderEncoderIMP origNVRenderEncoder, origNVParallelEncoder;
 static EndEncodingIMP origNVRenderEndEncoding, origNVParallelEndEncoding;
 typedef void (*NVColorStoreIMP)(id, SEL, MTLStoreAction, NSUInteger);
@@ -570,12 +573,17 @@ typedef void (*NVHeaderWriteIMP)(void *, uintptr_t, uintptr_t, uintptr_t, uintpt
 static NVHeaderWriteIMP origNVHeaderWrite;  // item 88
 static ptrdiff_t nvResourceOffset = -1;  // MTLIOAccelResource _res, whose first word is the driver's object
 static __thread struct { uint32_t header, word; BOOL pending; } nvPendingSwizzle;  // this thread's swizzled view being made
+static __thread struct { uint32_t header[8]; BOOL pending; } nvPendingFlat;        // and item 103's
 static void nvHeaderWrite(void *object, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e) {
     origNVHeaderWrite(object, a, b, c, d, e);  // the method takes only the object; the rest passes through untouched
     uint32_t *word0 = (uint32_t *)((uint8_t *)object + 0x130);
     if (nvPendingSwizzle.pending && *word0 == nvPendingSwizzle.header) {
         *word0 = nvPendingSwizzle.word;
         nvPendingSwizzle.pending = NO;
+    }
+    if (nvPendingFlat.pending) {
+        memcpy(word0, nvPendingFlat.header, sizeof nvPendingFlat.header);
+        nvPendingFlat.pending = NO;
     }
 }
 static void keplerHeaderWriter(Dl_info *driver) {
@@ -745,6 +753,7 @@ static void keplerViewsOfViews(void) {
 // exists. Test: a01, n04 and n58 on the GTX 770.
 static BOOL ktaOn;
 static volatile BOOL ktaTracking;  // a pipeline with hidden bindings exists
+static volatile BOOL ktaPixelTracking;  // a sampler with pixel coordinates does (item 103)
 static const uint32_t kKTAMagic = 0x4154564E;  // "NVTA", as GeForceAIRCompat's kTexAtomicMagic
 static const void *kKTABufferKey = &kKTABufferKey, *kKTABindingsKey = &kKTABindingsKey,
                   *kKTADummyKey = &kKTADummyKey, *kKTAQueueKey = &kKTAQueueKey;
@@ -866,7 +875,7 @@ static void keplerArgumentReadFormats(void) {
     origNVArgumentTexture = (void (*)(id, SEL, id, NSUInteger))replaceMethod(kEncoder, kOne, (IMP)nvArgumentTexture);
     origNVArgumentTextures = (void (*)(id, SEL, const id __unsafe_unretained *, NSRange))replaceMethod(kEncoder, kSeveral, (IMP)nvArgumentTextures);
 }
-static BOOL ktaCodeWrites(id pipeline, uint8_t stage, int index) {  // the driver's list, in its objects
+static const uint8_t *ktaCode(id pipeline, uint8_t stage, size_t length) {  // the driver's object for a stage's code, if it's as long as that
     static ptrdiff_t compute = -1, render = -1;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -876,13 +885,43 @@ static BOOL ktaCodeWrites(id pipeline, uint8_t stage, int index) {  // the drive
         if (r) render = ivar_getOffset(r);
     });
     const ptrdiff_t at = stage == 2 ? compute : render;
-    if (at < 0 || ![pipeline isKindOfClass:objc_getClass(stage == 2 ? "NVMTLComputePipelineState" : "NVMTLRenderPipelineState")]) return NO;
+    if (at < 0 || ![pipeline isKindOfClass:objc_getClass(stage == 2 ? "NVMTLComputePipelineState" : "NVMTLRenderPipelineState")]) return NULL;
     const uint8_t *state = *(const uint8_t *const *)((const uint8_t *)(__bridge const void *)pipeline + at);
-    const size_t variantAt = stage == 2 ? 0x18 : stage == 0 ? 0x38 : 0x40, writtenAt = 0x8d0;
-    if (!state || malloc_size(state) < variantAt + 8) return NO;
-    const uint8_t *variant = *(const uint8_t *const *)(state + variantAt);
-    if (!variant || malloc_size(variant) < writtenAt + 4) return NO;
-    return *(const uint32_t *)(variant + writtenAt) >> index & 1;
+    const size_t codeAt = stage == 2 ? 0x18 : stage == 0 ? 0x38 : 0x40;
+    if (!state || malloc_size(state) < codeAt + 8) return NULL;
+    const uint8_t *code = *(const uint8_t *const *)(state + codeAt);
+    return code && malloc_size(code) >= length ? code : NULL;
+}
+static BOOL ktaCodeWrites(id pipeline, uint8_t stage, int index) {  // the driver's list of the buffers the code writes
+    enum { kWrittenAt = 0x8d0 };
+    const uint8_t *code = ktaCode(pipeline, stage, kWrittenAt + 4);
+    return code && *(const uint32_t *)(code + kWrittenAt) >> index & 1;
+}
+// 103. A sampler with pixel coordinates (coord::pixel, normalizedCoordinates = NO) read a texture with mip levels as if the
+// coordinates were normalized. The GPU follows the sampler's setting only if the texture's header has no levels (word 5's upper
+// 4 bits), and a view's header has the whole texture's, also when it shows one. Apple's image filters (MPS) use such
+// samplers: a blur, a Sobel filter or a scaled copy of a texture with levels came out wrong. So before a draw or dispatch, such
+// samplers get a view of the texture's first level, with a header of a texture that has no other: at that level's address (levels lie
+// one after the other, in blocks that get lower as they do), with its size. The driver lists which texture goes with which sampler. The
+// shader's own samplers are moved in that list to an index the shader doesn't use, where the view is bound; for the app's, which can
+// change with every draw, the view is bound in the texture's place, if the code doesn't read it in another way too. Textures stay as
+// they are when they are arrays (the GPU works out where a slice starts from the levels) or in argument buffers.
+// LEGACY_METAL_KEPLER_PIXEL_COORDINATES=0. Test: n97.
+static BOOL ktaPixelsOn;
+static ptrdiff_t ktaSamplerAt = -1;  // NVMTLSamplerState's driver object, whose sampler record starts at 0x10
+static const void *kKTAPixelPairsKey = &kKTAPixelPairsKey;
+enum { kPixelCoordinates = 1 << 25 };  // in word 1 of a sampler's record
+typedef struct {
+    uint8_t stage, ownAt;            // ownAt: the index that the shader's own samplers with pixel coordinates now read it at, 0: there are none
+    BOOL others;                     // it's also read at its own index without a sampler, or through one of the shader's with normalized coordinates
+    uint16_t texture, samplers;      // samplers: the app's that it's read through, a bit each
+} KTAPixelPairs;
+enum { kKTATextures = 128, kKTAOwnPixels = 64 };  // ownAt is the texture's index + 64
+static os_unfair_lock ktaPairsLock = OS_UNFAIR_LOCK_INIT;
+static BOOL ktaIsPixelSampler(__unsafe_unretained id sampler) {
+    if (!sampler || ktaSamplerAt < 0) return NO;
+    const uint32_t *object = *(const uint32_t *const *)((const uint8_t *)(__bridge const void *)sampler + ktaSamplerAt);
+    return object && object[5] & kPixelCoordinates;
 }
 // The adapter's hidden indices for one stage, from its reflection arguments.
 #pragma clang diagnostic push
@@ -937,12 +976,77 @@ static void ktaStageBindings(id pipeline, NSArray<MTLArgument *> *arguments, uin
     }
     [out appendData:bindings];
 }
+static BOOL ktaDeclares(NSArray<MTLArgument *> *arguments, NSUInteger texture) {
+    for (MTLArgument *a in arguments)
+        if (a.type == MTLArgumentTypeTexture && a.active && texture >= a.index && texture < a.index + MAX(a.arrayLength, (NSUInteger)1)) return YES;
+    return NO;
+}
+// For each texture the code samples: through which samplers. The shader's own with pixel coordinates get an index of their own to read it at (*own: there
+// are some). arguments: of each stage; without them (nil) it only looks for the app's samplers.
+static NSData *ktaPixelPairs(id pipeline, NSArray *const __strong *arguments, BOOL *own) {
+    enum { kOwnAt = 0x8b0, kOwnSize = 0x28, kPairsAt = 0x930, kPairSize = 12, kBySamplerAt = 0x1150, kCountAt = 0x12e0, kSamplers = 16 };
+    NSMutableData *all = [NSMutableData data];
+    os_unfair_lock_lock(&ktaPairsLock);  // pipelines with the same code share these lists
+    for (uint8_t stage = 0; stage < 3; stage++) {
+        const uint8_t *code = ktaCode(pipeline, stage, kCountAt + 2);
+        if (!code) continue;
+        KTAPixelPairs found[kKTATextures] = {{0}};
+        if (*(const uint16_t *)(code + kCountAt))
+            for (int sampler = 0; sampler < kSamplers; sampler++) {
+                const uint32_t *const *range = (const uint32_t *const *)(code + kBySamplerAt + 24 * sampler);
+                for (const uint32_t *pair = range[0]; pair < range[1]; pair += 2)
+                    if (pair[0] < kKTATextures) found[pair[0]].samplers |= 1 << sampler;
+            }
+        const uint8_t *const *range = (const uint8_t *const *)(code + kOwnAt);
+        uint8_t *pairs = *(uint8_t *const *)(code + kPairsAt);
+        const size_t count = pairs ? malloc_size(pairs) / kPairSize : 0;
+        for (const uint8_t *record = range[0]; record < range[1]; record += kOwnSize) {
+            const uint16_t *at = (const uint16_t *)(record + 0x20);  // a place of its own, or the pair it belongs to
+            if (at[0] || at[1] >= count) continue;
+            uint32_t *texture = (uint32_t *)(pairs + at[1] * kPairSize + 4);
+            if (*texture >= kKTATextures) continue;
+            const uint32_t *words = (const uint32_t *)record;
+            // Reads without a sampler have such a record too, with 0 as the highest level.
+            if (!(words[1] & kPixelCoordinates) || !words[2] || !arguments) {
+                found[*texture].others = YES;
+                continue;
+            }
+            const BOOL isMoved = *texture >= kKTAOwnPixels && !ktaDeclares(arguments[stage], *texture);  // for another pipeline with this code
+            const uint32_t from = isMoved ? *texture - kKTAOwnPixels : *texture, to = from + kKTAOwnPixels;
+            if (from >= kKTAOwnPixels || ktaDeclares(arguments[stage], to)) {
+                found[from].others = YES;
+                continue;
+            }
+            *texture = to;
+            found[from].ownAt = (uint8_t)to;
+            *own = YES;
+        }
+        for (uint16_t texture = 0; texture < kKTATextures; texture++) {
+            if (!found[texture].samplers && !found[texture].ownAt) continue;
+            found[texture].stage = stage;
+            found[texture].texture = texture;
+            [all appendBytes:&found[texture] length:sizeof found[texture]];
+        }
+    }
+    os_unfair_lock_unlock(&ktaPairsLock);
+    return all;
+}
 static void ktaAttach(id pipeline, NSArray *vertex, NSArray *fragment, NSArray *compute) {
     if (!pipeline) return;
     NSMutableData *bindings = [NSMutableData data];
     ktaStageBindings(pipeline, vertex, 0, bindings);
     ktaStageBindings(pipeline, fragment, 1, bindings);
     ktaStageBindings(pipeline, compute, 2, bindings);
+    if (ktaPixelsOn) {
+        BOOL own = NO;
+        NSArray *const arguments[3] = {vertex, fragment, compute};
+        NSData *pairs = ktaPixelPairs(pipeline, arguments, &own);
+        if (own) {
+            objc_setAssociatedObject(pipeline, kKTAPixelPairsKey, pairs, OBJC_ASSOCIATION_RETAIN);
+            ktaPixelTracking = YES;
+            report("pixel coordinates: pipeline with such samplers of its own");
+        }
+    }
     if (!bindings.length) return;
     objc_setAssociatedObject(pipeline, kKTABindingsKey, bindings, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     ktaTracking = YES;
@@ -1017,7 +1121,6 @@ static void ktaComputeDescOptAsync(id self, SEL _cmd, MTLComputePipelineDescript
 #pragma clang diagnostic pop
 
 // What a Kepler encoder has bound, per stage, and its pipeline's hidden bindings.
-enum { kKTATextures = 128 };
 typedef struct { void *data; NSUInteger length, room; } KTABytes;  // a copy of what setBytes got; length 0: nothing
 NAMED_FOR_DRIVER("KeplerBindingState")
 @interface KeplerBindingState : NSObject {
@@ -1034,6 +1137,13 @@ NAMED_FOR_DRIVER("KeplerBindingState")
     BOOL bound;          // they are bound now, in place of what the app has there
     struct { const void *texture; uint32_t record[kLevelWords]; } levels[4];  // item 101: the last textures' (kept)
     unsigned nextLevels;
+    // item 103
+    __strong NSData *pixelPairs;             // the pipeline's, nil: not looked up, since no sampler of its own has pixel coordinates
+    uint16_t pixelSamplers[3];               // the app's samplers with pixel coordinates bound now, a bit each
+    uint32_t flat[3][kKTATextures / 32];     // the textures that have their view bound in their place, a bit each
+    BOOL pixelsDue, pipelineChanged;         // something changed since the last draw or dispatch; the driver binds all again for a new pipeline
+    struct { const void *texture, *view; } views[4];  // the last textures' (kept)
+    unsigned nextView;
 }
 @end
 static inline void ktaKeep(const void **slot, __unsafe_unretained id object) {
@@ -1049,7 +1159,11 @@ static inline void ktaKeep(const void **slot, __unsafe_unretained id object) {
         }
         for (NSUInteger index = 0; index < textureCount[stage]; index++) ktaKeep(&textures[stage][index], nil);
     }
-    for (int i = 0; i < 4; i++) ktaKeep(&levels[i].texture, nil);
+    for (int i = 0; i < 4; i++) {
+        ktaKeep(&levels[i].texture, nil);
+        ktaKeep(&views[i].texture, nil);
+        ktaKeep(&views[i].view, nil);
+    }
 }
 @end
 typedef __unsafe_unretained KeplerBindingState *KTAState;
@@ -1067,7 +1181,15 @@ static ABSetBytesIMP ktaOrigSetBytes[3];
 static KTASetTextureIMP ktaOrigSetTexture[3];
 static KTASetTexturesIMP ktaOrigSetTextures[3];
 static ABSetPipelineIMP ktaOrigSetRenderPipeline, ktaOrigSetComputePipeline;
-static SEL ktaSetBufferSel[3], ktaSetBytesSel[3];
+static SEL ktaSetBufferSel[3], ktaSetBytesSel[3], ktaSetTextureSel[3];
+typedef id (*KTANewSamplerIMP)(id, SEL, MTLSamplerDescriptor *) RETURNS_RETAINED;
+static KTANewSamplerIMP ktaOrigNewSampler;
+static id ktaNewSampler(id self, SEL _cmd, MTLSamplerDescriptor *descriptor) RETURNS_RETAINED;
+static id ktaNewSampler(id self, SEL _cmd, MTLSamplerDescriptor *descriptor) {
+    id sampler = ktaOrigNewSampler(self, _cmd, descriptor);
+    if (!descriptor.normalizedCoordinates && ktaIsPixelSampler(sampler)) ktaPixelTracking = YES;
+    return sampler;
+}
 static BOOL ktaDepthOrStencil(MTLPixelFormat f) {
     switch (f) {
         case MTLPixelFormatDepth16Unorm: case MTLPixelFormatDepth32Float: case MTLPixelFormatStencil8:
@@ -1113,6 +1235,8 @@ static void ktaRecordBytes(__unsafe_unretained id encoder, int stage, const void
 static void ktaRecordTexture(__unsafe_unretained id encoder, int stage, __unsafe_unretained id texture, NSUInteger index) {
     if (index >= kKTATextures) return;
     KTAState s = ktaState(encoder);
+    s->flat[stage][index / 32] &= ~(1u << (index % 32));  // the driver gets the texture itself now
+    s->pixelsDue = YES;
     if (s->textures[stage][index] == (__bridge const void *)texture) return;
     ktaKeep(&s->textures[stage][index], texture);
     s->textureCount[stage] = MAX(s->textureCount[stage], index + 1);
@@ -1121,6 +1245,66 @@ static void ktaRecordTexture(__unsafe_unretained id encoder, int stage, __unsafe
     if (now != *word || s->atomics) s->bound = NO;
     *word = now;
 }
+// Item 103 needs less: the driver knows what is bound, so an encoder has nothing to remember until such a pipeline or sampler comes.
+static void ktaPixelTexture(__unsafe_unretained id encoder, int stage, NSUInteger index) {
+    KTAState s = nvState(encoder)->bindings;
+    if (!s || index >= kKTATextures) return;
+    s->flat[stage][index / 32] &= ~(1u << (index % 32));
+    if (s->textures[stage][index]) ktaKeep(&s->textures[stage][index], nil);
+    s->pixelsDue = YES;
+}
+static void ktaPixelPipeline(__unsafe_unretained id encoder, __unsafe_unretained id pipeline) {
+    NVEncoderState state = nvState(encoder);
+    if (state->pipeline == (__bridge const void *)pipeline) return;
+    state->pipeline = (__bridge const void *)pipeline;
+    NSData *pairs = objc_getAssociatedObject(pipeline, kKTAPixelPairsKey);
+    if (!pairs && !state->bindings) return;
+    KTAState s = ktaState(encoder);
+    s->pipeline = pipeline;
+    s->pixelPairs = pairs;
+    s->pixelsDue = s->pipelineChanged = YES;
+}
+static void ktaRecordSampler(__unsafe_unretained id encoder, int stage, __unsafe_unretained id sampler, NSUInteger index) {
+    if (index >= 16) return;
+    NVEncoderState state = nvState(encoder);
+    const uint16_t bit = (uint16_t)(1 << index);
+    const BOOL isPixel = ktaIsPixelSampler(sampler);
+    if (isPixel == (state->bindings && state->bindings->pixelSamplers[stage] & bit)) return;
+    KTAState s = ktaState(encoder);
+    s->pixelSamplers[stage] ^= bit;
+    if (!s->pipeline) s->pipeline = (__bridge id)state->pipeline;
+    s->pixelsDue = YES;
+}
+typedef void (*KTASetSamplerIMP)(id, SEL, id, NSUInteger);
+typedef void (*KTASetSamplersIMP)(id, SEL, const id __unsafe_unretained *, NSRange);
+typedef void (*KTASetSamplerLodIMP)(id, SEL, id, float, float, NSUInteger);
+typedef void (*KTASetSamplersLodIMP)(id, SEL, const id __unsafe_unretained *, const float *, const float *, NSRange);
+static KTASetSamplerIMP ktaOrigSetSampler[3];
+static KTASetSamplersIMP ktaOrigSetSamplers[3];
+static KTASetSamplerLodIMP ktaOrigSetSamplerLod[3];
+static KTASetSamplersLodIMP ktaOrigSetSamplersLod[3];
+#define KTA_SAMPLER_HOOKS(name, stage)                                                                                  \
+    static void ktaSetSampler##name(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id sampler, NSUInteger index) {               \
+        if (ktaPixelTracking) ktaRecordSampler(self, stage, sampler, index);                                                  \
+        NVO(ktaOrigSetSampler[stage])(self, _cmd, sampler, index);                                                       \
+    }                                                                                                                    \
+    static void ktaSetSamplers##name(__unsafe_unretained id self, SEL _cmd, const id __unsafe_unretained *samplers, NSRange range) {         \
+        for (NSUInteger i = 0; ktaPixelTracking && i < range.length; i++) ktaRecordSampler(self, stage, samplers[i], range.location + i); \
+        NVO(ktaOrigSetSamplers[stage])(self, _cmd, samplers, range);                                                     \
+    }                                                                                                                    \
+    static void ktaSetSamplerLod##name(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id sampler, float low, float high,         \
+                                       NSUInteger index) {                                                               \
+        if (ktaPixelTracking) ktaRecordSampler(self, stage, sampler, index);                                                  \
+        NVO(ktaOrigSetSamplerLod[stage])(self, _cmd, sampler, low, high, index);                                         \
+    }                                                                                                                    \
+    static void ktaSetSamplersLod##name(__unsafe_unretained id self, SEL _cmd, const id __unsafe_unretained *samplers, const float *low,     \
+                                        const float *high, NSRange range) {                                              \
+        for (NSUInteger i = 0; ktaPixelTracking && i < range.length; i++) ktaRecordSampler(self, stage, samplers[i], range.location + i); \
+        NVO(ktaOrigSetSamplersLod[stage])(self, _cmd, samplers, low, high, range);                                       \
+    }
+KTA_SAMPLER_HOOKS(Vertex, 0)
+KTA_SAMPLER_HOOKS(Fragment, 1)
+KTA_SAMPLER_HOOKS(Compute, 2)
 #define KTA_STAGE_HOOKS(name, stage)                                                                                    \
     static void ktaSetBuffer##name(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id buffer, NSUInteger offset, NSUInteger index) {                  \
         if (ktaTracking) ktaRecordBuffer(self, stage, buffer, offset, index);                                            \
@@ -1142,10 +1326,12 @@ static void ktaRecordTexture(__unsafe_unretained id encoder, int stage, __unsafe
     }                                                                                                                    \
     static void ktaSetTexture##name(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id texture, NSUInteger index) {                                   \
         if (ktaTracking) ktaRecordTexture(self, stage, texture, index);                                                  \
+        else if (ktaPixelTracking) ktaPixelTexture(self, stage, index);                                                  \
         NVO(ktaOrigSetTexture[stage])(self, _cmd, texture, index);                                                            \
     }                                                                                                                    \
     static void ktaSetTextures##name(__unsafe_unretained id self, SEL _cmd, const id __unsafe_unretained *textures, NSRange range) {         \
         for (NSUInteger i = 0; ktaTracking && i < range.length; i++) ktaRecordTexture(self, stage, textures[i], range.location + i); \
+        for (NSUInteger i = 0; !ktaTracking && ktaPixelTracking && i < range.length; i++) ktaPixelTexture(self, stage, range.location + i); \
         NVO(ktaOrigSetTextures[stage])(self, _cmd, textures, range);                                                          \
     }
 KTA_STAGE_HOOKS(Vertex, 0)
@@ -1217,6 +1403,158 @@ static void ktaBind(__unsafe_unretained id encoder, KTAState s) {
     }
     s->bound = YES;
 }
+// Item 103: where a level starts in a slice. Rows are whole 64 bytes, blocks are 8 << block rows high, at most as high as a level needs
+static uint64_t ktaLevelStart(uint32_t width, uint32_t height, uint32_t texel, unsigned *block, unsigned level) {
+    uint64_t start = 0;
+    for (unsigned l = 0;; l++) {
+        while (*block && (height + 7) / 8 <= 1u << (*block - 1)) --*block;
+        if (l == level) return start;
+        const uint64_t rows = 8ull << *block;
+        start += (((uint64_t)width * texel + 63) & ~63ull) * ((height + rows - 1) & ~(rows - 1));
+        width = MAX(width / 2, 1u);
+        height = MAX(height / 2, 1u);
+    }
+}
+// Its view of a texture's first level: nil where that stays the texture itself
+static id ktaFlatView(id<MTLTexture> texture) {
+    enum { kRowBytesAt = 0x24, kHeaderAt = 0x130, kSliceBytesAt = 0x198 };
+    const MTLTextureType type = texture.textureType;
+    if (!(type == MTLTextureType2D || type == MTLTextureType3D || (type == MTLTextureType2DArray && texture.arrayLength == 1))) return nil;
+    const uint8_t *object = nvDriverObject(texture);
+    if (!object || !origNVHeaderWrite) return nil;
+    uint32_t header[8];
+    memcpy(header, object + kHeaderAt, sizeof header);
+    const unsigned levels = header[5] >> 28, first = header[7] & 15;
+    if (!levels || first > levels) return nil;
+    if (first) {
+        NSUInteger level = 0, slice = 0;
+        const uint8_t *root = nvDriverObject(viewedTexture(texture, &level, &slice));
+        const uint32_t width = header[4] & 0xffff, height = header[5] & 0xffff;
+        if (type == MTLTextureType3D || !root || !width || !height || level != first) return nil;
+        const uint32_t row = *(const uint32_t *)(root + kRowBytesAt);
+        const uint64_t whole = *(const uint64_t *)(root + kSliceBytesAt), blockBytes = 512ull << (header[2] >> 22 & 7);
+        unsigned block = header[2] >> 22 & 7;
+        const uint64_t end = row % width ? 0 : ktaLevelStart(width, height, row / width, &block, levels + 1);
+        if (!end || (end != whole && (end + blockBytes - 1) / blockBytes * blockBytes != whole)) return nil;  // not laid out as we think (BC formats)
+        block = header[2] >> 22 & 7;
+        const uint64_t address = ((uint64_t)(header[2] & 0xff) << 32 | header[1]) + ktaLevelStart(width, height, row / width, &block, first);
+        header[1] = (uint32_t)address;
+        header[2] = (header[2] & ~(7u << 22 | 0xffu)) | block << 22 | (uint32_t)(address >> 32 & 0xff);
+        header[4] = (header[4] & ~0xffffu) | MAX(width >> first, 1u);
+        header[5] = (header[5] & ~0xffffu) | MAX(height >> first, 1u);
+    }
+    header[5] &= ~(15u << 28);
+    header[7] &= ~0xffu;  // the first and last level it shows
+    memcpy(nvPendingFlat.header, header, sizeof header);
+    nvPendingFlat.pending = YES;
+    id view = [texture newTextureViewWithPixelFormat:texture.pixelFormat textureType:type levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)];
+    const BOOL isDone = !nvPendingFlat.pending;
+    nvPendingFlat.pending = NO;
+    const uint8_t *made = nvDriverObject(view);
+    if (!isDone || !made || memcmp(made + kHeaderAt, header, sizeof header)) return nil;
+    report("pixel coordinates: level %u of %lu bound without the others", first, (unsigned long)levels + 1);
+    return view;
+}
+// What the driver has at an index: the texture, the app's samplers that go with it, and the number of the texture's record. NULL: not where we think.
+typedef struct { const void *texture, *samplers; } KTABound;
+static KTABound *ktaBoundAt(__unsafe_unretained id encoder, int stage, int index, uint32_t **number) {
+    static const struct { uint16_t bound, number; } kAt[3] = {{0x2e80, 0x3680}, {0x38c0, 0x40c0}, {0x1000, 0x1800}};
+    static ptrdiff_t render = -1, compute = -1;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Ivar r = class_getInstanceVariable(objc_getClass("NVMTLRenderCommandEncoder_KEPLER_A"), "m_renderer");
+        Ivar c = class_getInstanceVariable(objc_getClass("NVMTLComputeCommandEncoder_KEPLER_COMPUTE_A"), "m_compute");
+        if (r) render = ivar_getOffset(r);
+        if (c) compute = ivar_getOffset(c);
+    });
+    const ptrdiff_t at = stage == 2 ? compute : render;
+    uint8_t *state = at < 0 ? NULL : *(uint8_t *const *)((const uint8_t *)(__bridge const void *)encoder + at);
+    if (!state || malloc_size(state) < kAt[stage].number + 4 * kKTATextures) return NULL;
+    *number = (uint32_t *)(state + kAt[stage].number + 4 * index);
+    return (KTABound *)(state + kAt[stage].bound + 16 * index);
+}
+// Size queries have a number of their own for a texture, next to its samplers': that goes back to the texture itself, so they still see every level.
+// Without the samplers that go with a texture, the driver writes only that one.
+static void ktaKeepQueries(__unsafe_unretained id encoder, int stage, __unsafe_unretained id texture, __unsafe_unretained id view, int index) {
+    enum { kNumberAt = 0x18 };  // in a texture's _res
+    uint32_t *number = NULL;
+    KTABound *bound = ktaBoundAt(encoder, stage, index, &number);
+    const uint32_t flat = *(const uint32_t *)((const uint8_t *)(__bridge const void *)view + nvResourceOffset + kNumberAt);
+    if (!bound || bound->texture != (__bridge const void *)view || *number != flat) return;
+    const void *samplers = bound->samplers;
+    bound->samplers = NULL;
+    NVOR(ktaOrigSetTexture[stage], encoder)(encoder, ktaSetTextureSel[stage], texture, (NSUInteger)index);
+    bound->samplers = samplers;
+    *number = flat;
+}
+static id ktaFlatViewFor(__unsafe_unretained id encoder, KTAState s, __unsafe_unretained id<MTLTexture> texture) {
+    int k = 0;
+    while (k < 4 && s->views[k].texture != (__bridge const void *)texture) k++;
+    if (k == 4) {
+        k = s->nextView++ % 4;
+        ktaKeep(&s->views[k].texture, texture);
+        id view = ktaFlatView(texture);
+        ktaKeep(&s->views[k].view, view);
+        if (view) keepUntilCompleted(((id (*)(id, SEL))objc_msgSend)(encoder, @selector(commandBuffer)), view);
+    }
+    return (__bridge id)s->views[k].view;
+}
+// The texture the app has at an index; bound before we kept track of them: from the driver
+static id ktaAppTexture(__unsafe_unretained id encoder, KTAState s, int stage, int index) {
+    if (!s->textures[stage][index] && !(s->flat[stage][index / 32] & 1u << (index % 32))) {
+        uint32_t *number;
+        const KTABound *bound = ktaBoundAt(encoder, stage, index, &number);
+        if (bound && bound->texture) {
+            ktaKeep(&s->textures[stage][index], (__bridge id)bound->texture);
+            s->textureCount[stage] = MAX(s->textureCount[stage], (NSUInteger)index + 1);
+        }
+    }
+    return (__bridge id)s->textures[stage][index];
+}
+static __attribute__((noinline)) void ktaBindFlat(__unsafe_unretained id encoder, KTAState s) {
+    uint32_t wanted[3][kKTATextures / 32] = {{0}};
+    if (s->pixelPairs || s->pixelSamplers[0] | s->pixelSamplers[1] | s->pixelSamplers[2]) {
+        if (!s->pixelPairs && s->pipeline) {
+            s->pixelPairs = objc_getAssociatedObject(s->pipeline, kKTAPixelPairsKey);
+            if (!s->pixelPairs) {
+                s->pixelPairs = ktaPixelPairs(s->pipeline, NULL, NULL);
+                objc_setAssociatedObject(s->pipeline, kKTAPixelPairsKey, s->pixelPairs, OBJC_ASSOCIATION_RETAIN);
+            }
+        }
+        const KTAPixelPairs *pairs = s->pixelPairs.bytes;
+        for (NSUInteger i = 0; i < s->pixelPairs.length / sizeof *pairs; i++) {
+            const int stage = pairs[i].stage, index = pairs[i].texture, own = pairs[i].ownAt;
+            const uint16_t samplers = pairs[i].samplers;
+            const BOOL isForApp = samplers && !(samplers & ~s->pixelSamplers[stage]) && !pairs[i].others;
+            if (!own && !isForApp) continue;
+            id texture = ktaAppTexture(encoder, s, stage, index);
+            if (!texture) continue;
+            id view = ktaFlatViewFor(encoder, s, texture);
+            if (own) {
+                ktaAppTexture(encoder, s, stage, own);  // to put it back
+                NVOR(ktaOrigSetTexture[stage], encoder)(encoder, ktaSetTextureSel[stage], view ?: texture, (NSUInteger)own);
+                wanted[stage][own / 32] |= 1u << (own % 32);
+            }
+            if (isForApp && view) {
+                const uint32_t bit = 1u << (index % 32);
+                if (!(s->flat[stage][index / 32] & bit) || s->pipelineChanged) {
+                    NVOR(ktaOrigSetTexture[stage], encoder)(encoder, ktaSetTextureSel[stage], view, (NSUInteger)index);
+                    ktaKeepQueries(encoder, stage, texture, view, index);
+                }
+                wanted[stage][index / 32] |= bit;
+            }
+        }
+    }
+    for (int stage = 0; stage < 3; stage++)
+        for (int word = 0; word < kKTATextures / 32; word++) {
+            for (uint32_t back = s->flat[stage][word] & ~wanted[stage][word]; back; back &= back - 1) {
+                const int index = word * 32 + __builtin_ctz(back);
+                NVOR(ktaOrigSetTexture[stage], encoder)(encoder, ktaSetTextureSel[stage], (__bridge id)s->textures[stage][index], (NSUInteger)index);
+            }
+            s->flat[stage][word] = wanted[stage][word];
+        }
+    s->pixelsDue = s->pipelineChanged = NO;
+}
 // Puts back what the app has bound at the hidden indices, for a pipeline that may use it
 static void ktaRestore(__unsafe_unretained id encoder, KTAState s) {
     const KTABinding *b = s->bindings.bytes;
@@ -1232,6 +1570,8 @@ static void ktaRecordPipeline(__unsafe_unretained id encoder, __unsafe_unretaine
     KTAState s = ktaState(encoder);
     if (s->pipeline == pipeline) return;
     s->pipeline = pipeline;
+    if (ktaPixelsOn) s->pixelPairs = objc_getAssociatedObject(pipeline, kKTAPixelPairsKey);
+    s->pixelsDue = s->pipelineChanged = ktaPixelsOn;
     NSData *bindings = objc_getAssociatedObject(pipeline, kKTABindingsKey);
     if (bindings == s->bindings || [bindings isEqualToData:s->bindings]) return;  // the same indices: what is bound stays right
     if (s->bound) ktaRestore(encoder, s);
@@ -1246,10 +1586,12 @@ static void ktaRecordPipeline(__unsafe_unretained id encoder, __unsafe_unretaine
 }
 static void ktaSetRenderPipeline(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id pipeline) {
     if (ktaTracking) ktaRecordPipeline(self, pipeline);
+    else if (ktaPixelTracking) ktaPixelPipeline(self, pipeline);
     NVO(ktaOrigSetRenderPipeline)(self, _cmd, pipeline);
 }
 static void ktaSetComputePipeline(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id pipeline) {
     if (ktaTracking) ktaRecordPipeline(self, pipeline);
+    else if (ktaPixelTracking) ktaPixelPipeline(self, pipeline);
     NVO(ktaOrigSetComputePipeline)(self, _cmd, pipeline);
 }
 // tessellated draws (n60)
@@ -1260,9 +1602,11 @@ static const char kDrawPatches[] = "drawPatches:patchStart:patchCount:patchIndex
     kDrawIndexedPatchesIndirect[] = "drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:"
                                     "controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset:";
 static inline void ktaBeforeDraw(__unsafe_unretained id encoder) {
-    if (!ktaTracking) return;
-    KTAState s = ktaState(encoder);
+    if (!ktaTracking && !ktaPixelTracking) return;
+    KTAState s = nvState(encoder)->bindings;
+    if (!s) return;
     if (s->bindings && !s->bound) ktaBind(encoder, s);
+    if (s->pixelsDue) ktaBindFlat(encoder, s);
 }
 #define KTA_DRAW(name, params, args)                                                                                    \
     typedef void (*KTADraw##name##IMP) params;                                                                           \
@@ -1295,6 +1639,30 @@ KTA_DRAW(DInd, (__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id in
 // adapter (NVAIR_DEPTH_CHANNELS) makes each sample or read of texture argument n (x, 0, 0, 1) when bit n of a mask is
 // set, at the hidden buffer index after item 58's (worked out here the same way); the mask a draw sees has a bit
 // per depth or stencil texture bound. Test: n11 on the GTX 770.
+static void keplerPixelCoordinates(const char *const stageClass[3]) {  // item 103
+    static const char *const kNewSampler = "newSamplerStateWithDescriptor:", *const kStage[3] = {"Vertex", "Fragment", ""};
+    static const char *const kForm[4] = {"set%sSamplerState:atIndex:", "set%sSamplerStates:withRange:", "set%sSamplerState:lodMinClamp:lodMaxClamp:atIndex:",
+                                         "set%sSamplerStates:lodMinClamps:lodMaxClamps:withRange:"};
+    char selector[3][4][96];
+    Ivar object = class_getInstanceVariable(objc_getClass("NVMTLSamplerState"), "_sampler");
+    if (switchedOff("LEGACY_METAL_KEPLER_PIXEL_COORDINATES") || !origNVHeaderWrite || !object || !definesMethod("NVMTLDevice", kNewSampler)) return;
+    for (int st = 0; st < 3; st++)
+        for (int form = 0; form < 4; form++) {
+            snprintf(selector[st][form], sizeof selector[st][form], kForm[form], kStage[st]);
+            if (!definesMethod(stageClass[st], selector[st][form])) return;
+        }
+    const IMP hooks[3][4] = {{(IMP)ktaSetSamplerVertex, (IMP)ktaSetSamplersVertex, (IMP)ktaSetSamplerLodVertex, (IMP)ktaSetSamplersLodVertex},
+                             {(IMP)ktaSetSamplerFragment, (IMP)ktaSetSamplersFragment, (IMP)ktaSetSamplerLodFragment, (IMP)ktaSetSamplersLodFragment},
+                             {(IMP)ktaSetSamplerCompute, (IMP)ktaSetSamplersCompute, (IMP)ktaSetSamplerLodCompute, (IMP)ktaSetSamplersLodCompute}};
+    for (int st = 0; st < 3; st++) {
+        IMP *const originals[4] = {(IMP *)&ktaOrigSetSampler[st], (IMP *)&ktaOrigSetSamplers[st], (IMP *)&ktaOrigSetSamplerLod[st], (IMP *)&ktaOrigSetSamplersLod[st]};
+        for (int form = 0; form < 4; form++) *originals[form] = keplerSwizzle(stageClass[st], selector[st][form], hooks[st][form]);
+    }
+    ktaSamplerAt = ivar_getOffset(object);
+    ktaOrigNewSampler = (KTANewSamplerIMP)replaceMethod("NVMTLDevice", kNewSampler, (IMP)ktaNewSampler);
+    ktaPixelsOn = YES;
+    report("samplers with pixel coordinates on textures with mip levels: installed");
+}
 static void keplerTextureAtomics(void) {
     static BOOL done;
     static const char *const kDevice = "NVMTLDevice", *const kRender = "NVMTLRenderCommandEncoder_KEPLER_A",
@@ -1324,6 +1692,7 @@ static void keplerTextureAtomics(void) {
     for (int st = 0; st < 3; st++) {
         ktaSetBufferSel[st] = sel_registerName(setBuffer[st]);
         ktaSetBytesSel[st] = sel_registerName(setBytes[st]);
+        ktaSetTextureSel[st] = sel_registerName(setTexture[st]);
         ktaOrigSetBuffer[st] = (ABSetBufferIMP)keplerSwizzle(stageClass[st], setBuffer[st], bufferHooks[st]);
         ktaOrigSetOffset[st] = (ABSetOffsetIMP)keplerSwizzle(stageClass[st], setOffset[st], offsetHooks[st]);
         ktaOrigSetBuffers[st] = (ABSetBuffersIMP)keplerSwizzle(stageClass[st], setBuffers[st], buffersHooks[st]);
@@ -1331,6 +1700,7 @@ static void keplerTextureAtomics(void) {
         ktaOrigSetTexture[st] = (KTASetTextureIMP)keplerSwizzle(stageClass[st], setTexture[st], textureHooks[st]);
         ktaOrigSetTextures[st] = (KTASetTexturesIMP)keplerSwizzle(stageClass[st], setTextures[st], texturesHooks[st]);
     }
+    keplerPixelCoordinates(stageClass);
     ktaOrigSetRenderPipeline = (ABSetPipelineIMP)keplerSwizzle(kRender, "setRenderPipelineState:", (IMP)ktaSetRenderPipeline);
     ktaOrigSetComputePipeline = (ABSetPipelineIMP)keplerSwizzle(kCompute, "setComputePipelineState:", (IMP)ktaSetComputePipeline);
     const struct { const char *cls, *sel; IMP imp; IMP *orig; } draws[] = {
