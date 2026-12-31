@@ -165,9 +165,36 @@ static id makingWithoutHiZ(id<MTLDevice> device, MTLTextureDescriptor *descripto
         return texture;
     }
 }
+// Shaders read multisampled Stencil8 wrong past the largest power of two below the width, but Depth32Float_Stencil8's stencil right:
+// such textures are made as that, and their Stencil8 views as X32_Stencil8. Shaders given the texture itself would read its depth, so it
+// says that it is such a view, and has no valid depth: the kernel driver brings only that up to date where there is any. In heaps, too: apps that
+// ask for the size of such a texture get the one it takes, and where a heap has no room for it, it stays Stencil8. (s40, s67, s113, s121)
+static BOOL isMultisampledStencil(MTLTextureDescriptor *descriptor) { return descriptor.pixelFormat == MTLPixelFormatStencil8 && descriptor.sampleCount > 1; }
+static MTLTextureDescriptor *withDepth(MTLTextureDescriptor *stencil) {
+    MTLTextureDescriptor *changed = [stencil copy];
+    changed.pixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    changed.usage |= MTLTextureUsagePixelFormatView;
+    return changed;
+}
+static void showStencilToShaders(id<MTLTexture> texture) {
+    id<MTLTexture> stencil = infoOffset ? [texture newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8] : nil;
+    if (!stencil) return;
+    memcpy(samplerState((__bridge void *)texture), samplerState((__bridge void *)stencil), kSurfaceDwords * sizeof(uint32_t));
+    *infoBits(texture, kFlags) = (*infoBits(texture, kFlags) & ~(uint32_t)kHasValidDepth) | kIsStencilView;
+}
+static MTLSizeAndAlign (*originalHeapSize)(id, SEL, MTLTextureDescriptor *);
+static MTLSizeAndAlign heapSize(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
+    return originalHeapSize(self, _cmd, isMultisampledStencil(descriptor) ? withDepth(descriptor) : descriptor);
+}
 static id (*originalHeapNewTexture)(id, SEL, MTLTextureDescriptor *) NS_RETURNS_RETAINED;
 static id newFlatInHeap(id self, SEL _cmd, MTLTextureDescriptor *descriptor) NS_RETURNS_RETAINED;
 static id newFlatInHeap(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
+    id<MTLTexture> stencil = originalHeapSize && isMultisampledStencil(descriptor) ? originalHeapNewTexture(self, _cmd, withDepth(descriptor)) : nil;
+    if (stencil) {
+        showStencilToShaders(stencil);
+        report("multisampled Stencil8 texture in a heap made as Depth32Float_Stencil8");
+        return stencil;
+    }
     return makingWithoutHiZ([(id<MTLHeap>)self device], descriptor, ^{ return originalHeapNewTexture(self, _cmd, descriptor); });
 }
 
@@ -207,30 +234,17 @@ static id newInHeap(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
     return view;
 }
 
-// Shaders read multisampled Stencil8 wrong past the largest power of two below the width, but Depth32Float_Stencil8's stencil right:
-// such textures are made as that, and their Stencil8 views as X32_Stencil8. Shaders given the texture itself would read its depth, so it
-// says that it is such a view, and has no valid depth: the kernel driver brings only that up to date where there is any. Not in heaps, which
-// were sized for Stencil8. (s40, s67, s113, s121)
 static id (*originalNewTexture)(id, SEL, MTLTextureDescriptor *) NS_RETURNS_RETAINED;
-static void showStencilToShaders(id<MTLTexture> texture) {
-    id<MTLTexture> stencil = infoOffset ? [texture newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8] : nil;
-    if (!stencil) return;
-    memcpy(samplerState((__bridge void *)texture), samplerState((__bridge void *)stencil), kSurfaceDwords * sizeof(uint32_t));
-    *infoBits(texture, kFlags) = (*infoBits(texture, kFlags) & ~(uint32_t)kHasValidDepth) | kIsStencilView;
-}
 static id newTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) NS_RETURNS_RETAINED;
 static id newTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
     if (isDepth(descriptor.pixelFormat) && descriptor.mipmapLevelCount > 1) anyDepthLevels = YES;
-    if (descriptor.pixelFormat != MTLPixelFormatStencil8 || descriptor.sampleCount <= 1) {
+    if (!isMultisampledStencil(descriptor)) {
         id<MTLTexture> texture = makingWithoutHiZ(self, descriptor, ^{ return originalNewTexture(self, _cmd, descriptor); });
         clearNewTexture(texture);
         return texture;
     }
-    MTLTextureDescriptor *changed = [descriptor copy];
-    changed.pixelFormat = MTLPixelFormatDepth32Float_Stencil8;
-    changed.usage |= MTLTextureUsagePixelFormatView;
     report("multisampled Stencil8 texture made as Depth32Float_Stencil8");
-    id<MTLTexture> texture = originalNewTexture(self, _cmd, changed);
+    id<MTLTexture> texture = originalNewTexture(self, _cmd, withDepth(descriptor));
     if (texture) showStencilToShaders(texture);
     return texture;
 }
@@ -345,6 +359,8 @@ void installIntelTextures(void) {
     Ivar hizDisable = class_getInstanceVariable(objc_getClass("MTLIGAccelDevice"), "bHizDisable");
     if (hizDisable && !strcmp(ivar_getTypeEncoding(hizDisable), "B")) hizDisableOffset = ivar_getOffset(hizDisable);
     cubeInHeap = makeCubeInHeap();
+    if (!switchedOff("LEGACY_METAL_INTEL_STENCIL_IN_HEAPS"))
+        originalHeapSize = (void *)replaceMethod("MTLIGAccelDevice", "heapTextureSizeAndAlignWithDescriptor:", (IMP)heapSize);
     originalHeapNewTexture = (void *)replaceMethod("MTLIGAccelHeap", "newTextureWithDescriptor:", (IMP)newInHeap);
     originalNewView = (void *)replaceMethod(kTexture, "newTextureViewWithPixelFormat:", (IMP)newView);
     originalNewRangeView = (void *)replaceMethod(kTexture, "newTextureViewWithPixelFormat:textureType:levels:slices:", (IMP)newRangeView);
