@@ -4272,25 +4272,33 @@ static bool ilWriteBlock(LoopText *t, size_t from, size_t to, unsigned flag, boo
     for (const int indent = from < t->count ? ilIndent(t->lines[from]) : 0; skips > 0; skips--) ilPut(t, indent + (deeper -= 4), "endif");
     return canLeave;
 }
+enum { kFirstSpecialRegister = 8192 };
+static LoopText ilLines(char *text, Text *out) {  // cuts the text up
+    size_t capacity = 1024;
+    LoopText t = {.lines = malloc(capacity * sizeof(char *)), .out = out};
+    for (char *save, *line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        if (t.count == capacity) t.lines = realloc(t.lines, (capacity *= 2) * sizeof(char *));
+        t.lines[t.count++] = line;
+    }
+    return t;
+}
+static unsigned ilFreeRegister(const char *text) {  // above every r<n> under the special ones
+    unsigned highest = 0;
+    for (const char *p = text; (p = strchr(p, 'r'));) {
+        p++;
+        if (p[-2] != ' ' && p[-2] != ',' && p[-2] != '(') continue;
+        const unsigned r = (unsigned)strtoul(p, NULL, 10);
+        if (r < kFirstSpecialRegister && r > highest) highest = r;
+    }
+    return highest + 1;
+}
 static int singleLoopExits(const char *in, Text *out) {
     if (disabled("AMD_LOOP_EXIT_FIX") || !strstr(in, "break")) return 0;
     char *copy = strdup(in);
-    size_t cap = 1024;
-    LoopText text = {.lines = malloc(cap * sizeof(char *)), .out = out};
-    for (char *save, *line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-        if (text.count == cap) text.lines = realloc(text.lines, (cap *= 2) * sizeof(char *));
-        text.lines[text.count++] = line;
-    }
-    unsigned maxReg = 0;  // free temporaries for the flags: above every r<n> under the special r8192+
-    for (const char *p = in; (p = strchr(p, 'r'));) {
-        p++;
-        if (p[-2] != ' ' && p[-2] != ',' && p[-2] != '(') continue;
-        unsigned r = (unsigned)strtoul(p, NULL, 10);
-        if (r < 8192 && r > maxReg) maxReg = r;
-    }
-    text.nextFlag = maxReg + 1;
+    LoopText text = ilLines(copy, out);
+    text.nextFlag = ilFreeRegister(in);
     ilWriteBlock(&text, 0, text.count, 0, false, 0);
-    const bool usable = text.rewritten && !text.unknown && text.nextFlag <= 8192;
+    const bool usable = text.rewritten && !text.unknown && text.nextFlag <= kFirstSpecialRegister;
     if (!usable) {
         free(out->buf);
         *out = (Text){0};
@@ -4389,6 +4397,60 @@ static int fenceLoadsAfterRepeatedStores(const char *in, Text *out) {
     return n;
 }
 
+// SC turns the helper pixels off for a store, and doesn't turn them on again once the function goes on in another block: after an `if`, a loop or
+// a switch that takes all pixels of a group the same way, with the store in it or before it. Derivatives from there on, and the level that a
+// sample picks by them, are wrong along every edge of a triangle, and next to all discarded pixels (a51, n78). After an `if` on something that
+// differs per pixel they are on again. So in functions with branches each store gets such an `if`, which is always true, but SC can't tell: bit 1
+// of a square is 0.
+static bool ilNeedsHelperPixels(const char *instruction) {
+    if (!strncmp(instruction, "dsx", 3) || !strncmp(instruction, "dsy", 3) || !strncmp(instruction, "getlod", 6)) return true;
+    if (strncmp(instruction, "sample_", 7)) return false;
+    const char *kind = instruction + 7 + (!strncmp(instruction + 7, "c_", 2) ? 2 : 0);
+    return strncmp(kind, "l_", 2) && strncmp(kind, "lz_", 3) && strncmp(kind, "g_", 2);
+}
+static bool ilStoresForOthers(const char *text, const char *instruction) {  // not into the function's own private memory
+    const size_t name = strcspn(instruction, " ");
+    if (strncmp(instruction, "uav_", 4) || strnstr(instruction, "_load", name)) return false;
+    const char *id = strnstr(instruction, "_id(", name);
+    char declaration[64];
+    if (id) snprintf(declaration, sizeof declaration, "dcl_typeless_uav%.*s_access(private)", (int)(strcspn(id, ")") + 1), id);
+    return !id || !strstr(text, declaration);
+}
+static int storesThatKeepHelperPixels(const char *in, Text *out) {
+    if (disabled("AMD_HELPER_PIXEL_FIX") || strncmp(in, "il_ps", 5)) return 0;
+    char *copy = strdup(in);
+    LoopText t = ilLines(copy, out);
+    bool needsHelpers = false, hasBranches = false;
+    for (size_t i = 0; i < t.count; i++) {
+        needsHelpers |= ilNeedsHelperPixels(t.lines[i] + ilIndent(t.lines[i]));
+        hasBranches |= ilOpensIf(t.lines[i]) || ilIs(t.lines[i], "whileloop") || ilIs(t.lines[i], "switch");
+    }
+    const unsigned flag = ilFreeRegister(in);
+    bool hasFlag = false;
+    int stores = 0;
+    for (size_t i = 0; i < t.count && needsHelpers && hasBranches && flag < kFirstSpecialRegister; i++) {
+        const char *line = t.lines[i], *instruction = line + ilIndent(line), *input;
+        const bool isApart = hasFlag && ilStoresForOthers(in, instruction);
+        if (isApart) ilPut(&t, ilIndent(line), "if_logicalz r%u.x", flag), stores++;
+        ilCopy(&t, i, isApart ? 4 : 0);
+        if (isApart) ilPut(&t, ilIndent(line), "endif");
+        if (!hasFlag && !strncmp(instruction, "dcl_input_", 10) && strstr(instruction, "_interp(") && (input = strstr(instruction, ") v"))) {
+            const unsigned v = (unsigned)strtoul(input + 3, NULL, 10);
+            ilPut(&t, 0, "umul r%u.x___, v%u.x, v%u.x", flag, v, v);
+            ilPut(&t, 0, "mov_lit r%u._y__, 0x00000000, 0x00000002, 0x00000000, 0x00000000", flag);
+            ilPut(&t, 0, "iand r%u.x___, r%u.x, r%u.y", flag, flag, flag);
+            hasFlag = true;
+        }
+    }
+    if (!stores) {
+        free(out->buf);
+        *out = (Text){0};
+    }
+    free(t.lines);
+    free(copy);
+    return stores;
+}
+
 // Threads that pick different textures or buffers take turns in a loop. Apple's driver lets SC add that loop after it has
 // given out the registers, so the thread mask that the loop saves can be overwritten by a value from outside of the loop,
 // and the threads that it loses skip the rest of the function (a50). This is SC's own option for adding it before.
@@ -4435,12 +4497,18 @@ static int hookedSCCompileShader(void *sc, void *src, void *out) {
     } else {
         free(fenced.buf);
     }
-    if (atomics || ldsBase || gathers || fmasks || loops || repeatedStores) {
+    Text apart = {0};
+    const int storesApart = il.buf ? storesThatKeepHelperPixels(il.buf, &apart) : 0;
+    if (storesApart) {
+        free(il.buf);
+        il = apart;
+    }
+    if (atomics || ldsBase || gathers || fmasks || loops || repeatedStores || storesApart) {
         Text edited = {0}, based = {0};
         int n = atomics ? rewriteIL(il.buf, &edited) : 0;
         if (atomics && n == 0) atomics = false;  // "0x7A70" / "0x7A71" in an unrelated constant (0x7A71AD9B): no tags
         int k = ldsBase && (!atomics || n > 0) ? dropThreadgroupBase(atomics ? edited.buf : il.buf, &based) : 0;
-        const char *text = k > 0 ? based.buf : atomics && n > 0 ? edited.buf : gathers || fmasks || loops || repeatedStores ? il.buf : NULL;
+        const char *text = k > 0 ? based.buf : atomics && n > 0 ? edited.buf : gathers || fmasks || loops || repeatedStores || storesApart ? il.buf : NULL;
         void *binary = NULL;
         unsigned dwords = 0;
         int ok = text ? ilXltTextToBinary(text, &binary, &dwords) : 0;
@@ -4451,6 +4519,7 @@ static int hookedSCCompileShader(void *sc, void *src, void *out) {
             if (fmasks) fprintf(stderr, "[texatomic] IL: %d multisample read(s) without FMASK\n", fmasks);
             if (loops) fprintf(stderr, "[texatomic] IL: %d loop(s) given a single exit\n", loops);
             if (repeatedStores) fprintf(stderr, "[texatomic] IL: %d load(s) fenced after a repeated store\n", repeatedStores);
+            if (storesApart) fprintf(stderr, "[texatomic] IL: %d store(s) that keep the helper pixels\n", storesApart);
             if (text) fprintf(stderr, "[texatomic] IL: assembled %s\n", ok == 1 ? "ok" : "FAILED");
             if (getenv("TEXATOMIC_DUMP")) fprintf(stderr, "%s\n", text ? text : "");
         }
