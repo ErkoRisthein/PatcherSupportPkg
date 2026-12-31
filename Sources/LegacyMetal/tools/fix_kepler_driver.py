@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""fix_kepler_driver.py <GeForceMTLDriver>: four changes to the Kepler driver's file, the guard bands (n20, n23), the depth clamp (n70), the pauses in
-its command programs (n66) and the last layer of cube arrays (n94).
+"""fix_kepler_driver.py <GeForceMTLDriver>: five changes to the Kepler driver's file, the guard bands (n20, n23), the depth clamp (n70), the pauses in
+its command programs (n66), the last layer of cube arrays (n94) and buffers bound for stages that don't read them (n106).
 
 The driver sets SET_VIEWPORT_CLIP_CONTROL (method 0x193c) to 0x49d, or 0xc9d before a viewport is set. Bit 7 makes the viewport itself the
 guard band, so triangles across its edge are drawn as fans and edge pixels run the fragment function more than once; bit 10 culls wide
@@ -18,9 +18,18 @@ Shaders write to a texture, and read a read_write one, through a record with the
 for cubes (texture type 5) and for cube arrays (6), whose count has the faces in it already: a cube array of 8 gets 287 instead of 47, and
 an index past its end reads or overwrites the memory behind the texture, or ends in an MMU fault. Now it multiplies for type 5 only.
 
+Each constant buffer of the vertex function is bound for the vertex stage and both tessellation stages, and each render pipeline unbinds the
+slots it doesn't use for all of them. The stages that don't read any never use these up, and after some hundred the GPU reads other constants
+for pixels that still run: wrong pixels, wrong addresses, GPU errors. Unbinding isn't needed, as a pipeline binds the slots it uses. So the
+function for it now adds one command to the pipeline's instead: it writes to the scratch register 127 (method 0x35fc), which nothing else
+uses, how far the methods of the stage that reads them are from the vertex stage's: 0, or 0x10 (0x40 bytes) for the evaluation stage of one
+that tessellates. The program that binds (macro 0x51, one version for some chips and one for the others) adds that and binds for this stage
+only. LegacyMetalCompat/Kepler.m has the buffers bound again when the stage changes.
+
 Done here rather than in memory: macOS may end a process that rewrites its code pages. Stops if not all places are there; sign the file
 afterwards.
 """
+import hashlib
 import struct
 import sys
 
@@ -35,6 +44,37 @@ CUBE_LAYERS = (bytes.fromhex("4883f8028d04760f43c2ffc8"), bytes.fromhex("4883f80
 PIPE_NOP, NOTHING, LAST = 0x01A2C071, 0x00000011, 0x80
 GROUPS = 13
 
+# The function (the commands %rdi, a stage's shader or NULL %rsi, the stage %edx) that unbinds: its first bytes. After: cmpl $2, %edx; jne to
+# the end; movq 8(%rdi), %rax; movl $0x20010d7f, (%rax); xorl %ecx, %ecx; testq %rsi, %rsi; setne %cl; shll $4, %ecx; movl %ecx, 4(%rax);
+# addq $8, %rax; movq %rax, 8(%rdi); retq
+UNBIND = (bytes.fromhex("554889e54885f6747383bed808000000746a4531c049c7c2e1ffffff4531c9428a8c16ff0800"),
+          bytes.fromhex("83fa027520488b4708c7007f0d012031c94885f60f95c1c1e1048948044883c00848894708c3"))
+
+
+def add(to, register, number, then=1):  # r[to] = r[register] + number; then: 4 sends it, too
+    return 1 | then << 4 | to << 8 | register << 11 | (number & 0x3FFFF) << 14
+
+
+BIND = 0x22410021  # "method 0x2410, then every 0x20", six words before the end
+ONE_STAGE = [0x035FC115, BIND | 1 << 11]  # r1 = scratch 127; method 0x2410 + r1
+# macro 0x51: words, their SHA-256, and by position what takes a word's place. Three sends for the stages become one, and an addition that
+# took two instructions takes one.
+BINDERS = (
+    (70, "6d56efab9a934ca1", {62: [], 63: [], 64: ONE_STAGE, 65: [add(7, 7, 1, 4) | LAST], 66: [NOTHING], 67: []}),
+    (78, "17bfd27ca44e3932", {19: [], 20: [], 21: [], 66: [], 72: ONE_STAGE, 73: [add(6, 6, 1, 4) | LAST], 74: [NOTHING], 75: []}))
+
+
+def edited(words, edits):  # a program with these edits, as long as before; its jumps (operation 7) go where they went
+    at, new = [], []
+    for i, word in enumerate(words):
+        at.append(len(new))
+        new += edits.get(i, [word])
+    for i, word in enumerate(words):
+        if word & 7 == 7:
+            new[at[i]] = word & 0x3FFF | at[i + (word >> 14)] - at[i] << 14
+    return new + [NOTHING] * (len(words) - len(new))
+
+
 path = sys.argv[1]
 data = open(path, "rb").read()
 for old, new in PLACES:
@@ -42,10 +82,10 @@ for old, new in PLACES:
         sys.exit(f"{path}: {data.count(old)} places with {old.hex()}, want {EACH}: not a driver build this knows")
     data = data.replace(old, new)
 
-old, new = CUBE_LAYERS
-if data.count(old) != 1 or data.count(new):
-    sys.exit(f"{path}: {data.count(old)} places with {old.hex()}, want 1: not a driver build this knows")
-data = data.replace(old, new)
+for old, new in (CUBE_LAYERS, UNBIND):
+    if data.count(old) != 1 or data.count(new):
+        sys.exit(f"{path}: {data.count(old)} places with {old.hex()}, want 1: not a driver build this knows")
+    data = data.replace(old, new)
 
 words = list(struct.unpack(f"<{len(data) // 4}I", data[: len(data) // 4 * 4]))
 groups = [i for i in range(len(words) - 2) if all(w & ~LAST == PIPE_NOP for w in words[i : i + 3])]
@@ -53,7 +93,13 @@ if len(groups) != GROUPS:
     sys.exit(f"{path}: {len(groups)} groups of three PIPE_NOP, want {GROUPS}: not a driver build this knows")
 for i in groups:
     words[i : i + 3] = [NOTHING | w & LAST for w in words[i : i + 3]]
+for length, digest, edits in BINDERS:
+    ends = [i + 6 for i in range(len(words)) if words[i] == BIND]
+    found = [i - length for i in ends if hashlib.sha256(struct.pack(f"<{length}I", *words[i - length : i])).hexdigest()[:16] == digest]
+    if len(found) != 1:
+        sys.exit(f"{path}: {len(found)} times macro 0x51 of {length} words, want 1: not a driver build this knows")
+    words[found[0] : found[0] + length] = edited(words[found[0] : found[0] + length], edits)
 data = struct.pack(f"<{len(words)}I", *words) + data[len(words) * 4 :]
 
 open(path, "wb").write(data)
-print(f"{path}: viewport clip control changed at {EACH * len(PLACES)} places, PIPE_NOP taken out at {GROUPS}, layers of cube arrays corrected")
+print(f"{path}: viewport clip control changed at {EACH * len(PLACES)} places, PIPE_NOP taken out at {GROUPS}, layers of cube arrays corrected, buffers bound for one stage")

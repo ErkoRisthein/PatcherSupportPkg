@@ -130,6 +130,7 @@ NAMED_FOR_DRIVER("KeplerEncoderState")
     KeplerBindingState *bindings;
     const void *pipeline;             // the one set last, not kept (item 103)
     KeplerVisibilityState *visibility;
+    BOOL tessellates;                 // the pipeline set last (item 114)
 }
 @end
 @implementation KeplerEncoderState
@@ -2151,6 +2152,40 @@ static const unsigned char *driverCode(const struct mach_header_64 *driver, cons
     const unsigned char *text = getsectiondata(driver, "__TEXT", "__text", &size);
     return text ? memmem(text, size, bytes, length) : NULL;
 }
+// 114. The driver binds a pipeline's buffers again only if its slots aren't those of the one before. But one that doesn't tessellate had
+// unbound them for the tessellation stages, so one that does had no constants after it. With item 113 (tools/fix_kepler_driver.py) buffers are
+// bound for one stage only, another one with tessellation. When that changes, the slots the driver remembers are changed, too, and it binds them
+// all. No off switch: item 113 needs it. Test: n106.
+static ABSetPipelineIMP nvOrigTessellationPipeline;
+static ptrdiff_t nvTessellationRenderer, nvTessellationPipeline;
+static void nvTessellationSetPipeline(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id pipeline) {
+    enum { kStages = 0x38, kEvaluation = 4, kBoundSlots = 0x165c, kSlots = 0x8d8 };  // in the pipeline; in the renderer; in a stage's function
+    if (pipeline) {
+        const char *const *stages = (const char *const *)(*(const char *const *)((const char *)(__bridge const void *)pipeline + nvTessellationPipeline) + kStages);
+        const BOOL tessellates = stages[kEvaluation] != NULL;
+        NVEncoderState state = nvState(self);
+        if (tessellates != state->tessellates && stages[0])
+            *(uint32_t *)(*(char *const *)((const char *)(__bridge const void *)self + nvTessellationRenderer) + kBoundSlots) = ~*(const uint32_t *)(stages[0] + kSlots);
+        state->tessellates = tessellates;
+    }
+    NVO(nvOrigTessellationPipeline)(self, _cmd, pipeline);
+}
+static void keplerTessellationBindings(void) {
+    static const char *const kRender = "NVMTLRenderCommandEncoder_KEPLER_A", *const kSet = "setRenderPipelineState:";
+    static const char kSame[] = "\x47\x3b\x94\x3d\x5c\x16\x00\x00\x75";  // cmpl 0x165c(%r13,%r15), %r10d; jne: other slots than the last pipeline's
+    static BOOL done;
+    Dl_info info;
+    Ivar renderer = class_getInstanceVariable(objc_getClass(kRender), "m_renderer");
+    Ivar pipeline = class_getInstanceVariable(objc_getClass("NVMTLRenderPipelineState"), "_renderPipeline");
+    if (done || !renderer || !pipeline || !definesMethod(kRender, kSet) || !dladdr((__bridge const void *)objc_getClass(kRender), &info) ||
+        !driverCode((const struct mach_header_64 *)info.dli_fbase, kSame, sizeof kSame - 1))
+        return;
+    done = YES;
+    nvTessellationRenderer = ivar_getOffset(renderer);
+    nvTessellationPipeline = ivar_getOffset(pipeline);
+    nvOrigTessellationPipeline = (ABSetPipelineIMP)keplerSwizzle(kRender, kSet, (IMP)nvTessellationSetPipeline);
+    report("Kepler tessellation: buffers are bound again when it starts and ends");
+}
 // The driver's function that makes room for more commands
 static void (*nvRoomFunction(const struct mach_header_64 *driver))(void *) {
     // movl $0x1000, %eax; addq (%rdi), %rax; cmpq 0x88(%rdi), %rax; jb over the call; callq: a draw's check, with the commands in %rdi
@@ -3150,6 +3185,7 @@ void installKeplerFixes(void) {
         keplerViewsOfViews();
         keplerTextureAtomics();
         keplerVisibilitySums();
+        keplerTessellationBindings();
         keplerDepthLevels();
         keplerParallelDepth();
         keplerParallelClears();
