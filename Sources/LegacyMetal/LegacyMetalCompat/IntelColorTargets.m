@@ -62,7 +62,8 @@ static NSUInteger bytesClearedInBlocks(MTLRenderPassColorAttachmentDescriptor *a
     }
 }
 void clearFormatsApart(IntelPass *pass) {
-    if (pass->asked.renderTargetArrayLength > 1) return;  // layered passes don't clear in blocks
+    const NSUInteger layers = pass->asked.renderTargetArrayLength;
+    if (layers > 1 && isIvyBridgeDriver()) return;  // it doesn't clear layered passes in blocks, Haswell's does
     NSUInteger sizes = 0;
     for EACH_COLOR(i, pass) sizes |= bytesClearedInBlocks(currentPass(pass).colorAttachments[i]);
     if (!(sizes & (sizes - 1))) return;  // one size at most, as in most passes
@@ -72,6 +73,7 @@ void clearFormatsApart(IntelPass *pass) {
         const BOOL isLargest = 2 * bytes > sizes;
         if (!bytes || isLargest) continue;
         MTLRenderPassDescriptor *clear = [MTLRenderPassDescriptor renderPassDescriptor];
+        clear.renderTargetArrayLength = layers;
         clear.colorAttachments[0].texture = a.texture;
         clear.colorAttachments[0].level = a.level;
         clear.colorAttachments[0].slice = a.slice;

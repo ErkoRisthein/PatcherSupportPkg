@@ -179,10 +179,10 @@ static void attachScratchDepth(MTLRenderPassDepthAttachmentDescriptor *depth, MT
 }
 BOOL attachDepthWithStencil(IntelPass *pass) {
     MTLRenderPassStencilAttachmentDescriptor *stencil = currentPass(pass).stencilAttachment;
-    if (!stencil.texture || currentPass(pass).depthAttachment.texture || !isIvyBridgeDriver()) return NO;
+    if (!stencil.texture || currentPass(pass).depthAttachment.texture) return NO;
     const MTLPixelFormat format = stencil.texture.pixelFormat;
     const BOOL isCombined = format == MTLPixelFormatDepth32Float_Stencil8 || format == MTLPixelFormatDepth24Unorm_Stencil8;
-    if (!isCombined && !isMistakenForColor(pass)) return NO;
+    if (!(isCombined && isIvyBridgeDriver()) && !isMistakenForColor(pass)) return NO;
     MTLRenderPassDepthAttachmentDescriptor *depth = changePass(pass).depthAttachment;
     if (isCombined) attachOwnDepth(depth, stencil);
     else attachScratchDepth(depth, stencil);
@@ -225,7 +225,6 @@ static void setState(id self, SEL _cmd, id state) {
 }
 
 void installIntelStencilTargets(void) {
-    if (!isIvyBridgeDriver()) return;
     originalNewState = (void *)replaceMethod("MTLIGAccelDevice", "newDepthStencilStateWithDescriptor:", (IMP)newState);
     originalSetState = (void *)replaceMethod("MTLIGAccelRenderCommandEncoder", "setDepthStencilState:", (IMP)setState);
 }
