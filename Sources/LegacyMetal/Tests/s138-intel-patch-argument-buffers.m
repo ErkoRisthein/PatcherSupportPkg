@@ -1,5 +1,7 @@
 // s138-intel-patch-argument-buffers: Ivy Bridge's driver has no argument buffers, and LegacyMetalCompat didn't bind what they refer to for tessellated
 // draws (s61 and others: ordinary ones). Fix: IvyBridgeArgumentBindings.m (LEGACY_METAL_ARGUMENT_BUFFERS=0 turns argument buffers off).
+// On Haswell such draws crashed the compiler, then the app. Fix: IntelAdapter, compileDomainKeepingMembers (INTEL_PATCH_MEMBERS_FIX=0 turns it off), and
+// HaswellPatchArguments.m (LEGACY_METAL_HASWELL_PATCH_ARGUMENTS=0).
 // Checks: all four kinds of tessellated draws, whose vertex and fragment functions read a buffer, a texture and a sampler through an argument buffer each,
 // with the control points in a low buffer slot and in the highest, and an ordinary draw after them that reads what the app bound itself.
 // Argument: GPU name (default: Intel).
