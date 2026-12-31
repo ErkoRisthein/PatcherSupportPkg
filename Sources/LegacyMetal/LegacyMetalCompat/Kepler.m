@@ -868,7 +868,8 @@ enum { kKTADepthMask = 0xFFFF,    // KTABinding.texture of item 62's depth / ste
        kKTALevelTable = 0xFF00,   // of item 101's table of texture levels, + the highest texture index in it
        kKTAArray = 0x8000,        // and of item 112's table for an array of textures, + its first index + 128 * (its length - 1)
        kKTAArrayMost = 64 };
-enum { kLevelTextures = 64, kLevelWords = 16, kTextureUnitWord = kLevelWords - 1 };  // as in the Kepler adapter (NVAIR_TEXTURE_LEVELS)
+enum { kLevelTextures = 64, kLevelWords = 16, kTextureUnitWord = kLevelWords - 1, kLevelCountBits = 4 };  // as in the Kepler adapter (NVAIR_TEXTURE_LEVELS)
+enum { kLevelRecords = 16 };  // enough for the arrays that write all levels of a texture
 static BOOL ktaLevelViews;         // item 101 on
 static BOOL ktaReadFormats;        // and its reads by format
 static BOOL ktaDepthChannels;      // item 62 on
@@ -1071,11 +1072,13 @@ static id ktaNewTexture(id self, SEL _cmd, MTLTextureDescriptor *d) {
 // it to a view of the level instead, whose handle it takes from a table at the hidden buffer index after item 62's: 16 words
 // per texture index, {levels, handle of level 1, 2, ...}. The table is filled here before a draw or dispatch, for pipelines
 // whose code has the adapter's store to it, which never runs; the driver lists the buffers a function's code writes. The views
-// live until the command buffer is done (a view keeps its texture, so the texture can't keep them). Not covered: textures in
-// argument buffers, arrays of textures, and indices above 63. With LEGACY_METAL_KEPLER_TEXTURE_LEVELS=0 the table has no levels
-// above 0, so nothing is written there. Test: n89.
+// live until the command buffer is done (a view keeps its texture, so the texture can't keep them). Elements of arrays and
+// textures that a condition picks too (item 116). Not covered: textures in argument buffers or that go through a copy of an
+// array which is read at a computed place, and indices above 63. With LEGACY_METAL_KEPLER_TEXTURE_LEVELS=0 the table has no
+// levels above 0, so nothing is written there. Tests: n89, n108.
 // Reads of a read_write texture load the texel's first 32 bits as they are, which is only right for R32Float, R32Uint and
-// R32Sint. The last word of a texture's 16 is 1 for the other formats: the adapter then reads through the texture unit
+// R32Sint. The last word of a texture's 16 is 1 for the other formats (and the first word has these bits of this and the next
+// 27 textures above the number of levels, so that one look is enough for an array): the adapter then reads through the texture unit
 // (NVAIR_READ_WRITE_FORMATS; here LEGACY_METAL_KEPLER_READ_WRITE_FORMATS=0). In an argument buffer a texture is its handle and
 // a word with the access (1 read, 2 write, 3 read_write), which the encoder writes and the shader's reads look at: 1 has the
 // same effect, and writes don't look at it. Test: n91.
@@ -1220,8 +1223,8 @@ static void ktaStageBindings(id pipeline, NSArray<MTLArgument *> *arguments, uin
     }
     NSInteger highest = -1;  // item 101, at the next index
     for (MTLArgument *a in arguments)
-        if (a.type == MTLArgumentTypeTexture && a.access != MTLArgumentAccessReadOnly && a.arrayLength <= 1 && a.index < kLevelTextures)
-            highest = MAX(highest, (NSInteger)a.index);
+        if (a.type == MTLArgumentTypeTexture && a.access != MTLArgumentAccessReadOnly && a.index + MAX(a.arrayLength, (NSUInteger)1) <= kLevelTextures)
+            highest = MAX(highest, (NSInteger)(a.index + MAX(a.arrayLength, (NSUInteger)1)) - 1);
     while (highest >= 0 && next >= lowest && used[next]) next--;
     if (highest >= 0 && next >= lowest && ktaCodeWrites(pipeline, stage, next)) {
         KTABinding b = {stage, (uint8_t)next, (uint16_t)(kKTALevelTable + highest)};
@@ -1389,7 +1392,7 @@ NAMED_FOR_DRIVER("KeplerBindingState")
     uint32_t hidden[3];  // the buffer indices they use
     BOOL atomics;        // some of them are textures' buffers, not only masks
     BOOL bound;          // they are bound now, in place of what the app has there
-    struct { const void *texture; uint32_t record[kLevelWords]; } levels[4];  // item 101: the last textures' (kept)
+    struct { const void *texture; uint32_t record[kLevelWords]; } levels[kLevelRecords];  // item 101: the last textures' (kept)
     unsigned nextLevels;
     // item 103
     __strong NSData *pixelPairs;             // the pipeline's, nil: not looked up, since no sampler of its own has pixel coordinates
@@ -1413,8 +1416,8 @@ static inline void ktaKeep(const void **slot, __unsafe_unretained id object) {
         }
         for (NSUInteger index = 0; index < textureCount[stage]; index++) ktaKeep(&textures[stage][index], nil);
     }
+    for (int i = 0; i < kLevelRecords && levels[i].texture; i++) ktaKeep(&levels[i].texture, nil);
     for (int i = 0; i < 4; i++) {
-        ktaKeep(&levels[i].texture, nil);
         ktaKeep(&views[i].texture, nil);
         ktaKeep(&views[i].view, nil);
     }
@@ -1601,9 +1604,9 @@ static id<MTLBuffer> ktaDummy(id<MTLDevice> device) {  // zeros: no magic
 }
 // Item 101's record of a texture: how many levels it has and the handles of views of those above 0
 static const uint32_t *ktaLevelRecord(__unsafe_unretained id encoder, KTAState s, __unsafe_unretained id<MTLTexture> texture) {
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < kLevelRecords; i++)
         if (s->levels[i].texture == (__bridge const void *)texture) return s->levels[i].record;
-    const unsigned slot = s->nextLevels++ % 4;
+    const unsigned slot = s->nextLevels++ % kLevelRecords;
     uint32_t *record = s->levels[slot].record;
     ktaKeep(&s->levels[slot].texture, texture);
     memset(record, 0, sizeof s->levels[slot].record);
@@ -1634,8 +1637,12 @@ static const uint32_t *ktaLevelRecord(__unsafe_unretained id encoder, KTAState s
 static void ktaBindLevels(__unsafe_unretained id encoder, KTAState s, int stage, int highest, int hidden) {
     uint32_t table[kLevelTextures][kLevelWords];
     memset(table, 0, (size_t)(highest + 1) * sizeof table[0]);
-    for (int n = 0; n <= highest; n++)
+    uint32_t units = 0;  // a bit for each texture from n on whose last word is 1, for arrays: above the number of levels
+    for (int n = highest; n >= 0; n--) {
         if (s->textures[stage][n]) memcpy(table[n], ktaLevelRecord(encoder, s, (__bridge id)s->textures[stage][n]), sizeof table[n]);
+        units = (units << 1 | table[n][kTextureUnitWord]) & 0x7FFFFFF;  // no word is 0xFFFFFFFF, where the adapter's store would run
+        table[n][0] |= units << kLevelCountBits;
+    }
     NVOR(ktaOrigSetBytes[stage], encoder)(encoder, ktaSetBytesSel[stage], table, (NSUInteger)(highest + 1) * sizeof table[0], hidden);
 }
 // A shader's atomics on a tiled texture don't name it, so the driver has to be told that it's written: synchronizeResource: did nothing
