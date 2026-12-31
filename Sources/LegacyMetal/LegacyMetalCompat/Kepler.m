@@ -1692,29 +1692,33 @@ static id<MTLBuffer> ktaDummy(id<MTLDevice> device) {  // zeros: no magic
         return d;
     });
 }
-// Item 101's views and records, made once for each texture that a command buffer's encoders need them for, until it's done.
-// (A texture can't keep them itself: each view keeps its texture.)
-NAMED_FOR_DRIVER("KeplerLevelViews")
-@interface KeplerLevelViews : NSObject {
+// The views that items 101 and 103 need of the app's textures, made once for each texture that a command buffer's encoders need them for, until
+// it's done. (A texture can't keep them itself: each view keeps its texture.)
+NAMED_FOR_DRIVER("KeplerTextureViews")
+@interface KeplerTextureViews : NSObject {
   @public
     os_unfair_lock lock;  // a precaution: a parallel encoder's encoders have a command buffer each, which lives until the real one is done
-    NSMapTable<id<MTLTexture>, NSData *> *records;
+    NSMapTable<id<MTLTexture>, NSData *> *records;        // item 101: the handles of the views
     NSMutableArray<id<MTLTexture>> *views;
+    NSMapTable<id<MTLTexture>, id<MTLTexture>> *flat;     // item 103
 }
 @end
-@implementation KeplerLevelViews
+@implementation KeplerTextureViews
 @end
-static KeplerLevelViews *ktaLevelViewsOf(id<MTLCommandBuffer> commandBuffer) {
+static KeplerTextureViews *ktaTextureViewsOf(id<MTLCommandBuffer> commandBuffer) {
     static const void *kKey = &kKey;
     return ktaDeviceObject(commandBuffer, kKey, ^id {
-        KeplerLevelViews *all = [KeplerLevelViews new];
+        const NSPointerFunctionsOptions byAddress = NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality;
+        KeplerTextureViews *all = [KeplerTextureViews new];
         all->lock = OS_UNFAIR_LOCK_INIT;
-        all->records = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality valueOptions:NSPointerFunctionsStrongMemory];
+        all->records = [NSMapTable mapTableWithKeyOptions:byAddress valueOptions:NSPointerFunctionsStrongMemory];
         all->views = [NSMutableArray array];
+        all->flat = [NSMapTable mapTableWithKeyOptions:byAddress valueOptions:NSPointerFunctionsStrongMemory];
         [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {  // the app may keep the command buffer
             os_unfair_lock_lock(&all->lock);
             [all->records removeAllObjects];
             [all->views removeAllObjects];
+            [all->flat removeAllObjects];
             os_unfair_lock_unlock(&all->lock);
         }];
         return all;
@@ -1735,7 +1739,7 @@ static const uint32_t *ktaLevelRecord(__unsafe_unretained id encoder, KTAState s
     record[kTextureUnitWord] = ktaReadFormats && !ktaReadsRaw(texture);
     if (levels < 2 || !ktaLevelViews) return record;
     if (!(type == MTLTextureType2D || type == MTLTextureType2DArray || type == MTLTextureType3D || isCube)) return record;
-    KeplerLevelViews *all = ktaLevelViewsOf(((id (*)(id, SEL))objc_msgSend)(encoder, @selector(commandBuffer)));
+    KeplerTextureViews *all = ktaTextureViewsOf(((id (*)(id, SEL))objc_msgSend)(encoder, @selector(commandBuffer)));
     os_unfair_lock_lock(&all->lock);
     NSData *known = [all->records objectForKey:texture];
     if (known) memcpy(record, known.bytes, sizeof s->levels[slot].record);
@@ -1832,8 +1836,13 @@ static uint64_t ktaLevelStart(uint32_t width, uint32_t height, uint32_t texel, u
     }
 }
 // Its view of a texture's first level: nil where that stays the texture itself
+enum { kHeaderAt = 0x130 };  // in the driver's object
+static BOOL ktaHasLevels(__unsafe_unretained id texture) {  // the memory that it shows, not only itself
+    const uint8_t *object = nvDriverObject(texture);
+    return object && *(const uint32_t *)(object + kHeaderAt + 5 * 4) >> 28;
+}
 static id ktaFlatView(id<MTLTexture> texture) {
-    enum { kRowBytesAt = 0x24, kHeaderAt = 0x130, kSliceBytesAt = 0x198 };
+    enum { kRowBytesAt = 0x24, kSliceBytesAt = 0x198 };
     const MTLTextureType type = texture.textureType;
     if (!(type == MTLTextureType2D || type == MTLTextureType3D || (type == MTLTextureType2DArray && texture.arrayLength == 1))) return nil;
     const uint8_t *object = nvDriverObject(texture);
@@ -1909,9 +1918,15 @@ static id ktaFlatViewFor(__unsafe_unretained id encoder, KTAState s, __unsafe_un
     if (k == 4) {
         k = s->nextView++ % 4;
         ktaKeep(&s->views[k].texture, texture);
-        id view = ktaFlatView(texture);
+        id view = nil;
+        if (ktaHasLevels(texture)) {
+            KeplerTextureViews *all = ktaTextureViewsOf(((id (*)(id, SEL))objc_msgSend)(encoder, @selector(commandBuffer)));
+            os_unfair_lock_lock(&all->lock);
+            view = [all->flat objectForKey:texture];
+            if (!view && (view = ktaFlatView(texture))) [all->flat setObject:view forKey:texture];
+            os_unfair_lock_unlock(&all->lock);
+        }
         ktaKeep(&s->views[k].view, view);
-        if (view) keepUntilCompleted(((id (*)(id, SEL))objc_msgSend)(encoder, @selector(commandBuffer)), view);
     }
     return (__bridge id)s->views[k].view;
 }
