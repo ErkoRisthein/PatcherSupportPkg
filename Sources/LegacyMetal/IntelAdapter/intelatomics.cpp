@@ -8100,7 +8100,8 @@ static unsigned long long placeOfHandle(LLVMValueRef load) {  // a load that ele
 // An atomic on an element that a variable picks is done on the chosen one: a branch for each, as the tag of step 1 names one texture (i130). So is
 // everything else with an array's writable textures on Ivy Bridge. The plugin looks the element's number up in private memory, and iCBE takes it from one
 // thread: threads that picked different ones all wrote to the first one's, and where a constant picks, some wrote to a number that no texture has, which
-// hung the GPU (i132). In vertex functions there, samples with a picked sampler are too: iCBE took both vertices of a pair to the first one's sampler (i134).
+// hung the GPU (i132). In vertex functions samples with a picked sampler are too, on Haswell as well: iCBE took both vertices of a pair to the first one's
+// sampler (i134).
 static bool isTextureAtomic(LLVMValueRef inst) {
     const std::string name = LLVMIsACallInst(inst) ? calledName(inst) : "";
     return coherent::hasPrefix(name, "air.atomic_") && name.find("_explicit_texture_") != std::string::npos;
@@ -8358,10 +8359,10 @@ static unsigned accessesToPickedElements(LLVMModuleRef module) {
     unsigned fixed = 0;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
         std::vector<PickedAccess> accesses;
-        const bool isVertexOnIvyBridge = ivyBridgePlugin && isEntry(module, "air.vertex", f);
+        const bool isVertex = isEntry(module, "air.vertex", f);
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
             for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
-                LLVMValueRef textures = arrayPickedFrom(inst, kTextureOperand), samplers = isVertexOnIvyBridge ? arrayPickedFrom(inst, kSamplerOperand) : nullptr;
+                LLVMValueRef textures = arrayPickedFrom(inst, kTextureOperand), samplers = isVertex ? arrayPickedFrom(inst, kSamplerOperand) : nullptr;
                 if (textures && (isTextureAtomic(inst) || (ivyBridgePlugin && isWritableArray(module, textures)))) accesses.push_back({inst, textures, kTextureOperand});
                 else if (samplers) accesses.push_back({inst, samplers, kSamplerOperand});
             }
