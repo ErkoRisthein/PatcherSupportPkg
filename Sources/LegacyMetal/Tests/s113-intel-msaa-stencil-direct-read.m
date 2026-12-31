@@ -1,6 +1,6 @@
 // s113-intel-msaa-stencil-direct-read: shaders given a multisampled Stencil8 texture itself, not a view of it, must read its stencil. The fix for
 // s40 makes such textures as Depth32Float_Stencil8 on Intel, and shaders read their depth. Fix: LegacyMetalCompat IntelTextures.m.
-// Checks: stencil drawn into one sample at a time, in 4x textures of four sizes, read by a kernel, a vertex and a fragment function, through an argument
+// Checks: stencil drawn into one sample at a time, in 4x textures of four sizes, their own and from heaps, read by a kernel, a vertex and a fragment function, through an argument
 // buffer, after a pass that loads and tests it, and after a copy into another such texture. Argument: GPU name.
 #import "repro.h"
 
@@ -25,13 +25,18 @@ static NSString *const source = @"#include <metal_stdlib>\nusing namespace metal
 static uint32_t drawnStencil(NSUInteger sample) { return (uint32_t)sample * 16 + 1; }  // sample 3 is left to the clear
 static uint32_t expectedStencil(NSUInteger sample) { return sample == kSamples - 1 ? kClear : drawnStencil(sample); }
 
-static id<MTLTexture> stencilTexture(id<MTLDevice> device, MTLSize size) {
+static id<MTLTexture> stencilTexture(id<MTLDevice> device, MTLSize size, BOOL inHeap) {
     MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatStencil8 width:size.width height:size.height mipmapped:NO];
     descriptor.textureType = MTLTextureType2DMultisample;
     descriptor.sampleCount = kSamples;
     descriptor.storageMode = MTLStorageModePrivate;
     descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    return [device newTextureWithDescriptor:descriptor];
+    if (!inHeap) return [device newTextureWithDescriptor:descriptor];
+    MTLHeapDescriptor *heap = [MTLHeapDescriptor new];
+    heap.size = [device heapTextureSizeAndAlignWithDescriptor:descriptor].size;
+    heap.storageMode = MTLStorageModePrivate;
+    heap.hazardTrackingMode = MTLHazardTrackingModeTracked;
+    return [[device newHeapWithDescriptor:heap] newTextureWithDescriptor:descriptor];
 }
 static id<MTLRenderPipelineState> renderPipeline(id<MTLLibrary> library, NSString *vertexName, NSString *fragmentName, BOOL intoStencil) {
     MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
@@ -86,10 +91,12 @@ int main(int argc, char **argv) {
         if (!drawOneSample || !drawNothing || !inVertex || !inFragment || !inKernel || !inArgumentBuffer) return FAIL(bug, "%s: no pipeline", name);
         id<MTLCommandQueue> queue = [device newCommandQueue];
         const MTLSize sizes[] = {{16, 16, 1}, {100, 60, 1}, {256, 128, 1}, {37, 90, 1}};
-        for (int s = 0; s < 4; s++) {
+        for (int inHeap = 0; inHeap < 2; inHeap++) for (int s = 0; s < 4; s++) {
             const MTLSize size = sizes[s];
+            const char *const where = inHeap ? "from a heap" : "with memory of its own";
             const NSUInteger texels = size.width * size.height;
-            id<MTLTexture> texture = stencilTexture(device, size), copy = stencilTexture(device, size);
+            id<MTLTexture> texture = stencilTexture(device, size, inHeap), copy = stencilTexture(device, size, inHeap);
+            if (!texture || !copy) return FAIL(bug, "%s, %lux%lu, %s: no texture", name, (unsigned long)size.width, (unsigned long)size.height, where);
             id<MTLCommandBuffer> commands = [queue commandBuffer];
             id<MTLRenderCommandEncoder> drawing = stencilPass(commands, texture, MTLLoadActionClear);
             [drawing setRenderPipelineState:drawOneSample];
@@ -110,7 +117,7 @@ int main(int argc, char **argv) {
             [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:size toTexture:copy destinationSlice:0 destinationLevel:0
                 destinationOrigin:MTLOriginMake(0, 0, 0)];
             [blit endEncoding];
-            if (!reproRun(commands)) return FAIL(bug, "%s, %lux%lu: drawing failed", name, (unsigned long)size.width, (unsigned long)size.height);
+            if (!reproRun(commands)) return FAIL(bug, "%s, %lux%lu, %s: drawing failed", name, (unsigned long)size.width, (unsigned long)size.height, where);
 
             enum Reader { Kernel, CopyInKernel, ViewInKernel, ArgumentBuffer, Vertex, Fragment, Readers };
             static const char *const readers[] = {"a kernel", "a kernel, from a copy,", "a kernel, through a view in the texture's own format,", "a kernel, through an argument buffer,", "a vertex function", "a fragment function"};
@@ -150,11 +157,11 @@ int main(int argc, char **argv) {
                     [encoder drawPrimitives:reader == Vertex ? MTLPrimitiveTypePoint : MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:reader == Vertex ? texels : 3];
                     [encoder endEncoding];
                 }
-                if (!reproRun(commands)) return FAIL(bug, "%s, %lux%lu: %s failed", name, (unsigned long)size.width, (unsigned long)size.height, readers[reader]);
+                if (!reproRun(commands)) return FAIL(bug, "%s, %lux%lu, %s: %s failed", name, (unsigned long)size.width, (unsigned long)size.height, where, readers[reader]);
                 NSString *wrong = wrongTexel(read, size);
-                if (wrong) return FAIL(bug, "%s, %lux%lu: %s reads the wrong stencil: %s", name, (unsigned long)size.width, (unsigned long)size.height, readers[reader], wrong.UTF8String);
+                if (wrong) return FAIL(bug, "%s, %lux%lu, %s: %s reads the wrong stencil: %s", name, (unsigned long)size.width, (unsigned long)size.height, where, readers[reader], wrong.UTF8String);
             }
         }
-        return PASS(bug, "%s: 4x stencil textures of four sizes read right in kernels, vertex and fragment functions, through an argument buffer, a view and after a copy", name);
+        return PASS(bug, "%s: 4x stencil textures of four sizes, their own and from heaps, read right in kernels, vertex and fragment functions, through an argument buffer, a view and after a copy", name);
     }
 }
