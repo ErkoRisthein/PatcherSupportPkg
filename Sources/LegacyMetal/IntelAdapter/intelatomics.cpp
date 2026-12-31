@@ -385,6 +385,7 @@ public:
         std::string value = reg.empty() ? lane : held != lanes.end() ? held->second : whole(reg) + lane.substr(reg.size());
         return token.find('-') < start ? "-" + value : value;
     }
+    bool isSet(const std::string &lane) const { return lanes.count(lane) || registers.count(operandRegister(lane)); }
     void execute(const std::string &opcode, const std::vector<std::string> &ops) {
         std::string reg = operandRegister(ops[0]);
         if (reg.empty()) return;
@@ -994,7 +995,7 @@ static unsigned separateBufferPlaces(std::string &s) {
         bool isSamePlace = false;
         if (!place.empty() && ops[1] == " " + place) {
             std::string at;
-            for (const char *lane : {".x", ".y", ".z", ".w"}) at += values.of(ops[1] + lane) + ",";
+            for (const char *lane : {".x", ".y", ".z", ".w"}) at += (values.isSet(place + lane) ? values.of(place + lane) : "unset") + ",";  // a buffer has no y and z
             const auto [known, isFirst] = places.insert({at, isPicked});
             isSamePlace = !isFirst && (isPicked || known->second);
             known->second |= isPicked;
