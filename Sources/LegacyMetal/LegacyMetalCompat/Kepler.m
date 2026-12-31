@@ -875,7 +875,7 @@ enum { kKTADepthMask = 0xFFFF,    // KTABinding.texture of item 62's depth / ste
        kKTALevelTable = 0xFF00,   // of item 101's table of texture levels, + the highest texture index in it
        kKTAArray = 0x8000,        // and of item 112's table for an array of textures, + its first index + 128 * (its length - 1)
        kKTAArrayMost = 64 };
-enum { kLevelTextures = 64, kLevelWords = 16, kTextureUnitWord = kLevelWords - 1, kLevelCountBits = 4 };  // as in the Kepler adapter (NVAIR_TEXTURE_LEVELS)
+enum { kLevelTextures = 128, kLevelWords = 16, kTextureUnitWord = kLevelWords - 1, kLevelCountBits = 4 };  // as in the Kepler adapter (NVAIR_TEXTURE_LEVELS)
 enum { kLevelRecords = 16 };  // enough for the arrays that write all levels of a texture
 static BOOL ktaLevelViews;         // item 101 on
 static BOOL ktaReadFormats;        // and its reads by format
@@ -1080,9 +1080,9 @@ static id ktaNewTexture(id self, SEL _cmd, MTLTextureDescriptor *d) {
 // per texture index, {levels, handle of level 1, 2, ...}. The table is filled here before a draw or dispatch, for pipelines
 // whose code has the adapter's store to it, which never runs; the driver lists the buffers a function's code writes. The views
 // live until the command buffer is done (a view keeps its texture, so the texture can't keep them). Elements of arrays and
-// textures that a condition picks too (item 116). Not covered: textures in argument buffers or that go through a copy of an
-// array which is read at a computed place, and indices above 63. With LEGACY_METAL_KEPLER_TEXTURE_LEVELS=0 the table has no
-// levels above 0, so nothing is written there. Tests: n89, n108.
+// textures that a condition picks too (item 116). Not covered: textures in argument buffers, or in arrays that are in
+// a struct of the shader or passed to a function that isn't inlined. The table has up to 8 KB, for Metal's 128 indices: more than an app may give setBytes, but the
+// driver's own takes it. With LEGACY_METAL_KEPLER_TEXTURE_LEVELS=0 the table has no levels above 0, so nothing is written there. Tests: n89, n108.
 // Reads of a read_write texture load the texel's first 32 bits as they are, which is only right for R32Float, R32Uint and
 // R32Sint. The last word of a texture's 16 is 1 for the other formats (and the first word has these bits of this and the next
 // 27 textures above the number of levels, so that one look is enough for an array): the adapter then reads through the texture unit
