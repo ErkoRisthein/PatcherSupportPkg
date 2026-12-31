@@ -20,6 +20,7 @@
 //  16. multisample textures without FMASK read by shaders (wrong samples, or the GPU hangs and macOS resets it)
 //  17. clears of multisample color textures (one step too dark, negative values in the wrong channels, or black squares)
 //  18. arrays of multisample textures read by shaders (samples of layers above the first show others')
+//  19. viewports beyond the target's left or top edge (drawn into its first pixels) and with fractions (their last pixels are lost)
 // 1 and 2 come from riptidewave93's bronzefix, found and tested on Tahoe with a MacPro6,1's FirePro D700s.
 // AMD_BRONZE_COMPAT=0 turns everything off for a process, AMD_EXACT_TRILINEAR=0 only item 3,
 // AMD_BRONZE_SRGB_RESOLVE=0 only item 4, AMD_BRONZE_MEMORYLESS=0 only item 8, AMD_BRONZE_DEPTH_MIPS=0 only item 10,
@@ -27,7 +28,7 @@
 // AMD_BRONZE_STENCIL_DEPTH=0 only item 12 (AMD_BRONZE_STENCIL_DEPTH_STATE=0 only its depth/stencil state copies),
 // AMD_BRONZE_VIEWPORTS=0 only item 13, AMD_BRONZE_VIEW_UPLOADS=0 only item 14,
 // AMD_BRONZE_LOGIC_OPERATION=0 only item 15, AMD_BRONZE_FMASK=0 only item 16, AMD_BRONZE_CLEARS=0 only item 17,
-// AMD_BRONZE_FMASK_LAYERS=0 only item 18,
+// AMD_BRONZE_FMASK_LAYERS=0 only item 18, AMD_BRONZE_VIEWPORT_EDGES=0 only item 19,
 // AMD_BRONZE_PARALLEL=0 only the changes to parallel passes, AMD_BRONZE_HEAP_TEXTURES=0 only those to textures from heaps, AMD_BRONZE_HEAP_DEPTH=0 only that their depth stays uncompressed;
 // AMD_BRONZE_VERBOSE=1 logs.
 #import <Foundation/Foundation.h>
@@ -561,12 +562,20 @@ static void rememberChanges(id encoder, id commandBuffer, BOOL depthAdded, NSArr
 // So the changes are made to the parallel pass as a whole, and its parts get none of their own. Tests: s106, s110.
 static _Thread_local BOOL inParallelPart;
 
+static const void *const kMultisampled = &kMultisampled;  // on encoders of such passes, for item 19
+static BOOL isMultisampled(MTLRenderPassDescriptor *descriptor) {
+    if (descriptor.depthAttachment.texture.sampleCount > 1 || descriptor.stencilAttachment.texture.sampleCount > 1 || descriptor.defaultRasterSampleCount > 1) return YES;
+    for (NSUInteger i = 0; i < 8; i++) if (descriptor.colorAttachments[i].texture.sampleCount > 1) return YES;
+    return NO;
+}
+
 static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
     NSMutableArray *resolves = nil;
     NSArray *route = nil;
     BOOL depthAdded = NO;
     MTLRenderPassDescriptor *changed = inParallelPart ? descriptor : changedPass(self, descriptor, &depthAdded, &resolves, &route);
     id encoder = origRenderEncoder(self, _cmd, changed);
+    if (encoder && isMultisampled(descriptor)) objc_setAssociatedObject(encoder, kMultisampled, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (encoder && viewportFix) setDefaultViewport(encoder, descriptor);
     rememberChanges(encoder, self, depthAdded, resolves, route);
     return encoder;
@@ -1544,6 +1553,61 @@ static BOOL installFmaskLayersFix(const struct mach_header_64 *driver) {
     return YES;
 }
 
+// ---- 19. Edges of viewports --------------------------------------------------------------------------------------------
+// The GPU draws past the edges of a viewport unless a rectangle of pixels stops it, which the driver works out from the viewport. It moved
+// a left or top edge outside of the target to 0 before it added the width or height, so a viewport beyond these edges drew into the target's
+// first pixels, and it cut fractions off, which lost the last pixels. The rectangles are worked out anew after each change. (s132)
+enum { kMostViewports = 16, kLargestTarget = 16384 };
+typedef struct { uint32_t left, right, top, bottom; } PixelRectangle;  // the pixels at right and bottom aren't in it
+enum { kViewportRectangles = 0x88, kViewportCount = 0x188, kChangedState = 0x2150, kRectanglesChanged = 1 };  // in the encoder's members
+static ptrdiff_t encoderMembers;
+
+static uint32_t firstPixelFrom(double edge, BOOL isMultisampled, BOOL isEnd) {  // its middle counts, or any part of it, where a sample may be
+    const double pixel = !isMultisampled ? ceil(edge - 0.5) : isEnd ? ceil(edge) : floor(edge);
+    return (uint32_t)fmin(fmax(pixel, 0), kLargestTarget);
+}
+static PixelRectangle pixelsInViewport(const MTLViewport *v, BOOL isMultisampled) {
+    const double right = v->originX + v->width, bottom = v->originY + v->height;
+    const PixelRectangle pixels = {firstPixelFrom(fmin(v->originX, right), isMultisampled, NO), firstPixelFrom(fmax(v->originX, right), isMultisampled, YES),
+                                   firstPixelFrom(fmin(v->originY, bottom), isMultisampled, NO), firstPixelFrom(fmax(v->originY, bottom), isMultisampled, YES)};
+    const BOOL isEmpty = pixels.left >= pixels.right || pixels.top >= pixels.bottom;
+    return isEmpty ? (PixelRectangle){0} : pixels;
+}
+static void viewportsChanged(id encoder, const MTLViewport *viewports, NSUInteger count) {
+    if (!viewports || !count) return;
+    uint8_t *members = (uint8_t *)(__bridge void *)encoder + encoderMembers;
+    PixelRectangle *rectangles = (PixelRectangle *)(members + kViewportRectangles);
+    const BOOL isMultisampled = objc_getAssociatedObject(encoder, kMultisampled) != nil;
+    for (NSUInteger i = 0; i < kMostViewports; i++) rectangles[i] = pixelsInViewport(&viewports[i < count ? i : 0], isMultisampled);  // the driver repeats the first, too
+    *(uint32_t *)(members + kChangedState) |= kRectanglesChanged;
+}
+static void (*origSetViewport)(id, SEL, MTLViewport);
+static void setViewport(id self, SEL _cmd, MTLViewport viewport) {
+    origSetViewport(self, _cmd, viewport);
+    viewportsChanged(self, &viewport, 1);
+}
+static void (*origSetViewports)(id, SEL, const MTLViewport *, NSUInteger);
+static void setViewports(id self, SEL _cmd, const MTLViewport *viewports, NSUInteger count) {
+    origSetViewports(self, _cmd, viewports, count);
+    viewportsChanged(self, viewports, count);
+}
+static BOOL usesKnownMembers(const void *setsViewports) {
+    static const uint8_t kSetsCount[] = {0x89, 0x97, 0x88, 0x01, 0, 0}, kTakesRectangles[] = {0x4c, 0x8d, 0xb3, 0x88, 0, 0, 0}, kMarksChange[] = {0x80, 0x8b, 0x50, 0x21, 0, 0, 1};
+    enum { kCodeLength = 0x7fb };
+    return memmem(setsViewports, kCodeLength, kSetsCount, sizeof kSetsCount) && memmem(setsViewports, kCodeLength, kTakesRectangles, sizeof kTakesRectangles) &&
+           memmem(setsViewports, kCodeLength, kMarksChange, sizeof kMarksChange);
+}
+static BOOL installViewportEdgesFix(const struct mach_header_64 *driver) {
+    Class encoder = objc_getClass("BronzeMtlRenderCmdEncoder");
+    Ivar members = encoder ? class_getInstanceVariable(encoder, "m_members") : NULL;
+    const void *setsViewports = staticFunction(driver, "__ZL24amdMtlBronzeSetViewportsP32BronzeRenderCmdEncoderMembersRecPK11MTLViewportj");
+    if (!members || !setsViewports || !usesKnownMembers(setsViewports) || !definesMethod(encoder, @selector(setViewport:)) || !definesMethod(encoder, @selector(setViewports:count:))) return NO;
+    encoderMembers = ivar_getOffset(members);
+    origSetViewport = (void (*)(id, SEL, MTLViewport))swizzle(encoder, @selector(setViewport:), (IMP)setViewport);
+    origSetViewports = (void (*)(id, SEL, const MTLViewport *, NSUInteger))swizzle(encoder, @selector(setViewports:count:), (IMP)setViewports);
+    return YES;
+}
+
 // This library is a dependency of the driver, so its initializer runs after the driver is mapped and its classes are
 // registered with the ObjC runtime, but before any driver code runs. No driver loaded: nothing to do.
 __attribute__((constructor)) static void init(void) {
@@ -1569,8 +1633,9 @@ __attribute__((constructor)) static void init(void) {
         BOOL fmask = !disabled("AMD_BRONZE_FMASK") && installFmaskFix(name);  // after the view fix, whose init it wraps
         BOOL clears = !disabled("AMD_BRONZE_CLEARS") && installClearFix(name);
         BOOL fmaskLayers = !disabled("AMD_BRONZE_FMASK_LAYERS") && installFmaskLayersFix((const struct mach_header_64 *)_dyld_get_image_header(i));
-        if (verbose()) fprintf(stderr, "[bronzecompat] logic operations %s, missing FMASK %s, multisample clears %s, FMASK layers %s\n",
-                               logicOperation ? "on" : "off", fmask ? "on" : "off", clears ? "on" : "off", fmaskLayers ? "on" : "off");
+        BOOL viewportEdges = !disabled("AMD_BRONZE_VIEWPORT_EDGES") && installViewportEdgesFix((const struct mach_header_64 *)_dyld_get_image_header(i));
+        if (verbose()) fprintf(stderr, "[bronzecompat] logic operations %s, missing FMASK %s, multisample clears %s, FMASK layers %s, viewport edges %s\n",
+                               logicOperation ? "on" : "off", fmask ? "on" : "off", clears ? "on" : "off", fmaskLayers ? "on" : "off", viewportEdges ? "on" : "off");
         if (verbose()) fprintf(stderr, "[bronzecompat] view fix %s, sRGB mipmaps %s, trilinear %s, sRGB resolve %s, copy pitch %s, memoryless %s, "
                                "device coherence %s, depth mips %s, default viewports %s\n",
                                origViewInit ? "on" : "off", origGenerateMipmaps ? "on" : "off", origSamplerInit ? "on" : "off",
