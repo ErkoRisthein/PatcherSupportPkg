@@ -42,6 +42,8 @@
 #include "MemoryLimit.h"
 
 extern "C" int passManagerRun(void *self, LLVMModuleRef module) asm("__ZN4llvm6legacy11PassManager3runERNS_6ModuleE");
+// llvm::BasicBlock::replaceSuccessorsPhiUsesWith: the phis that `block` jumps to get their value from `other` instead
+extern "C" void replaceSuccessorsPhiUsesWith(LLVMBasicBlockRef block, LLVMBasicBlockRef other) asm("__ZN4llvm10BasicBlock28replaceSuccessorsPhiUsesWithEPS0_");
 
 static bool logging() { return getenv("INTELTEX_LOG") != nullptr; }
 // One line per fix that changed something: "[inteltex] <format with the count>".
@@ -7889,21 +7891,19 @@ struct Builder {
     }
 };
 
-// Moves `inst` and everything after it in its block into a new block right after it (the successors' phis follow);
-// the block is left without a terminator.
+// Moves `inst` and everything after it in its block into a new block right after it; the block is left without a terminator. The successors' phis follow
+// and stay the same objects, as callers remember some: a loop of one block is its own successor.
 static LLVMBasicBlockRef splitAt(LLVMBuilderRef b, LLVMContextRef context, LLVMValueRef inst) {
     LLVMBasicBlockRef bb = LLVMGetInstructionParent(inst);
     LLVMBasicBlockRef tail = LLVMAppendBasicBlockInContext(context, LLVMGetBasicBlockParent(bb), "");
     LLVMMoveBasicBlockAfter(tail, bb);
+    replaceSuccessorsPhiUsesWith(bb, tail);
     for (LLVMValueRef v = inst, next; v; v = next) {
         next = LLVMGetNextInstruction(v);
         LLVMInstructionRemoveFromParent(v);
         LLVMPositionBuilderAtEnd(b, tail);
         LLVMInsertIntoBuilder(b, v);
     }
-    LLVMValueRef term = LLVMGetBasicBlockTerminator(tail);
-    for (unsigned i = 0, n = term ? LLVMGetNumSuccessors(term) : 0; i < n; i++)
-        flatten::retargetPhis(b, LLVMGetSuccessor(term, i), bb, tail, [](LLVMValueRef, LLVMValueRef to, LLVMValueRef) { return to; });
     return tail;
 }
 }  // namespace int64
@@ -7957,6 +7957,33 @@ public:
         if (LLVMIsALoadInst(access)) splitLoad(access, buffers);
         else splitAccess(access, operand, buffers);
     }
+    LLVMValueRef number(LLVMValueRef buffer) { return LLVMConstInt(i32, numbers.emplace(buffer, (unsigned)numbers.size()).first->second, false); }
+    // Does `access` once for each buffer, with the pointer that pointerFor(buffer) gives, where `which` is that buffer's number
+    template <typename PointerFor>
+    void splitAmong(LLVMValueRef access, unsigned operand, LLVMValueRef which, const std::vector<LLVMValueRef> &buffers, PointerFor pointerFor) {
+        LLVMTypeRef type = LLVMTypeOf(access);
+        bool returns = LLVMGetTypeKind(type) != 0;  // void
+        LLVMValueRef value = returns ? LLVMGetUndef(type) : nullptr;
+        for (LLVMValueRef buffer : buffers) {
+            LLVMValueRef to = pointerFor(buffer);
+            LLVMBasicBlockRef before = LLVMGetInstructionParent(access), after = int64::splitAt(b, context, access);
+            LLVMBasicBlockRef only = LLVMAppendBasicBlockInContext(context, f, "");
+            LLVMMoveBasicBlockAfter(only, before);
+            LLVMPositionBuilderAtEnd(b, before);
+            LLVMBuildCondBr(b, LLVMBuildICmp(b, kICmpEQ, which, number(buffer), ""), only, after);
+            LLVMPositionBuilderAtEnd(b, only);
+            LLVMValueRef done = cloneInto(access, operand, to);
+            LLVMBuildBr(b, after);
+            if (!returns) continue;
+            LLVMPositionBuilderBefore(b, access);
+            LLVMValueRef phi = LLVMBuildPhi(b, type, ""), values[2] = {value, done};
+            LLVMBasicBlockRef from[2] = {before, only};
+            LLVMAddIncoming(phi, values, from, 2);
+            value = phi;
+        }
+        if (returns) LLVMReplaceAllUsesWith(access, value);
+        LLVMInstructionEraseFromParent(access);
+    }
 
 private:
     LLVMBuilderRef b;
@@ -7967,7 +7994,6 @@ private:
     std::map<LLVMValueRef, LLVMValueRef> chosenOf;
     std::map<std::pair<LLVMValueRef, LLVMValueRef>, LLVMValueRef> intoOf;
 
-    LLVMValueRef number(LLVMValueRef buffer) { return LLVMConstInt(i32, numbers.emplace(buffer, (unsigned)numbers.size()).first->second, false); }
     LLVMValueRef phiLike(LLVMValueRef phi, LLVMTypeRef type) {
         LLVMPositionBuilderBefore(b, phi);
         return LLVMBuildPhi(b, type, "");
@@ -8047,29 +8073,8 @@ private:
         LLVMInstructionEraseFromParent(load);
     }
     void splitAccess(LLVMValueRef access, unsigned operand, const std::vector<LLVMValueRef> &buffers) {
-        LLVMValueRef pointer = LLVMGetOperand(access, operand), which = chosen(pointer);
-        LLVMTypeRef type = LLVMTypeOf(access);
-        bool returns = LLVMGetTypeKind(type) != 0;  // void
-        LLVMValueRef value = returns ? LLVMGetUndef(type) : nullptr;
-        for (LLVMValueRef buffer : buffers) {
-            LLVMValueRef to = into(buffer, pointer);
-            LLVMBasicBlockRef before = LLVMGetInstructionParent(access), after = int64::splitAt(b, context, access);
-            LLVMBasicBlockRef only = LLVMAppendBasicBlockInContext(context, f, "");
-            LLVMMoveBasicBlockAfter(only, before);
-            LLVMPositionBuilderAtEnd(b, before);
-            LLVMBuildCondBr(b, LLVMBuildICmp(b, kICmpEQ, which, number(buffer), ""), only, after);
-            LLVMPositionBuilderAtEnd(b, only);
-            LLVMValueRef done = cloneInto(access, operand, to);
-            LLVMBuildBr(b, after);
-            if (!returns) continue;
-            LLVMPositionBuilderBefore(b, access);
-            LLVMValueRef phi = LLVMBuildPhi(b, type, ""), values[2] = {value, done};
-            LLVMBasicBlockRef from[2] = {before, only};
-            LLVMAddIncoming(phi, values, from, 2);
-            value = phi;
-        }
-        if (returns) LLVMReplaceAllUsesWith(access, value);
-        LLVMInstructionEraseFromParent(access);
+        LLVMValueRef pointer = LLVMGetOperand(access, operand);
+        splitAmong(access, operand, chosen(pointer), buffers, [&](LLVMValueRef buffer) { return into(buffer, pointer); });
     }
 };
 
@@ -8110,6 +8115,7 @@ public:
         LLVMValueRef indices[2] = {LLVMConstInt(i64, 0, false), LLVMBuildZExt(b, LLVMBuildLShr(b, chosen, constant(3), ""), i64, "")};
         return LLVMBuildLoad(b, LLVMBuildInBoundsGEP(b, array, indices, 2, ""), "");
     }
+    LLVMValueRef bytesInto(LLVMValueRef pointer) { return offset(pointer); }
     bool isAt(LLVMValueRef pointer, unsigned long long bytes) {
         LLVMValueRef fixed = offset(pointer);
         return LLVMIsAConstantInt(fixed) && LLVMConstIntGetZExtValue(fixed) == bytes;
@@ -8520,17 +8526,131 @@ static unsigned inlineHandleArrayCallees(LLVMModuleRef module) {
     LLVMDisposePassManager(passes);
     return inlined;
 }
+// A choice between a texture of an array and one that is an argument of its own (`c ? t[i] : u`), or between those of two arrays, ended the compiler service. The
+// front end picks between loaded handles, or between their addresses, with u in a variable of its own. What is done with the chosen one is done for each place
+// it can come from: arrays, and arguments of their own (i145).
+static LLVMValueRef onlyArgumentIn(LLVMValueRef variable) {  // if nothing else is ever put there
+    LLVMValueRef argument = nullptr;
+    std::vector<LLVMValueRef> open = {variable};
+    std::set<LLVMValueRef> seen;
+    while (!open.empty()) {
+        LLVMValueRef pointer = open.back();
+        open.pop_back();
+        if (!seen.insert(pointer).second) continue;
+        for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
+            LLVMValueRef user = LLVMGetUser(u);
+            if (LLVMIsALoadInst(user) || isLifetimeMark(user)) continue;
+            if (choices::isChoice(user) || choices::isStep(user)) {
+                open.push_back(user);
+                continue;
+            }
+            const bool isFirstStore = LLVMIsAStoreInst(user) && LLVMGetOperand(user, 1) == variable && !argument;
+            if (!isFirstStore || !LLVMIsAArgument(LLVMGetOperand(user, 0))) return nullptr;
+            argument = LLVMGetOperand(user, 0);
+        }
+    }
+    return argument;
+}
+static bool isHandleStep(LLVMValueRef v) {  // the same handle as its operand's, or the one at that address
+    return choices::isStep(v) || LLVMIsALoadInst(v) || LLVMIsAIntToPtrInst(v) || LLVMIsAPtrToIntInst(v);
+}
+struct HandlePlaces { std::vector<LLVMValueRef> all; bool isMixed = false; };  // isMixed: several, and at least one is an array
+static HandlePlaces placesOf(LLVMValueRef handle) {  // none if one of them isn't known
+    HandlePlaces places;
+    std::vector<LLVMValueRef> open = {handle};
+    std::set<LLVMValueRef> seen;
+    bool hasArray = false;
+    while (!open.empty()) {
+        LLVMValueRef v = open.back();
+        open.pop_back();
+        if (!seen.insert(v).second || choices::pointsNowhere(v)) continue;
+        const bool isHandle = isHandleType(LLVMTypeOf(v)) && (LLVMIsAArgument(v) || LLVMIsAConstant(v));
+        if (choices::isChoice(v) || isHandleStep(v)) choices::eachSource(v, [&](LLVMValueRef source) { open.push_back(source); });
+        else if (isHandle || isHandleArray(v) || (LLVMIsAAllocaInst(v) && onlyArgumentIn(v))) places.all.push_back(v), hasArray |= isHandleArray(v);
+        else return {};
+    }
+    places.isMixed = hasArray && places.all.size() > 1;
+    return places;
+}
+// A number beside each phi and select that a handle comes through
+class Beside {
+public:
+    Beside(LLVMBuilderRef builder, LLVMTypeRef type, std::function<LLVMValueRef(LLVMValueRef)> numberOf) : b(builder), i32(type), atSource(std::move(numberOf)) {}
+    LLVMValueRef of(LLVMValueRef v) {
+        if (choices::pointsNowhere(v)) return LLVMGetUndef(i32);
+        if (!choices::isChoice(v)) return atSource(v);
+        auto known = made.find(v);
+        if (known != made.end()) return known->second;
+        if (LLVMIsASelectInst(v)) {
+            LLVMValueRef first = of(LLVMGetOperand(v, 1)), second = of(LLVMGetOperand(v, 2));
+            LLVMPositionBuilderBefore(b, v);
+            return made[v] = LLVMBuildSelect(b, LLVMGetOperand(v, 0), first, second, "");
+        }
+        LLVMPositionBuilderBefore(b, v);
+        LLVMValueRef phi = made[v] = LLVMBuildPhi(b, i32, "");  // known before its sources: a loop's lead back here
+        for (unsigned i = 0, n = LLVMCountIncoming(v); i < n; i++) {
+            LLVMValueRef source = of(LLVMGetIncomingValue(v, i));
+            LLVMBasicBlockRef from = LLVMGetIncomingBlock(v, i);
+            LLVMAddIncoming(phi, &source, &from, 1);
+        }
+        return phi;
+    }
+
+private:
+    LLVMBuilderRef b;
+    LLVMTypeRef i32;
+    std::function<LLVMValueRef(LLVMValueRef)> atSource;
+    std::map<LLVMValueRef, LLVMValueRef> made;
+};
+static unsigned splitMixedChoices(LLVMBuilderRef b, LLVMTargetDataRef layout, LLVMValueRef f) {
+    struct MixedAccess { LLVMValueRef call; unsigned operand; std::vector<LLVMValueRef> places; };
+    enum { kHandleShift = 3 };  // a handle has 8 bytes
+    auto nextAccess = [f](MixedAccess &access) {
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst))
+                for (unsigned k = 0; LLVMIsACallInst(inst) && k + 1 < (unsigned)LLVMGetNumOperands(inst); k++) {
+                    if (!isHandleType(LLVMTypeOf(LLVMGetOperand(inst, k)))) continue;
+                    HandlePlaces places = placesOf(LLVMGetOperand(inst, k));
+                    if (!places.isMixed) continue;
+                    access = {inst, k, places.all};
+                    return true;
+                }
+        return false;
+    };
+    LLVMContextRef context = LLVMGetTypeContext(LLVMTypeOf(f));
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(context), i64 = LLVMInt64TypeInContext(context);
+    choices::Function function(b, f);
+    choices::Offsets offsets(b, layout, context);
+    Beside which(b, i32, [&](LLVMValueRef v) { return isHandleStep(v) ? which.of(LLVMGetOperand(v, 0)) : function.number(v); });
+    Beside bytes(b, i32, [&](LLVMValueRef v) {
+        if (LLVMIsALoadInst(v)) return offsets.bytesInto(LLVMGetOperand(v, 0));
+        return isHandleStep(v) ? bytes.of(LLVMGetOperand(v, 0)) : LLVMConstInt(i32, 0, false);
+    });
+    unsigned split = 0;
+    for (MixedAccess access; nextAccess(access); split++) {
+        LLVMValueRef handle = LLVMGetOperand(access.call, access.operand), place = which.of(handle), at = bytes.of(handle);
+        function.splitAmong(access.call, access.operand, place, access.places, [&](LLVMValueRef from) {
+            if (LLVMIsAAllocaInst(from)) return onlyArgumentIn(from);
+            if (!isHandleArray(from)) return from;
+            LLVMPositionBuilderBefore(b, access.call);
+            LLVMValueRef indices[2] = {LLVMConstInt(i64, 0, false), LLVMBuildZExt(b, LLVMBuildLShr(b, at, LLVMConstInt(i32, kHandleShift, false), ""), i64, "")};
+            return LLVMBuildLoad(b, LLVMBuildInBoundsGEP(b, from, indices, 2, ""), "");
+        });
+    }
+    return split;
+}
 static unsigned indexChosenHandles(LLVMModuleRef module) {
     const char *dataLayout = LLVMGetDataLayoutStr(module);
     if (disabled("INTEL_HANDLE_CHOICE_FIX") || !dataLayout) return 0;
     LLVMContextRef context = LLVMGetModuleContext(module);
     LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
     LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
-    unsigned fixed = 0;
+    unsigned fixed = 0, mixed = 0;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
         loadOnceAfterBranches(b, f);
         dropHandleCopies(b, f);
         fixed += dropArrayCopies(b, layout, f);
+        if (LLVMGetFirstBasicBlock(f) && !disabled("INTEL_MIXED_CHOICE_FIX")) mixed += splitMixedChoices(b, layout, f);
         std::vector<std::pair<LLVMValueRef, LLVMValueRef>> loads;  // and the array each reads
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
             for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
@@ -8544,7 +8664,13 @@ static unsigned indexChosenHandles(LLVMModuleRef module) {
     }
     LLVMDisposeTargetData(layout);
     LLVMDisposeBuilder(b);
-    return fixed;
+    if (mixed) {  // the choices that nothing uses anymore still ended the service
+        LLVMPassManagerRef passes = LLVMCreatePassManager();
+        LLVMAddAggressiveDCEPass(passes);
+        LLVMRunPassManager(passes, module);
+        LLVMDisposePassManager(passes);
+    }
+    return fixed + mixed;
 }
 // Haswell's plugin makes each element of an argument buffer's arrays an argument of its own, and ends the compiler service where a variable picks one, or
 // lets a write go to the first (s140). There every access to a texture or with a sampler that is picked is done with a branch for each element too, and a
