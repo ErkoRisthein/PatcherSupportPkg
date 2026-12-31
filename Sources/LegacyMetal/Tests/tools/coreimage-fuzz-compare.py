@@ -31,4 +31,4 @@ for key in shared:
         found[key[0]].append(f'{key[1]}{"" if alike else "?"}')
 for name, seeds in sorted(found.items(), key=lambda item: -len(item[1])):
     print(f'{name}: {len(seeds)} ({", ".join(seeds[:20])})')
-print(f'{len(shared)} renderings in all files; {sum(map(len, found.values()))} of {len(found)} filters differ (?: the others differ from each other too)')
+print(f'{len(shared)} renderings in all files; {sum(map(len, found.values()))} of them differ, from {len(found)} filters (?: the others differ from each other too)')

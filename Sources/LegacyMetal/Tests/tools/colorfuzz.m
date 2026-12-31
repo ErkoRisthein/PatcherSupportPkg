@@ -192,6 +192,7 @@ static BOOL isFlat(const Texture *t) { return t->shape != k3D && t->shape != kMu
 static id<MTLTexture> textureInMemory(MTLTextureDescriptor *d, const Format *f, Memory memory) {
     if (memory == kInHeap) {
         MTLHeapDescriptor *heap = [MTLHeapDescriptor new];
+        d.hazardTrackingMode = heap.hazardTrackingMode = MTLHazardTrackingModeTracked;  // heaps leave the order of passes to the app otherwise
         heap.size = [device heapTextureSizeAndAlignWithDescriptor:d].size, heap.storageMode = MTLStorageModePrivate;
         return [[device newHeapWithDescriptor:heap] newTextureWithDescriptor:d];
     }
