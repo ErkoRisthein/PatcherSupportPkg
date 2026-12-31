@@ -231,12 +231,13 @@ void copyDepthThroughBuffer(id<MTLCommandBuffer> commandBuffer, Place from, MTLS
     blit(commandBuffer, ^(id<MTLBlitCommandEncoder> encoder) { copyDepthRows(encoder, from, size, to); });
 }
 // On Ivy Bridge the driver's copy of depth between textures takes the columns in fours, and twice as many as asked for: it writes over what is
-// to the right of the region. (s118)
+// to the right of the region. Beyond the edge of level 1 that's the smaller levels, beyond the other levels' it's nothing. (s118)
 BOOL writesPastDepth(Place to, MTLSize size) {
     const MTLPixelFormat format = to.texture.pixelFormat;
     const BOOL hasDepth = format == MTLPixelFormatDepth16Unorm || format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth32Float_Stencil8;
     const BOOL reachesEdge = to.origin.x + size.width >= widthAt(to.texture, to.level);
-    return hasDepth && !reachesEdge && to.texture.sampleCount == 1 && isIvyBridgeDriver();
+    const BOOL isBesideLevels = to.level == 1 && to.texture.mipmapLevelCount > 2;
+    return hasDepth && (!reachesEdge || isBesideLevels) && to.texture.sampleCount == 1 && isIvyBridgeDriver();
 }
 void copyStencilBetween(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize size, Place to) {
     if (!size.width || !size.height) return;
