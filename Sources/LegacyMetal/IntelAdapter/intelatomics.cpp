@@ -7919,7 +7919,7 @@ static LLVMValueRef elementOfHandleArray(LLVMValueRef v) {  // the address v was
 // An atomic on an element that a variable picks is done on the chosen one: a branch for each, as the tag of step 1 names one texture (i130). So is
 // everything else with an array's writable textures on Ivy Bridge. The plugin looks the element's number up in private memory, and iCBE takes it from one
 // thread: threads that picked different ones all wrote to the first one's, and where a constant picks, some wrote to a number that no texture has, which
-// hung the GPU (i132).
+// hung the GPU (i132). In vertex functions there, samples with a picked sampler are too: iCBE took both vertices of a pair to the first one's sampler (i134).
 static bool isTextureAtomic(LLVMValueRef inst) {
     const std::string name = LLVMIsACallInst(inst) ? calledName(inst) : "";
     return coherent::hasPrefix(name, "air.atomic_") && name.find("_explicit_texture_") != std::string::npos;
@@ -7939,15 +7939,17 @@ static bool isWritableArray(LLVMModuleRef module, LLVMValueRef array) {
     });
     return isWritable;
 }
-static LLVMValueRef arrayPickedFrom(LLVMValueRef call) {  // the array of textures that the call's one is loaded from, at a place that isn't fixed
-    LLVMValueRef handle = LLVMIsACallInst(call) && LLVMGetNumOperands(call) > 1 ? LLVMGetOperand(call, 0) : nullptr;
+struct PickedAccess { LLVMValueRef call, array; unsigned operand; };  // operand: the texture's or sampler's, which the call gets from the array
+enum { kTextureOperand = 0, kSamplerOperand = 1 };
+static LLVMValueRef arrayPickedFrom(LLVMValueRef call, unsigned operand) {  // the array that the operand is loaded from, at a place that isn't fixed
+    LLVMValueRef handle = LLVMIsACallInst(call) && LLVMGetNumOperands(call) > (int)operand + 1 ? LLVMGetOperand(call, operand) : nullptr;
     if (!handle || !LLVMIsALoadInst(handle) || elementOfHandleArray(handle)) return nullptr;
     std::vector<LLVMValueRef> arrays = choices::buffersOf(LLVMGetOperand(handle, 0));
     return arrays.size() == 1 && isHandleArray(arrays[0]) ? arrays[0] : nullptr;
 }
-static void doForEachElement(LLVMBuilderRef b, LLVMContextRef context, LLVMValueRef access) {
+static void doForEachElement(LLVMBuilderRef b, LLVMContextRef context, LLVMValueRef access, unsigned operand) {
     enum { kIntEQ = 32 };
-    const LLVMValueRef handle = LLVMGetOperand(access, 0), address = LLVMGetOperand(handle, 0), array = LLVMGetOperand(address, 0);
+    const LLVMValueRef handle = LLVMGetOperand(access, operand), address = LLVMGetOperand(handle, 0), array = LLVMGetOperand(address, 0);
     const unsigned last = (unsigned)LLVMGetNumOperands(address) - 1, count = LLVMGetArrayLength(LLVMGetElementType(LLVMTypeOf(array)));
     const LLVMValueRef index = LLVMGetOperand(address, last);
     LLVMBasicBlockRef asking = LLVMGetInstructionParent(access), after = int64::splitAt(b, context, access);
@@ -7968,7 +7970,7 @@ static void doForEachElement(LLVMBuilderRef b, LLVMContextRef context, LLVMValue
         for (unsigned i = 1; i <= last; i++) place.push_back(i == last ? LLVMConstInt(LLVMTypeOf(index), k, false) : LLVMGetOperand(address, i));
         LLVMValueRef element = LLVMBuildLoad(b, LLVMBuildInBoundsGEP(b, array, place.data(), (unsigned)place.size(), ""), ""), copy = LLVMInstructionClone(access);
         LLVMInsertIntoBuilder(b, copy);
-        LLVMSetOperand(copy, 0, element);
+        LLVMSetOperand(copy, operand, element);
         LLVMBuildBr(b, after);
         results.push_back(copy), blocks.push_back(own);
     }
@@ -8069,16 +8071,18 @@ static unsigned accessesToPickedElements(LLVMModuleRef module) {
     LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
     unsigned fixed = 0;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
-        std::vector<std::pair<LLVMValueRef, LLVMValueRef>> accesses;  // and the array each picks from
+        std::vector<PickedAccess> accesses;
+        const bool isVertexOnIvyBridge = ivyBridgePlugin && isEntry(module, "air.vertex", f);
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
             for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
-                LLVMValueRef array = arrayPickedFrom(inst);
-                if (array && (isTextureAtomic(inst) || (ivyBridgePlugin && isWritableArray(module, array)))) accesses.push_back({inst, array});
+                LLVMValueRef textures = arrayPickedFrom(inst, kTextureOperand), samplers = isVertexOnIvyBridge ? arrayPickedFrom(inst, kSamplerOperand) : nullptr;
+                if (textures && (isTextureAtomic(inst) || (ivyBridgePlugin && isWritableArray(module, textures)))) accesses.push_back({inst, textures, kTextureOperand});
+                else if (samplers) accesses.push_back({inst, samplers, kSamplerOperand});
             }
         choices::Offsets offsets(b, layout, context);
-        for (auto &[access, array] : accesses) LLVMSetOperand(access, 0, offsets.elementFor(LLVMGetOperand(access, 0), array));
-        for (auto &[access, array] : accesses)
-            if (!elementOfHandleArray(LLVMGetOperand(access, 0))) doForEachElement(b, context, access);
+        for (const PickedAccess &a : accesses) LLVMSetOperand(a.call, a.operand, offsets.elementFor(LLVMGetOperand(a.call, a.operand), a.array));
+        for (const PickedAccess &a : accesses)
+            if (!elementOfHandleArray(LLVMGetOperand(a.call, a.operand))) doForEachElement(b, context, a.call, a.operand);
         fixed += (unsigned)accesses.size();
     }
     LLVMDisposeTargetData(layout);
@@ -9888,7 +9892,7 @@ static const ModuleFix kModuleFixes[] = {
     {splitBufferChoices, "%u access(es) through a pointer chosen between buffers done per buffer"},  // after the two rewrites above, which make and remove such selects
     {chooseBufferOffsets, "%u access(es) in a kernel through a pointer selected within a buffer done at a selected offset"},  // after the split, which leaves such pointers
     {indexChosenHandles, "%u texture/sampler load(s) from a chosen place in an array done at a chosen index"},
-    {accessesToPickedElements, "%u call(s) with a writable texture that a variable picks from an array done with a branch for each"},  // after the loads at a chosen index
+    {accessesToPickedElements, "%u call(s) with a writable texture or a sampler that a variable picks from an array done with a branch for each"},  // after the loads at a chosen index
     {keepBufferSteps, "%u load(s) in a vertex/fragment function done at an offset in bytes from the buffer's start"},
     {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
     {volatilePrivateReloads, "%u load(s) from private variables that are copied and stored to at a run-time index made volatile"},
