@@ -1,4 +1,4 @@
-// i129-intel-arrays-of-cubes: with plain OCLP 3.0.0 too, kernels on Ivy Bridge read other texels than asked for from an element of an array of cube
+// i129-intel-arrays-of-cubes: with plain OCLP 3.0.0 too, kernels on Ivy Bridge and Haswell read other texels than asked for from an element of an array of cube
 // textures (array<texturecube<float>, 3>), and their writes to one got lost. The compiler plugin declares a cube that a kernel reads or writes as a 2D
 // array, but not such an element.
 // Fix: IntelAdapter, cubeReads / cubeArrayReads (INTEL_CUBE_READ_FIX=0 turns them off) and writesToArraysOfCubes (INTEL_CUBE_ARRAY_WRITE_FIX=0).

@@ -1,6 +1,6 @@
-// s139-intel-later-cube-kernels: with plain OCLP 3.0.0 too, kernels on Ivy Bridge read and wrote the first cube of a texture through views that start at a
+// s139-intel-later-cube-kernels: with plain OCLP 3.0.0 too, kernels on Ivy Bridge and Haswell read and wrote the first cube of a texture through views that start at a
 // later one: the driver makes a 2D array of the cube for each dispatch and leaves the start out.
-// Fix: such kernels get a 2D-array view of the same faces (IvyBridgeCubeViews.m).
+// Fix: such kernels get a 2D-array view of the same faces (IvyBridgeCubeViews.m), or the start is put back (HaswellCubeViews.m).
 // Checks: a kernel that copies all faces of a cube or cube array view into another one, both starting at each of the first three cubes, of one level or of
 // several: what it wrote, that nothing else was written, and the sizes it was told; in between a kernel that samples the same view, without binding it
 // again. Then the same with the view it reads in an argument buffer.
