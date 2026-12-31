@@ -520,7 +520,7 @@ The rest of `LegacyMetalCompat/`: one file per subject, weak-loaded by the GPU's
 
 | Tests | GPUs | Problem | Fix | Off switch |
 |---|---|---|---|---|
-| s14, s60, s61, s86, s95, s140, s141 | Ivy Bridge | The driver has no argument buffers (MoltenVK, Safari's WebGPU). | The adapter makes hidden parameters of what they refer to, and each draw or dispatch binds it (`IvyBridgeArgument*.m`). An array of textures or samplers becomes an array of hidden parameters, and an argument buffer that another one points to a hidden parameter whose members follow. Not arrays of structs. | `LEGACY_METAL_ARGUMENT_BUFFERS=0` |
+| s14, s60, s61, s86, s95, s140, s141 | Ivy Bridge | The driver has no argument buffers (MoltenVK, Safari's WebGPU). | The adapter makes hidden parameters of what they refer to, and each draw or dispatch binds it (`IvyBridgeArgument*.m`). An array of textures or samplers becomes an array of hidden parameters, what a variable picks from an array of pointers a choice between the hidden ones, and an argument buffer that another one points to a hidden parameter whose members follow. Not arrays of structs. | `LEGACY_METAL_ARGUMENT_BUFFERS=0` |
 | s33 | Haswell | A nil buffer in an argument buffer crashes the driver (Blender's Cycles). | The slot is cleared (`HaswellNilArguments.m`). | `LEGACY_METAL_NIL_ARGUMENTS=0` |
 | i13 | Ivy Bridge | After an indirect draw, direct draws keep its base instance. | They are made indirect too (`IvyBridgeDraws.m`). | `LEGACY_METAL_IVY_BRIDGE_DRAWS=0` |
 | s88 | Ivy Bridge | A pipeline with 32 vertex inputs hangs the app. | The driver's loop ends (`IvyBridgeDraws.m`). | `LEGACY_METAL_IVY_BRIDGE_DRAWS=0` |
