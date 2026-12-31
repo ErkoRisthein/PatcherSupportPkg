@@ -2528,7 +2528,7 @@ static unsigned wideLanesByIndex(void *module) {
     return count;
 }
 
-// libAMDIL902 makes a char or short 64 bits wide without its sign, and keeps only 8 bits of a short, when it came out of a 32-bit number (i128). Such a
+// libAMDIL902 makes a char or short 64 bits wide without its sign, and keeps only 8 bits of a short, when it came out of a 32-bit number (a45). Such a
 // number, also when it is written as a shift up and down again, is extended to 32 bits, and the upper half is made of copies of its sign.
 enum { kOpcodeWidenSign = 38, kNarrowByte = 8, kNarrowHalfword = 16, kWordBits = 32 };
 static bool shiftedByConstant(void *v, unsigned opcode, uint64_t *by) {
