@@ -164,6 +164,9 @@ static struct {
     void (*buildLazyArguments)(void *function);
     void (*addFnAttr)(void *function, const char *kind, size_t kindSize, const char *value, size_t valueSize);
     void (*eraseFunction)(void *function);  // optional, ldexpHalfAsFloat only
+    void (*addFunctionAttribute)(void *function, unsigned index, int kind);  // quadGroupsOfActiveThreads
+    StringRef (*getName)(const void *value);  // groupCallsApart
+    void *(*addCallAttribute)(const void *attributes, void *context, unsigned index, StringRef kind, StringRef value);  // same
     void *(*getFloatTy)(void *context);     // ldexpHalfAsFloat and shiftIntegerGatherCoords
     void *(*binaryCreate)(unsigned opcode, void *lhs, void *rhs, const void *name, void *insertBefore);  // shiftIntegerGatherCoords
     void *(*constantFP)(void *type, double value);  // same
@@ -273,6 +276,9 @@ static bool resolveAPI(void) {
         RESOLVE(structName, "__ZNK4llvm10StructType7getNameEv");
         RESOLVE(buildLazyArguments, "__ZNK4llvm8Function18BuildLazyArgumentsEv");
         RESOLVE(addFnAttr, "__ZN4llvm8Function9addFnAttrENS_9StringRefES1_");
+        RESOLVE(addFunctionAttribute, "__ZN4llvm8Function12addAttributeEjNS_9Attribute8AttrKindE");
+        RESOLVE(getName, "__ZNK4llvm5Value7getNameEv");
+        RESOLVE(addCallAttribute, "__ZNK4llvm13AttributeList12addAttributeERNS_11LLVMContextEjNS_9StringRefES3_");
         RESOLVE(eraseFunction, "__ZN4llvm8Function15eraseFromParentEv");
         RESOLVE(getFloatTy, "__ZN4llvm4Type10getFloatTyERNS_11LLVMContextE");
         RESOLVE(getInt1Ty, "__ZN4llvm4Type9getInt1TyERNS_11LLVMContextE");
@@ -913,7 +919,8 @@ static unsigned shiftIntegerGatherCoords(void *module) {
 // nearest samples at level 0 at the footprint's texel centres, found in face space with Metal's face selection: a
 // centre past an edge moves onto the neighbouring face's edge row. Corners, where gather is undefined, give one of the
 // three texels.
-enum { kOpcodeFAdd = 12, kCubeFMul = 16, kOpcodeAndBits = 26, kOpcodeOrBits = 27, kOpcodeFCmp = 52, kOpcodeExtractValue = 62,
+enum { kOpcodeAdd = 11, kOpcodeSub = 13, kOpcodeMul2 = 15, kOpcodeShl = 23, kOpcodeLShr = 24, kOpcodeTrunc = 36, kValueConstantInt = 18 };  // binary operators, a cast and a value of LLVM 5
+enum { kOpcodeFAdd = 12, kCubeFMul = 16, kOpcodeAndBits = 26, kOpcodeOrBits = 27, kOpcodeXor = 28, kOpcodeFCmp = 52, kOpcodeExtractValue = 62,
        kPredicateOGT = 2, kPredicateOGE = 3, kPredicateOLT = 4 };
 
 typedef struct { void *before, *f32, *i32, *i1; } CubeEmit;
@@ -1176,6 +1183,175 @@ static unsigned gradientSamplesAtLevel(void *module) {
     return rewritten;
 }
 
+// Reads of integers from multisampled textures at 16-bit coordinates crashed libAMDIL902, which only has the forms with 32-bit ones (n87).
+static void *asWide(void *value, void *i16, void *i32, void *before) {
+    if (typeOf(value) == i16) return api.castCreate(kOpcodeZExt, value, i32, &kNoName, before);
+    return typeOf(value) == api.vectorTypeGet(i16, 2) ? api.castCreate(kOpcodeZExt, value, api.vectorTypeGet(i32, 2), &kNoName, before) : value;
+}
+static unsigned wideSampleCoordinates(void *module) {
+    if (disabled("AMD_SHORT_COORDINATE_FIX")) return 0;
+    static const char *const kTextures[] = {"2d_ms", "2d_ms_array"}, *const kTexels[] = {"s.v4i32", "u.v4i32", "s.v4i16", "u.v4i16"};
+    unsigned widened = 0;
+    for (size_t k = 0; k < 8; k++) {
+        char name[64], wideName[64];
+        snprintf(name, sizeof name, "air.read_texture_%s.i16.%s", kTextures[k / 4], kTexels[k % 4]);
+        snprintf(wideName, sizeof wideName, "air.read_texture_%s.%s", kTextures[k / 4], kTexels[k % 4]);
+        void *function = api.getFunction(module, name, strlen(name)), *next;
+        if (!function) continue;
+        void *context = api.getContext(function), *i16 = api.getInt16Ty(context), *i32 = api.getInt32Ty(context);
+        const unsigned count = k < 4 ? 4 : 5;  // texture, coordinates, [layer,] sample, access
+        for (void *use = firstUse(function); use; use = next) {
+            next = nextUse(use);
+            void *call = api.getUser(use), *args[5], *params[5];
+            if (!isCall(call, function, count + 1)) continue;
+            for (unsigned a = 0; a < count; a++) args[a] = asWide(operand(call, a), i16, i32, call), params[a] = typeOf(args[a]);
+            void *type = api.functionTypeGet(typeOf(call), params, count, false), *wide = api.getOrInsertFunction(module, wideName, strlen(wideName), type);
+            if (!wide || subclassID(wide) != kValueFunction) break;  // a declaration of another type
+            api.replaceAllUsesWith(call, createCall(wide, type, args, count, call));
+            api.eraseFromParent(call);
+            widened++;
+        }
+    }
+    return widened;
+}
+
+// Quad groups in fragment functions (n81). The prefix sums and products also counted helper threads, or took them as 0. And the driver flattens a small
+// `if` that has a quad_broadcast_first or a quad_broadcast from a computed lane, so that threads that aren't in the `if` count as active; shuffles
+// from a computed lane don't have that. So both are worked out here, from shuffles and the mask of the active threads.
+enum { kFirstLaneOfMask = 0x12131210 };  // two bits for each mask of four lanes
+static void *quadShuffle(CubeEmit *e, void *module, const char *type, void *value, void *lane) {
+    char name[64];
+    snprintf(name, sizeof name, "air.quad_shuffle.%s", type);
+    return cgLibraryCall(e, module, name, typeOf(value), (void *[]){value, lane}, 2);
+}
+static void *quadActiveThreads(CubeEmit *e, void *module, void *i16) {
+    void *mask = cgLibraryCall(e, module, "air.quad_active_threads_mask", i16, NULL, 0);
+    return mask ? api.castCreate(kOpcodeZExt, mask, e->i32, &kNoName, e->before) : NULL;
+}
+static void *firstActiveLane(CubeEmit *e, void *active, void *i16) {
+    void *place = cgOp(e, kOpcodeShl, active, api.constantIntGet(e->i32, 1, false));
+    void *lane = cgOp(e, kOpcodeLShr, api.constantIntGet(e->i32, (unsigned)kFirstLaneOfMask, false), place);
+    return api.castCreate(kOpcodeTrunc, cgOp(e, kOpcodeAndBits, lane, api.constantIntGet(e->i32, 3, false)), i16, &kNoName, e->before);
+}
+static void *laneOfThread(CubeEmit *e, void *module) {
+    enum { kReadNone = 34 };
+    static const char kBitsBelowMyLane[] = "llvm.il.mbcnt.i64";  // llvm.il.get.lane.id has no instruction
+    void *all = api.constantIntGet(api.getInt64Ty(api.getContext(e->before)), ~0ull, false);
+    void *lane = cgLibraryCall(e, module, kBitsBelowMyLane, e->i32, &all, 1);
+    // Without the attribute instruction selection doesn't find it.
+    if (lane) api.addFunctionAttribute(api.getFunction(module, kBitsBelowMyLane, sizeof kBitsBelowMyLane - 1), ~0u, kReadNone);
+    return lane;
+}
+static void *quadPrefix(CubeEmit *e, void *module, const char *type, void *value, void *active, void *i16, bool product, bool inclusive) {
+    const bool isFloat = type[0] != 's' && type[0] != 'u';
+    const unsigned op = product ? isFloat ? kCubeFMul : kOpcodeMul2 : isFloat ? kOpcodeFAdd : kOpcodeAdd;
+    void *neutral = isFloat ? api.constantFP(typeOf(value), product) : api.constantIntGet(typeOf(value), product, false);
+    void *one = api.constantIntGet(e->i32, 1, false), *lane = laneOfThread(e, module);
+    if (!lane) return NULL;
+    void *place = cgOp(e, kOpcodeAndBits, lane, api.constantIntGet(e->i32, 3, false));
+    void *counted = cgOp(e, kOpcodeAndBits, active, cgOp(e, kOpcodeSub, cgOp(e, kOpcodeShl, one, place), one)), *result = inclusive ? value : neutral;
+    for (unsigned l = 0; l < 3; l++) {
+        void *theirs = quadShuffle(e, module, type, value, api.constantIntGet(i16, l, false));
+        if (!theirs) return NULL;
+        void *counts = api.castCreate(kOpcodeTrunc, cgOp(e, kOpcodeLShr, counted, api.constantIntGet(e->i32, l, false)), e->i1, &kNoName, e->before);
+        result = cgOp(e, op, result, cgSelect(e, counts, theirs, neutral));
+    }
+    return result;
+}
+static unsigned quadGroupsOfActiveThreads(void *module) {
+    if (disabled("AMD_QUAD_GROUP_FIX") || !api.getFloatTy || !api.getInt1Ty || !api.binaryCreate || !api.constantFP || !api.selectInit || !api.getName ||
+        !api.addFunctionAttribute)
+        return 0;
+    static const struct { const char *name; bool broadcast, first, product, inclusive; } kForms[] = {
+        {"air.quad_broadcast_first.", true, true, false, false},          {"air.quad_broadcast.", true, false, false, false},
+        {"air.quad_prefix_exclusive_sum.", false, false, false, false},   {"air.quad_prefix_inclusive_sum.", false, false, false, true},
+        {"air.quad_prefix_exclusive_product.", false, false, true, false}, {"air.quad_prefix_inclusive_product.", false, false, true, true},
+    };
+    unsigned rewritten = 0;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *node = nextNode(functions); node != functions; node = nextNode(node)) {
+        void *function = node - kFunctionNode, *next;
+        const StringRef name = api.getName(function);
+        for (size_t f = 0; f < sizeof kForms / sizeof kForms[0]; f++) {
+            const size_t length = strlen(kForms[f].name);
+            char type[32] = "";
+            if (name.size <= length || name.size - length >= sizeof type || strncmp(name.data, kForms[f].name, length)) continue;
+            memcpy(type, name.data + length, name.size - length);
+            void *context = api.getContext(function), *i16 = api.getInt16Ty(context);
+            CubeEmit e = {NULL, api.getFloatTy(context), api.getInt32Ty(context), api.getInt1Ty(context)};
+            const bool takesLane = kForms[f].broadcast && !kForms[f].first;
+            for (void *use = firstUse(function); use; use = next) {
+                next = nextUse(use);
+                void *call = e.before = api.getUser(use), *result = NULL;
+                if (!isCall(call, function, takesLane ? 3 : 2)) continue;
+                void *value = operand(call, 0);
+                if (takesLane) {
+                    if (subclassID(operand(call, 1)) == kValueConstantInt) continue;
+                    result = quadShuffle(&e, module, type, value, operand(call, 1));
+                } else {
+                    void *active = quadActiveThreads(&e, module, i16);
+                    if (!active) return rewritten;
+                    result = kForms[f].first ? quadShuffle(&e, module, type, value, firstActiveLane(&e, active, i16))
+                                             : quadPrefix(&e, module, type, value, active, i16, kForms[f].product, kForms[f].inclusive);
+                }
+                if (!result) return rewritten;
+                api.replaceAllUsesWith(call, result);
+                api.eraseFromParent(call);
+                rewritten++;
+            }
+            break;
+        }
+    }
+    return rewritten;
+}
+
+// Where both sides of an `if` ask the same of their SIMD group (which threads take part, their sum), LLVM moves one question before the `if`, where
+// all threads answer: LLVM 5 only looks whether two calls are the same (i112). A number on each call makes them differ.
+static bool asksTheGroup(void *function) {
+    const StringRef name = api.getName(function);
+    return name.size > 9 && (!strncmp(name.data, "air.simd_", 9) || !strncmp(name.data, "air.quad_", 9));
+}
+static unsigned groupCallsApart(void *module) {
+    if (disabled("AMD_GROUP_CALL_FIX") || !api.getName || !api.addCallAttribute) return 0;
+    enum { kCallAttributes = 56 };
+    static const char kKind[] = "asked-here";
+    unsigned numbered = 0;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *node = nextNode(functions); node != functions; node = nextNode(node)) {
+        void *function = node - kFunctionNode;
+        if (!asksTheGroup(function)) continue;
+        for (void *use = firstUse(function); use; use = nextUse(use)) {
+            char *call = api.getUser(use), number[16];
+            if (hungOffUses(call) || subclassID(call) != kValueInstruction + kOpcodeCall || operand(call, numOperands(call) - 1) != function) continue;
+            const int length = snprintf(number, sizeof number, "%u", ++numbered);
+            void **attributes = (void **)(call + kCallAttributes);
+            *attributes = api.addCallAttribute(attributes, api.getContext(call), ~0u, (StringRef){kKind, sizeof kKind - 1}, (StringRef){number, (size_t)length});
+        }
+    }
+    return numbered;
+}
+
+// libAMDIL902 answers simd_is_helper_thread() and quad_is_helper_thread() with the thread's bit in the mask of the active ones, which helpers
+// aren't in: the wrong way round (i94).
+static unsigned helperThreadsTurnedRound(void *module) {
+    if (disabled("AMD_HELPER_THREAD_FIX") || !api.getInt1Ty || !api.binaryCreate) return 0;
+    static const char *const kNames[] = {"air.simd_is_helper_thread", "air.quad_is_helper_thread"};
+    unsigned turned = 0;
+    for (size_t k = 0; k < sizeof kNames / sizeof kNames[0]; k++) {
+        void *function = api.getFunction(module, kNames[k], strlen(kNames[k]));
+        if (!function) continue;
+        void *i1 = api.getInt1Ty(api.getContext(function)), *type = api.functionTypeGet(i1, NULL, 0, false), *found[256];
+        for (void **call = calls(function, found, sizeof found / sizeof found[0]); call < found + sizeof found / sizeof found[0] && *call; call++) {
+            if (!isCall(*call, function, 1) || typeOf(*call) != i1) continue;
+            void *isActive = createCall(function, type, NULL, 0, *call);
+            api.replaceAllUsesWith(*call, api.binaryCreate(kOpcodeXor, isActive, api.constantIntGet(i1, 1, false), &kNoName, *call));
+            api.eraseFromParent(*call);
+            turned++;
+        }
+    }
+    return turned;
+}
+
 // Float atomics (MSL 3.0 atomic_float) are a Mac2 feature this GPU claims, but libAMDIL902 has no float forms and stops
 // with an internal error (a19). Exchange and compare-exchange become the integer calls through bitcasts; fetch_add and
 // fetch_sub (GCN1 has no float atomic add) a compare-exchange loop, whose retries read the current value from L2.
@@ -1365,7 +1541,7 @@ static unsigned loadThreadgroupBoolsAsBytes(void *module) {
 // libAMDIL902's air.unpack.snorm2x16 / unorm2x16 are up to 6 / 2 ulp off; GLSL ES 3.0 allows 1 (a12). Each call
 // becomes the specification's arithmetic: each half extended, converted and multiplied by 1 / 32767 (1 / 65535), the
 // signed one clamped by raising -32768 to -32767 first. The 4x8 forms are within 1 ulp already.
-enum { kOpcodeFMul = 16, kOpcodeShl = 23, kOpcodeLShr = 24, kOpcodeAShr = 25, kOpcodeAnd = 26, kOpcodeSIToFP = 42 };
+enum { kOpcodeFMul = 16, kOpcodeAShr = 25, kOpcodeAnd = 26, kOpcodeSIToFP = 42 };
 static unsigned exactUnpackNorm(void *module) {
     if (disabled("AMD_UNPACK_FIX") || !api.getFloatTy || !api.binaryCreate || !api.constantFP) return 0;
     static const struct { const char *name; unsigned fields, bits; bool isSigned; } kForms[] = {
@@ -1586,7 +1762,7 @@ static unsigned privateArrayIndexedStores(void *module) {
 // SC lowers usub_sat / uadd_sat whose second operand it knows is 0 to a float clamp, `v_max_f32 x, x clamp` (a14).
 // Every air.add_sat.u / sub_sat.u call becomes arithmetic with nothing for SC to fold:
 //   add_sat(a, b) = a + b < a ? ~0 : a + b        sub_sat(a, b) = a < b ? 0 : a - b
-enum { kOpcodeAdd = 11, kOpcodeSub = 13, kPredicateULT = 36, kTypeInteger = 11, kTypeVector = 16 };
+enum { kPredicateULT = 36, kTypeInteger = 11, kTypeVector = 16 };
 static unsigned plainSaturatingAddSub(void *module) {
     if (disabled("AMD_SATURATE_FIX") || !api.binaryCreate || !api.selectInit || !api.splat) return 0;
     static const char *const kOps[] = {"add", "sub"}, *const kTypes[] = {"i8", "i16", "i32", "i64"}, *const kWidths[] = {"", "v2", "v3", "v4"};
@@ -1624,7 +1800,7 @@ static unsigned plainSaturatingAddSub(void *module) {
 
 // SC widens a signed 8- or 16-bit add_sat / sub_sat to 64 bits with zeros above bit 31: long(addsat(char(-28), char(0))) came out
 // 0xffffffe4 (i108). The sum is made without it, and where it overflows the limit on a's side is taken, SMAX ^ (a >> (width - 1)).
-enum { kOpcodeXor = 28, kPredicateSLT = 40 };
+enum { kPredicateSLT = 40 };
 static unsigned plainSignedSaturation(void *module) {
     if (disabled("AMD_SIGNED_SATURATE_FIX") || !api.binaryCreate || !api.selectInit || !api.splat) return 0;
     static const char *const kOps[] = {"add", "sub"}, *const kWidths[] = {"", "v2", "v3", "v4"};
@@ -1781,7 +1957,7 @@ static unsigned rotatesAsShifts(void *module) {
 // against 0; `((x & 1) & y) != 0`; masks from a loop counter, which become one bit once a loop is unrolled (as two
 // 16-bit halves); phis of such ands; 8- and 16-bit single-bit ands (zero-extended); switches on low bits
 // (`extract_bits(x, 0, w)`); and a single bit compared with a bool. The constant mask may be either operand.
-enum { kValueConstantInt = 18, kOpcodeICmpPredicateMask = 0x3f };
+enum { kOpcodeICmpPredicateMask = 0x3f };
 static bool containsCounter(void *v, int depth);  // below, with the opcodes it needs
 static bool singleBitPhi(void *v, void *i32, unsigned *bit);
 static void *narrowSingleBit(void *masked, void *i32, void *extract, void *extractType, void *before);
@@ -2029,13 +2205,13 @@ static unsigned bitcastLaneExtracts(void *module) {
 // depend on them came out wrong (a16). Each udiv / urem / sdiv / srem / lshr / ashr and comparison on i8 / i16 scalars
 // and 2- to 4-lane vectors is done in i32: constants extended, other operands through air.extract_bits (which the
 // optimizer can't narrow back), the result truncated.
-enum { kOpcodeUDiv = 17, kOpcodeSDiv = 18, kOpcodeURem = 20, kOpcodeSRem = 21, kOpcodeTrunc = 36, kPredicateUGT = 34,
+enum { kOpcodeUDiv = 17, kOpcodeSDiv = 18, kOpcodeURem = 20, kOpcodeSRem = 21, kPredicateUGT = 34,
        kPredicateULE = 37, kPredicateSGT = 38, kPredicateSLE = 41 };
 // A narrow (i8 / i16) value the back end holds exactly, nothing above its width: constants below the top bit,
 // arguments, loads (not from private arrays), lanes of such vectors, zext, nuw add / mul / shl, lshr / udiv / urem of
 // an exact value, and / or / xor of exact values (and: either), phis and selects of exact values. Those compare and
 // divide right natively; rewriting them anyway hid loop trip counts (Apple's MPS kernels came out wrong and slower).
-enum { kOpcodeExtractElementValue = 59, kOpcodePHI = 53, kOpcodeOr2 = 27, kOpcodeXor2 = 28, kOpcodeMul2 = 15 };
+enum { kOpcodeExtractElementValue = 59, kOpcodePHI = 53, kOpcodeOr2 = 27, kOpcodeXor2 = 28 };
 static void *anyOperand(void *user, unsigned i) {  // fixed or hung-off (phi) operands
     if (!hungOffUses(user)) return operand(user, i);
     char *uses = *(char **)((char *)user - sizeof(void *));
@@ -3284,6 +3460,10 @@ static const ModuleFix kModuleFixes[] = {
     {shiftIntegerGatherCoords, "%u integer gather(s): coordinates shifted half a texel"},
     {cubeIntegerGathers, "%u integer cube gather(s): 4 samples each"},
     {gradientSamplesAtLevel, "%u cube sample(s) or depth comparison(s) with gradients taken at the level they select"},
+    {wideSampleCoordinates, "%u integer read(s) of multisampled textures at 32-bit coordinates"},
+    {helperThreadsTurnedRound, "%u question(s) for helper threads turned round"},
+    {quadGroupsOfActiveThreads, "%u quad-group function(s) worked out from the active threads"},
+    {groupCallsApart, "%u question(s) to SIMD groups kept where they are"},
     {clampCubeArrayIndices, "%u cube array index(es) clamped"},
     {loadThreadgroupBoolsAsBytes, "%u threadgroup bool load(s) done as bytes"},
     {twoWordSamplerStates, "%u constexpr sampler(s) rewritten in the one-word form"},
