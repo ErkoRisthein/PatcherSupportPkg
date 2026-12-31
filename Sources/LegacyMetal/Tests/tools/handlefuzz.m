@@ -4,6 +4,7 @@
 // branches, in functions that get the array or the texture, and through a choice between two; some arrays stay unused. Shaders only read, and loops have fixed ends, so that a fault shows as a wrong number.
 // handlefuzz <first seed> <last seed> [GPU name] [SHOW=1: print the shaders] [BUILD=1: build them without running] [APART=1: name the wrong steps]
 // [OWN=1: samplers that are written in the shader, too; other shaders for the same seeds]
+// [TESSELLATED=1: the same shaders as vertex functions of tessellated patches, built without running]
 // [MIXED=1: also choices between textures of different arguments, `c ? t[i] : u`; other shaders for the same seeds]
 #import "../repro.h"
 
@@ -366,7 +367,7 @@ static NSString *addGroup(NSMutableArray<Group *> *groups, NSMutableArray<id<MTL
 }
 static int runSeed(uint32_t seed) {  // the number of wrong threads, or -1
     state = seed * 2654435761u + 1;
-    const int stage = (int)randomBelow(3);
+    const int drawn = (int)randomBelow(3), stage = getenv("TESSELLATED") ? 3 : drawn;
     NSMutableArray<Group *> *groups = [NSMutableArray array];
     NSMutableArray<id<MTLTexture>> *textures = [NSMutableArray array];
     NSMutableString *arguments = [NSMutableString string];
@@ -389,6 +390,7 @@ static int runSeed(uint32_t seed) {  // the number of wrong threads, or -1
     }
     NSString *format = stage == 0 ? @"kernel void run(uint i [[thread_position_in_grid]], %@) {\n    uint r = 0;\n%@    FINISH;\n}\n"
                        : stage == 1 ? @"fragment float4 run(float4 p [[position]], %@) {\n    const uint i = uint(p.y) * 8 + uint(p.x);\n    uint r = 0;\n%@    FINISH;\n    return 1;\n}\n"
+                       : stage == 3 ? @"[[patch(triangle, 3)]] vertex float4 run(uint i [[patch_id]], %@) {\n    uint r = 0;\n%@    FINISH;\n    return float4(0, 0, 0, 1);\n}\n"
                        : @"struct Out { float4 p [[position]]; float size [[point_size]]; };\nvertex Out run(uint i [[vertex_id]], %@) {\n    uint r = 0;\n%@    FINISH;\n    return {float4(0), 1};\n}\n";
     const BOOL isApart = getenv("APART") != NULL;
     NSString *store = isApart ? @"#define STEP(...) (out[r++ * 64 + i] = __VA_ARGS__)\n#define FINISH\n" : @"#define STEP(...) (r = r * 7 + __VA_ARGS__)\n#define FINISH out[i] = r\n";
@@ -404,10 +406,10 @@ static int runSeed(uint32_t seed) {  // the number of wrong threads, or -1
     id<MTLFunction> function = [library newFunctionWithName:@"run"];
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-    if (stage) d.vertexFunction = stage == 2 ? function : [library newFunctionWithName:@"whole"], d.fragmentFunction = stage == 2 ? [library newFunctionWithName:@"white"] : function;
+    if (stage) d.vertexFunction = stage >= 2 ? function : [library newFunctionWithName:@"whole"], d.fragmentFunction = stage >= 2 ? [library newFunctionWithName:@"white"] : function;
     id pipeline = stage ? [device newRenderPipelineStateWithDescriptor:d error:&error] : (id)[device newComputePipelineStateWithFunction:function error:&error];
     if (!pipeline) return printf("%u: not built: %s\n", seed, error.localizedDescription.UTF8String), -1;
-    if (getenv("BUILD")) return printf("%u: built\n", seed), 0;
+    if (getenv("BUILD") || stage == 3) return printf("%u: built\n", seed), 0;
     id<MTLBuffer> out = [device newBufferWithLength:kThreads * 4 * shader.steps.count options:MTLResourceStorageModeShared];
     const uint32_t pick = kPick;
     id<MTLSamplerState> samplers[3];
