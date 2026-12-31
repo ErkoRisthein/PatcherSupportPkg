@@ -215,5 +215,10 @@ if [ "${PAYLOAD:-1}" = 1 ]; then
         cp AMDTextureAtomics.dylib "$UB/$set/$AMD_COMPILER/MacOS/"
         cp "libAMDIL902-$set.dylib" "$UB/$set/$AMD_COMPILER/PlugIns/libAMDIL902.dylib"
     done
+    changed_bundles() {
+        find "$UB" -path "*.bundle/Contents/MacOS/*" \( -name LegacyMetalCompat.dylib -o -name "*TextureAtomics.dylib" -o -name GeForceAIRCompat.dylib \) |
+            sed 's|/Contents/MacOS/.*||' | sort -u
+    }
+    changed_bundles | tr '\n' '\0' | xargs -0 -n 1 -P 4 codesign -f -s - 2>/dev/null  # last: a bundle's signature covers all of its files
 fi
 shasum -a 256 */LegacyMetalCompat.dylib "${DRIVERS[@]/\//-}" IntelTextureAtomics.dylib GeForceAIRCompat.dylib haswell-plugin ivy-bridge-plugin kepler-plugin "${BRONZE_FILES[@]}"
