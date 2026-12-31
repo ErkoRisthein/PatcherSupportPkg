@@ -4,6 +4,7 @@
 // branches, in functions that get the array or the texture, and through a choice between two; some arrays stay unused. Shaders only read, and loops have fixed ends, so that a fault shows as a wrong number.
 // handlefuzz <first seed> <last seed> [GPU name] [SHOW=1: print the shaders] [BUILD=1: build them without running] [APART=1: name the wrong steps]
 // [OWN=1: samplers that are written in the shader, too; other shaders for the same seeds]
+// [MIXED=1: also choices between textures of different arguments, `c ? t[i] : u`; other shaders for the same seeds]
 #import "../repro.h"
 
 enum { kSide = 8, kThreads = kSide * kSide, kPick = 1, kMaxPlaces = 31 };
@@ -265,8 +266,29 @@ static NSString *arrayType(Group *g) { return [NSString stringWithFormat:@"array
 
 typedef struct { NSMutableString *helpers, *body; NSMutableArray<Value> *steps; NSMutableArray<NSString *> *texts; uint32_t helperCount; } Shader;  // steps: what each adds to r
 static NSString *maybeNotInlined(void) { return isChance(30) ? @"__attribute__((noinline)) " : @""; }
+static Group *partnerOf(Group *g, NSArray<Group *> *groups) {  // another argument with textures of the same shape
+    for (Group *other in groups) if (other != g && other.shape == g.shape) return other;
+    return nil;
+}
+static Term choiceBetween(Group *g, Group *partner) {  // each side a texture or an array's element, in either order
+    const uint32_t bit = randomBelow(3);
+    Group *sides[] = {g, partner};
+    NSString *texts[2];
+    Value numbers[2];
+    for (int k = 0; k < 2; k++) {
+        const Place place = sides[k].isArray ? randomPlace(sides[k].count, NO) : (Place){nil, ^(uint32_t i) { return 0u; }};
+        const uint32_t first = sides[k].firstNumber;
+        texts[k] = sides[k].isArray ? [NSString stringWithFormat:@"%@[%@]", sides[k].name, place.text] : sides[k].name;
+        numbers[k] = ^(uint32_t i) { return first + place.at(i); };
+    }
+    const uint32_t onOne = randomBelow(2);
+    const Value one = numbers[onOne], zero = numbers[!onOne];
+    return accessTo(g.shape, [NSString stringWithFormat:@"(i >> %u & 1 ? %@ : %@)", bit, texts[onOne], texts[!onOne]], ^(uint32_t i) { return i >> bit & 1 ? one(i) : zero(i); });
+}
 static Term randomAccess(Shader *shader, NSArray<Group *> *groups, Value *loopNumber) {
     Group *g = groups[randomBelow((uint32_t)groups.count)];
+    Group *partner = getenv("MIXED") ? partnerOf(g, groups) : nil;
+    if (partner && isChance(60)) return choiceBetween(g, partner);
     const uint32_t first = g.firstNumber;
     if (!g.isArray) return accessTo(g.shape, g.name, ^(uint32_t i) { return first; });
     const Place place = randomPlace(g.count, loopNumber != NULL);
@@ -349,10 +371,12 @@ static int runSeed(uint32_t seed) {  // the number of wrong threads, or -1
     NSMutableArray<id<MTLTexture>> *textures = [NSMutableArray array];
     NSMutableString *arguments = [NSMutableString string];
     id<MTLCommandBuffer> commands = [[device newCommandQueue] commandBuffer];
-    for (uint32_t g = 0, count = 1 + randomBelow(4); g < count; g++) {
+    const BOOL isMixed = getenv("MIXED") != NULL;
+    for (uint32_t g = 0, count = 1 + randomBelow(isMixed ? 2 : 4); g < count; g++) {
         const Shape *shape = &kShapes[randomBelow(kShapeCount)];
-        const BOOL isArray = isChance(70);
+        const BOOL isArray = isChance(70), isPartnerArray = isMixed && isChance(30);
         [arguments appendFormat:@"%@, ", addGroup(groups, textures, commands, shape, isArray ? 1 + randomBelow(5) : 1, isArray)];
+        if (isMixed) [arguments appendFormat:@"%@, ", addGroup(groups, textures, commands, shape, isPartnerArray ? 1 + randomBelow(4) : 1, isPartnerArray)];
     }
     const uint32_t samplerPlace = randomBelow(14);
     [arguments appendFormat:@"array<sampler, 3> samplers [[sampler(%u)]], device uint *out [[buffer(0)]], constant uint &pick [[buffer(1)]]", samplerPlace];
