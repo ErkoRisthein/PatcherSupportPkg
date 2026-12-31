@@ -2005,6 +2005,19 @@ static void fixEachShader(std::string &s) {
     s = first + last;
 }
 
+// ---- writable elements of arrays of textures in render functions ---------------------------------------------------------
+// The driver binds an array's writable textures in vertex and fragment functions by the array's index alone: every element was the first one (i132).
+// Each is declared as a texture at an index of its own.
+static void bindWritableElements(std::string &s) {
+    if (disabled("INTEL_WRITABLE_ELEMENT_FIX") || (s.find("\tPIXELSHADER ") == std::string::npos && s.find("\tVERTEXSHADER ") == std::string::npos)) return;
+    static const std::string kDeclaration = "\tDCL_UAVTYPED ", kPlace = "LOCATION_INDEX, ";
+    for (size_t at = 0; (at = s.find(kDeclaration, at)) != std::string::npos; at++) {
+        const size_t place = s.find(kPlace, at) + kPlace.size(), end = s.find(',', s.find(", ", place) + 1);
+        unsigned index, element;
+        if (sscanf(lineAt(s, place).c_str(), "%u, %u,", &index, &element) == 2 && element) s.replace(place, end - place, std::to_string(index + element) + ", 0");
+    }
+}
+
 extern "C" void intelatomicsFixIGIL(std::string *text) {
     if (getenv("INTELTEX_DUMP_KERNELS")) lastIGILForDump = *text;
     std::string &s = *text;
@@ -2016,6 +2029,7 @@ extern "C" void intelatomicsFixIGIL(std::string *text) {
     attributeOfInput = attributesByInput(s);
     dumpText("INTELTEX_DUMP", "igil-after", false, ".txt", s);
     bindImageAtomics(s);
+    bindWritableElements(s);  // after the atomics, which find a texture by its index and element
 }
 
 // ---- installation --------------------------------------------------------------------------------------------------
@@ -7845,10 +7859,28 @@ static LLVMValueRef elementOfHandleArray(LLVMValueRef v) {  // the address v was
         if (!LLVMIsAConstantInt(LLVMGetOperand(from, k))) return nullptr;
     return from;
 }
-// An atomic on an element that a variable picks is done on the chosen one: a branch for each, as the tag of step 1 names one texture. (i130)
+// An atomic on an element that a variable picks is done on the chosen one: a branch for each, as the tag of step 1 names one texture (i130). So is
+// everything else with an array's writable textures on Ivy Bridge. The plugin looks the element's number up in private memory, and iCBE takes it from one
+// thread: threads that picked different ones all wrote to the first one's, and where a constant picks, some wrote to a number that no texture has, which
+// hung the GPU (i132).
 static bool isTextureAtomic(LLVMValueRef inst) {
     const std::string name = LLVMIsACallInst(inst) ? calledName(inst) : "";
     return coherent::hasPrefix(name, "air.atomic_") && name.find("_explicit_texture_") != std::string::npos;
+}
+static bool isWritableArray(LLVMModuleRef module, LLVMValueRef array) {
+    LLVMValueRef function = LLVMGetParamParent(array);
+    unsigned param = 0;
+    while (LLVMGetParam(function, param) != array) param++;
+    bool isWritable = false;
+    forEachEntryPoint(module, [&](const EntryPoint &entry) {
+        if (entry.operands.size() < 3 || entry.function() != function) return;
+        for (LLVMValueRef description : metadataOperands(entry.operands[2])) {
+            std::vector<LLVMValueRef> fields = metadataOperands(description);
+            if (fields.empty() || metadataInt(fields[0]) != (long)param) continue;
+            for (LLVMValueRef field : fields) isWritable |= isString(field, "air.write") || isString(field, "air.read_write");
+        }
+    });
+    return isWritable;
 }
 static LLVMValueRef arrayPickedFrom(LLVMValueRef call) {  // the array of textures that the call's one is loaded from, at a place that isn't fixed
     LLVMValueRef handle = LLVMIsACallInst(call) && LLVMGetNumOperands(call) > 1 ? LLVMGetOperand(call, 0) : nullptr;
@@ -7984,7 +8016,7 @@ static unsigned accessesToPickedElements(LLVMModuleRef module) {
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
             for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
                 LLVMValueRef array = arrayPickedFrom(inst);
-                if (array && isTextureAtomic(inst)) accesses.push_back({inst, array});
+                if (array && (isTextureAtomic(inst) || (ivyBridgePlugin && isWritableArray(module, array)))) accesses.push_back({inst, array});
             }
         choices::Offsets offsets(b, layout, context);
         for (auto &[access, array] : accesses) LLVMSetOperand(access, 0, offsets.elementFor(LLVMGetOperand(access, 0), array));
@@ -9799,7 +9831,7 @@ static const ModuleFix kModuleFixes[] = {
     {splitBufferChoices, "%u access(es) through a pointer chosen between buffers done per buffer"},  // after the two rewrites above, which make and remove such selects
     {chooseBufferOffsets, "%u access(es) in a kernel through a pointer selected within a buffer done at a selected offset"},  // after the split, which leaves such pointers
     {indexChosenHandles, "%u texture/sampler load(s) from a chosen place in an array done at a chosen index"},
-    {accessesToPickedElements, "%u atomic(s) on an element that a variable picks done with a branch for each"},  // after the loads at a chosen index
+    {accessesToPickedElements, "%u call(s) with a writable texture that a variable picks from an array done with a branch for each"},  // after the loads at a chosen index
     {keepBufferSteps, "%u load(s) in a vertex/fragment function done at an offset in bytes from the buffer's start"},
     {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
     {volatilePrivateReloads, "%u load(s) from private variables that are copied and stored to at a run-time index made volatile"},
