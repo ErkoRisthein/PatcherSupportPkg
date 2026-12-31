@@ -8,16 +8,20 @@ static uint32_t *samplerState(void *sampler) { return (uint32_t *)((char *)sampl
 
 // Gen7 looks up 2x2 texels even for a nearest sample. With seamless cube addressing one of them is missing at a face's corner, and an integer
 // format, which can't average the rest, gives 0: the last texel of each face, and all of faces with 1x1 or 2x2. Nearest samplers, where
-// it changes nothing, get addressing within the face, but not those with a border: it would show along the faces' edges. (s34, s52, s122)
+// it changes nothing, get addressing within the face. Those with a border get a color key instead, which nothing matches: the border would show
+// along the faces' edges. (s34, s52, s122, i143)
 static BOOL isNearest(const uint32_t *state) { return !(state[0] >> 14 & 7) && !(state[0] >> 17 & 7); }  // MinModeFilter, MagModeFilter
 static void stayOnFace(uint32_t *state) { state[1] &= ~1u; }                                             // CubeSurfaceControlMode: programmed
+static void addColorKey(uint32_t *state) { state[3] |= 1u << 25; }                                       // ChromaKeyEnable; Broadwell and newer have it elsewhere
 static BOOL usesBorder(const uint32_t *state) {
     enum { kBorder = 4 };
     return (state[3] & 7) == kBorder || (state[3] >> 3 & 7) == kBorder || (state[3] >> 6 & 7) == kBorder;  // the r, t and s address modes
 }
 
 static void keepNearestOnFace(uint32_t *state) {
-    if (isNearest(state) && !usesBorder(state)) stayOnFace(state);
+    if (!isNearest(state)) return;
+    if (!usesBorder(state)) stayOnFace(state);
+    else if (isHaswellDriver()) addColorKey(state);
 }
 
 static void (*originalInitState)(id, SEL, id);
@@ -75,7 +79,6 @@ typedef uint32_t *(*SetUpSampler)(char *stage, uint8_t texture, uint8_t sampler,
 static SetUpSampler originalSetUpArgument, originalSetUpConstant;
 static id (*currentTexture)(void *encoder, uint32_t stage, uint8_t texture, bool isExtra);
 static BOOL isIntegerCube(id<MTLTexture> texture) { return texture && isCube(texture) && holdsIntegers(texture.pixelFormat); }
-static void addColorKey(uint32_t *state) { state[3] |= 1u << 25; }  // ChromaKeyEnable
 
 static BOOL drawsIntegerCube(char *stage, uint8_t slot) {
     enum { kEncoder = 0x278, kStage = 0x240 };  // in the driver's SamplerStage, as in kTextureLookup
