@@ -3768,16 +3768,31 @@ static void dropDetours(LLVMValueRef function) {
             }
     }
 }
+static LLVMTypeRef typeUsedAs(LLVMValueRef value, std::set<LLVMValueRef> &seen) {  // the type of the texture or pointer that a number is made into
+    if (LLVMGetTypeKind(LLVMTypeOf(value)) == kAbPointerKind) return LLVMTypeOf(value);
+    if (!seen.insert(value).second) return nullptr;
+    LLVMTypeRef type = nullptr;
+    for (LLVMUseRef u = LLVMGetFirstUse(value); u && !type; u = LLVMGetNextUse(u))
+        if (LLVMValueRef user = LLVMGetUser(u); LLVMIsAIntToPtrInst(user) || choices::isChoice(user)) type = typeUsedAs(user, seen);
+    return type;
+}
+using IsMeant = bool (*)(LLVMValueRef load);
+static bool everyMember(LLVMValueRef) { return true; }
+static bool isTextureOrSampler(LLVMValueRef load) {
+    std::set<LLVMValueRef> seen;
+    LLVMTypeRef type = typeUsedAs(load, seen);
+    return type && isHandleType(type);
+}
 // A choice between neighbors, `c ? g.a : g.b`, may come as a computed place among the argument buffer's 64-bit words. It becomes a choice between the words
 // that hold what the load is used as.
 class ComputedWords {
 public:
     ComputedWords(LLVMBuilderRef builder, LLVMTargetDataRef dataLayout) : b(builder), layout(dataLayout) {}
-    void nameAll(LLVMValueRef function, const std::vector<ArgumentBuffer> &buffers) {
+    void nameAll(LLVMValueRef function, const std::vector<ArgumentBuffer> &buffers, IsMeant isMeant) {
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(function); bb; bb = LLVMGetNextBasicBlock(bb))
             for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
                 LLVMValueRef step = LLVMIsALoadInst(inst) ? LLVMGetOperand(inst, 0) : nullptr;
-                if (step && slotLoad(inst, step) && countsWords(step) && isInArgumentBuffers(buffers, step)) chooseWord(inst, step);
+                if (step && slotLoad(inst, step) && countsWords(step) && isInArgumentBuffers(buffers, step) && isMeant(inst)) chooseWord(inst, step);
             }
     }
 
@@ -3790,19 +3805,11 @@ private:
         return LLVMIsAGetElementPtrInst(step) && LLVMGetNumOperands(step) == 2 && !LLVMIsAConstantInt(LLVMGetOperand(step, 1)) && LLVMIsABitCastInst(LLVMGetOperand(step, 0)) &&
                LLVMABISizeOfType(layout, LLVMGetElementType(LLVMTypeOf(step))) == kWordSize;
     }
-    static LLVMTypeRef usedAs(LLVMValueRef value, std::set<LLVMValueRef> &seen) {  // the type of the texture or pointer that a number is made into
-        if (LLVMGetTypeKind(LLVMTypeOf(value)) == kAbPointerKind) return LLVMTypeOf(value);
-        if (!seen.insert(value).second) return nullptr;
-        LLVMTypeRef type = nullptr;
-        for (LLVMUseRef u = LLVMGetFirstUse(value); u && !type; u = LLVMGetNextUse(u))
-            if (LLVMValueRef user = LLVMGetUser(u); LLVMIsAIntToPtrInst(user) || choices::isChoice(user)) type = usedAs(user, seen);
-        return type;
-    }
     void chooseWord(LLVMValueRef load, LLVMValueRef step) {
         LLVMValueRef start = LLVMGetOperand(step, 0), place = LLVMGetOperand(step, 1);
         LLVMTypeRef held = LLVMGetElementType(LLVMTypeOf(LLVMGetOperand(start, 0)));
         std::set<LLVMValueRef> seen;
-        LLVMTypeRef wanted = usedAs(load, seen);
+        LLVMTypeRef wanted = typeUsedAs(load, seen);
         if (!wanted || LLVMGetTypeKind(held) != kAbStructKind) return;
         std::vector<unsigned long long> words;
         for (unsigned long long word = 0; word < LLVMABISizeOfType(layout, held) / kWordSize; word++)
@@ -3831,35 +3838,36 @@ private:
         }
     }
 };
-static std::vector<LLVMValueRef> loadsOfChosenMembers(LLVMBuilderRef b, LLVMValueRef function, const std::vector<ArgumentBuffer> &buffers) {
+static std::vector<LLVMValueRef> loadsOfChosenMembers(LLVMBuilderRef b, LLVMValueRef function, const std::vector<ArgumentBuffer> &buffers, IsMeant isMeant) {
     enum { kConstantMemory = 2 };
     std::vector<LLVMValueRef> loads;
     for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(function); bb; bb = LLVMGetNextBasicBlock(bb))
         for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
             if (!LLVMIsALoadInst(inst) || LLVMGetPointerAddressSpace(LLVMTypeOf(LLVMGetOperand(inst, 0))) != kConstantMemory) continue;
             LLVMValueRef address = LLVMGetOperand(inst, 0);
-            if (slotLoad(inst, address) && ChosenMember(b, inst).isKnown() && isInArgumentBuffers(buffers, address)) loads.push_back(inst);
+            if (slotLoad(inst, address) && ChosenMember(b, inst).isKnown() && isInArgumentBuffers(buffers, address) && isMeant(inst)) loads.push_back(inst);
         }
     return loads;
 }
-static void loadBeforeChoices(const std::vector<ArgumentBuffer> &buffers, LLVMTargetDataRef layout) {
+static size_t loadBeforeChoices(const std::vector<ArgumentBuffer> &buffers, LLVMTargetDataRef layout, IsMeant isMeant = everyMember) {
     enum { kMostNested = 8 };
     const auto isRead = [](const ArgumentBuffer &buffer) { return buffer.param != nullptr; };
     const auto read = std::find_if(buffers.begin(), buffers.end(), isRead);
-    if (disabled("INTEL_CHOSEN_MEMBER_FIX") || read == buffers.end()) return;
+    if (disabled("INTEL_CHOSEN_MEMBER_FIX") || read == buffers.end()) return 0;
     LLVMValueRef function = LLVMGetParamParent(read->param);
     LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetTypeContext(LLVMTypeOf(function)));
     size_t count = 0;
     for (int round = 0; round < kMostNested; round++) {  // a chosen argument buffer's members are chosen in the next round
         dropDetours(function);
-        if (layout) ComputedWords(b, layout).nameAll(function, buffers);
-        const std::vector<LLVMValueRef> loads = loadsOfChosenMembers(b, function, buffers);
+        if (layout) ComputedWords(b, layout).nameAll(function, buffers, isMeant);
+        const std::vector<LLVMValueRef> loads = loadsOfChosenMembers(b, function, buffers, isMeant);
         if (loads.empty()) break;
         for (LLVMValueRef load : loads) ChosenMember(b, load).replace();
         count += loads.size();
     }
     LLVMDisposeBuilder(b);
     if (count && logging()) fprintf(stderr, "[inteltex] %zu load(s) from a chosen member of an argument buffer done for each member\n", count);
+    return count;
 }
 
 // The front end copies textures and samplers as numbers, and chooses between those. Where one number took part in two choices, the function didn't build.
@@ -9222,9 +9230,33 @@ static LLVMValueRef arrayCopiedTo(choices::Offsets &offsets, LLVMValueRef variab
     ArrayCopy copy = {variable};
     return followArrayCopy(offsets, variable, copy, Choices::kMayLoadToo) && isWhole(copy) ? copy.array : nullptr;
 }
+static bool isFixedMember(LLVMValueRef load) {  // a texture or sampler that Haswell's plugin gets from an argument buffer, maybe as a number
+    enum { kConstantMemory = 2 };
+    LLVMValueRef address = !ivyBridgePlugin && loadsHandle(load) ? LLVMGetOperand(load, 0) : nullptr;
+    if (!address || LLVMGetPointerAddressSpace(LLVMTypeOf(address)) != kConstantMemory) return false;
+    while (choices::isStep(address) && NumberedWays::isConstantStep(address)) address = LLVMGetOperand(address, 0);
+    return LLVMIsAArgument(address) && !isHandleArray(address);
+}
+static LLVMValueRef stepsBefore(LLVMBuilderRef b, LLVMValueRef address) {  // the same steps where the builder stands
+    if (!choices::isStep(address)) return address;
+    LLVMValueRef from = stepsBefore(b, LLVMGetOperand(address, 0)), step = LLVMInstructionClone(address);
+    LLVMSetOperand(step, 0, from);
+    LLVMInsertIntoBuilder(b, step);
+    return step;
+}
+static LLVMValueRef loadMember(LLVMBuilderRef b, LLVMValueRef load, LLVMTypeRef type) {  // as a texture or sampler, never as a number
+    enum { kConstantMemory = 2 };
+    LLVMValueRef address = LLVMGetOperand(load, 0);
+    while (LLVMIsABitCastInst(address)) address = LLVMGetOperand(address, 0);
+    address = stepsBefore(b, address);
+    LLVMValueRef first = LLVMConstInt(LLVMInt32TypeInContext(LLVMGetTypeContext(type)), 0, false), place[] = {first, first};
+    while (LLVMGetTypeKind(LLVMGetElementType(LLVMTypeOf(address))) == kTypeKindStruct) address = LLVMBuildInBoundsGEP(b, address, place, 2, "");
+    if (LLVMGetElementType(LLVMTypeOf(address)) != type) address = LLVMBuildBitCast(b, address, LLVMPointerType(type, kConstantMemory), "");
+    return LLVMBuildLoad(b, address, "");
+}
 struct HandlePlaces {
     std::vector<LLVMValueRef> all;
-    std::map<LLVMValueRef, LLVMValueRef> source;  // of each: an array that is an argument, the load of a fixed element, or a handle that is an argument
+    std::map<LLVMValueRef, LLVMValueRef> source;  // of each: an array that is an argument, the load of a fixed element or member, or a handle that is an argument
     bool isMixed = false;  // several, and an array is among them
     bool isChosenLate = false;  // all come from one array, and what was loaded there is chosen with a picked element among it, or is a number
 };
@@ -9244,6 +9276,10 @@ static HandlePlaces placesOf(choices::Offsets &offsets, LLVMValueRef handle) {  
         if (!seen.insert(v).second || choices::pointsNowhere(v)) continue;
         isChoiceOfHandles |= choices::isChoice(v) && isHandleType(LLVMTypeOf(v));
         isNumber |= LLVMIsAIntToPtrInst(v) != nullptr;
+        if (isFixedMember(v)) {
+            places.all.push_back(v), places.source[v] = v, places.isMixed = true;
+            continue;
+        }
         hasPickedElement |= LLVMIsALoadInst(v) && isPickedElement(v);
         if (choices::isChoice(v) || isHandleStep(v)) {
             choices::eachSource(v, [&](LLVMValueRef source) { open.push_back(source); });
@@ -9310,8 +9346,9 @@ static unsigned splitMixedChoices(LLVMBuilderRef b, LLVMTargetDataRef layout, LL
                 }
         return false;
     };
-    Beside which(b, i32, [&](LLVMValueRef v) { return isHandleStep(v) ? which.of(LLVMGetOperand(v, 0)) : function.number(v); });
+    Beside which(b, i32, [&](LLVMValueRef v) { return isHandleStep(v) && !isFixedMember(v) ? which.of(LLVMGetOperand(v, 0)) : function.number(v); });
     Beside bytes(b, i32, [&](LLVMValueRef v) {
+        if (isFixedMember(v)) return LLVMConstInt(i32, 0, false);
         if (LLVMIsALoadInst(v)) return offsets.bytesInto(LLVMGetOperand(v, 0));
         return isHandleStep(v) ? bytes.of(LLVMGetOperand(v, 0)) : LLVMConstInt(i32, 0, false);
     });
@@ -9321,6 +9358,7 @@ static unsigned splitMixedChoices(LLVMBuilderRef b, LLVMTargetDataRef layout, LL
         auto handleIn = [&](LLVMValueRef chosen) {
             LLVMValueRef from = access.places.source.at(chosen);
             LLVMPositionBuilderBefore(b, access.call);
+            if (isFixedMember(from)) return loadMember(b, from, LLVMTypeOf(handle));
             if (LLVMIsALoadInst(from)) {
                 LLVMValueRef address = LLVMInstructionClone(LLVMGetOperand(from, 0)), load = LLVMInstructionClone(from);
                 LLVMInsertIntoBuilder(b, address), LLVMInsertIntoBuilder(b, load);
@@ -9382,6 +9420,58 @@ static unsigned indexChosenHandles(LLVMModuleRef module) {
         LLVMDisposePassManager(passes);
     }
     return fixed + mixed;
+}
+// A choice between members of an argument buffer, `(c ? g.a : g.b).read(...)`, ended the compiler service on Haswell, too (i153). There each member is loaded
+// before the choice, every element of an array for one that a variable picks, and splitMixedChoices does what is done with the chosen one for each of them.
+static bool isChosen(LLVMValueRef load) {
+    for (LLVMUseRef u = LLVMGetFirstUse(load); u; u = LLVMGetNextUse(u)) {
+        LLVMValueRef user = LLVMGetUser(u);
+        if (choices::isChoice(user) || (LLVMIsAIntToPtrInst(user) && isChosen(user))) return true;
+    }
+    return false;
+}
+static void chooseFromAllMembers(LLVMBuilderRef b, LLVMValueRef load, LLVMValueRef address) {
+    enum { kIntEQ = 32 };
+    const auto [picked, count] = pickedPlaceIn(address);
+    LLVMValueRef index = LLVMGetOperand(address, picked), chosen = nullptr;
+    LLVMPositionBuilderBefore(b, load);
+    for (unsigned k = count; k-- > 0;) {
+        LLVMValueRef place = LLVMConstInt(LLVMTypeOf(index), k, false), member = LLVMInstructionClone(address), one = LLVMInstructionClone(load);
+        LLVMSetOperand(member, picked, place);
+        LLVMInsertIntoBuilder(b, member);
+        LLVMSetOperand(one, 0, LLVMBuildBitCast(b, member, LLVMTypeOf(LLVMGetOperand(load, 0)), ""));
+        LLVMInsertIntoBuilder(b, one);
+        chosen = chosen ? LLVMBuildSelect(b, LLVMBuildICmp(b, kIntEQ, index, place, ""), one, chosen, "") : one;
+    }
+    LLVMReplaceAllUsesWith(load, chosen);
+    LLVMInstructionEraseFromParent(load);
+}
+static unsigned loadChosenMembers(LLVMModuleRef module) {
+    const char *dataLayout = LLVMGetDataLayoutStr(module);
+    if (disabled("INTEL_CHOSEN_MEMBER_FIX") || !dataLayout) return 0;
+    LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
+    size_t count = 0;
+    forEachEntryPoint(module, [&](const EntryPoint &entry) {
+        LLVMValueRef function = entry.function();
+        std::vector<ArgumentBuffer> buffers;
+        HiddenIndices indices;
+        if (entry.operands.size() < 3 || !function || LLVMIsDeclaration(function) || !readArguments(function, metadataOperands(entry.operands[2]), buffers, indices)) return;
+        count += loadBeforeChoices(buffers, layout, isTextureOrSampler);
+        std::vector<std::pair<LLVMValueRef, LLVMValueRef>> picks;  // and the address in the array
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(function); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                if (!loadsHandle(inst) || !isChosen(inst) || !isTextureOrSampler(inst) || !isInArgumentBuffers(buffers, LLVMGetOperand(inst, 0))) continue;
+                LLVMValueRef address = LLVMGetOperand(inst, 0);
+                while (LLVMIsABitCastInst(address)) address = LLVMGetOperand(address, 0);
+                if (pickedPlaceIn(address).count) picks.push_back({inst, address});
+            }
+        for (const auto &[load, address] : picks) chooseFromAllMembers(b, load, address);
+        count += picks.size();
+    });
+    LLVMDisposeBuilder(b);
+    LLVMDisposeTargetData(layout);
+    return (unsigned)count;
 }
 // Haswell's plugin makes each element of an argument buffer's arrays an argument of its own, and ends the compiler service where a variable picks one, or
 // lets a write go to the first (s140). There every access to a texture or with a sampler that is picked is done with a branch for each element too, and a
@@ -11435,6 +11525,7 @@ static const ModuleFix kModuleFixes[] = {
     {exactMadSat, "%u madsat / mulhi / madhi call(s) done with 32-bit operations"},
     {exact64BitMultiplies, "%u 64-bit multiply / mulhi / madhi call(s) built from 32-bit limbs"},
     {inlineHandleArrayCallees, "%u function(s) that are passed textures or samplers of an array inlined"},  // before the rewrites that look at where a handle comes from
+    {loadChosenMembers, "%u texture/sampler load(s) from a chosen member of an argument buffer done for each member", kHaswellOnly},  // for the next
     {indexChosenHandles, "%u texture/sampler load(s) from a chosen place in an array done at a chosen index"},
     {picksInArgumentBuffers, "%u use(s) of what a variable picks in an argument buffer done for each element", kHaswellOnly},
     {cubeReads, "%u cube read(s) given the hardware's coordinates"},
