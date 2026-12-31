@@ -34,7 +34,7 @@ enum { LLVMInternalLinkage = 8 };
 enum { LLVMIntegerTypeKind = 8 };
 static const unsigned LLVMAttributeFunctionIndex = ~0u;
 enum { LLVMUDiv = 14, LLVMSDiv = 15, LLVMURem = 17, LLVMSRem = 18, LLVMShl = 20, LLVMLShr = 21, LLVMAShr = 22, LLVMTrunc = 30, LLVMZExt = 31, LLVMSExt = 32 };
-enum { LLVMHalfTypeKind = 1, LLVMFloatTypeKind = 2, LLVMStructTypeKind = 10, LLVMArrayTypeKind = 11, LLVMVectorTypeKind = 13 };
+enum { LLVMHalfTypeKind = 1, LLVMFloatTypeKind = 2, LLVMStructTypeKind = 10, LLVMArrayTypeKind = 11, LLVMPointerTypeKind = 12, LLVMVectorTypeKind = 13 };
 enum { kOrderedGreater = 2, kOrderedLess = 4 };  // LLVMRealPredicate
 extern "C" int passManagerRun(void *self, LLVMModuleRef module) asm("__ZN4llvm6legacy11PassManager3runERNS_6ModuleE");
 // std::unique_ptr<llvm::Module> llvm::CloneModule(const Module *): the result goes to the address in the first argument
@@ -1581,7 +1581,7 @@ static bool sideEffect(LLVMValueRef inst) {
     const char *name = f ? LLVMGetValueName(f) : "";
     if (startsWith(name, "llvm.mem")) return pointsTo(LLVMTypeOf(LLVMGetOperand(inst, 0)), 1);  // a struct written whole (n78)
     return (startsWith(name, "air.atomic.") && !strstr(name, "fence")) || startsWith(name, "air.write_texture") ||
-           startsWith(name, "llvm.nvvm.atomic.");  // on a texture, by now
+           startsWith(name, "llvm.nvvm.atomic.") || (startsWith(name, "nvair.air.atomic_") && !strstr(name, "atomic_load"));  // on a texture, by now
 }
 // The shader's own functions that write, themselves or through another one
 static std::set<LLVMValueRef> writingFunctions(LLVMModuleRef module) {
@@ -2080,14 +2080,21 @@ static unsigned moveLargeConstants(LLVMModuleRef module, Gen &g) {
     return moved;
 }
 
-// ---- texture atomics on linear 2D textures (LegacyMetalCompat/Kepler.m) -------------------------------------------------
-// The plugin can't compile texture atomics (the compiler crashed). Item 58 puts such textures in a buffer after a
-// 256-byte header {magic, row pitch in words, width, height}; each atomic becomes a global one at word 64 + y * pitch +
-// x (scratch word 8 when outside or headerless), the buffer at a hidden index per read_write texture2d<uint/int>
-// argument. NVAIR_TEXTURE_ATOMICS. (a01, n04)
-static const unsigned kTexAtomicMagic = 0x4154564E;  // "NVTA"
-enum { kTexAtomicHeaderWords = 64, kTexAtomicScratchWord = 8 };
+// ---- texture atomics (LegacyMetalCompat/Kepler.m) ------------------------------------------------------------------------
+// The plugin can't compile texture atomics (the compiler crashed). Each becomes a global one on the texel's place in memory, which
+// a description of the texture gives: a hidden buffer per read_write texture<uint/int> argument, or for a texture in an argument
+// buffer the upper 28 bits of its handle (address / 4096). It starts with one of two words. Item 58's textures: {magic, row pitch in
+// words, width, height}, the texels in rows 64 words after it. Item 111's, tiled ones: the words of TiledWord. An array of textures has
+// kTexAtomicWords for each, and the texels in rows are then at TiledWord's address too (item 112). Without a description,
+// or outside the texture, nothing is done; compare-and-exchange says it worked, or loops around it would never end.
+// NVAIR_TEXTURE_ATOMICS. (a01, n04, n104, n105, i130)
+static const unsigned kTexAtomicMagic = 0x4154564E, kTexAtomicTiledMagic = 0x4254564E, kTexAtomicRowsMagic = 0x4354564E;  // "NVTA", "NVTB", "NVTC"
+enum { kTexAtomicHeaderWords = 64, kTexAtomicWords = 12 };
+enum TiledWord { kTiledAcross = 1, kTiledWidth, kTiledHeight, kTiledDepth, kTiledHigh, kTiledHighLog, kTiledDeepLog, kTiledLayerBytes, kTiledAddress, kTiledAddressHigh };
 enum { kTAFetch, kTALoad, kTAStore, kTACompareExchange };
+struct TexAtomicShape { const char *air, *msl; unsigned coordinates; bool hasLayers; };
+static const TexAtomicShape kTexAtomicShapes[] = {{"texture_2d", "texture2d", 2, false}, {"texture_3d", "texture3d", 3, false}, {"texture_2d_array", "texture2d_array", 2, true},
+                                                  {"texture_1d", "texture1d", 1, false}, {"texture_1d_array", "texture1d_array", 1, true}};
 static const struct { const char *air, *u, *s; int kind; } kTexAtomicOps[] = {  // the plugin's llvm.nvvm.atomic.<op>.i32.p1i32
     {"fetch_add", "add.u", "add.s", kTAFetch}, {"fetch_sub", "sub.u", "sub.u", kTAFetch},
     {"fetch_min", "min.u", "min.s", kTAFetch}, {"fetch_max", "max.u", "max.s", kTAFetch},
@@ -2096,8 +2103,8 @@ static const struct { const char *air, *u, *s; int kind; } kTexAtomicOps[] = {  
     {"load", "or.u", "or.u", kTALoad},  // or 0: read at L2, where the other atomics are
     {"store", "exch", "exch", kTAStore}, {"compare_exchange_weak", "cas", "cas", kTACompareExchange},
 };
-static bool atomicTextureArgument(const std::vector<LLVMValueRef> &f) {  // read_write texture2d<uint> / <int>, not an array
-    if (f.size() < 5 || !isString(f[1], "air.texture") || metadataFieldAfter(f, "air.location_index", 2) != 1) return false;
+static bool atomicTextureArgument(const std::vector<LLVMValueRef> &f) {  // a read_write texture of uint or int, or an array of them
+    if (f.size() < 5 || !isString(f[1], "air.texture") || metadataFieldAfter(f, "air.location_index", 2) < 1) return false;
     bool readWrite = false, type = false;
     for (size_t k = 0; k < f.size(); k++) {
         readWrite |= isString(f[k], "air.read_write");
@@ -2105,24 +2112,26 @@ static bool atomicTextureArgument(const std::vector<LLVMValueRef> &f) {  // read
             unsigned length = 0;
             const char *t = LLVMIsAMDString(f[k + 1]) ? LLVMGetMDString(f[k + 1], &length) : nullptr;
             std::string name = t ? std::string(t, length) : std::string();
-            type = !name.compare(0, 15, "texture2d<uint,") || !name.compare(0, 14, "texture2d<int,");
+            if (startsWith(name.c_str(), "array<")) name.erase(0, 6);
+            for (const TexAtomicShape &shape : kTexAtomicShapes)
+                type |= !name.compare(0, strlen(shape.msl) + 6, std::string(shape.msl) + "<uint,") || !name.compare(0, strlen(shape.msl) + 5, std::string(shape.msl) + "<int,");
         }
     }
     return readWrite && type;
 }
 
-struct TexAtomicCall { LLVMValueRef call; int op; bool isSigned; };
+struct TexAtomicCall { LLVMValueRef call; int op; bool isSigned; const TexAtomicShape *shape; };
 static std::vector<TexAtomicCall> textureAtomicCalls(LLVMModuleRef module) {
     std::vector<TexAtomicCall> calls;
-    for (int op = 0; op < (int)(sizeof kTexAtomicOps / sizeof *kTexAtomicOps); op++)
-        for (int s = 0; s < 4; s++) {  // s & 1: signed; s & 2: ushort coordinates
-            char name[128];
-            snprintf(name, sizeof name, "air.atomic_%s_explicit_texture_2d%s.%c.v4i32", kTexAtomicOps[op].air, s & 2 ? ".i16" : "",
-                     s & 1 ? 's' : 'u');
-            LLVMValueRef f = LLVMGetNamedFunction(module, name);
-            if (!f) continue;
-            for (LLVMValueRef c : callsTo(f)) calls.push_back({c, op, (s & 1) != 0});
-        }
+    for (const TexAtomicShape &shape : kTexAtomicShapes)
+        for (int op = 0; op < (int)(sizeof kTexAtomicOps / sizeof *kTexAtomicOps); op++)
+            for (int s = 0; s < 4; s++) {  // s & 1: signed; s & 2: ushort coordinates
+                char name[128];
+                snprintf(name, sizeof name, "air.atomic_%s_explicit_%s%s.%c.v4i32", kTexAtomicOps[op].air, shape.air, s & 2 ? ".i16" : "", s & 1 ? 's' : 'u');
+                LLVMValueRef f = LLVMGetNamedFunction(module, name);
+                if (!f) continue;
+                for (LLVMValueRef c : callsTo(f)) calls.push_back({c, op, (s & 1) != 0, &shape});
+            }
     return calls;
 }
 // The entry point's atomic textures as (binding, parameter) in binding order, each with its hidden buffer index;
@@ -2147,6 +2156,48 @@ static bool atomicTextureBuffers(const std::vector<LLVMValueRef> &args, int lowe
     }
     return true;
 }
+// The array parameter that a handle is loaded from, or null. The arrays are in thread memory; `pointer` is where the load is from.
+static LLVMValueRef arrayOfElement(LLVMValueRef texture, LLVMValueRef *pointer) {
+    if (!LLVMIsALoadInst(texture)) return nullptr;
+    LLVMValueRef p = *pointer = LLVMGetOperand(texture, 0);
+    while (LLVMIsAGetElementPtrInst(p) || LLVMIsACastInst(p)) p = LLVMGetOperand(p, 0);
+    return LLVMGetPointerAddressSpace(LLVMTypeOf(*pointer)) == 0 && LLVMIsAArgument(p) ? p : nullptr;
+}
+static unsigned bytesOfHandles(LLVMTypeRef type) {  // of a handle, or an array or structure of them
+    switch (LLVMGetTypeKind(type)) {
+        case LLVMPointerTypeKind: return 8;
+        case LLVMIntegerTypeKind: return LLVMGetIntTypeWidth(type) / 8;
+        case LLVMArrayTypeKind: return LLVMGetArrayLength(type) * bytesOfHandles(LLVMGetElementType(type));
+        case LLVMStructTypeKind: {
+            unsigned bytes = 0;
+            for (unsigned i = 0; i < LLVMCountStructElementTypes(type); i++) bytes += bytesOfHandles(LLVMStructGetTypeAtIndex(type, i));
+            return bytes;
+        }
+        default: return 0;
+    }
+}
+// An array's hidden buffer has a description for each element. This is the one of the element at `pointer`.
+static LLVMValueRef elementDescription(Gen &g, LLVMBuilderRef b, LLVMValueRef descriptions, LLVMValueRef pointer) {
+    LLVMValueRef bytes = g.c64(0);
+    for (LLVMValueRef p = pointer; !LLVMIsAArgument(p); p = LLVMGetOperand(p, 0)) {
+        if (!LLVMIsAGetElementPtrInst(p)) continue;
+        LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(LLVMGetOperand(p, 0)));
+        for (int i = 1; i < LLVMGetNumOperands(p); i++) {
+            LLVMValueRef index = LLVMGetOperand(p, (unsigned)i);
+            if (i > 1 && LLVMGetTypeKind(type) == LLVMStructTypeKind) {
+                const unsigned member = (unsigned)LLVMConstIntGetZExtValue(index);
+                for (unsigned k = 0; k < member; k++) bytes = LLVMBuildAdd(b, bytes, g.c64(bytesOfHandles(LLVMStructGetTypeAtIndex(type, k))), "");
+                type = LLVMStructGetTypeAtIndex(type, member);
+                continue;
+            }
+            if (i > 1) type = LLVMGetElementType(type);
+            if (LLVMTypeOf(index) != g.i64) index = LLVMBuildSExt(b, index, g.i64, "");
+            bytes = LLVMBuildAdd(b, bytes, LLVMBuildMul(b, index, g.c64(bytesOfHandles(type)), ""), "");
+        }
+    }
+    LLVMValueRef word = LLVMBuildMul(b, LLVMBuildLShr(b, bytes, g.c64(3), ""), g.c64(kTexAtomicWords), "");
+    return LLVMBuildGEP(b, descriptions, &word, 1, "");
+}
 // For each atomic, the position of its texture in `textures` (-1: not a texture argument, left as is), and the
 // positions used, sorted.
 static std::vector<size_t> texturesUsed(LLVMValueRef function, const std::vector<TexAtomicCall *> &atomics,
@@ -2154,11 +2205,12 @@ static std::vector<size_t> texturesUsed(LLVMValueRef function, const std::vector
     std::vector<size_t> needed;
     callTexture.assign(atomics.size(), -1);
     for (size_t i = 0; i < atomics.size(); i++) {
-        LLVMValueRef texture = LLVMGetOperand(atomics[i]->call, 0);
+        LLVMValueRef texture = LLVMGetOperand(atomics[i]->call, 0), pointer;
+        if (LLVMValueRef array = arrayOfElement(texture, &pointer)) texture = array;
         for (size_t t = 0; t < textures.size(); t++)
             if (texture == LLVMGetParam(function, (unsigned)textures[t].second)) callTexture[i] = (int)t;
         if (callTexture[i] < 0) {
-            if (logging()) fprintf(stderr, "[nvair] %s: a texture atomic not on a texture2d argument, left as is\n", LLVMGetValueName(function));
+            if (logging()) fprintf(stderr, "[nvair] %s: a texture atomic not on a texture argument, left as is\n", LLVMGetValueName(function));
             continue;
         }
         if (std::find(needed.begin(), needed.end(), (size_t)callTexture[i]) == needed.end()) needed.push_back(callTexture[i]);
@@ -2166,52 +2218,146 @@ static std::vector<size_t> texturesUsed(LLVMValueRef function, const std::vector
     std::sort(needed.begin(), needed.end());
     return needed;
 }
-// One texture atomic as the plugin's global atomic on its texel in the linear buffer at `base`, or on the scratch word
-// when the texel is outside the texture or the buffer has no header.
-static void lowerTextureAtomic(Gen &g, LLVMBuilderRef b, const TexAtomicCall &atomic, LLVMValueRef base) {
-    LLVMValueRef call = atomic.call;
+// The function that does `atomic` as the plugin's global atomic: its first parameter is the texture's description or null, the others are the call's.
+static LLVMValueRef atomicFunction(Gen &g, const TexAtomicCall &atomic) {
+    LLVMValueRef callee = calledFunction(atomic.call);
+    const std::string name = std::string("nvair.") + LLVMGetValueName(callee);
+    if (LLVMValueRef f = LLVMGetNamedFunction(g.module, name.c_str())) return f;
     const auto &op = kTexAtomicOps[atomic.op];
-    LLVMTypeRef global = LLVMPointerType(g.i32, 1);
-    LLVMPositionBuilderBefore(b, call);
-    LLVMValueRef coord = LLVMGetOperand(call, op.kind == kTAStore ? 2 : 1);
-    LLVMValueRef x = LLVMBuildExtractElement(b, coord, g.c32(0), ""), y = LLVMBuildExtractElement(b, coord, g.c32(1), "");
-    if (LLVMTypeOf(x) != g.i32) { x = LLVMBuildZExt(b, x, g.i32, ""); y = LLVMBuildZExt(b, y, g.i32, ""); }
+    const TexAtomicShape &shape = *atomic.shape;
+    LLVMTypeRef global = LLVMPointerType(g.i32, 1), original = LLVMGetElementType(LLVMTypeOf(callee)), result = LLVMGetReturnType(original);
+    std::vector<LLVMTypeRef> types(1 + LLVMCountParamTypes(original), global);
+    LLVMGetParamTypes(original, types.data() + 1);
+    LLVMValueRef f = LLVMAddFunction(g.module, name.c_str(), LLVMFunctionType(result, types.data(), (unsigned)types.size(), 0));
+    markInline(g.context, f);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    auto block = [&](const char *label) { return LLVMAppendBasicBlockInContext(g.context, f, label); };
+    LLVMBasicBlockRef entry = block("entry"), look = block("look"), rows = shape.air == kTexAtomicShapes[0].air ? block("rows") : nullptr, other = rows ? block("other") : look,
+                      tiled = block("tiled"), act = block("act"), nothing = block("nothing"), done = block("done");
+    LLVMValueRef base = LLVMGetParam(f, 0), zero = g.c32(0);
+    auto parameter = [&](unsigned i) { return LLVMGetParam(f, 1 + i); };  // the call's i-th
     auto word = [&](unsigned k) { LLVMValueRef index = g.c32(k); return LLVMBuildLoad(b, LLVMBuildGEP(b, base, &index, 1, ""), ""); };
-    LLVMValueRef ok = LLVMBuildICmp(b, LLVMIntEQ, word(0), g.c32(kTexAtomicMagic), "");
-    ok = LLVMBuildAnd(b, ok, LLVMBuildICmp(b, LLVMIntULT, x, word(2), ""), "");
-    ok = LLVMBuildAnd(b, ok, LLVMBuildICmp(b, LLVMIntULT, y, word(3), ""), "");
-    LLVMValueRef index = LLVMBuildAdd(b, LLVMBuildAdd(b, LLVMBuildMul(b, y, word(1), ""), x, ""), g.c32(kTexAtomicHeaderWords), "");
-    index = LLVMBuildSelect(b, ok, index, g.c32(kTexAtomicScratchWord), "");
-    LLVMValueRef pointer = LLVMBuildGEP(b, base, &index, 1, "");
+    auto add = [&](LLVMValueRef x, LLVMValueRef y) { return LLVMBuildAdd(b, x, y, ""); };
+    auto times = [&](LLVMValueRef x, LLVMValueRef y) { return LLVMBuildMul(b, x, y, ""); };
+    auto bits = [&](LLVMValueRef x, unsigned mask) { return LLVMBuildAnd(b, x, g.c32(mask), ""); };
+    auto left = [&](LLVMValueRef x, LLVMValueRef by) { return LLVMBuildShl(b, x, by, ""); };
+    auto right = [&](LLVMValueRef x, LLVMValueRef by) { return LLVMBuildLShr(b, x, by, ""); };
+    auto address = [&] { return LLVMBuildOr(b, LLVMBuildZExt(b, word(kTiledAddress), g.i64, ""), LLVMBuildShl(b, LLVMBuildZExt(b, word(kTiledAddressHigh), g.i64, ""), g.c64(32), ""), ""); };
+    auto below = [&](LLVMValueRef mask, LLVMValueRef x, unsigned k) { return LLVMBuildAnd(b, mask, LLVMBuildICmp(b, LLVMIntULT, x, word(k), ""), ""); };
+
+    LLVMPositionBuilderAtEnd(b, entry);
+    const unsigned coordinateAt = op.kind == kTAStore ? 2 : 1;
+    LLVMValueRef place[3] = {zero, zero, zero}, coordinate = parameter(coordinateAt), layer = shape.hasLayers ? parameter(coordinateAt + 1) : zero;
+    for (unsigned i = 0; i < shape.coordinates; i++) place[i] = shape.coordinates == 1 ? coordinate : LLVMBuildExtractElement(b, coordinate, g.c32(i), "");
+    for (LLVMValueRef *v : {&place[0], &place[1], &place[2], &layer})
+        if (LLVMTypeOf(*v) != g.i32) *v = LLVMBuildZExt(b, *v, g.i32, "");
+    LLVMValueRef x = place[0], y = place[1], z = place[2];
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, LLVMBuildPtrToInt(b, base, g.i64, ""), g.c64(0), ""), nothing, look);
+    LLVMPositionBuilderAtEnd(b, look);
+    LLVMValueRef magic = word(0), yes = LLVMConstInt(g.i1, 1, 0), inRows = nullptr;
+    if (rows) {
+        LLVMValueRef after = LLVMBuildICmp(b, LLVMIntEQ, magic, g.c32(kTexAtomicMagic), ""), elsewhere = LLVMBuildICmp(b, LLVMIntEQ, magic, g.c32(kTexAtomicRowsMagic), "");
+        LLVMBuildCondBr(b, LLVMBuildOr(b, after, elsewhere, ""), rows, other);
+        LLVMPositionBuilderAtEnd(b, rows);
+        LLVMValueRef ok = below(below(yes, x, 2), y, 3), index = add(times(y, word(1)), x), header = g.c32(kTexAtomicHeaderWords);
+        LLVMValueRef start = LLVMBuildSelect(b, after, LLVMBuildPtrToInt(b, LLVMBuildGEP(b, base, &header, 1, ""), g.i64, ""), address(), "");
+        LLVMValueRef first = LLVMBuildIntToPtr(b, start, global, "");
+        inRows = LLVMBuildGEP(b, first, &index, 1, "");
+        LLVMBuildCondBr(b, ok, act, nothing);
+        LLVMPositionBuilderAtEnd(b, other);
+    }
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, magic, g.c32(kTexAtomicTiledMagic), ""), tiled, nothing);
+
+    // A tile is 64 bytes by 8 rows. 1 << high log of them on top of each other and 1 << deep log behind each other are a block.
+    LLVMPositionBuilderAtEnd(b, tiled);
+    LLVMValueRef ok = below(below(below(yes, x, kTiledWidth), y, kTiledHeight), shape.hasLayers ? layer : z, kTiledDepth);
+    LLVMValueRef one = g.c32(1), three = g.c32(3), highLog = word(kTiledHighLog), deepLog = word(kTiledDeepLog), row = right(y, three);
+    LLVMValueRef inBlock = add(left(LLVMBuildAnd(b, z, LLVMBuildSub(b, left(one, deepLog), one, ""), ""), highLog), LLVMBuildAnd(b, row, LLVMBuildSub(b, left(one, highLog), one, ""), ""));
+    LLVMValueRef blocks = add(times(add(times(right(z, deepLog), word(kTiledHigh)), right(row, highLog)), word(kTiledAcross)), right(x, g.c32(4)));
+    LLVMValueRef tile = add(left(blocks, add(highLog, deepLog)), inBlock);
+    LLVMValueRef inTile = add(add(left(bits(x, 3), g.c32(2)), left(bits(y, 3), g.c32(4))), add(add(left(bits(x, 4), g.c32(4)), left(bits(y, 4), g.c32(5))), left(bits(x, 8), g.c32(5))));
+    LLVMValueRef offset = LLVMBuildZExt(b, add(left(tile, g.c32(9)), inTile), g.i64, "");
+    if (shape.hasLayers)
+        offset = LLVMBuildAdd(b, offset, LLVMBuildMul(b, LLVMBuildZExt(b, layer, g.i64, ""), LLVMBuildZExt(b, word(kTiledLayerBytes), g.i64, ""), ""), "");
+    LLVMValueRef inTiles = LLVMBuildIntToPtr(b, LLVMBuildAdd(b, address(), offset, ""), global, "");
+    LLVMBuildCondBr(b, ok, act, nothing);
+
+    LLVMPositionBuilderAtEnd(b, act);
+    LLVMValueRef pointer = inTiles, value = nullptr, none = nullptr;
+    if (rows) {
+        pointer = LLVMBuildPhi(b, global, "");
+        LLVMValueRef values[2] = {inRows, inTiles};
+        LLVMBasicBlockRef from[2] = {rows, tiled};
+        LLVMAddIncoming(pointer, values, from, 2);
+    }
+    const unsigned valueAt = op.kind == kTAStore ? 1 : shape.hasLayers ? 3 : 2;
     if (op.kind == kTACompareExchange) {
-        LLVMTypeRef three[3] = {global, g.i32, g.i32};
-        LLVMValueRef cas = g.intrinsic("llvm.nvvm.atomic.cas.i32.p1i32.p0i8", g.i32, three, 3);
-        LLVMValueRef expectedPointer = LLVMBuildBitCast(b, LLVMGetOperand(call, 2), LLVMPointerType(g.i32, 0), "");
-        LLVMValueRef expected = LLVMBuildLoad(b, expectedPointer, "");
-        LLVMValueRef a[3] = {pointer, expected, LLVMBuildExtractElement(b, LLVMGetOperand(call, 3), g.c32(0), "")};
-        LLVMValueRef old = LLVMBuildCall(b, cas, a, 3, "");
+        LLVMTypeRef arguments[3] = {global, g.i32, g.i32};
+        LLVMValueRef expectedPointer = LLVMBuildBitCast(b, parameter(valueAt), LLVMPointerType(g.i32, 0), ""), expected = LLVMBuildLoad(b, expectedPointer, "");
+        LLVMValueRef a[3] = {pointer, expected, LLVMBuildExtractElement(b, parameter(valueAt + 1), zero, "")};
+        LLVMValueRef old = LLVMBuildCall(b, g.intrinsic("llvm.nvvm.atomic.cas.i32.p1i32.p0i8", g.i32, arguments, 3), a, 3, "");
         LLVMBuildStore(b, old, expectedPointer);
-        LLVMValueRef same = LLVMBuildICmp(b, LLVMIntEQ, old, expected, "");
-        LLVMTypeRef result = LLVMTypeOf(call);
-        LLVMReplaceAllUsesWith(call, result == g.i1 ? same : LLVMBuildZExt(b, same, result, ""));
+        value = LLVMBuildICmp(b, LLVMIntEQ, old, expected, "");
+        if (result != g.i1) value = LLVMBuildZExt(b, value, result, "");
+        none = LLVMConstInt(result, 1, 0);
     } else {
         char nvvm[64];
         snprintf(nvvm, sizeof nvvm, "llvm.nvvm.atomic.%s.i32.p1i32", atomic.isSigned ? op.s : op.u);
-        LLVMTypeRef two[2] = {global, g.i32};
-        LLVMValueRef value = op.kind == kTALoad ? g.c32(0)
-                           : LLVMBuildExtractElement(b, LLVMGetOperand(call, op.kind == kTAStore ? 1 : 2), g.c32(0), "");
-        LLVMValueRef a[2] = {pointer, value};
-        LLVMValueRef old = LLVMBuildCall(b, g.intrinsic(nvvm, g.i32, two, 2), a, 2, "");
-        if (op.kind != kTAStore) LLVMReplaceAllUsesWith(call, LLVMBuildInsertElement(b, LLVMConstNull(LLVMVectorType(g.i32, 4)), old, g.c32(0), ""));
+        LLVMTypeRef arguments[2] = {global, g.i32};
+        LLVMValueRef a[2] = {pointer, op.kind == kTALoad ? zero : LLVMBuildExtractElement(b, parameter(valueAt), zero, "")};
+        LLVMValueRef old = LLVMBuildCall(b, g.intrinsic(nvvm, g.i32, arguments, 2), a, 2, "");
+        if (op.kind != kTAStore) none = LLVMConstNull(result), value = LLVMBuildInsertElement(b, none, old, zero, "");
     }
-    LLVMInstructionEraseFromParent(call);
+    LLVMBuildBr(b, done);
+    LLVMPositionBuilderAtEnd(b, nothing);
+    LLVMBuildBr(b, done);
+    LLVMPositionBuilderAtEnd(b, done);
+    if (value) {
+        LLVMValueRef phi = LLVMBuildPhi(b, result, ""), values[2] = {value, none};
+        LLVMBasicBlockRef from[2] = {act, nothing};
+        LLVMAddIncoming(phi, values, from, 2);
+        LLVMBuildRet(b, phi);
+    } else LLVMBuildRetVoid(b);
+    LLVMDisposeBuilder(b);
+    return f;
+}
+static void lowerTextureAtomic(Gen &g, LLVMBuilderRef b, const TexAtomicCall &atomic, LLVMValueRef description) {
+    std::vector<LLVMValueRef> args(1, description);
+    for (unsigned i = 0; i < (unsigned)LLVMGetNumArgOperands(atomic.call); i++) args.push_back(LLVMGetOperand(atomic.call, i));
+    LLVMValueRef own = LLVMBuildCall(b, atomicFunction(g, atomic), args.data(), (unsigned)args.size(), "");
+    if (LLVMTypeOf(own) != LLVMVoidTypeInContext(g.context)) LLVMReplaceAllUsesWith(atomic.call, own);
+    LLVMInstructionEraseFromParent(atomic.call);
+}
+// Whether a texture's handle is read from an argument buffer (constant or device memory), on all ways to `v`
+static bool isFromArgumentBuffer(LLVMValueRef v, int depth = 0) {
+    if (LLVMIsALoadInst(v)) {
+        const unsigned space = LLVMGetPointerAddressSpace(LLVMTypeOf(LLVMGetOperand(v, 0)));
+        return space == 1 || space == 2;
+    }
+    if (depth > 8) return false;
+    if (LLVMIsAExtractValueInst(v) || LLVMIsAExtractElementInst(v) || LLVMIsACastInst(v))
+        return isFromArgumentBuffer(LLVMGetOperand(v, 0), depth + 1);
+    if (LLVMIsASelectInst(v)) return isFromArgumentBuffer(LLVMGetOperand(v, 1), depth + 1) && isFromArgumentBuffer(LLVMGetOperand(v, 2), depth + 1);
+    if (!LLVMIsAPHINode(v)) return false;
+    for (unsigned i = 0; i < LLVMCountIncoming(v); i++)
+        if (!isFromArgumentBuffer(LLVMGetIncomingValue(v, i), depth + 1)) return false;
+    return true;
 }
 static unsigned lowerTextureAtomics(LLVMModuleRef module, Gen &g) {
-    std::vector<TexAtomicCall> calls = textureAtomicCalls(module);
-    if (calls.empty()) return 0;
+    std::vector<TexAtomicCall> all = textureAtomicCalls(module), calls;
     LLVMTypeRef global = LLVMPointerType(g.i32, 1);
     LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
-    unsigned lowered = 0;
+    unsigned byHandle = 0;
+    for (TexAtomicCall &c : all) {
+        LLVMValueRef texture = LLVMGetOperand(c.call, 0);
+        if (!isFromArgumentBuffer(texture)) { calls.push_back(c); continue; }
+        LLVMPositionBuilderBefore(b, c.call);  // the handle's upper 28 bits are the description's address / 4096
+        LLVMValueRef address = LLVMBuildShl(b, LLVMBuildLShr(b, LLVMBuildPtrToInt(b, texture, g.i64, ""), g.c64(36), ""), g.c64(12), "");
+        lowerTextureAtomic(g, b, c, LLVMBuildIntToPtr(b, address, global, ""));
+        byHandle++;
+    }
+    if (byHandle && logging()) fprintf(stderr, "[nvair] %u texture atomic(s) on textures of argument buffers\n", byHandle);
+    unsigned lowered = byHandle;
     for (const char *list : {"air.kernel", "air.fragment", "air.vertex"})
         for (EntryPoint &entry : entryPoints(module, list)) {
             LLVMValueRef function = entry.function;
@@ -2241,11 +2387,14 @@ static unsigned lowerTextureAtomics(LLVMModuleRef module, Gen &g) {
             for (size_t i = 0; i < atomics.size(); i++) {
                 if (callTexture[i] < 0) continue;
                 size_t position = std::find(needed.begin(), needed.end(), (size_t)callTexture[i]) - needed.begin();
-                lowerTextureAtomic(g, b, *atomics[i], LLVMGetParam(rebuilt, params + (unsigned)position));
+                LLVMPositionBuilderBefore(b, atomics[i]->call);
+                LLVMValueRef description = LLVMGetParam(rebuilt, params + (unsigned)position), pointer;
+                if (arrayOfElement(LLVMGetOperand(atomics[i]->call, 0), &pointer)) description = elementDescription(g, b, description, pointer);
+                lowerTextureAtomic(g, b, *atomics[i], description);
                 lowered++;
             }
             if (logging()) {
-                fprintf(stderr, "[nvair] %s: %zu texture atomic(s) on linear texture buffers", LLVMGetValueName(rebuilt), atomics.size());
+                fprintf(stderr, "[nvair] %s: %zu texture atomic(s) through hidden buffers", LLVMGetValueName(rebuilt), atomics.size());
                 for (size_t k = 0; k < needed.size(); k++) fprintf(stderr, " texture(%ld)->buffer(%d)", textures[needed[k]].first, hidden[needed[k]]);
                 fprintf(stderr, "\n");
             }
@@ -2381,7 +2530,8 @@ static LLVMValueRef levelHandleHelper(Gen &g, LLVMTypeRef record) {
     LLVMValueRef index = LLVMBuildZExt(b, LLVMBuildLoad(b, word(level), ""), g.i64, "");
     LLVMBuildRet(b, LLVMBuildOr(b, LLVMBuildAnd(b, handle, g.c64(0xffffffff00000000ull), ""), index, ""));
     LLVMPositionBuilderAtEnd(b, missing);
-    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, levels, g.c32(0xffffffffu), ""), never, outside);
+    LLVMValueRef last = LLVMBuildLoad(b, word(g.c32(kLevelWords - 1)), "");  // not `levels`: for a constant level the passes know it's no more than that
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntEQ, last, g.c32(0xffffffffu), ""), never, outside);
     LLVMPositionBuilderAtEnd(b, never);
     LLVMBuildStore(b, level, word(g.c32(kLevelWords - 1)));
     LLVMBuildBr(b, outside);
@@ -4486,7 +4636,7 @@ static const ModuleFix kModuleFixes[] = {
     {"NVAIR_HELPER_ARRAYS_FIX", keepArraysInRegisters, "[nvair] %u small private array(s) kept in registers\n", false},  // before the next, which leaves casts
     {"NVAIR_ARRAY_STRUCT_FIX", unwrapArrayStructs, "[nvair] %u private array(s) in a struct (metal::array) made plain arrays\n", false},  // before the private-array fixes
     {"NVAIR_LARGE_CONSTANT_FIX", moveLargeConstants, "[nvair] %u constant pointer(s) made device pointers\n", false},  // before the hidden arguments
-    {"NVAIR_TEXTURE_ATOMICS", lowerTextureAtomics, "[nvair] %u texture atomic(s) made global atomics on linear texture buffers\n", false},
+    {"NVAIR_TEXTURE_ATOMICS", lowerTextureAtomics, "[nvair] %u texture atomic(s) made global atomics\n", true},
     {"NVAIR_DEPTH_CHANNELS", fixDepthChannels, nullptr, false},
     {nullptr, fixTextureLevels, nullptr, false},  // NVAIR_TEXTURE_LEVELS, NVAIR_READ_WRITE_FORMATS
     {"NVAIR_CUBE_READ_LEVEL", fixCubeReadLevels, "[nvair] %u cube read body(ies) given the level's size and a mip-filtered sampler\n", false},

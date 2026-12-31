@@ -160,6 +160,7 @@ exports:
                    _LLVMInt64TypeInContext,
                    _LLVMInt8TypeInContext,
                    _LLVMIsAAllocaInst,
+                   _LLVMIsAArgument,
                    _LLVMIsABinaryOperator,
                    _LLVMIsABitCastInst,
                    _LLVMIsACallInst,
