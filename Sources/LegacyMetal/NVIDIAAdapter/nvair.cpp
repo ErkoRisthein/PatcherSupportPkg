@@ -3814,15 +3814,28 @@ static unsigned rewriteSubtractedNots(LLVMModuleRef module, Gen &g) {
 // half is 0. x * k < C and the like go wrong the same way. That half goes through the opaque min, so that the product stays an
 // instruction of its own. NVAIR_SHIFTED_BORROW_FIX. (n95)
 static unsigned hideShiftedSubtrahends(LLVMModuleRef module, Gen &g) {
-    enum { kAdd = 8, kSub = 10, kMul = 12, kShl = 20, kICmp = 42, kUnequal = 33 };
-    auto powerOfTwo = [](LLVMValueRef v, unsigned lane, bool negative) {  // whether a lane of the product v is x times such a k
+    enum { kAdd = 8, kSub = 10, kMul = 12, kShl = 20, kAnd = 23, kOr = 24, kTrunc = 30, kZExt = 31, kSExt = 32, kICmp = 42, kSelect = 46, kUnequal = 33 };
+    // the constant in a lane of v's second operand, 0 if there is none
+    auto constantOf = [](LLVMValueRef v, unsigned lane) -> unsigned long long {
         LLVMValueRef c = LLVMGetOperand(v, 1);
         c = LLVMIsAConstantDataVector(c) ? LLVMGetElementAsConstant(c, lane) : LLVMIsAConstantVector(c) ? LLVMGetOperand(c, lane) : c;
-        if (!LLVMIsAConstantInt(c)) return false;
-        unsigned long long k = LLVMConstIntGetZExtValue(c);
-        if (LLVMGetInstructionOpcode(v) == kShl) k = k < 32 ? 1ull << k : 0;
-        const unsigned low = negative ? -(unsigned)k : (unsigned)k;
-        return low > 1 && !(low & (low - 1));
+        return LLVMIsAConstantInt(c) ? LLVMConstIntGetZExtValue(c) : 0;
+    };
+    // whether a lane of v is x times such a k, or for a negative one takes its low half from there
+    std::function<bool(LLVMValueRef, unsigned, bool, int)> isProduct = [&](LLVMValueRef v, unsigned lane, bool negative, int depth) {
+        if (!LLVMIsAInstruction(v) || depth > 8) return false;
+        const int op = LLVMGetInstructionOpcode(v);
+        if (op == kMul || op == kShl) {
+            unsigned long long k = constantOf(v, lane);
+            if (op == kShl) k = k && k < 32 ? 1ull << k : 0;
+            const unsigned low = negative ? -(unsigned)k : (unsigned)k;
+            return low > 1 && !(low & (low - 1));
+        }
+        if (!negative) return false;
+        auto from = [&](unsigned operand) { return isProduct(LLVMGetOperand(v, operand), lane, true, depth + 1); };
+        if (op == kTrunc || op == kZExt || op == kSExt) return (intLanes(LLVMTypeOf(LLVMGetOperand(v, 0)), 32) || intLanes(LLVMTypeOf(LLVMGetOperand(v, 0)), 64)) && from(0);
+        if (op == kAnd) return (unsigned)constantOf(v, lane) == ~0u && from(0);
+        return op == kOr ? from(0) || from(1) : op == kSelect && (from(1) || from(2));
     };
     std::vector<std::pair<LLVMValueRef, unsigned>> todo;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
@@ -3833,10 +3846,9 @@ static unsigned hideShiftedSubtrahends(LLVMModuleRef module, Gen &g) {
                 const unsigned lanes = intLanes(LLVMTypeOf(LLVMGetOperand(inst, 0)), 64);
                 const unsigned at = LLVMIsAConstant(LLVMGetOperand(inst, 0)) != nullptr;  // the product's place
                 LLVMValueRef v = LLVMGetOperand(inst, at);
-                if (!lanes || (op == kSub && !at) || !LLVMIsAConstant(LLVMGetOperand(inst, !at)) || !LLVMIsAInstruction(v)) continue;
-                if (LLVMGetInstructionOpcode(v) != kMul && LLVMGetInstructionOpcode(v) != kShl) continue;
+                if (!lanes || (op == kSub && !at) || !LLVMIsAConstant(LLVMGetOperand(inst, !at))) continue;
                 bool any = false;
-                for (unsigned i = 0; i < lanes; i++) any |= powerOfTwo(v, i, op != kSub);
+                for (unsigned i = 0; i < lanes; i++) any |= isProduct(v, i, true, 0) || (op == kSub && isProduct(v, i, false, 0));
                 if (any) todo.push_back({inst, at});
             }
     if (todo.empty()) return 0;
