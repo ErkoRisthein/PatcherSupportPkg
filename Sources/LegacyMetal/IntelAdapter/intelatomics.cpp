@@ -902,7 +902,7 @@ static void countCubesNotLayers(std::string &s) {  // a 2D array's size has its 
 }
 static unsigned writesToArraysOfCubes(std::string &s) {
     static const std::string kDeclaration = "\tDCL_UAVTYPED ";
-    if (!ivyBridgePlugin || s.find("\tDCL_THREADGROUP") == std::string::npos || s.find("\tSTORE_UAV_TYPED_L u[") == std::string::npos) return 0;
+    if (s.find("\tDCL_THREADGROUP") == std::string::npos || s.find("\tSTORE_UAV_TYPED_L u[") == std::string::npos) return 0;
     if (disabled("INTEL_CUBE_ARRAY_WRITE_FIX")) return 0;
     unsigned changed = 0;
     for (size_t at = 0; (at = s.find(kDeclaration, at)) != std::string::npos; at++) {
@@ -915,6 +915,37 @@ static unsigned writesToArraysOfCubes(std::string &s) {
     }
     if (changed) countCubesNotLayers(s);
     return changed;
+}
+
+// ---- cubes in argument buffers that a kernel reads -----------------------------------------------------------------------
+// Haswell's plugin makes the textures of an argument buffer arguments of the function, and marks them in the metadata and in the text. It declares a
+// cube that a kernel reads once more, as a 2D array, and left the mark out there: the driver took the app's own texture with that index instead, so the
+// kernel read that, or 0 if there was none (i138).
+struct FlatCube {
+    int binding;
+    bool isInArgumentBuffer;
+};
+static thread_local std::vector<FlatCube> flatCubes;  // of the module whose text comes next on this thread, in the order of its arguments
+static unsigned markFlatCubesOfArgumentBuffers(std::string &s) {
+    static const std::string kDeclaration = "\tDCL_RESOURCE t", kFlat = ", 2D_ARRAY, ", kLocation = "LOCATION_INDEX, ", kUnmarked = "EMULATION_ARGUMENT, FALSE";
+    if (flatCubes.empty() || disabled("INTEL_ARGUMENT_CUBE_FIX")) return 0;
+    std::map<int, std::vector<size_t>> declared;  // where, by index
+    for (size_t at = 0; (at = s.find(kDeclaration, at)) != std::string::npos; at++) {
+        const size_t name = at + kDeclaration.size() - 1, end = s.find(',', name), location = s.find(kLocation, end);
+        const bool isFlat = !s.compare(end, kFlat.size(), kFlat), isReadAsCube = s.find(", " + s.substr(name, end - name) + ", CUBE") != std::string::npos;
+        if (isFlat && isReadAsCube && location != std::string::npos) declared[atoi(&s[location + kLocation.size()])].push_back(at);
+    }
+    std::vector<size_t> unmarked;
+    for (const auto &[binding, places] : declared) {
+        std::vector<FlatCube> cubes;
+        std::copy_if(flatCubes.begin(), flatCubes.end(), std::back_inserter(cubes), [index = binding](const FlatCube &cube) { return cube.binding == index; });
+        if (cubes.size() != places.size()) continue;
+        for (size_t k = 0; k < cubes.size(); k++)
+            if (const size_t mark = s.find(kUnmarked, places[k]); cubes[k].isInArgumentBuffer && mark < s.find('}', places[k])) unmarked.push_back(mark);
+    }
+    std::sort(unmarked.rbegin(), unmarked.rend());
+    for (const size_t mark : unmarked) s.replace(mark, kUnmarked.size(), "EMULATION_ARGUMENT, TRUE");
+    return (unsigned)unmarked.size();
 }
 
 // ---- writes to buffer textures in vertex functions -----------------------------------------------------------------------
@@ -2034,6 +2065,7 @@ static const IGILTextFix kIGILTextFixes[] = {
     {keepPixelCoordinates, "%u sample(s) in a kernel given their pixel coordinates as they are"},
     {readsOfWritableTextures, "%u read(s) of read_write textures done at their level and in their format"},
     {writesToArraysOfCubes, "%u cube(s) of an array that a kernel writes declared as 2D arrays"},
+    {markFlatCubesOfArgumentBuffers, "%u cube(s) of an argument buffer that a kernel reads marked as such"},
     {vertexBufferWrites, "%u buffer texture(s) written in a vertex function declared as 1D"},
     {storedConstantVectors, "%u vector(s) of constants that a vertex function stores given a lane that isn't one"},
     {highHalvesOfSmallProducts, "%u product(s) with a small constant given their high half"},
@@ -5339,17 +5371,28 @@ static unsigned linearCubeGathers(LLVMModuleRef module) {
 }
 
 // ---- cube reads in vertex and fragment functions --------------------------------------------------------------------
-// The driver describes a cube that a kernel reads to the hardware as a 2D array, but not one that a vertex or fragment function reads (i99), nor
-// on Ivy Bridge one that a kernel takes out of an array of cubes (i129). Gen7's plain read (ld) of a cube takes its three coordinates for a direction to choose the face, as floats, and then the two
-// that aren't on the face's axis for the texel, as integers. So the axis gets 1.0 or -1.0, larger than any texel's bits are as a float.
+// The driver describes a cube that a kernel reads to the hardware as a 2D array, but not one that a vertex or fragment function reads (i99), nor one
+// that a kernel takes out of an array of cubes (i129). Gen7's plain read (ld) of a cube takes its three coordinates for a direction to choose the face,
+// as floats, and then the two that aren't on the face's axis for the texel, as integers. So the axis gets 1.0 or -1.0, larger than any texel's bits are
+// as a float.
 // Haswell's modules reach the pass manager twice, so rewritten reads are marked. Textures with access::read_write are read another way,
 // which takes the texel and the face as they are.
 static bool readsWritable(LLVMValueRef read) {  // the last argument: access::sample 0, read 1, read_write 3
     LLVMValueRef access = LLVMGetOperand(read, LLVMGetNumArgOperands(read) - 1);
     return LLVMIsAConstantInt(access) && LLVMConstIntGetZExtValue(access) == 3;
 }
+static bool convertsHandle(LLVMValueRef v) {  // the plugin and copies of structs take some handles through a number
+    enum { kOpPtrToInt = 39 };
+    const int opcode = LLVMIsAInstruction(v) ? (int)LLVMGetInstructionOpcode(v) : 0;
+    return opcode == kOpPtrToInt || opcode == kOpIntToPtr;
+}
+static bool isElementOfArray(LLVMValueRef texture) {  // not a member of an argument buffer, which the plugin makes an argument of its own
+    enum { kPrivateMemory = 0 };
+    while (convertsHandle(texture)) texture = LLVMGetOperand(texture, 0);
+    return LLVMIsALoadInst(texture) && LLVMGetPointerAddressSpace(LLVMTypeOf(LLVMGetOperand(texture, 0))) == kPrivateMemory;
+}
 static bool readsFlatCube(LLVMModuleRef module, LLVMValueRef read) {
-    return kernelOnly(module, callerOf(read)) && !(ivyBridgePlugin && LLVMIsALoadInst(LLVMGetOperand(read, 0)));
+    return kernelOnly(module, callerOf(read)) && !isElementOfArray(LLVMGetOperand(read, 0));
 }
 static unsigned cubeReads(LLVMModuleRef module) {
     if (disabled("INTEL_CUBE_READ_FIX") || runtimeNamesBound(module)) return 0;
@@ -5442,6 +5485,33 @@ static unsigned describeWritableReads(LLVMModuleRef module) {
     LLVMAddNamedMetadataOperand(module, kMark, LLVMMDNodeInContext(context, &first, 1));
     writableReads.carryLevels = true;
     return (unsigned)reads.size();
+}
+
+static bool isReadInKernel(LLVMValueRef texture) {
+    for (LLVMUseRef u = LLVMGetFirstUse(texture); u; u = LLVMGetNextUse(u)) {
+        LLVMValueRef user = LLVMGetUser(u);
+        const std::string name = LLVMIsACallInst(user) ? calledName(user) : "";
+        const bool isCubeRead = !name.compare(0, 21, "air.read_texture_cube") || !name.compare(0, 19, "air.read_depth_cube");
+        if (isCubeRead && LLVMGetOperand(user, 0) == texture && !readsWritable(user)) return true;
+        if (convertsHandle(user) && isReadInKernel(user)) return true;
+    }
+    return false;
+}
+static unsigned noteFlatCubes(LLVMModuleRef module) {  // for markFlatCubesOfArgumentBuffers
+    flatCubes.clear();
+    forEachEntryPoint(module, [&](const EntryPoint &entry) {
+        LLVMValueRef function = entry.function();
+        if (entry.operands.size() < 3 || !function || !isEntry(module, "air.kernel", function)) return;
+        for (LLVMValueRef description : metadataOperands(entry.operands[2])) {
+            const std::vector<LLVMValueRef> fields = metadataOperands(description);
+            if (fields.size() < 5 || !isString(fields[1], "air.texture")) continue;
+            const unsigned position = (unsigned)metadataInt(fields[0]);
+            if (position >= LLVMCountParams(function) || !isReadInKernel(LLVMGetParam(function, position))) continue;
+            const bool isInArgumentBuffer = std::any_of(fields.begin() + 2, fields.end(), [](LLVMValueRef field) { return isString(field, "air.emulation_argument"); });
+            flatCubes.push_back({textureBinding(module, function, position), isInArgumentBuffer});
+        }
+    });
+    return 0;
 }
 
 // The plain read has no place for a cube array's layer: it always read the first cube (i107). A sample has, so these reads become samples
@@ -8062,7 +8132,7 @@ static LLVMValueRef elementOfHandleArray(LLVMValueRef v) {  // the address v was
     return from;
 }
 // An atomic on an element that a variable picks is done on the chosen one: a branch for each, as the tag of step 1 names one texture (i130). So is
-// everything else with an array's writable textures on Ivy Bridge. The plugin looks the element's number up in private memory, and iCBE takes it from one
+// everything else with an array's writable textures. The plugin looks the element's number up in private memory, and iCBE takes it from one
 // thread: threads that picked different ones all wrote to the first one's, and where a constant picks, some wrote to a number that no texture has, which
 // hung the GPU (i132). In vertex functions there, samples with a picked sampler are too: iCBE took both vertices of a pair to the first one's sampler (i134).
 static bool isTextureAtomic(LLVMValueRef inst) {
@@ -8221,7 +8291,7 @@ static unsigned accessesToPickedElements(LLVMModuleRef module) {
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
             for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
                 LLVMValueRef textures = arrayPickedFrom(inst, kTextureOperand), samplers = isVertexOnIvyBridge ? arrayPickedFrom(inst, kSamplerOperand) : nullptr;
-                if (textures && (isTextureAtomic(inst) || (ivyBridgePlugin && isWritableArray(module, textures)))) accesses.push_back({inst, textures, kTextureOperand});
+                if (textures && (isTextureAtomic(inst) || isWritableArray(module, textures))) accesses.push_back({inst, textures, kTextureOperand});
                 else if (samplers) accesses.push_back({inst, samplers, kSamplerOperand});
             }
         choices::Offsets offsets(b, layout, context);
@@ -10048,6 +10118,7 @@ static const ModuleFix kModuleFixes[] = {
     {exactMadSat, "%u madsat / mulhi / madhi call(s) done with 32-bit operations"},
     {exact64BitMultiplies, "%u 64-bit multiply / mulhi / madhi call(s) built from 32-bit limbs"},
     {cubeReads, "%u cube read(s) given the hardware's coordinates"},
+    {noteFlatCubes, "%u"},
     {describeWritableReads, "%u read(s) of read_write textures given their level in x"},
     {cubeArrayReads, "%u cube array read(s) done as samples"},
     {wideGathers, "%u gather(s) of 16-bit integers done with 32 bits"},

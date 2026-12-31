@@ -152,6 +152,8 @@ SAMPLER_PATCH=__ZN10CHAL_INTEL11ChalContext18PatchSamplerObjectEPKNS_20tagArgume
 for driver in AppleIntelHD*-3802 AppleIntelHD*-3802-24; do python3 -I "$HERE/tools/redirect_calls.py" "$driver" "$driver" $SAMPLER_PATCH 1; done
 for driver in AppleIntelHD5000*-3802 AppleIntelHD5000*-3802-24; do
     python3 -I "$HERE/tools/redirect_calls.py" "$driver" "$driver" __ZN12SamplerStage23setupInlineSamplerStateEh19sInlineSamplerStateRKb 1
+    python3 -I "$HERE/tools/redirect_calls.py" "$driver" "$driver" \
+        __ZN10CHAL_INTEL11ChalContext22PatchImageSurfaceStateEP17MTLIGAccelTexturePNS_34_CHAL_SURFACE_STATE_DESCRIPTOR_G75EPNS_20tagCHALCommandPacketEbjjj 3
 done
 for driver in AppleIntelHD4000*-3802 AppleIntelHD4000*-3802-24; do
     python3 -I "$HERE/tools/redirect_calls.py" "$driver" "$driver" __ZN12SamplerStage20bindSamplerToTextureEhhRbRKbS2_ 1
