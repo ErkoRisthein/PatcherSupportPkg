@@ -1,5 +1,6 @@
 // Render passes on the Haswell and Ivy Bridge drivers: runs the changes to the pass, to its new encoder and after its end.
 #import "IntelDrivers.h"
+#include <objc/message.h>
 #include <os/lock.h>
 
 static const char kCommandBuffer[] = "MTLIGAccelCommandBuffer", kEncoder[] = "MTLIGAccelRenderCommandEncoder";
@@ -115,13 +116,17 @@ id<MTLRenderCommandEncoder> driverEncoder(id<MTLCommandBuffer> commandBuffer, MT
     if (!originalEncoder) return [commandBuffer renderCommandEncoderWithDescriptor:descriptor];
     return originalEncoder(commandBuffer, @selector(renderCommandEncoderWithDescriptor:), descriptor);
 }
+static BOOL hasTexture(const void *attachment) {
+    return attachment && ((const void *(*)(const void *, SEL))objc_msgSend)(attachment, @selector(texture));  // without ARC's retain
+}
 static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
     if (!descriptor) return originalEncoder(self, _cmd, descriptor);
-    IntelPass pass = {.commandBuffer = self, .asked = descriptor, .hasDepth = descriptor.depthAttachment.texture != nil,
-                      .hasStencil = descriptor.stencilAttachment.texture != nil};
-    MTLRenderPassColorAttachmentDescriptorArray *colors = descriptor.colorAttachments;
+    const void *attachments[kPassAttachments];
+    passAttachments((__bridge const void *)descriptor, attachments);
+    IntelPass pass = {.commandBuffer = self, .asked = descriptor, .hasDepth = hasTexture(attachments[kPassDepth]),
+                      .hasStencil = hasTexture(attachments[kPassStencil])};
     for (NSUInteger i = 0; i < kColorAttachments; i++)
-        if (colors[i].texture) pass.colors |= 1 << i;
+        if (hasTexture(attachments[i])) pass.colors |= 1 << i;
     clearThroughTemporaries(&pass);
     clearTargetsApart(&pass);
     resolveThroughTemporaries(&pass);
