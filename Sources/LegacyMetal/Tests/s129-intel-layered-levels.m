@@ -6,7 +6,9 @@
 #import "repro.h"
 
 enum { kLevels = 3, kMostSlices = 8 };
-typedef enum { kClears = 1, kDraws = 2 } Work;
+static const NSUInteger kSides[] = {16, 33, 64, 68};  // stencil arrays of 16n + 1 rows are laid out wrong: 33, and 17 at level 2 of 68
+enum { kSideCount = sizeof kSides / sizeof *kSides };
+typedef enum { kClears = 1, kDraws = 2, kClearsAndDraws = 3, kClearsStencilAlone = 4 } Work;  // the last: loads the depth beside it
 typedef enum { kColorPlane, kDepthPlane, kStencilPlane } Plane;
 static NSString *const kSource =
     @"#include <metal_stdlib>\nusing namespace metal;\nstruct Corner { float4 position [[position]]; uint layer [[render_target_array_index]]; };\n"
@@ -20,6 +22,7 @@ static const Format kFormats[] = {
     {MTLPixelFormatDepth32Float_Stencil8, "Depth32Float_Stencil8", NO, YES, YES}, {MTLPixelFormatStencil8, "Stencil8", NO, NO, YES}};
 static const struct { MTLTextureType type; const char *name; } kShapes[] = {{MTLTextureType2DArray, "array"}, {MTLTextureTypeCube, "cube"}, {MTLTextureType3D, "3D"}};
 
+static const char *const kWorkNames[] = {[kClears] = "cleared", [kDraws] = "drawn", [kClearsAndDraws] = "cleared and drawn", [kClearsStencilAlone] = "only stencil cleared"};
 typedef struct { const Format *format; MTLTextureType type; const char *shape; NSUInteger side, levels, level; Work work; } Case;
 static NSUInteger slicesAt(const Case *c, NSUInteger level) { return c->type == MTLTextureType3D ? kMostSlices >> level : 6; }
 static NSUInteger texelBytes(const Format *f, Plane plane) {
@@ -84,7 +87,8 @@ static NSString *whatIsWrong(id<MTLCommandQueue> queue, id<MTLRenderPipelineStat
     id<MTLCommandBuffer> commands = [queue commandBuffer];
     for (NSUInteger level = 0; level < c->levels; level++) for (NSUInteger slice = 0; slice < slicesAt(c, level); slice++)
         [[commands renderCommandEncoderWithDescriptor:passOn(texture, c, level, slice, YES, kBefore)] endEncoding];
-    MTLRenderPassDescriptor *layered = passOn(texture, c, c->level, 0, c->work & kClears, kCleared);
+    MTLRenderPassDescriptor *layered = passOn(texture, c, c->level, 0, c->work != kDraws, kCleared);
+    if (c->work == kClearsStencilAlone) layered.depthAttachment.loadAction = MTLLoadActionLoad;
     layered.renderTargetArrayLength = slicesAt(c, c->level);
     id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:layered];
     if (c->work & kDraws) drawLayers(encoder, pipeline, c);
@@ -99,7 +103,8 @@ static NSString *whatIsWrong(id<MTLCommandQueue> queue, id<MTLRenderPipelineStat
     static const char *const kPlanes[] = {"color", "depth", "stencil"};
     for (Plane plane = kColorPlane; plane <= kStencilPlane; plane++) for (NSUInteger level = 0; uses[plane] && level < c->levels; level++)
         for (NSUInteger slice = 0; slice < slicesAt(c, level); slice++) {
-            const float want = level != c->level ? kBefore : c->work & kDraws ? kDrawn : kCleared;
+            const BOOL isLeft = level != c->level || (plane == kDepthPlane && c->work == kClearsStencilAlone);
+            const float want = isLeft ? kBefore : c->work & kDraws ? kDrawn : kCleared;
             const NSUInteger side = c->side >> level, bytes = texelBytes(c->format, plane);
             for (NSUInteger i = 0; i < side * side; i++) {
                 const float got = firstChannel(c->format, plane, (const uint8_t *)found[plane][level][slice].contents + i * bytes);
@@ -129,13 +134,14 @@ int main(int argc, char **argv) { @autoreleasepool {
         if (format->stencil) p.stencilAttachmentPixelFormat = format->format;
         id<MTLRenderPipelineState> pipeline = [dev newRenderPipelineStateWithDescriptor:p error:&error];
         if (!pipeline) return FAIL(bug, "%s: %s", name, error.localizedDescription.UTF8String);
-        for (int s = 0; s < (format->color ? 3 : 2); s++) for (NSUInteger levels = 1; levels <= kLevels; levels += kLevels - 1) for (NSUInteger side = 16; side <= 64; side *= 4)
-            for (NSUInteger level = 0; level < levels; level++) for (Work work = kClears; work <= (kClears | kDraws); work++, checks++) @autoreleasepool {
+        for (int s = 0; s < (format->color ? 3 : 2); s++) for (NSUInteger levels = 1; levels <= kLevels; levels += kLevels - 1) for (int k = 0; k < kSideCount; k++)
+            for (NSUInteger level = 0; level < levels; level++) for (Work work = kClears; work <= (format->depth && format->stencil ? kClearsStencilAlone : kClearsAndDraws); work++, checks++) @autoreleasepool {
+                const NSUInteger side = kSides[k];
                 const Case c = {format, kShapes[s].type, kShapes[s].name, side, levels, level, work};
                 NSString *wrong = whatIsWrong(queue, pipeline, &c);
                 if (!wrong) continue;
                 wrong = [NSString stringWithFormat:@"%s %s %lux%lu of %lu levels, level %lu %s: %@", format->name, c.shape, side, side, levels, level,
-                                                   work == kClears ? "cleared" : work == kDraws ? "drawn" : "cleared and drawn", wrong];
+                                                   kWorkNames[work], wrong];
                 if (getenv("SHOW")) printf("%s\n", wrong.UTF8String);
                 if (!failures++) first = wrong;
             }
