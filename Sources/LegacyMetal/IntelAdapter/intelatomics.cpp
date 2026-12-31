@@ -8245,6 +8245,34 @@ static void replaceHandleLoad(LLVMBuilderRef b, LLVMValueRef load, LLVMValueRef 
     }
     LLVMInstructionEraseFromParent(load);
 }
+// The front end may have moved an element's load into both sides of a branch.
+static LLVMValueRef onlyLoadOf(LLVMValueRef phi) {  // one of the loads, if all sources of the phi load the same element
+    LLVMValueRef first = nullptr;
+    for (unsigned i = 0, n = LLVMCountIncoming(phi); i < n; i++) {
+        LLVMValueRef load = LLVMGetIncomingValue(phi, i), element = elementOfHandleArray(load);
+        if (!element) return nullptr;
+        if (!first) first = load;
+        else if (LLVMGetOperand(element, 0) != LLVMGetOperand(elementOfHandleArray(first), 0) || placeOfHandle(load) != placeOfHandle(first)) return nullptr;
+    }
+    return first;
+}
+static void loadOnceAfterBranches(LLVMBuilderRef b, LLVMValueRef f) {
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb)) {
+        LLVMValueRef afterPhis = LLVMGetFirstInstruction(bb);
+        while (LLVMIsAPHINode(afterPhis)) afterPhis = LLVMGetNextInstruction(afterPhis);
+        for (LLVMValueRef phi = LLVMGetFirstInstruction(bb), next; LLVMIsAPHINode(phi); phi = next) {
+            next = LLVMGetNextInstruction(phi);
+            LLVMValueRef load = onlyLoadOf(phi);
+            if (!load) continue;
+            LLVMValueRef address = LLVMInstructionClone(LLVMGetOperand(load, 0)), moved = LLVMInstructionClone(load);
+            LLVMPositionBuilderBefore(b, afterPhis);
+            LLVMInsertIntoBuilder(b, address), LLVMInsertIntoBuilder(b, moved);
+            LLVMSetOperand(moved, 0, address);
+            LLVMReplaceAllUsesWith(phi, moved);
+            LLVMInstructionEraseFromParent(phi);
+        }
+    }
+}
 static unsigned dropArrayCopies(LLVMBuilderRef b, LLVMTargetDataRef layout, LLVMValueRef f) {
     choices::Offsets offsets(b, layout, LLVMGetTypeContext(LLVMTypeOf(f)));
     std::vector<ArrayCopy> copies;
@@ -8269,6 +8297,7 @@ static unsigned indexChosenHandles(LLVMModuleRef module) {
     LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
     unsigned fixed = 0;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        loadOnceAfterBranches(b, f);
         dropHandleCopies(b, f);
         fixed += dropArrayCopies(b, layout, f);
         std::vector<std::pair<LLVMValueRef, LLVMValueRef>> loads;  // and the array each reads
