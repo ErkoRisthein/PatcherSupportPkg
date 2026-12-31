@@ -3717,10 +3717,81 @@ static void parseLLVMOptionsOnce(void) {
     api.parseOptions(argc, argv, "");
 }
 
+// A call through a visible_function_table has no function to compile in, and crashes the compiler service, which macOS starts again only after 10
+// seconds: each such shader kept an app waiting, and gave it no reason. It's refused before libAMDIL902 sees it, unless no path gets there. (n90)
+static bool callsThroughTable(void *instruction) {
+    if (!isInstruction(instruction, kOpcodeCall) || hungOffUses(instruction)) return false;
+    const unsigned called = subclassID(operand(instruction, numOperands(instruction) - 1));
+    return called == kValueArgument || called >= kValueInstruction;
+}
+static bool blockCallsThroughTable(char *block) {
+    char *instructions = block + kBlockInstructions;
+    for (char *node = nextNode(instructions); node != instructions; node = nextNode(node))
+        if (callsThroughTable(node - kInstructionNode)) return true;
+    return false;
+}
+static bool goesTo(void *last, void *block) {
+    void *to[2];
+    const unsigned ways = successors(last, to);
+    uint64_t isTaken;
+    if (ways == 2 && subclassID(operand(last, 0)) == kValueConstantInt && constantIntValue(operand(last, 0), &isTaken)) return to[isTaken & 1 ? 0 : 1] == block;
+    for (unsigned n = 0; n < ways; n++) if (to[n] == block) return true;
+    for (unsigned n = 0; !ways && n < numOperands(last); n++) if (operand(last, n) == block) return true;  // a switch
+    return false;
+}
+static bool reachesTable(char *function) {
+    char *blocks = function + kFunctionBlocks;
+    size_t count = 0, open = 0, reached = 0;
+    for (char *node = nextNode(blocks); node != blocks; node = nextNode(node)) count++;
+    char **all = calloc(count + 1, sizeof *all);  // the reached ones first, in the order they were found
+    count = 0;
+    for (char *node = nextNode(blocks); all && node != blocks; node = nextNode(node)) all[count++] = node - kBlockNode;
+    bool found = false;
+    for (reached = count ? 1 : 0; open < reached && !found; open++) {
+        found = blockCallsThroughTable(all[open]);
+        for (size_t k = reached; k < count; k++) {
+            if (!goesTo(lastInstruction(all[open]), all[k])) continue;
+            char *block = all[k];
+            all[k] = all[reached], all[reached++] = block;
+        }
+    }
+    free(all);
+    return found;
+}
+static bool hasTableCall(void *module) {
+    if (disabled("AMD_REFUSE_TABLES_FIX")) return false;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *node = nextNode(functions); node != functions; node = nextNode(node)) {
+        char *function = node - kFunctionNode;
+        if (*(void **)(function + kFunctionParent) != module) return false;  // layout mismatch: leave the module alone
+        bool calls = false;
+        for (char *block = nextNode(function + kFunctionBlocks); block != function + kFunctionBlocks && !calls; block = nextNode(block))
+            calls = blockCallsThroughTable(block - kBlockNode);
+        if (calls && reachesTable(function)) return true;
+    }
+    return false;
+}
+// The plugin hands this string of its own to the app when the compiler says no.
+typedef struct { size_t capacityAndIsLong, size; char *characters; } LongString;  // libc++'s std::string
+static void setString(LongString *string, const char *text) {
+    const size_t size = strlen(text), capacity = (size + 16) & ~(size_t)15;
+    if (string->capacityAndIsLong & 1) operatorDeleteArray(string->characters);
+    string->characters = operatorNewArray(capacity);
+    memcpy(string->characters, text, size + 1);
+    string->size = size;
+    string->capacityAndIsLong = capacity | 1;
+}
+
 static bool hookedCompileShader(void *module, void *il, void *a, void *b, void *c, void *d, void *e) {
     static int dumpSerial;
     int serial = dumpSerial++;
     if (module && resolveAPI()) dumpModuleToFile(module, "in", serial);
+    if (module && resolveAPI() && hasTableCall(module)) {
+        static const char reason[] = "This GPU's compiler does not support visible_function_table";
+        if (logging()) fprintf(stderr, "[texatomic] refused: %s\n", reason);
+        setString(e, reason);
+        return false;
+    }
     if (module && resolveAPI()) {
         parseLLVMOptionsOnce();
         if (getenv("TEXATOMIC_DUMP_MODULE") && api.moduleDump) api.moduleDump(module);  // the AIR libAMDIL902 receives
