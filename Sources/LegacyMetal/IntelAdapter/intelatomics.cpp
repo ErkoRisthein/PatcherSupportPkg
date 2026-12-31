@@ -8944,6 +8944,37 @@ static void hookNoteRegisters(void *iCBE) {
     if (entry) originalNoteRegisters = (decltype(originalNoteRegisters))hookFunction(entry, (void *)noteRegisters);
     if (logging()) fprintf(stderr, "[inteltex] iCBE InitializeRegIterator %s\n", originalNoteRegisters ? "hooked" : "NOT hooked");
 }
+// A kernel that runs 32 lanes at once sends its messages in two halves, and a variable has registers for each half. The number of a texture that
+// is picked from an array has one register for both (USC::CLirCSVariable_Scalar): reads and samples count its halves as one, but size queries, samples
+// with gradients, reads of multisampled textures and accesses to writable ones as two. Only the first is loaded, so half of the threads took whatever
+// the other register held for the number, mostly the first texture (i141). The two functions that load such a number now count one half.
+typedef uintptr_t (*LoadPickedSource)(void *decomposer, unsigned operand, unsigned channel, unsigned, unsigned char *variable, bool, uint32_t flags);
+typedef uintptr_t (*LoadPickedDestination)(void *decomposer, unsigned operand, unsigned channel, unsigned char *variable, uint32_t flags);
+static LoadPickedSource originalLoadPickedSource;
+static LoadPickedDestination originalLoadPickedDestination;
+static void countOneHalf(unsigned char *variable) {
+    enum { kVariableBits = 0x32, kHalves = 3 << 13, kOneHalf = 1 << 13 };
+    uint16_t bits;
+    memcpy(&bits, variable + kVariableBits, sizeof bits);
+    bits = (uint16_t)((bits & ~kHalves) | kOneHalf);
+    memcpy(variable + kVariableBits, &bits, sizeof bits);
+}
+static uintptr_t loadPickedSource(void *decomposer, unsigned operand, unsigned channel, unsigned index, unsigned char *variable, bool flag, uint32_t flags) {
+    countOneHalf(variable);
+    return originalLoadPickedSource(decomposer, operand, channel, index, variable, flag, flags);
+}
+static uintptr_t loadPickedDestination(void *decomposer, unsigned operand, unsigned channel, unsigned char *variable, uint32_t flags) {
+    countOneHalf(variable);
+    return originalLoadPickedDestination(decomposer, operand, channel, variable, flags);
+}
+static void hookPickedNumbers(void *iCBE) {
+    if (disabled("INTEL_PICKED_NUMBER_FIX")) return;
+    unsigned char *source = (unsigned char *)dlsym(iCBE, "_ZN3USC36CGen7_0ChannelSerialShaderDecomposer13LoadSourceVarEjNS_14SHADER_CHANNELEjRNS_21CLirCSVariable_ScalarEbNS_24SGen4LIRInstructionFlagsE");
+    unsigned char *destination = (unsigned char *)dlsym(iCBE, "_ZN3USC36CGen7_0ChannelSerialShaderDecomposer18LoadDestinationVarEjNS_14SHADER_CHANNELERNS_21CLirCSVariable_ScalarENS_24SGen4LIRInstructionFlagsE");
+    if (source) originalLoadPickedSource = (LoadPickedSource)hookFunction(source, (void *)loadPickedSource);
+    if (destination) originalLoadPickedDestination = (LoadPickedDestination)hookFunction(destination, (void *)loadPickedDestination);
+    if (logging()) fprintf(stderr, "[inteltex] iCBE LoadSourceVar and LoadDestinationVar %s\n", originalLoadPickedSource && originalLoadPickedDestination ? "hooked" : "NOT hooked");
+}
 static void installICBEHook() {
     static bool done;
     if (done) return;
@@ -8953,7 +8984,7 @@ static void installICBEHook() {
         void *h = dlopen(path, RTLD_NOLOAD | RTLD_LAZY);
         if (!h) h = dlopen(path, RTLD_LAZY);
         unsigned char *entry = h ? (unsigned char *)dlsym(h, "CompilePixelShaderOpenGL") : nullptr;
-        if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h);
+        if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h), hookPickedNumbers(h);
         if (entry) originalCompilePixelShaderIVB = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShaderIVB);
         if (logging()) fprintf(stderr, "[inteltex] Ivy Bridge iCBE CompilePixelShaderOpenGL %s\n", originalCompilePixelShaderIVB ? "hooked" : "NOT hooked");
         return;
@@ -8963,7 +8994,7 @@ static void installICBEHook() {
     for (const char *path : kICBEPaths) if ((h = dlopen(path, RTLD_NOLOAD | RTLD_LAZY))) break;
     for (const char *path : kICBEPaths) if (!h && (h = dlopen(path, RTLD_LAZY))) break;  // the plugin loads it on demand
     unsigned char *entry = h ? (unsigned char *)dlsym(h, "CompilePixelShaderOpenGL") : nullptr;
-    if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h);
+    if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h), hookPickedNumbers(h);
     if (entry) originalCompilePixelShader = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShader);
     if (logging()) fprintf(stderr, "[inteltex] iCBE CompilePixelShaderOpenGL %s\n", originalCompilePixelShader ? "hooked" : "NOT hooked");
 }
