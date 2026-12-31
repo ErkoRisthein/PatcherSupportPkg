@@ -658,6 +658,27 @@ static unsigned fixSamplerStateWords(LLVMModuleRef module, Gen &g) {
     return fixed;
 }
 
+// ---- 64-bit lane numbers --------------------------------------------------------------------------------------------
+// The back end takes the wrong lane when a vector's lane is picked or set by a long or ulong only known at run time: such
+// numbers become 32-bit ones. NVAIR_LANE_NUMBER_FIX. (n93, a43)
+static unsigned narrowLaneNumbers(LLVMModuleRef module, Gen &g) {
+    std::vector<std::pair<LLVMValueRef, unsigned>> found;  // the instruction and which operand the number is
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                const unsigned place = LLVMIsAExtractElementInst(inst) ? 1 : LLVMIsAInsertElementInst(inst) ? 2 : 0;
+                LLVMValueRef number = place ? LLVMGetOperand(inst, place) : nullptr;
+                if (number && LLVMTypeOf(number) == g.i64 && !LLVMIsAConstantInt(number)) found.push_back({inst, place});
+            }
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    for (auto &use : found) {
+        LLVMPositionBuilderBefore(b, use.first);
+        LLVMSetOperand(use.first, use.second, LLVMBuildTrunc(b, LLVMGetOperand(use.first, use.second), g.i32, ""));
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)found.size();
+}
+
 // ---- threadgroup bools (IntelAdapter's widenThreadgroupBools) -------------------------------------------------------
 // A value stored to an i1 threadgroup global and read back never arrived on Kepler: such globals become volatile i8
 // (the i1 one stays, unused and renamed: the plugin keeps pointers into the module). NVAIR_THREADGROUP_BOOL_FIX. (a10)
@@ -4378,6 +4399,7 @@ static const ModuleFix kModuleFixes[] = {
     {"NVAIR_INTRINSICS", [](LLVMModuleRef, Gen &g) { return defineMissingIntrinsics(g); }, "[nvair] %u intrinsic(s) given bodies\n", true},
     {"NVAIR_I64_FIX", fixWideInstructions, "[nvair] %u 64-bit instruction(s) rewritten\n", true},
     {"NVAIR_SAMPLER_STATE_FIX", fixSamplerStateWords, "[nvair] %u constexpr sampler(s) in the [2 x i64] form rewritten as i64\n", false},
+    {"NVAIR_LANE_NUMBER_FIX", narrowLaneNumbers, "[nvair] %u 64-bit lane number(s) made 32-bit\n", false},
     {"NVAIR_THREADGROUP_BOOL_FIX", widenThreadgroupBools, "[nvair] %u threadgroup bool(s) widened to i8\n", false},
     {nullptr, fixGradientSamples, "[nvair] %u 3D / cube gradient sample(s) done at their level\n", false},  // NVAIR_GRADIENT_FIX, NVAIR_CUBE_GRADIENT_FIX
     {"NVAIR_NARROW_JOIN_FIX", hideNarrowJoins, "[nvair] %u extended 8/16-bit value(s) at branch joins made opaque\n", false},
