@@ -4435,8 +4435,10 @@ static int storesThatKeepHelperPixels(const char *in, Text *out) {
         ilCopy(&t, i, isApart ? 4 : 0);
         if (isApart) ilPut(&t, ilIndent(line), "endif");
         if (!hasFlag && !strncmp(instruction, "dcl_input_", 10) && strstr(instruction, "_interp(") && (input = strstr(instruction, ") v"))) {
-            const unsigned v = (unsigned)strtoul(input + 3, NULL, 10);
-            ilPut(&t, 0, "umul r%u.x___, v%u.x, v%u.x", flag, v, v);
+            char *parts;  // "v1._yz_": the ones it has
+            const unsigned v = (unsigned)strtoul(input + 3, &parts, 10);
+            const char part = *parts == '.' ? parts[1 + strspn(parts + 1, "_")] : 'x';
+            ilPut(&t, 0, "umul r%u.x___, v%u.%c, v%u.%c", flag, v, part, v, part);
             ilPut(&t, 0, "mov_lit r%u._y__, 0x00000000, 0x00000002, 0x00000000, 0x00000000", flag);
             ilPut(&t, 0, "iand r%u.x___, r%u.x, r%u.y", flag, flag, flag);
             hasFlag = true;
