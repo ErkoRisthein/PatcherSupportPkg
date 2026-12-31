@@ -3096,13 +3096,52 @@ struct MemberLoad {
     std::vector<LLVMValueRef> way;  // the indices to what it loads, after the argument buffer's own; those left out at the end are 0
 };
 static bool isZero(LLVMValueRef value) { return LLVMIsAConstantInt(value) && LLVMConstIntGetZExtValue(value) == 0; }
-static void findMemberLoads(LLVMValueRef pointer, const std::vector<LLVMValueRef> &way, std::vector<MemberLoad> &out) {
+static unsigned fieldAt(LLVMTypeRef type, unsigned long long bytes, LLVMTargetDataRef layout) {
+    unsigned field = 0;
+    while (field + 1 < LLVMCountStructElementTypes(type) && LLVMOffsetOfElement(layout, type, field + 1) <= bytes) field++;
+    return field;
+}
+// Appends the indices to what is `bytes` into a value of this type
+static void appendWayInto(LLVMTypeRef type, unsigned long long bytes, LLVMTargetDataRef layout, std::vector<LLVMValueRef> &way) {
+    for (LLVMTypeRef i32 = LLVMInt32TypeInContext(LLVMGetTypeContext(type));;) {
+        const int kind = LLVMGetTypeKind(type);
+        unsigned index = 0;
+        if (kind == kAbStructKind && LLVMCountStructElementTypes(type)) {
+            index = fieldAt(type, bytes, layout);
+            bytes -= LLVMOffsetOfElement(layout, type, index);
+            type = LLVMStructGetTypeAtIndex(type, index);
+        } else if (kind == kAbArrayKind) {
+            type = LLVMGetElementType(type);
+            const unsigned long long size = LLVMABISizeOfType(layout, type);
+            index = size ? (unsigned)(bytes / size) : 0, bytes -= index * size;
+        } else {
+            return;
+        }
+        way.push_back(LLVMConstInt(i32, index, 0));
+    }
+}
+// The loads through `cast`, which counts from what `way` leads to in elements of another type: 64-bit words, for a texture beside one copied as a number
+static void findLoadsThroughCast(LLVMValueRef cast, unsigned long long bytes, LLVMTypeRef type, LLVMTargetDataRef layout, const std::vector<LLVMValueRef> &way,
+                                 std::vector<MemberLoad> &out) {
+    for (LLVMUseRef u = LLVMGetFirstUse(cast); u; u = LLVMGetNextUse(u)) {
+        LLVMValueRef user = LLVMGetUser(u);
+        if (slotLoad(user, cast)) {
+            std::vector<LLVMValueRef> longer = way;
+            if (bytes) appendWayInto(type, bytes, layout, longer);
+            out.push_back({user, longer});
+        } else if (LLVMIsABitCastInst(user)) {
+            findLoadsThroughCast(user, bytes, type, layout, way, out);
+        } else if (layout && LLVMIsAGetElementPtrInst(user) && LLVMGetOperand(user, 0) == cast && LLVMGetNumOperands(user) == 2 && LLVMIsAConstantInt(LLVMGetOperand(user, 1))) {
+            const unsigned long long size = LLVMABISizeOfType(layout, LLVMGetElementType(LLVMTypeOf(cast)));
+            findLoadsThroughCast(user, bytes + LLVMConstIntGetZExtValue(LLVMGetOperand(user, 1)) * size, type, layout, way, out);
+        }
+    }
+}
+static void findMemberLoads(LLVMValueRef pointer, const std::vector<LLVMValueRef> &way, LLVMTargetDataRef layout, std::vector<MemberLoad> &out) {
     for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
         LLVMValueRef user = LLVMGetUser(u);
         if (slotLoad(user, pointer)) out.push_back({user, way});
-        if (LLVMIsABitCastInst(user))
-            for (LLVMUseRef w = LLVMGetFirstUse(user); w; w = LLVMGetNextUse(w))
-                if (slotLoad(LLVMGetUser(w), user)) out.push_back({LLVMGetUser(w), way});
+        if (LLVMIsABitCastInst(user)) findLoadsThroughCast(user, 0, LLVMGetElementType(LLVMTypeOf(pointer)), layout, way, out);
         if (!LLVMIsAGetElementPtrInst(user) || LLVMGetOperand(user, 0) != pointer) continue;
         std::vector<LLVMValueRef> longer = way;
         LLVMValueRef first = LLVMGetOperand(user, 1);
@@ -3111,7 +3150,7 @@ static void findMemberLoads(LLVMValueRef pointer, const std::vector<LLVMValueRef
             longer.back() = first;
         }
         for (int i = 2; i < LLVMGetNumOperands(user); i++) longer.push_back(LLVMGetOperand(user, i));
-        findMemberLoads(user, longer, out);
+        findMemberLoads(user, longer, layout, out);
     }
 }
 // Whether `way` leads to what is at `path`. With `index`, `path` leads to an array, and *index is the place in it, null for the first one.
@@ -3387,11 +3426,12 @@ static LLVMValueRef pickedPlace(const std::vector<LLVMValueRef> &way, const Argu
     LLVMValueRef place = nullptr;
     return isInPointerArray(slot) && leadsTo(way, {slot.path[0], slot.path[1]}, &place) && place && !LLVMIsAConstantInt(place) ? place : nullptr;
 }
-static std::vector<HiddenLoad> hiddenLoads(const std::vector<ArgumentBuffer> &buffers, std::vector<ArgumentBufferSlot> &slots, const std::vector<ArgumentBufferSlot *> &arrays) {
+static std::vector<HiddenLoad> hiddenLoads(const std::vector<ArgumentBuffer> &buffers, std::vector<ArgumentBufferSlot> &slots, const std::vector<ArgumentBufferSlot *> &arrays,
+                                           LLVMTargetDataRef layout) {
     std::vector<HiddenLoad> hidden;
     for (const ArgumentBuffer &b : buffers) {
         std::vector<MemberLoad> loads;
-        if (b.param) findMemberLoads(b.param, {}, loads);
+        if (b.param) findMemberLoads(b.param, {}, layout, loads);
         for (const MemberLoad &l : loads) {
             HiddenLoad found = {l.inst, nullptr, {}};
             for (ArgumentBufferSlot &s : slots) {
@@ -3457,7 +3497,7 @@ static bool hideMembers(LLVMModuleRef module, LLVMValueRef node, std::vector<Arg
     std::vector<ArgumentBufferSlot *> placed;  // an array that doesn't fit is left as it was
     for (ArgumentBufferSlot &array : arrays)
         if (indices.placeArray(array)) placed.push_back(&array);
-    const std::vector<HiddenLoad> loads = hiddenLoads(buffers, slots, placed);
+    const std::vector<HiddenLoad> loads = hiddenLoads(buffers, slots, placed, layout);
     if (loads.empty()) return false;
     std::vector<ArgumentBufferSlot *> hidden;  // slots that get a parameter, in parameter order
     for (const HiddenLoad &l : loads)
@@ -3512,6 +3552,349 @@ static bool hideMembers(LLVMModuleRef module, LLVMValueRef node, std::vector<Arg
     return true;
 }
 
+// `c ? g.a : g.b`, or an if and else, is a choice between the members' addresses, and what is loaded there can't be a hidden parameter (i153). Each member is
+// loaded instead, and the choice made between what they hold: constant memory may be read in advance.
+namespace choices {
+static bool isChoice(LLVMValueRef v);
+static bool isStep(LLVMValueRef v);
+static bool pointsNowhere(LLVMValueRef v);
+template <typename Visit>
+static void eachSource(LLVMValueRef v, Visit visit);
+}  // namespace choices
+class ChosenMember {
+public:
+    ChosenMember(LLVMBuilderRef builder, LLVMValueRef load) : b(builder), load(load) {}
+    bool isKnown() const { return canLoadBefore() || canLoadByNumber(); }  // and chosen at all
+    void replace() {
+        LLVMReplaceAllUsesWith(load, canLoadBefore() ? valueAt(LLVMGetOperand(load, 0), {}, load) : valueByNumber());
+        LLVMInstructionEraseFromParent(load);
+    }
+
+private:
+    enum { kMostMembers = 16, kDeepest = 32, kIntEQ = 32 };
+    struct Way { LLVMValueRef start; std::vector<LLVMValueRef> steps; };  // the last step first
+    LLVMBuilderRef b;
+    LLVMValueRef load;
+
+    bool canLoadBefore() const {
+        unsigned found = 0;
+        return isKnownAt(LLVMGetOperand(load, 0), true, 0, found) && found > 1;
+    }
+    bool canLoadByNumber() const {
+        std::vector<Way> ways;
+        return findWays(LLVMGetOperand(load, 0), {}, false, ways) && ways.size() > 1;
+    }
+    static bool isConstantStep(LLVMValueRef step) {
+        for (int i = 1, n = LLVMIsAGetElementPtrInst(step) ? LLVMGetNumOperands(step) : 0; i < n; i++)
+            if (!LLVMIsAConstant(LLVMGetOperand(step, i))) return false;
+        return true;
+    }
+    static bool isKnownAt(LLVMValueRef address, bool isFixed, unsigned depth, unsigned &found) {  // isFixed: a block before it can take the same steps
+        if (depth > kDeepest) return false;  // a loop's
+        if (choices::isStep(address)) {
+            const bool isLast = !leadsToChoice(address);
+            return isLast ? ++found <= kMostMembers : isKnownAt(LLVMGetOperand(address, 0), isFixed && isConstantStep(address), depth + 1, found);
+        }
+        if (LLVMIsASelectInst(address)) return isKnownAt(LLVMGetOperand(address, 1), isFixed, depth + 1, found) && isKnownAt(LLVMGetOperand(address, 2), isFixed, depth + 1, found);
+        if (!LLVMIsAPHINode(address)) return ++found <= kMostMembers;
+        for (unsigned i = 0, n = LLVMCountIncoming(address); i < n; i++)
+            if (!isFixed || !isKnownAt(LLVMGetIncomingValue(address, i), isFixed, depth + 1, found)) return false;
+        return true;
+    }
+    static bool leadsToChoice(LLVMValueRef address) {
+        while (choices::isStep(address)) address = LLVMGetOperand(address, 0);
+        return choices::isChoice(address);
+    }
+    // What the load finds at `address` after `steps`, the last one first
+    LLVMValueRef valueAt(LLVMValueRef address, std::vector<LLVMValueRef> steps, LLVMValueRef before) {
+        while (choices::isStep(address) && leadsToChoice(address)) steps.push_back(address), address = LLVMGetOperand(address, 0);
+        if (LLVMIsASelectInst(address)) {
+            LLVMValueRef first = valueAt(LLVMGetOperand(address, 1), steps, before), second = valueAt(LLVMGetOperand(address, 2), steps, before);
+            LLVMPositionBuilderBefore(b, before);
+            return LLVMBuildSelect(b, LLVMGetOperand(address, 0), first, second, "");
+        }
+        if (LLVMIsAPHINode(address)) {
+            LLVMPositionBuilderBefore(b, address);
+            LLVMValueRef phi = LLVMBuildPhi(b, LLVMTypeOf(load), "");
+            std::map<LLVMBasicBlockRef, LLVMValueRef> valueFrom;  // a switch comes from one block several times, always with the same value
+            for (unsigned i = 0, n = LLVMCountIncoming(address); i < n; i++) {
+                LLVMBasicBlockRef from = LLVMGetIncomingBlock(address, i);
+                if (!valueFrom.count(from)) valueFrom[from] = valueAt(LLVMGetIncomingValue(address, i), steps, LLVMGetBasicBlockTerminator(from));
+                LLVMAddIncoming(phi, &valueFrom[from], &from, 1);
+            }
+            return phi;
+        }
+        return choices::pointsNowhere(address) ? LLVMGetUndef(LLVMTypeOf(load)) : loadAfter(steps, address, before);
+    }
+    // After a branch a variable may pick from what was chosen in it, as in `s = &g.a; if (c) s = &g.b; s->list[i]`. Its number isn't known in the branch, so all are loaded
+    // where the load was, and the one that the branch has numbered is taken. That takes starts and steps that are known there.
+    static bool findWays(LLVMValueRef address, std::vector<LLVMValueRef> steps, bool isBeforeBranch, std::vector<Way> &ways, unsigned depth = 0) {
+        for (; choices::isStep(address); address = LLVMGetOperand(address, 0)) {
+            if (isBeforeBranch && !isConstantStep(address)) return false;
+            steps.push_back(address);
+        }
+        if (!choices::isChoice(address)) {
+            ways.push_back({address, steps});
+            return LLVMIsAArgument(address) && ways.size() <= kMostMembers;
+        }
+        bool isFound = depth < kDeepest;
+        choices::eachSource(address, [&](LLVMValueRef source) { isFound = isFound && findWays(source, steps, isBeforeBranch || LLVMIsAPHINode(address), ways, depth + 1); });
+        return isFound;
+    }
+    LLVMValueRef numberOf(LLVMValueRef address, unsigned &next) {  // among the ways, in the same order
+        LLVMTypeRef i32 = LLVMInt32TypeInContext(LLVMGetTypeContext(LLVMTypeOf(load)));
+        while (choices::isStep(address)) address = LLVMGetOperand(address, 0);
+        if (!choices::isChoice(address)) return LLVMConstInt(i32, next++, 0);
+        if (LLVMIsASelectInst(address)) {
+            LLVMValueRef first = numberOf(LLVMGetOperand(address, 1), next), second = numberOf(LLVMGetOperand(address, 2), next);
+            LLVMPositionBuilderBefore(b, address);
+            return LLVMBuildSelect(b, LLVMGetOperand(address, 0), first, second, "");
+        }
+        LLVMPositionBuilderBefore(b, address);
+        LLVMValueRef phi = LLVMBuildPhi(b, i32, "");
+        std::map<LLVMBasicBlockRef, LLVMValueRef> numberFrom;
+        for (unsigned i = 0, n = LLVMCountIncoming(address); i < n; i++) {
+            LLVMBasicBlockRef from = LLVMGetIncomingBlock(address, i);
+            LLVMValueRef number = numberOf(LLVMGetIncomingValue(address, i), next);
+            LLVMAddIncoming(phi, &numberFrom.emplace(from, number).first->second, &from, 1);
+        }
+        return phi;
+    }
+    LLVMValueRef valueByNumber() {
+        std::vector<Way> ways;
+        findWays(LLVMGetOperand(load, 0), {}, false, ways);
+        unsigned next = 0;
+        LLVMValueRef number = numberOf(LLVMGetOperand(load, 0), next), value = nullptr;
+        for (unsigned k = 0; k < ways.size(); k++) {
+            LLVMValueRef one = loadAfter(ways[k].steps, ways[k].start, load);
+            value = value ? LLVMBuildSelect(b, LLVMBuildICmp(b, kIntEQ, number, LLVMConstInt(LLVMTypeOf(number), k, 0), ""), one, value, "") : one;
+        }
+        return value;
+    }
+    LLVMValueRef loadAfter(const std::vector<LLVMValueRef> &steps, LLVMValueRef address, LLVMValueRef before) {
+        for (size_t k = steps.size(); k-- > 0;) address = copyOf(steps[k], address, before);
+        return copyOf(load, address, before);
+    }
+    LLVMValueRef copyOf(LLVMValueRef inst, LLVMValueRef from, LLVMValueRef before) {
+        LLVMValueRef copy = LLVMInstructionClone(inst);
+        LLVMSetOperand(copy, 0, from);
+        LLVMPositionBuilderBefore(b, before);
+        LLVMInsertIntoBuilder(b, copy);
+        return copy;
+    }
+};
+// Whether `address` is in one of `buffers`, or in an argument buffer that a member of theirs points to, whatever is chosen on the way
+static bool isInArgumentBuffers(const std::vector<ArgumentBuffer> &buffers, LLVMValueRef address) {
+    std::vector<LLVMValueRef> open = {address};
+    std::set<LLVMValueRef> seen;
+    bool isFound = false;
+    while (!open.empty()) {
+        LLVMValueRef v = open.back();
+        open.pop_back();
+        if (!seen.insert(v).second || choices::pointsNowhere(v)) continue;
+        if (choices::isChoice(v) || choices::isStep(v)) choices::eachSource(v, [&](LLVMValueRef source) { open.push_back(source); });
+        else if (LLVMIsALoadInst(v)) open.push_back(LLVMGetOperand(v, 0));
+        else if (std::any_of(buffers.begin(), buffers.end(), [&](const ArgumentBuffer &buffer) { return buffer.param == v; })) isFound = true;
+        else return false;
+    }
+    return isFound;
+}
+static LLVMValueRef onlySourceOf(LLVMValueRef choice) {  // null if there are several
+    LLVMValueRef only = nullptr;
+    bool isOne = true;
+    choices::eachSource(choice, [&](LLVMValueRef source) {
+        if (source == choice) return;
+        isOne &= !only || source == only;
+        only = source;
+    });
+    return isOne ? only : nullptr;
+}
+// Choices between a pointer and itself, and casts there and back: the members' hidden parameters leave such, and they hide what a load reads
+static void dropDetours(LLVMValueRef function) {
+    for (bool isChanged = true; isChanged;) {
+        isChanged = false;
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(function); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb), next; inst; inst = next) {
+                next = LLVMGetNextInstruction(inst);
+                LLVMValueRef same = nullptr;
+                if (LLVMGetTypeKind(LLVMTypeOf(inst)) != kAbPointerKind) continue;
+                if (choices::isChoice(inst)) same = onlySourceOf(inst);
+                else if (LLVMIsABitCastInst(inst) && LLVMIsABitCastInst(LLVMGetOperand(inst, 0))) same = LLVMGetOperand(LLVMGetOperand(inst, 0), 0);
+                if (!same || LLVMTypeOf(same) != LLVMTypeOf(inst)) continue;
+                LLVMReplaceAllUsesWith(inst, same);
+                LLVMInstructionEraseFromParent(inst);
+                isChanged = true;
+            }
+    }
+}
+// A choice between neighbors, `c ? g.a : g.b`, may come as a computed place among the argument buffer's 64-bit words. It becomes a choice between the words
+// that hold what the load is used as.
+class ComputedWords {
+public:
+    ComputedWords(LLVMBuilderRef builder, LLVMTargetDataRef dataLayout) : b(builder), layout(dataLayout) {}
+    void nameAll(LLVMValueRef function, const std::vector<ArgumentBuffer> &buffers) {
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(function); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                LLVMValueRef step = LLVMIsALoadInst(inst) ? LLVMGetOperand(inst, 0) : nullptr;
+                if (step && slotLoad(inst, step) && countsWords(step) && isInArgumentBuffers(buffers, step)) chooseWord(inst, step);
+            }
+    }
+
+private:
+    enum { kWordSize = 8, kMostWords = 16, kIntEQ = 32 };
+    LLVMBuilderRef b;
+    LLVMTargetDataRef layout;
+
+    bool countsWords(LLVMValueRef step) const {
+        return LLVMIsAGetElementPtrInst(step) && LLVMGetNumOperands(step) == 2 && !LLVMIsAConstantInt(LLVMGetOperand(step, 1)) && LLVMIsABitCastInst(LLVMGetOperand(step, 0)) &&
+               LLVMABISizeOfType(layout, LLVMGetElementType(LLVMTypeOf(step))) == kWordSize;
+    }
+    static LLVMTypeRef usedAs(LLVMValueRef value, std::set<LLVMValueRef> &seen) {  // the type of the texture or pointer that a number is made into
+        if (LLVMGetTypeKind(LLVMTypeOf(value)) == kAbPointerKind) return LLVMTypeOf(value);
+        if (!seen.insert(value).second) return nullptr;
+        LLVMTypeRef type = nullptr;
+        for (LLVMUseRef u = LLVMGetFirstUse(value); u && !type; u = LLVMGetNextUse(u))
+            if (LLVMValueRef user = LLVMGetUser(u); LLVMIsAIntToPtrInst(user) || choices::isChoice(user)) type = usedAs(user, seen);
+        return type;
+    }
+    void chooseWord(LLVMValueRef load, LLVMValueRef step) {
+        LLVMValueRef start = LLVMGetOperand(step, 0), place = LLVMGetOperand(step, 1);
+        LLVMTypeRef held = LLVMGetElementType(LLVMTypeOf(LLVMGetOperand(start, 0)));
+        std::set<LLVMValueRef> seen;
+        LLVMTypeRef wanted = usedAs(load, seen);
+        if (!wanted || LLVMGetTypeKind(held) != kAbStructKind) return;
+        std::vector<unsigned long long> words;
+        for (unsigned long long word = 0; word < LLVMABISizeOfType(layout, held) / kWordSize; word++)
+            if (typeAt(held, word * kWordSize) == wanted) words.push_back(word);
+        if (words.empty() || words.size() > kMostWords) return;
+        LLVMPositionBuilderBefore(b, load);
+        LLVMValueRef address = nullptr;
+        for (unsigned long long word : words) {
+            LLVMValueRef number = LLVMConstInt(LLVMTypeOf(place), word, 0), at = LLVMBuildGEP(b, start, &number, 1, "");
+            address = address ? LLVMBuildSelect(b, LLVMBuildICmp(b, kIntEQ, place, number, ""), at, address, "") : at;
+        }
+        LLVMSetOperand(load, 0, address);
+    }
+    LLVMTypeRef typeAt(LLVMTypeRef type, unsigned long long bytes) const {  // null inside of something
+        for (;;) {
+            const int kind = LLVMGetTypeKind(type);
+            if (kind == kAbStructKind && LLVMCountStructElementTypes(type)) {
+                const unsigned field = fieldAt(type, bytes, layout);
+                bytes -= LLVMOffsetOfElement(layout, type, field), type = LLVMStructGetTypeAtIndex(type, field);
+            } else if (const unsigned long long size = kind == kAbArrayKind ? LLVMABISizeOfType(layout, LLVMGetElementType(type)) : 0) {
+                if (bytes / size >= LLVMGetArrayLength(type)) return nullptr;
+                bytes %= size, type = LLVMGetElementType(type);
+            } else {
+                return bytes ? nullptr : type;
+            }
+        }
+    }
+};
+static std::vector<LLVMValueRef> loadsOfChosenMembers(LLVMBuilderRef b, LLVMValueRef function, const std::vector<ArgumentBuffer> &buffers) {
+    enum { kConstantMemory = 2 };
+    std::vector<LLVMValueRef> loads;
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(function); bb; bb = LLVMGetNextBasicBlock(bb))
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+            if (!LLVMIsALoadInst(inst) || LLVMGetPointerAddressSpace(LLVMTypeOf(LLVMGetOperand(inst, 0))) != kConstantMemory) continue;
+            LLVMValueRef address = LLVMGetOperand(inst, 0);
+            if (slotLoad(inst, address) && ChosenMember(b, inst).isKnown() && isInArgumentBuffers(buffers, address)) loads.push_back(inst);
+        }
+    return loads;
+}
+static void loadBeforeChoices(const std::vector<ArgumentBuffer> &buffers, LLVMTargetDataRef layout) {
+    enum { kMostNested = 8 };
+    const auto isRead = [](const ArgumentBuffer &buffer) { return buffer.param != nullptr; };
+    const auto read = std::find_if(buffers.begin(), buffers.end(), isRead);
+    if (disabled("INTEL_CHOSEN_MEMBER_FIX") || read == buffers.end()) return;
+    LLVMValueRef function = LLVMGetParamParent(read->param);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetTypeContext(LLVMTypeOf(function)));
+    size_t count = 0;
+    for (int round = 0; round < kMostNested; round++) {  // a chosen argument buffer's members are chosen in the next round
+        dropDetours(function);
+        if (layout) ComputedWords(b, layout).nameAll(function, buffers);
+        const std::vector<LLVMValueRef> loads = loadsOfChosenMembers(b, function, buffers);
+        if (loads.empty()) break;
+        for (LLVMValueRef load : loads) ChosenMember(b, load).replace();
+        count += loads.size();
+    }
+    LLVMDisposeBuilder(b);
+    if (count && logging()) fprintf(stderr, "[inteltex] %zu load(s) from a chosen member of an argument buffer done for each member\n", count);
+}
+
+// The front end copies textures and samplers as numbers, and chooses between those. Where one number took part in two choices, the function didn't build.
+// The choice is made between the textures instead. (splitMixedChoices does this for the elements of arrays.)
+class HandleChoices {
+public:
+    explicit HandleChoices(LLVMBuilderRef builder) : b(builder) {}
+    unsigned chooseHandles(LLVMValueRef function) {
+        std::vector<LLVMValueRef> handles;
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(function); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                std::set<LLVMValueRef> seen;
+                if (LLVMIsAIntToPtrInst(inst) && choices::isChoice(LLVMGetOperand(inst, 0)) && isMadeOfHandles(LLVMGetOperand(inst, 0), LLVMTypeOf(inst), seen)) handles.push_back(inst);
+            }
+        for (LLVMValueRef handle : handles) {
+            LLVMValueRef number = LLVMGetOperand(handle, 0);
+            LLVMReplaceAllUsesWith(handle, handleOf(number, LLVMTypeOf(handle)));
+            LLVMInstructionEraseFromParent(handle);
+        }
+        return (unsigned)handles.size();
+    }
+
+private:
+    LLVMBuilderRef b;
+    std::map<LLVMValueRef, LLVMValueRef> handleOfNumber;  // of choices
+
+    static bool isMadeOfHandles(LLVMValueRef number, LLVMTypeRef type, std::set<LLVMValueRef> &seen) {
+        if (!seen.insert(number).second || LLVMIsUndef(number)) return true;
+        if (LLVMIsAPtrToIntInst(number)) return LLVMTypeOf(LLVMGetOperand(number, 0)) == type && LLVMIsAArgument(LLVMGetOperand(number, 0));
+        bool isMade = choices::isChoice(number);
+        if (isMade) choices::eachSource(number, [&](LLVMValueRef source) { isMade = isMade && isMadeOfHandles(source, type, seen); });
+        return isMade;
+    }
+    LLVMValueRef handleOf(LLVMValueRef number, LLVMTypeRef type) {
+        if (LLVMIsUndef(number)) return LLVMGetUndef(type);
+        if (LLVMIsAPtrToIntInst(number)) return LLVMGetOperand(number, 0);
+        const auto known = handleOfNumber.find(number);
+        if (known != handleOfNumber.end()) return known->second;
+        if (LLVMIsASelectInst(number)) {
+            LLVMValueRef first = handleOf(LLVMGetOperand(number, 1), type), second = handleOf(LLVMGetOperand(number, 2), type);
+            LLVMPositionBuilderBefore(b, number);
+            return handleOfNumber[number] = LLVMBuildSelect(b, LLVMGetOperand(number, 0), first, second, "");
+        }
+        LLVMPositionBuilderBefore(b, number);
+        LLVMValueRef phi = handleOfNumber[number] = LLVMBuildPhi(b, type, "");  // known before its sources: a loop's lead back here
+        for (unsigned i = 0, n = LLVMCountIncoming(number); i < n; i++) {
+            LLVMValueRef source = handleOf(LLVMGetIncomingValue(number, i), type);
+            LLVMBasicBlockRef from = LLVMGetIncomingBlock(number, i);
+            LLVMAddIncoming(phi, &source, &from, 1);
+        }
+        return phi;
+    }
+};
+// Addresses and numbers that nothing uses any more: later steps take them for uses of a texture
+static void dropUnusedWays(LLVMValueRef function) {
+    for (bool isChanged = true; isChanged;) {
+        isChanged = false;
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(function); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb), next; inst; inst = next) {
+                next = LLVMGetNextInstruction(inst);
+                const bool isWay = choices::isChoice(inst) || choices::isStep(inst) || LLVMIsAPtrToIntInst(inst) || LLVMIsAIntToPtrInst(inst);
+                if (!isWay || LLVMGetFirstUse(inst)) continue;
+                LLVMInstructionEraseFromParent(inst);
+                isChanged = true;
+            }
+    }
+}
+static void chooseHandles(LLVMValueRef function) {
+    if (disabled("INTEL_CHOSEN_MEMBER_FIX")) return;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetTypeContext(LLVMTypeOf(function)));
+    const unsigned count = HandleChoices(b).chooseHandles(function);
+    dropUnusedWays(function);
+    LLVMDisposeBuilder(b);
+    if (count && logging()) fprintf(stderr, "[inteltex] %u choice(s) between textures' or samplers' numbers made between them\n", count);
+}
+
 static unsigned ivbArgumentBuffers(LLVMModuleRef module) {
     if (disabled("INTEL_IVB_ARGUMENT_BUFFER_FIX")) return 0;
     inlineArgumentBufferCallees(module);
@@ -3526,7 +3909,11 @@ static unsigned ivbArgumentBuffers(LLVMModuleRef module) {
         if (!strcmp(entry.list, "air.vertex")) indices.lowest[kSlotBuffer] = 17;
         if (!readArguments(function, metadataOperands(entry.operands[2]), buffers, indices)) return;
         bool isChanged = false;
-        while (!buffers.empty() && hideMembers(module, entry.node, buffers, indices, layout)) isChanged = true;
+        for (bool isHidden = true; isHidden && !buffers.empty(); isChanged |= isHidden) {
+            loadBeforeChoices(buffers, layout);
+            isHidden = hideMembers(module, entry.node, buffers, indices, layout);
+        }
+        if (isChanged) chooseHandles(metadataOperands(entry.node)[0]);  // the one with the hidden parameters
         rewritten += isChanged;
     });
     if (layout) LLVMDisposeTargetData(layout);
