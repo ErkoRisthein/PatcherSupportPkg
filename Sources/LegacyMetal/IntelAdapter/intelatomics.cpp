@@ -8999,7 +8999,18 @@ static void dropHandleCopies(LLVMBuilderRef b, LLVMValueRef f) {
         LLVMInstructionEraseFromParent(copy.variable);
     }
 }
-struct ArrayCopy { LLVMValueRef variable, array = nullptr; std::set<unsigned long long> places; std::vector<LLVMValueRef> loads, writes; };  // writes: and lifetime marks
+struct ArrayCopy { LLVMValueRef variable, array = nullptr; std::set<unsigned long long> words; std::vector<LLVMValueRef> loads, writes; };  // writes: and lifetime marks
+enum { kCopiedWord = 4, kWordsOfHandle = 2 };  // the front end copies an array as handles, or in halves of them
+struct ArrayPart { LLVMValueRef array = nullptr; unsigned long long at = 0; unsigned words = 0; };  // at: in bytes
+static ArrayPart partOfHandleArray(choices::Offsets &offsets, LLVMValueRef v) {  // what v was loaded from, if that is a fixed place in such an array
+    LLVMValueRef address = LLVMIsALoadInst(v) ? LLVMGetOperand(v, 0) : nullptr, array = address;
+    while (array && choices::isStep(array)) array = LLVMGetOperand(array, 0);
+    if (!array || !isHandleArray(array)) return {};
+    const bool isHalf = LLVMGetTypeKind(LLVMTypeOf(v)) == kTypeKindInteger && LLVMGetIntTypeWidth(LLVMTypeOf(v)) == 8 * kCopiedWord;
+    LLVMValueRef at = offsets.bytesInto(address);
+    if (!(isHalf || loadsHandle(v)) || !LLVMIsAConstantInt(at)) return {};
+    return {array, LLVMConstIntGetZExtValue(at), isHalf ? 1u : kWordsOfHandle};
+}
 static bool isOnlyLoadedFrom(LLVMValueRef pointer, std::set<LLVMValueRef> &seen) {  // also through choices and steps
     if (!seen.insert(pointer).second) return true;
     for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
@@ -9012,7 +9023,6 @@ static bool isOnlyLoadedFrom(LLVMValueRef pointer, std::set<LLVMValueRef> &seen)
 enum class Choices { kEndTheSearch, kMayLoadToo };
 // false if anything but elements of one array, each at its own place, is put there
 static bool followArrayCopy(choices::Offsets &offsets, LLVMValueRef pointer, ArrayCopy &copy, Choices picked = Choices::kEndTheSearch) {
-    constexpr unsigned kHandleSize = 8;
     for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
         LLVMValueRef user = LLVMGetUser(u);
         if (loadsHandle(user)) copy.loads.push_back(user);
@@ -9022,22 +9032,26 @@ static bool followArrayCopy(choices::Offsets &offsets, LLVMValueRef pointer, Arr
         } else if (std::set<LLVMValueRef> seen; picked == Choices::kMayLoadToo && choices::isChoice(user)) {
             if (!isOnlyLoadedFrom(user, seen)) return false;
         } else {
-            LLVMValueRef element = LLVMIsAStoreInst(user) && LLVMGetOperand(user, 1) == pointer ? elementOfHandleArray(LLVMGetOperand(user, 0)) : nullptr;
-            LLVMValueRef array = element ? LLVMGetOperand(element, 0) : nullptr;
-            if (!array || (copy.array && copy.array != array)) return false;
-            const unsigned long long place = placeOfHandle(LLVMGetOperand(user, 0));
-            if (!offsets.isAt(pointer, place * kHandleSize)) return false;
-            copy.array = array, copy.places.insert(place), copy.writes.push_back(user);
+            const ArrayPart part = LLVMIsAStoreInst(user) && LLVMGetOperand(user, 1) == pointer ? partOfHandleArray(offsets, LLVMGetOperand(user, 0)) : ArrayPart{};
+            if (!part.array || (copy.array && copy.array != part.array) || !offsets.isAt(pointer, part.at)) return false;
+            for (unsigned k = 0; k < part.words; k++) copy.words.insert(part.at / kCopiedWord + k);
+            copy.array = part.array, copy.writes.push_back(user);
         }
     }
     return true;
 }
 static bool isWhole(const ArrayCopy &copy) {
-    return copy.array && copy.places.size() == LLVMGetArrayLength(LLVMGetElementType(LLVMTypeOf(copy.array)));
+    return copy.array && copy.words.size() == kWordsOfHandle * LLVMGetArrayLength(LLVMGetElementType(LLVMTypeOf(copy.array)));
 }
 static void eraseWithSteps(LLVMValueRef pointer) {
     while (LLVMUseRef use = LLVMGetFirstUse(pointer)) eraseWithSteps(LLVMGetUser(use));
     LLVMInstructionEraseFromParent(pointer);
+}
+static void eraseUnusedLoad(LLVMValueRef load) {  // and the steps to its address
+    for (LLVMValueRef inst = load, from; (LLVMIsALoadInst(inst) || choices::isStep(inst)) && !LLVMGetFirstUse(inst); inst = from) {
+        from = LLVMGetOperand(inst, 0);
+        LLVMInstructionEraseFromParent(inst);
+    }
 }
 // `load` may have loaded the handle as a number. In vertex and fragment functions the plugin takes a texture made from one for a writable one.
 static void replaceHandleLoad(LLVMBuilderRef b, LLVMValueRef load, LLVMValueRef handle) {
@@ -9089,12 +9103,126 @@ static unsigned dropArrayCopies(LLVMBuilderRef b, LLVMTargetDataRef layout, LLVM
             if (LLVMIsAAllocaInst(inst) && followArrayCopy(offsets, inst, copy) && isWhole(copy))
                 copies.push_back(copy);
         }
+    std::set<LLVMValueRef> copied;
     for (const ArrayCopy &copy : copies) {
         for (LLVMValueRef load : copy.loads) replaceHandleLoad(b, load, offsets.elementFor(load, copy.array));
-        for (LLVMValueRef write : copy.writes) LLVMInstructionEraseFromParent(write);
+        for (LLVMValueRef write : copy.writes) {
+            if (LLVMIsAStoreInst(write)) copied.insert(LLVMGetOperand(write, 0));
+            LLVMInstructionEraseFromParent(write);
+        }
     }
     for (const ArrayCopy &copy : copies) eraseWithSteps(copy.variable);  // last: `offsets` knows the steps by their addresses
+    for (LLVMValueRef load : copied) eraseUnusedLoad(load);
     return (unsigned)copies.size();
+}
+// A variable with an array's textures in another order (`t[0] = u[1]; t[1] = u[0]; t[i].write(...)`): writes went to the texture of any thread. Such a variable
+// holds the elements' numbers instead, and what is loaded from it is loaded from the array at that number. (n113)
+class ReorderedArray {
+public:
+    ReorderedArray(LLVMBuilderRef builder, LLVMTargetDataRef dataLayout, choices::Offsets &pointerOffsets, LLVMValueRef alloca)
+        : b(builder), layout(dataLayout), offsets(pointerOffsets), variable(alloca), i32(LLVMInt32TypeInContext(LLVMGetTypeContext(LLVMTypeOf(alloca)))) {}
+    bool isKnown() {  // and read at a place that isn't fixed
+        const bool isRead = follow(variable) && array && !loads.empty();
+        return isRead && !std::all_of(loads.begin(), loads.end(), [&](LLVMValueRef load) { return LLVMIsAConstantInt(offsets.bytesInto(LLVMGetOperand(load, 0))); });
+    }
+    void holdNumbers() {
+        enum { kHandleSize = kWordsOfHandle * kCopiedWord };
+        LLVMPositionBuilderBefore(b, variable);
+        const unsigned count = (unsigned)(LLVMABISizeOfType(layout, LLVMGetElementType(LLVMTypeOf(variable))) / kHandleSize);
+        numbers = LLVMBuildAlloca(b, LLVMArrayType(i32, count), "");
+        for (LLVMValueRef write : writes) {
+            LLVMValueRef from = elementNumber(LLVMGetOperand(loadBehind(LLVMGetOperand(write, 0)), 0), write);
+            LLVMBuildStore(b, from, placeOf(LLVMGetOperand(write, 1), write));
+        }
+        for (LLVMValueRef load : loads) {
+            LLVMValueRef place = placeOf(LLVMGetOperand(load, 0), load), first = LLVMConstInt(i32, 0, false), element[] = {first, LLVMBuildLoad(b, place, "")};
+            replaceHandleLoad(b, load, LLVMBuildLoad(b, LLVMBuildInBoundsGEP(b, array, element, 2, ""), ""));
+        }
+        for (LLVMValueRef write : writes) LLVMInstructionEraseFromParent(write);
+    }
+
+private:
+    LLVMBuilderRef b;
+    LLVMTargetDataRef layout;
+    choices::Offsets &offsets;
+    LLVMValueRef variable, array = nullptr, numbers = nullptr;
+    LLVMTypeRef i32;
+    std::vector<LLVMValueRef> loads, writes;
+    std::set<LLVMValueRef> seen;
+
+    enum { kICmp = 42 };
+    static LLVMValueRef loadBehind(LLVMValueRef v) {
+        while (LLVMIsAPtrToIntInst(v) || LLVMIsAIntToPtrInst(v)) v = LLVMGetOperand(v, 0);
+        return v;
+    }
+    static bool isNullTexture(LLVMValueRef v) { return LLVMIsACallInst(v) && coherent::hasPrefix(calledName(v), "air.get_null_"); }
+    static bool asksForNull(LLVMValueRef handle) {
+        for (LLVMUseRef u = LLVMGetFirstUse(handle); u; u = LLVMGetNextUse(u)) {
+            LLVMValueRef user = LLVMGetUser(u);
+            if (LLVMIsACallInst(user) ? coherent::hasPrefix(calledName(user), "air.is_null_") : LLVMIsAIntToPtrInst(user) && asksForNull(user)) return true;
+        }
+        return false;
+    }
+    bool follow(LLVMValueRef pointer) {
+        if (!seen.insert(pointer).second) return true;
+        for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
+            LLVMValueRef user = LLVMGetUser(u);
+            if (isLifetimeMark(user) || LLVMGetInstructionOpcode(user) == kICmp) continue;
+            if (loadsHandle(user) && !asksForNull(user)) loads.push_back(user);
+            else if (choices::isStep(user)) {
+                if (!follow(user)) return false;
+            } else if (choices::isChoice(user)) {  // maybe with other variables or arrays
+                if (!isOnlyEmptied(user)) return false;
+            } else if (!LLVMIsAStoreInst(user) || LLVMGetOperand(user, 1) != pointer || !takes(user)) return false;
+        }
+        return true;
+    }
+    bool isOnlyEmptied(LLVMValueRef pointer) {  // the loop that puts none into each element of a new variable
+        if (!seen.insert(pointer).second) return true;
+        for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
+            LLVMValueRef user = LLVMGetUser(u);
+            const bool isWay = choices::isStep(user) || choices::isChoice(user);
+            const bool isEmptied = LLVMIsAStoreInst(user) && LLVMGetOperand(user, 1) == pointer && isNullTexture(LLVMGetOperand(user, 0));
+            if (LLVMGetInstructionOpcode(user) != kICmp && !isEmptied && !(isWay && isOnlyEmptied(user))) return false;
+        }
+        return true;
+    }
+    bool takes(LLVMValueRef write) {  // an element of the one array; the textures that a new variable gets first are none
+        LLVMValueRef load = loadBehind(LLVMGetOperand(write, 0)), address = LLVMIsALoadInst(load) ? LLVMGetOperand(load, 0) : nullptr;
+        if (isNullTexture(load)) return true;
+        const std::vector<LLVMValueRef> from = address ? choices::buffersOf(address) : std::vector<LLVMValueRef>();
+        if (from.size() != 1 || !isHandleArray(from[0]) || (array && array != from[0])) return false;
+        if (!loadsHandle(load) && !isSameHalf(load, write)) return false;
+        array = from[0], writes.push_back(write);
+        return true;
+    }
+    bool isSameHalf(LLVMValueRef load, LLVMValueRef write) {
+        const ArrayPart part = partOfHandleArray(offsets, load);
+        LLVMValueRef to = offsets.bytesInto(LLVMGetOperand(write, 1));
+        return part.words == 1 && LLVMIsAConstantInt(to) && LLVMConstIntGetZExtValue(to) % (kWordsOfHandle * kCopiedWord) == part.at % (kWordsOfHandle * kCopiedWord);
+    }
+    LLVMValueRef elementNumber(LLVMValueRef address, LLVMValueRef before) {
+        enum { kHandleShift = 3 };  // a handle has 8 bytes
+        LLVMValueRef bytes = offsets.bytesInto(address);
+        LLVMPositionBuilderBefore(b, before);
+        return LLVMBuildLShr(b, bytes, LLVMConstInt(i32, kHandleShift, false), "");
+    }
+    LLVMValueRef placeOf(LLVMValueRef pointer, LLVMValueRef before) {
+        LLVMValueRef indices[] = {LLVMConstInt(i32, 0, false), elementNumber(pointer, before)};
+        return LLVMBuildInBoundsGEP(b, numbers, indices, 2, "");
+    }
+};
+static unsigned numberReorderedArrays(LLVMBuilderRef b, LLVMTargetDataRef layout, LLVMValueRef f) {
+    choices::Offsets offsets(b, layout, LLVMGetTypeContext(LLVMTypeOf(f)));
+    std::vector<ReorderedArray> arrays;
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+            if (!LLVMIsAAllocaInst(inst)) continue;
+            ReorderedArray array(b, layout, offsets, inst);
+            if (array.isKnown()) arrays.push_back(array);
+        }
+    for (ReorderedArray &array : arrays) array.holdNumbers();
+    return (unsigned)arrays.size();
 }
 // The rewrites of accesses to an entry function's arrays of textures and samplers don't see those of a function that gets the array, a copy of it or an element.
 // The plugin inlines every function later, so these are inlined before.
@@ -9399,6 +9527,7 @@ static unsigned indexChosenHandles(LLVMModuleRef module) {
         loadOnceAfterBranches(b, f);
         dropHandleCopies(b, f);
         fixed += dropArrayCopies(b, layout, f);
+        fixed += numberReorderedArrays(b, layout, f);
         if (LLVMGetFirstBasicBlock(f) && !disabled("INTEL_MIXED_CHOICE_FIX")) mixed += splitMixedChoices(b, layout, f);
         std::vector<std::pair<LLVMValueRef, LLVMValueRef>> loads;  // and the array each reads
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
@@ -9446,11 +9575,21 @@ static void chooseFromAllMembers(LLVMBuilderRef b, LLVMValueRef load, LLVMValueR
     LLVMReplaceAllUsesWith(load, chosen);
     LLVMInstructionEraseFromParent(load);
 }
+static bool isChosenInCallee(LLVMModuleRef module, LLVMBuilderRef b) {  // a function that gets the argument buffer, and that the front end didn't inline
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        if (!LLVMGetFirstUse(f)) continue;
+        std::vector<ArgumentBuffer> pointers;
+        for (unsigned k = 0; k < LLVMCountParams(f); k++) pointers.push_back({k, nullptr, nullptr, LLVMGetParam(f, k)});
+        if (!loadsOfChosenMembers(b, f, pointers, isTextureOrSampler).empty()) return true;
+    }
+    return false;
+}
 static unsigned loadChosenMembers(LLVMModuleRef module) {
     const char *dataLayout = LLVMGetDataLayoutStr(module);
     if (disabled("INTEL_CHOSEN_MEMBER_FIX") || !dataLayout) return 0;
     LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
     LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
+    if (isChosenInCallee(module, b)) inlineArgumentBufferCallees(module);
     size_t count = 0;
     forEachEntryPoint(module, [&](const EntryPoint &entry) {
         LLVMValueRef function = entry.function();
