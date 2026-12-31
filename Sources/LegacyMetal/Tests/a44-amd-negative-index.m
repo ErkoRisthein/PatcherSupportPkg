@@ -52,6 +52,7 @@ int main(int argc, char **argv) {
             id<MTLComputePipelineState> pipeline = reproComputePipeline(dev, source(kKinds[kind].body), nil, &why);
             if (!pipeline) return FAIL(bug, "%s: %s: %s", name, kKinds[kind].name, why.UTF8String);
             memset(u.contents, 0, u.length), memset(w.contents, 0, w.length), memset(out.contents, 0xee, out.length);
+            for (int n = 0; n < kThreads; n++) ((int *)out.contents)[2 * n] = 0;  // no value equals the wanted one if nothing runs
             if (!reproDispatch(queue, pipeline, @[out, a, b, u, w, a, b], MTLSizeMake(kThreads / 64, 1, 1), MTLSizeMake(64, 1, 1)))
                 return FAIL(bug, "%s: %s: the command buffer failed", name, kKinds[kind].name);
             const int *r = out.contents;
