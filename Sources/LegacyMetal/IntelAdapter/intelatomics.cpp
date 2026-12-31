@@ -8289,6 +8289,40 @@ static unsigned dropArrayCopies(LLVMBuilderRef b, LLVMTargetDataRef layout, LLVM
     for (const ArrayCopy &copy : copies) eraseWithSteps(copy.variable);  // last: `offsets` knows the steps by their addresses
     return (unsigned)copies.size();
 }
+// The rewrites of accesses to an entry function's arrays of textures and samplers don't see those of a function that gets the array, a copy of it or an element.
+// The plugin inlines every function later, so these are inlined before.
+static LLVMTypeRef withoutStructs(LLVMTypeRef type) {  // around a single value
+    while (LLVMGetTypeKind(type) == kTypeKindStruct && LLVMCountStructElementTypes(type) == 1) type = LLVMStructGetTypeAtIndex(type, 0);
+    return type;
+}
+static bool holdsHandles(LLVMTypeRef type) {  // an array of them, by reference or by value
+    type = withoutStructs(LLVMGetTypeKind(type) == kTypeKindPointer ? LLVMGetElementType(type) : type);
+    return LLVMGetTypeKind(type) == kTypeKindArray && isHandleType(withoutStructs(LLVMGetElementType(type)));
+}
+static bool passesHandlesOn(LLVMValueRef f) {
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+            LLVMValueRef callee = LLVMIsACallInst(inst) ? LLVMGetCalledValue(inst) : nullptr;
+            if (!callee || !LLVMIsAFunction(callee) || LLVMIsDeclaration(callee)) continue;
+            for (unsigned k = 0; k < LLVMCountParams(callee); k++) {
+                LLVMValueRef argument = LLVMGetOperand(inst, k);
+                if (holdsHandles(LLVMTypeOf(argument)) || (LLVMIsALoadInst(argument) && isHandleType(LLVMTypeOf(argument)))) return true;
+            }
+        }
+    return false;
+}
+static unsigned inlineHandleArrayCallees(LLVMModuleRef module) {
+    if (disabled("INTEL_HANDLE_CHOICE_FIX")) return 0;
+    std::vector<LLVMValueRef> callers;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) if (passesHandlesOn(f)) callers.push_back(f);
+    const unsigned inlined = (unsigned)inlineCallees(module, callers);
+    if (!inlined) return 0;
+    LLVMPassManagerRef passes = LLVMCreatePassManager();
+    LLVMAddInstructionCombiningPass(passes);  // elements are found by their place in the array itself, not in a struct around it
+    LLVMRunPassManager(passes, module);
+    LLVMDisposePassManager(passes);
+    return inlined;
+}
 static unsigned indexChosenHandles(LLVMModuleRef module) {
     const char *dataLayout = LLVMGetDataLayoutStr(module);
     if (disabled("INTEL_HANDLE_CHOICE_FIX") || !dataLayout) return 0;
@@ -10111,6 +10145,8 @@ static const ModuleFix kModuleFixes[] = {
     {packSignedFields, "%u snorm10a2 pack(s) done field by field"},
     {exactMadSat, "%u madsat / mulhi / madhi call(s) done with 32-bit operations"},
     {exact64BitMultiplies, "%u 64-bit multiply / mulhi / madhi call(s) built from 32-bit limbs"},
+    {inlineHandleArrayCallees, "%u function(s) that are passed textures or samplers of an array inlined"},  // before the rewrites that look at where a handle comes from
+    {indexChosenHandles, "%u texture/sampler load(s) from a chosen place in an array done at a chosen index"},
     {cubeReads, "%u cube read(s) given the hardware's coordinates"},
     {describeWritableReads, "%u read(s) of read_write textures given their level in x"},
     {cubeArrayReads, "%u cube array read(s) done as samples"},
@@ -10143,7 +10179,6 @@ static const ModuleFix kModuleFixes[] = {
     {selectBufferIndices, "%u select(s) of pointers into one buffer turned into a selected index or loads of both fields"},  // after flattenBranchChains, whose selects can pick pointers
     {splitBufferChoices, "%u access(es) through a pointer chosen between buffers done per buffer"},  // after the two rewrites above, which make and remove such selects
     {chooseBufferOffsets, "%u access(es) in a kernel through a pointer selected within a buffer done at a selected offset"},  // after the split, which leaves such pointers
-    {indexChosenHandles, "%u texture/sampler load(s) from a chosen place in an array done at a chosen index"},
     {accessesToPickedElements, "%u call(s) with a writable texture or a sampler that a variable picks from an array done with a branch for each"},  // after the loads at a chosen index
     {keepBufferSteps, "%u load(s) in a vertex/fragment function done at an offset in bytes from the buffer's start"},
     {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
