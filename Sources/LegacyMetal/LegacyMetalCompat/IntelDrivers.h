@@ -79,6 +79,7 @@ BOOL losesHiZ(id<MTLTexture> texture, NSUInteger level);  // whether using the l
 void prepareDepthLevel(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level, MTLLoadAction loadAction);  // before each pass on it
 // IntelBlitEnds.m: work after a blit encoder's end, in order. With `wait` the encoder's later commands run after it too.
 void afterBlit(id<MTLBlitCommandEncoder> blit, BOOL wait, void (^work)(id<MTLCommandBuffer> commandBuffer));
+BOOL commandsWait(id<MTLBlitCommandEncoder> blit);  // for its end: only recorded so far
 void installIntelBlitEnds(void);
 // IntelDepthCopies.m
 void rewriteCopied(id<MTLBlitCommandEncoder> blit, Place to, MTLSize size, MTLBlitOption options);

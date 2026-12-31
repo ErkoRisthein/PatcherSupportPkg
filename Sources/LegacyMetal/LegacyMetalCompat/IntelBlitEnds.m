@@ -43,6 +43,7 @@ void afterBlit(id<MTLBlitCommandEncoder> blit, BOOL wait, Work work) {
     [waiting addObject:work];
     if (wait) object_setClass(blit, recordingClass());
 }
+BOOL commandsWait(id<MTLBlitCommandEncoder> blit) { return [blit isKindOfClass:recordingClass()]; }
 
 static void run(NSArray *waiting, id<MTLCommandBuffer> commandBuffer) {
     id<MTLBlitCommandEncoder> blit;  // for commands that waited, one encoder for as many as follow each other
