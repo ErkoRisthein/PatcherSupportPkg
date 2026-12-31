@@ -4,7 +4,8 @@
 // Our fixes track some things only once a program uses them, and then everything costs a little more: the ordinary cases come first, those with textures that
 // kernels write, argument buffers and samplers with pixel coordinates last.
 // The GPU times of passes that do next to nothing jump between 0 and 4000 ns on the GTX 770, on plain rc.6 as well: only their CPU time says something.
-// SKIP=<part of a name>: leaves those out, for what hangs or aborts: plain rc.6 aborts with Kepler at "without attachments".
+// SKIP=<part of a name>|<another>: leaves those out, for what hangs or aborts: plain rc.6 aborts at "without attachments", and with Ivy Bridge, which has no
+// argument buffers, at "argument".
 #import <Metal/Metal.h>
 #include <time.h>
 
@@ -33,7 +34,10 @@ static id<MTLSamplerState> samplerWith(BOOL isNormalized, float leastLevel, floa
     return [device newSamplerStateWithDescriptor:d];
 }
 static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
-static BOOL isWanted(NSString *name) { return !(onlyPart && ![name containsString:@(onlyPart)]) && !(skipPart && [name containsString:@(skipPart)]); }
+static BOOL isWanted(NSString *name) {
+    for (NSString *part in skipPart ? [@(skipPart) componentsSeparatedByString:@"|"] : @[]) if ([name containsString:part]) return NO;
+    return !onlyPart || [name containsString:@(onlyPart)];
+}
 static void notAvailable(NSString *name) {
     if (isWanted(name)) printf("%s\tn/a\tn/a\n", name.UTF8String);
 }
@@ -205,8 +209,11 @@ static void measureKernels(void) {
 }
 // A kernel with textures in three ways: bound once for many dispatches, bound for each one (the first two change places if they can), an encoder for each.
 static void measureTextures(NSString *what, NSString *source, NSArray<Texture> *textures, id<MTLSamplerState> sampler) {
-    id<MTLComputePipelineState> pipeline = source ? kernel(source) : nil;
     NSString *const ways[] = {@", bound once", @", bound each time", @", encoder each time"};
+    BOOL isAnyWanted = NO;
+    for (int way = 0; way < 3; way++) isAnyWanted |= isWanted([what stringByAppendingString:ways[way]]);
+    if (!isAnyWanted) return;  // not even compiled
+    id<MTLComputePipelineState> pipeline = source ? kernel(source) : nil;
     const BOOL canSwap = textures.count > 1 && textures[0].pixelFormat == textures[1].pixelFormat && textures[0].usage == textures[1].usage;
     for (int way = 0; way < 3; way++) {
         NSString *name = [what stringByAppendingString:ways[way]];
@@ -263,14 +270,16 @@ static void measureKernelsWithTextures(void) {
                     @[out, out2, out, out2, out, out2, out, out2], nil);
 }
 static void measureArgumentBuffers(void) {
+    NSString *const encoding = @"argument encoder, 10 things", *const using = @"dispatch, argument buffer + useResource";
+    if (!isWanted(encoding) && !isWanted(using)) return;  // before making an encoder
     id<MTLFunction> function = [library(@"struct A { texture2d<float> t[8]; sampler s; device float4 *o; };\n"
                                          "kernel void k(constant A &a [[buffer(0)]], constant uint &i [[buffer(1)]]) { a.o[0] = a.t[i].sample(a.s, float2(0.5), level(0)); }")
         newFunctionWithName:@"k"];
     id<MTLComputePipelineState> pipeline = function ? [device newComputePipelineStateWithFunction:function error:nil] : nil;
     id<MTLArgumentEncoder> arguments = pipeline ? [function newArgumentEncoderWithBufferIndex:0] : nil;
     if (!arguments) {
-        notAvailable(@"argument encoder, 10 things");
-        notAvailable(@"dispatch, argument buffer + useResource");
+        notAvailable(encoding);
+        notAvailable(using);
         return;
     }
     Texture levels = texture(kRGBA8, 256, 9, kRead), levels2 = texture(kRGBA8, 256, 9, kRead);
@@ -286,8 +295,8 @@ static void measureArgumentBuffers(void) {
         [arguments setBuffer:buffer offset:0 atIndex:9];
     };
     for (int i = 0; i < kCalls; i++) encode(i);
-    measureCalls(@"argument encoder, 10 things", kCalls, encode);
-    measure(@"dispatch, argument buffer + useResource", kCalls, ^(Commands commands) {
+    measureCalls(encoding, kCalls, encode);
+    measure(using, kCalls, ^(Commands commands) {
         Compute e = [commands computeCommandEncoder];
         [e setComputePipelineState:pipeline];
         [e setBytes:kInput length:4 atIndex:1];
@@ -344,6 +353,14 @@ static void measureAllPasses(void) {
     measureClears(@"pass, only clears depth", pass(@[], depth, nil, clear));
     measureClears(@"pass, clears depth and stencil", pass(@[], stencil, nil, clear));
     measurePasses(@"pass, clear + draw", flat, pass(@[color], nil, nil, clear));
+    measure(@"pass, clear + draw, new descriptor", kPasses, ^(Commands commands) {  // as most apps do
+        for (int i = 0; i < kPasses; i++) @autoreleasepool {
+            Render e = [commands renderCommandEncoderWithDescriptor:pass(@[color], nil, nil, clear)];
+            beginDraws(e, flat);
+            draw(e);
+            [e endEncoding];
+        }
+    });
     measurePasses(@"pass, load + draw", flat, pass(@[color], nil, nil, MTLLoadActionLoad));
     measurePasses(@"pass, don't care + draw", flat, pass(@[color], nil, nil, MTLLoadActionDontCare));
     measurePasses(@"pass, RGBA16Float", drawing(kFlat, MTLPixelFormatRGBA16Float, 1, kNone, 1, NO),
