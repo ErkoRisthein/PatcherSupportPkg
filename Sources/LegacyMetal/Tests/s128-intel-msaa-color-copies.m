@@ -1,0 +1,91 @@
+// s128-intel-msaa-color-copies: a copy between two multisampled color textures must copy all samples. Ivy Bridge's driver takes the samples of
+// 4x textures to lie further apart in memory than they do when the height, rounded up to 4 rows, isn't a multiple of 8: at half of all
+// heights some rows of some samples kept what they held. Fix: LegacyMetalCompat/IntelCopies.m. Checks: textures of 1 to 40 rows whose
+// samples all differ, copied by both of Metal's methods over textures of another color, then read in a kernel. Argument: GPU name.
+#import "repro.h"
+
+enum { kMostRows = 40, kMostSamples = 8 };
+static NSString *const kSource =
+    @"#include <metal_stdlib>\nusing namespace metal;\n"
+    "vertex float4 full(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }\n"
+    "fragment float4 color(uint sample [[sample_id]]) { return float4((sample + 1) / 16.0); }\n"
+    "kernel void readSamples(texture2d_ms<float, access::read> t [[texture(0)]], device float *out [[buffer(0)]], uint3 at [[thread_position_in_grid]]) {\n"
+    "    const uint2 size = uint2(t.get_width(), t.get_height());\n"
+    "    if (all(at.xy < size)) out[(at.y * size.x + at.x) * t.get_num_samples() + at.z] = t.read(at.xy, at.z).x;\n}\n";
+
+typedef struct { MTLPixelFormat format; const char *name; } Format;
+static const Format kFormats[] = {{MTLPixelFormatR8Unorm, "R8Unorm"}, {MTLPixelFormatRGBA8Unorm, "RGBA8Unorm"}, {MTLPixelFormatRGBA32Float, "RGBA32Float"}};
+enum { kFormatCount = sizeof kFormats / sizeof *kFormats };
+
+static id<MTLTexture> newTexture(id<MTLDevice> dev, MTLPixelFormat format, NSUInteger samples, NSUInteger width, NSUInteger height) {
+    MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+    d.textureType = MTLTextureType2DMultisample, d.sampleCount = samples, d.pixelFormat = format, d.width = width, d.height = height;
+    d.storageMode = MTLStorageModePrivate, d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    return [dev newTextureWithDescriptor:d];
+}
+static void clearAndDraw(id<MTLCommandBuffer> cb, id<MTLTexture> texture, id<MTLRenderPipelineState> pipeline) {
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = texture, pass.colorAttachments[0].clearColor = MTLClearColorMake(1, 1, 1, 1);
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear, pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> encoder = [cb renderCommandEncoderWithDescriptor:pass];
+    if (pipeline) {
+        [encoder setRenderPipelineState:pipeline];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+    [encoder endEncoding];
+}
+static NSString *whatIsWrong(id<MTLCommandQueue> queue, id<MTLTexture> from, id<MTLTexture> to, id<MTLRenderPipelineState> draw, id<MTLComputePipelineState> readSamples, BOOL wholeTextures) {
+    const NSUInteger width = to.width, height = to.height, samples = to.sampleCount;
+    id<MTLBuffer> out = [queue.device newBufferWithLength:width * height * samples * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    clearAndDraw(cb, from, draw);
+    clearAndDraw(cb, to, nil);
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (wholeTextures) [blit copyFromTexture:from toTexture:to];
+    else [blit copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(width, height, 1)
+                     toTexture:to destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+    id<MTLComputeCommandEncoder> compute = [cb computeCommandEncoder];
+    [compute setComputePipelineState:readSamples];
+    [compute setTexture:to atIndex:0];
+    [compute setBuffer:out offset:0 atIndex:0];
+    [compute dispatchThreadgroups:MTLSizeMake((width + 7) / 8, (height + 7) / 8, samples) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [compute endEncoding];
+    if (!reproRun(cb)) return cb.error.localizedDescription ?: @"the commands failed";
+    const float *found = out.contents;
+    for (NSUInteger i = 0; i < width * height * samples; i++) {
+        const NSUInteger sample = i % samples, pixel = i / samples;
+        const float want = (sample + 1) / 16.f;
+        if (fabsf(found[i] - want) > 0.003f) return [NSString stringWithFormat:@"sample %lu of (%lu,%lu) is %.4f, want %.4f", sample, pixel % width, pixel / width, found[i], want];
+    }
+    return nil;
+}
+
+int main(int argc, char **argv) { @autoreleasepool {
+    const char *bug = "s128-intel-msaa-color-copies";
+    id<MTLDevice> dev = reproDevice(argc, argv, "Intel");
+    if (!dev) return SKIP(bug, "no such GPU");
+    const char *name = dev.name.UTF8String;
+    NSError *error = nil;
+    id<MTLLibrary> library = [dev newLibraryWithSource:kSource options:nil error:&error];
+    id<MTLComputePipelineState> readSamples = library ? [dev newComputePipelineStateWithFunction:[library newFunctionWithName:@"readSamples"] error:&error] : nil;
+    if (!readSamples) return FAIL(bug, "%s: %s", name, error.localizedDescription.UTF8String);
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    int checks = 0, failures = 0;
+    NSString *first = nil;
+    for (NSUInteger samples = 2; samples <= kMostSamples; samples *= 2) for (int f = 0; f < kFormatCount && [dev supportsTextureSampleCount:samples]; f++) {
+        MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+        p.vertexFunction = [library newFunctionWithName:@"full"], p.fragmentFunction = [library newFunctionWithName:@"color"];
+        p.colorAttachments[0].pixelFormat = kFormats[f].format, p.rasterSampleCount = samples;
+        id<MTLRenderPipelineState> draw = [dev newRenderPipelineStateWithDescriptor:p error:&error];
+        if (!draw) return FAIL(bug, "%s: %s", name, error.localizedDescription.UTF8String);
+        for (NSUInteger height = 1; height <= kMostRows; height++) for (int wholeTextures = 0; wholeTextures < 2; wholeTextures++, checks++) @autoreleasepool {
+            const NSUInteger width = 1 + height * 13 % 90;
+            id<MTLTexture> from = newTexture(dev, kFormats[f].format, samples, width, height), to = newTexture(dev, kFormats[f].format, samples, width, height);
+            NSString *wrong = from && to ? whatIsWrong(queue, from, to, draw, readSamples, wholeTextures) : @"no texture";
+            if (wrong && !failures++) first = [NSString stringWithFormat:@"%s %lux %lux%lu: %@", kFormats[f].name, samples, width, height, wrong];
+        }
+    }
+    if (failures) return FAIL(bug, "%s: %d of %d copies wrong, first %s", name, failures, checks, first.UTF8String);
+    return PASS(bug, "%s: %d copies of multisampled textures of 1 to %d rows are complete", name, checks, kMostRows);
+}}
