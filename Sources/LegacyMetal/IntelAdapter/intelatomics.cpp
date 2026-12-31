@@ -1242,14 +1242,14 @@ static unsigned sampleLodOperands(std::string &s) {
     return n;
 }
 
-// ---- cube-array comparisons at a level ----------------------------------------------------------------------------------
+// ---- cube comparisons at a level ----------------------------------------------------------------------------------------
 // iCBE takes a cube array's SAMPLE_LC level from rC.w, the array index, so layer n compared at level n (i79). The
 // projective SAMPLE_PLC takes the level as an operand but divides coordinates and reference by rC.w, so they are first
-// multiplied by max(index, 2^-8); the reference can come back one ulp off (FIXES.md, known limitations). In vertex functions
-// it doesn't divide the reference, so nothing is multiplied there.
-static unsigned cubeArrayCompareLevels(std::string &s) {
-    if (disabled("INTEL_CUBE_ARRAY_LEVEL_FIX") || s.find(", CUBEARRAY;") == std::string::npos) return 0;
-    const bool divides = s.find("\tVERTEXSHADER ") == std::string::npos;
+// multiplied by max(index, 2^-8); the reference can come back one ulp off (FIXES.md, known limitations). In vertex functions,
+// tessellated ones too, it doesn't divide, so nothing is multiplied there, but there a plain cube's SAMPLE_LC loses its level too.
+static unsigned cubeCompareLevelsOf(const char *shape, bool divides, std::string &s) {
+    if (disabled("INTEL_CUBE_ARRAY_LEVEL_FIX") || s.find(shape) == std::string::npos) return 0;
+    const size_t shapeLength = strlen(shape);
     size_t decl = s.find("\tDCL_TEMPS r0..r");
     unsigned last = 0;
     int declLen = 0;
@@ -1261,13 +1261,13 @@ static unsigned cubeArrayCompareLevels(std::string &s) {
         if (eol == std::string::npos) eol = s.size();
         unsigned d, c, d2;
         int at = 0;
-        if (eol > pos && previous != std::string::npos && eol - pos >= 12 &&
+        if (eol > pos && previous != std::string::npos && eol - pos >= shapeLength &&
             sscanf(lineAt(s, pos).c_str(), "\tSAMPLE_LC r%u, r%u(%n", &d, &c, &at) == 2 && at &&
-            !s.compare(eol - 12, 12, ", CUBEARRAY;") && sscanf(lineAt(s, previous).c_str(), "\tMOV r%u.w, ", &d2) == 1 && d2 == d) {
-            // "(OFFSETS), tT, sS, REF, CUBEARRAY;" after "rC("
+            !s.compare(eol - shapeLength, shapeLength, shape) && sscanf(lineAt(s, previous).c_str(), "\tMOV r%u.w, ", &d2) == 1 && d2 == d) {
+            // "(OFFSETS), tT, sS, REF, <shape>;" after "rC("
             std::string tail = s.substr(pos + at, eol - (pos + at));
             size_t close = tail.find("), ");
-            size_t refEnd = tail.rfind(", CUBEARRAY;");
+            size_t refEnd = tail.rfind(shape);
             size_t refStart = refEnd == std::string::npos ? std::string::npos : tail.rfind(", ", refEnd - 1);
             if (close != std::string::npos && refStart != std::string::npos && refStart > close) {
                 std::string offsets = tail.substr(0, close), resources = tail.substr(close + 3, refStart - (close + 3));
@@ -1276,7 +1276,7 @@ static unsigned cubeArrayCompareLevels(std::string &s) {
                 std::string scaled = "\tFMAX " + r(a) + ".w, " + r(c) + ".wwww, 0x3B800000;\n\tFMUL " + r(a) + ".xyz, " + r(c) + ".xyzx, " + r(a) +
                                      ".wwww;\n\tFMUL " + r(b) + ".x, " + ref + ", " + r(a) + ".w;\n";
                 std::string rest = (divides ? scaled : "") + "\tSAMPLE_PLC " + r(d) + ", " + r(divides ? a : c) + "(" + offsets + "), " + resources + ", " +
-                                   r(d) + ".w, " + (divides ? r(b) + ".x" : ref) + ", CUBEARRAY;";
+                                   r(d) + ".w, " + (divides ? r(b) + ".x" : ref) + shape;
                 s.replace(pos, eol - pos, rest);
                 eol = s.find('\n', pos + rest.size() - 1);
                 if (eol == std::string::npos) eol = s.size();
@@ -1291,6 +1291,12 @@ static unsigned cubeArrayCompareLevels(std::string &s) {
         snprintf(newDecl, sizeof newDecl, "\tDCL_TEMPS r0..r%u;", b);
         s.replace(decl, declLen, newDecl);
     }
+    return n;
+}
+static unsigned cubeCompareLevels(std::string &s) {
+    const bool divides = s.find("\tVERTEXSHADER ") == std::string::npos && s.find("\tDOMAINSHADER ") == std::string::npos;
+    unsigned n = cubeCompareLevelsOf(", CUBEARRAY;", divides, s);
+    if (!divides) n += cubeCompareLevelsOf(", CUBE;", divides, s);
     return n;
 }
 
@@ -2232,7 +2238,7 @@ static const IGILTextFix kIGILTextFixes[] = {
     {signTestsOfSums, "%u signed compare(s) of a sum with zero done on its sign bit"},
     {signExtensions, "%u STOI / BTOI done as shift pairs"},
     {sampleLodOperands, "%u explicit-LOD sample(s) given the register holding the LOD"},
-    {cubeArrayCompareLevels, "%u cube-array comparison(s) at a level made projective"},
+    {cubeCompareLevels, "%u cube comparison(s) at a level made projective"},
     {separateConstantReads, "%u constant read(s) at a device read's address given one of their own"},
     {numberPartialGroups, "%u axis(es) of the group number corrected for partial groups"},
     {keepPixelCoordinates, "%u sample(s) in a kernel given their pixel coordinates as they are"},
@@ -3638,7 +3644,7 @@ static unsigned fixEscapedHandleLoads(LLVMModuleRef module) {
 // vertex shaders unpack their Y flip that way, so every WebGL draw collapsed. Such extensions and unpacks become
 // shl + ashr on the packed word (the unpacks then convert, scale and clamp as MSL defines them).
 enum { kTypeKindHalf = 1, kTypeKindFloat = 2, kTypeKindInteger = 8, kTypeKindVector = 13, kOpcodeSExt = 32,
-       kOpcodeSIToFP = 36, kRealOLT = 4 };
+       kOpcodeSIToFP = 36, kRealOGT = 2, kRealOLT = 4 };
 
 static unsigned lanes(LLVMTypeRef type) { return LLVMGetTypeKind(type) == kTypeKindVector ? LLVMGetVectorSize(type) : 0; }
 
@@ -3814,34 +3820,6 @@ static unsigned fixVertexSignedSubwords(LLVMModuleRef module) {
         fixed++;
     }
     LLVMDisposeBuilder(b);
-    return fixed;
-}
-
-// ---- sample_compare with a bias ------------------------------------------------------------------------------------
-// The back end can't select a depth comparison with an LOD bias ("Cannot select" aborts MTLCompilerService, taking the
-// page's WebGL context) and can't compute an LOD to make it explicit (i03). The bias is dropped: shadow maps with one
-// level, the usual kind, are unaffected.
-
-static unsigned dropSampleCompareBias(LLVMModuleRef module) {
-    if (disabled("INTEL_COMPARE_BIAS_FIX")) return 0;
-    LLVMTypeRef f32 = LLVMFloatTypeInContext(LLVMGetModuleContext(module));
-    unsigned fixed = 0;
-    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
-        const char *name = LLVMGetValueName(f);
-        if (strncmp(name, "air.sample_compare_depth_", 25) || strstr(name, "_grad")) continue;
-        std::vector<LLVMValueRef> calls;
-        for (LLVMUseRef u = LLVMGetFirstUse(f); u; u = LLVMGetNextUse(u)) calls.push_back(LLVMGetUser(u));
-        for (LLVMValueRef call : calls) {
-            int n = LLVMGetNumOperands(call);  // arguments, then the callee
-            if (!LLVMIsACallInst(call) || n < 4 || LLVMGetOperand(call, n - 1) != f) continue;
-            LLVMValueRef flag = LLVMGetOperand(call, n - 4), value = LLVMGetOperand(call, n - 3);
-            if (!LLVMIsAConstantInt(flag) || LLVMConstIntGetZExtValue(flag) || LLVMTypeOf(value) != f32) continue;
-            int lossy = 0;
-            if (LLVMIsAConstantFP(value) && LLVMConstRealGetDouble(value, &lossy) == 0.0) continue;
-            LLVMSetOperand(call, n - 3, LLVMConstReal(f32, 0.0));
-            fixed++;
-        }
-    }
     return fixed;
 }
 
@@ -9970,6 +9948,59 @@ static unsigned kernelGradientSamples(LLVMModuleRef module) {
     return (unsigned)samples.size();
 }
 
+// ---- sample_compare with a bias ------------------------------------------------------------------------------------
+// The back end can't select a depth comparison with an LOD bias ("Cannot select" aborts MTLCompilerService, taking the
+// page's WebGL context). Fragment functions compare at a level instead, which they work out from the change of the
+// coordinates between pixels, plus the bias; other functions have no level that a bias could change, so there it is dropped (i03).
+static LLVMValueRef biasedLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef call, LLVMValueRef bias) {
+    enum { kTexture = 0, kCoordinates = 3 };
+    static const std::string kCompare = "air.sample_compare_";
+    const std::string name = calledName(call), type = name.substr(kCompare.size(), name.find('.', kCompare.size()) - kCompare.size());
+    LLVMValueRef texture = LLVMGetOperand(call, kTexture), coord = LLVMGetOperand(call, kCoordinates), gradients[2];
+    const unsigned dimensions = lanes(LLVMTypeOf(coord));
+    for (unsigned k = 0; k < 2; k++)
+        gradients[k] = callNamed(b, module, (k ? "air.dfdy.v" : "air.dfdx.v") + std::to_string(dimensions) + "f32", LLVMTypeOf(coord), {coord});
+    const bool isCube = type.find("_cube") != std::string::npos;
+    LLVMValueRef level = isCube ? exactCubeLevel(b, module, texture, type.c_str(), coord, gradients[0], gradients[1])
+                                : exactLevel(b, module, texture, type.c_str(), dimensions, gradients[0], gradients[1]);
+    level = LLVMBuildFAdd(b, level, clampedBias(b, bias), "");
+    LLVMValueRef zero = LLVMConstReal(LLVMTypeOf(level), 0.0);
+    return LLVMBuildSelect(b, LLVMBuildFCmp(b, kRealOGT, level, zero, ""), level, zero, "");  // no change: log2(0); NaN: 0
+}
+static unsigned levelsOfBiasedCompares(LLVMModuleRef module) {
+    if (disabled("INTEL_COMPARE_BIAS_FIX")) return 0;
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMTypeRef f32 = LLVMFloatTypeInContext(context);
+    std::vector<LLVMValueRef> biased;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        const char *name = LLVMGetValueName(f);
+        if (strncmp(name, "air.sample_compare_depth_", 25) || strstr(name, "_grad")) continue;
+        for (LLVMUseRef u = LLVMGetFirstUse(f); u; u = LLVMGetNextUse(u)) {
+            LLVMValueRef call = LLVMGetUser(u);
+            const int n = LLVMGetNumOperands(call);  // arguments, then the callee
+            if (!LLVMIsACallInst(call) || n < 4 || LLVMGetOperand(call, n - 1) != f) continue;
+            LLVMValueRef isLevel = LLVMGetOperand(call, n - 4), bias = LLVMGetOperand(call, n - 3);
+            if (!LLVMIsAConstantInt(isLevel) || LLVMConstIntGetZExtValue(isLevel) || LLVMTypeOf(bias) != f32) continue;
+            int lossy = 0;
+            if (!LLVMIsAConstantFP(bias) || LLVMConstRealGetDouble(bias, &lossy) != 0.0) biased.push_back(call);
+        }
+    }
+    const bool canAskForSizes = !runtimeNamesBound(module);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    for (LLVMValueRef call : biased) {
+        const int isLevel = LLVMGetNumOperands(call) - 4, level = isLevel + 1;
+        LLVMPositionBuilderBefore(b, call);
+        if (canAskForSizes && onlyIn(module, "air.fragment", callerOf(call))) {
+            LLVMSetOperand(call, level, biasedLevel(b, module, call, LLVMGetOperand(call, level)));
+            LLVMSetOperand(call, isLevel, LLVMConstInt(LLVMInt1TypeInContext(context), 1, false));
+        } else {
+            LLVMSetOperand(call, level, LLVMConstReal(f32, 0.0));
+        }
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)biased.size();
+}
+
 // ---- computed texel offsets ----------------------------------------------------------------------------------------
 // The compiler only knows texel offsets that are constants. A computed one crashes it in kernels and vertex functions, whose pass for samplers
 // with pixel coordinates reads the offset's parts as constants without a look, and it refuses all but gathers in fragment functions (i115). Such
@@ -10884,8 +10915,8 @@ static const ModuleFix kModuleFixes[] = {
     {fixVertexSignedSubwords, "%u signed i8/i16 conversion(s) in a vertex function done on the 32-bit word"},
     {fixGradientCompares, "%u depth comparison(s) with gradients done at level 0"},
     {foldHalfVectorBitcasts, "%u constant(s) with half vectors spelled as bitcasts rewritten"},
-    {dropSampleCompareBias, "%u depth comparison(s) with an LOD bias: bias dropped"},
-    {clampSampleBias, "%u sample bias(es) clamped to [-16, 15.99]"},  // after dropSampleCompareBias, whose biases are gone
+    {levelsOfBiasedCompares, "%u depth comparison(s) with an LOD bias made at a level"},
+    {clampSampleBias, "%u sample bias(es) clamped to [-16, 15.99]"},  // after levelsOfBiasedCompares, whose biases are gone
     {lowerIntegerGradients, "%u integer gradient sample(s) done at the level the gradients select"},
     {kernelGradientSamples, "%u gradient sample(s) in kernels, or of cubes in vertex functions, done at the level the gradients select"},
     {widenNarrowDivisions, "%u 8/16-bit division(s) done on 32-bit lanes"},  // before signedDivisionNegations, which then sees the 32-bit divides

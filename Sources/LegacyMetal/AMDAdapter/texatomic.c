@@ -3735,7 +3735,7 @@ static bool hookedCompileShader(void *module, void *il, void *a, void *b, void *
 }
 
 // ---- step 2: IL --------------------------------------------------------------------------------------------------
-enum { kSrcTokens = 0x108, kSrcSize = 0x110 };  // _SC_SRCSHADER fields (AMDShared dumpILWithData)
+enum { kSrcOptions = 0xe8, kSrcTokens = 0x108, kSrcSize = 0x110 };  // _SC_SRCSHADER fields (AMDShared dumpILWithData)
 
 typedef struct { char *buf; size_t len, cap; } Text;
 
@@ -4318,6 +4318,15 @@ static int fenceLoadsAfterRepeatedStores(const char *in, Text *out) {
     return n;
 }
 
+// Threads that pick different textures or buffers take turns in a loop. Apple's driver lets SC add that loop after it has
+// given out the registers, so the thread mask that the loop saves can be overwritten by a value from outside of the loop,
+// and the threads that it loses skip the rest of the function (a50). This is SC's own option for adding it before.
+static void addChoiceLoopsBeforeRegisters(void *src) {
+    enum { kChoiceLoopsBeforeRegisters = 221 };
+    uint32_t *options = (uint32_t *)((char *)src + kSrcOptions);
+    options[kChoiceLoopsBeforeRegisters / 32] |= 1u << (kChoiceLoopsBeforeRegisters % 32);
+}
+
 static int hookedSCCompileShader(void *sc, void *src, void *out) {
     void **tokens = (void **)((char *)src + kSrcTokens);
     uint32_t *size = (uint32_t *)((char *)src + kSrcSize);
@@ -4386,6 +4395,7 @@ static int hookedSCCompileShader(void *sc, void *src, void *out) {
         free(il.buf);
     }
     void **pair = *(void ***)((char *)out + kHwIsa);
+    if (!disabled("AMD_CHOICE_LOOP_FIX")) addChoiceLoopsBeforeRegisters(src);
     int r = SCCompileShader(sc, src, out);
     if (r == 0) fixSIHazards(out, pair);
     return r;
