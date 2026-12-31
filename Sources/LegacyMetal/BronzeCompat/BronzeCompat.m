@@ -18,14 +18,17 @@
 //  14. buffer copies into a texture view of slice 1+ that cover the whole slice (written nowhere)
 //  15. logic operations in OCLP 3.0.0's translation of render pipeline descriptors (Safari's antialiased WebGL: black)
 //  16. multisample textures without FMASK read by shaders (wrong samples, or the GPU hangs and macOS resets it)
+//  17. clears of multisample color textures (one step too dark, negative values in the wrong channels, or black squares)
+//  18. arrays of multisample textures read by shaders (samples of layers above the first show others')
 // 1 and 2 come from riptidewave93's bronzefix, found and tested on Tahoe with a MacPro6,1's FirePro D700s.
 // AMD_BRONZE_COMPAT=0 turns everything off for a process, AMD_EXACT_TRILINEAR=0 only item 3,
 // AMD_BRONZE_SRGB_RESOLVE=0 only item 4, AMD_BRONZE_MEMORYLESS=0 only item 8, AMD_BRONZE_DEPTH_MIPS=0 only item 10,
 // AMD_BRONZE_STENCIL_VIEW=0 only item 1's stencil view descriptors, AMD_BRONZE_STENCIL8=0 only item 11,
 // AMD_BRONZE_STENCIL_DEPTH=0 only item 12 (AMD_BRONZE_STENCIL_DEPTH_STATE=0 only its depth/stencil state copies),
 // AMD_BRONZE_VIEWPORTS=0 only item 13, AMD_BRONZE_VIEW_UPLOADS=0 only item 14,
-// AMD_BRONZE_LOGIC_OPERATION=0 only item 15, AMD_BRONZE_FMASK=0 only item 16, AMD_BRONZE_PARALLEL=0 only the changes to
-// parallel passes, AMD_BRONZE_HEAP_TEXTURES=0 only those to textures from heaps, AMD_BRONZE_HEAP_DEPTH=0 only that their depth stays uncompressed;
+// AMD_BRONZE_LOGIC_OPERATION=0 only item 15, AMD_BRONZE_FMASK=0 only item 16, AMD_BRONZE_CLEARS=0 only item 17,
+// AMD_BRONZE_FMASK_LAYERS=0 only item 18,
+// AMD_BRONZE_PARALLEL=0 only the changes to parallel passes, AMD_BRONZE_HEAP_TEXTURES=0 only those to textures from heaps, AMD_BRONZE_HEAP_DEPTH=0 only that their depth stays uncompressed;
 // AMD_BRONZE_VERBOSE=1 logs.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -34,7 +37,9 @@
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <mach-o/nlist.h>
 #include <mach/mach.h>
+#include <math.h>
 #include <os/lock.h>
 #include "RedirectedCall.h"
 #import "../LegacyMetalCompat/KeepUntilCompleted.h"
@@ -1346,6 +1351,199 @@ static BOOL installFmaskFix(const char *driverPath) {
     return YES;
 }
 
+// ---- 17. Clears of multisample color textures ---------------------------------------------------------------------------
+// The driver clears these textures by marking their compression table as cleared and keeping the color in two words, packed as the
+// texture's format. Its packing cuts off where Metal and the GPU round, and a negative channel overwrites the ones above it.
+// Colors that don't fit in the two words are drawn instead, past the compression tables, with two faults. The tables of a texture in a heap
+// still hold what was in the memory before, while macOS fills those of other textures when it allocates them. And nothing flushes the tables
+// after the clear: a later pass in the same command buffer took the samples it didn't cover for cleared ones, which are 0.
+// ../tools/redirect_calls.py makes the driver call both functions through pointers. (a47)
+typedef enum { kUnsignedNormalized, kSignedNormalized, kUnsignedInteger, kSignedInteger } ChannelKind;
+typedef struct {
+    unsigned char driverFormat;
+    ChannelKind kind;
+    unsigned char channelBits[4], sourceChannels[4];  // from bit 0 up
+} ClearLayout;
+#define ONE_CHANNEL(bits) {bits}, {0}
+#define TWO_CHANNELS(bits) {bits, bits}, {0, 1}
+#define FOUR_CHANNELS(bits) {bits, bits, bits, bits}, {0, 1, 2, 3}
+static const ClearLayout kClearLayouts[] = {  // the formats that the driver packs wrongly, by their index in its _ati_si_format_info_table
+    {58, kUnsignedNormalized, ONE_CHANNEL(8)}, {59, kUnsignedNormalized, ONE_CHANNEL(16)},
+    {60, kUnsignedNormalized, TWO_CHANNELS(8)}, {61, kUnsignedNormalized, TWO_CHANNELS(16)},
+    {16, kUnsignedNormalized, FOUR_CHANNELS(8)}, {37, kUnsignedNormalized, FOUR_CHANNELS(16)},
+    {15, kUnsignedNormalized, {8, 8, 8, 8}, {2, 1, 0, 3}},
+    {48, kUnsignedNormalized, {10, 10, 10, 2}, {0, 1, 2, 3}}, {49, kUnsignedNormalized, {10, 10, 10, 2}, {2, 1, 0, 3}},
+    {131, kSignedNormalized, ONE_CHANNEL(8)}, {135, kSignedNormalized, ONE_CHANNEL(16)},
+    {132, kSignedNormalized, TWO_CHANNELS(8)}, {136, kSignedNormalized, TWO_CHANNELS(16)},
+    {133, kSignedNormalized, FOUR_CHANNELS(8)}, {137, kSignedNormalized, FOUR_CHANNELS(16)},
+    {82, kUnsignedInteger, {10, 10, 10, 2}, {0, 1, 2, 3}},
+    {123, kSignedInteger, ONE_CHANNEL(8)}, {124, kSignedInteger, ONE_CHANNEL(16)},
+    {126, kSignedInteger, TWO_CHANNELS(8)}, {127, kSignedInteger, TWO_CHANNELS(16)},
+    {117, kSignedInteger, FOUR_CHANNELS(8)}, {111, kSignedInteger, FOUR_CHANNELS(16)},
+};
+static double clamped(double value, double lowest, double highest) { return fmin(fmax(value, lowest), highest); }
+static double sRGBEncoded(double linear) {
+    return linear <= 0.0031308 ? linear * 12.92 : 1.055 * pow(linear, 1 / 2.4) - 0.055;
+}
+static uint64_t packedChannel(double value, ChannelKind kind, unsigned bits) {
+    uint64_t mask = (1ull << bits) - 1;
+    double highestSigned = mask >> 1;
+    switch (kind) {
+        case kUnsignedNormalized: return llrint(clamped(value, 0, 1) * mask);
+        case kSignedNormalized: return llrint(clamped(value, -1, 1) * highestSigned) & mask;
+        case kUnsignedInteger: return clamped(value, 0, mask);
+        case kSignedInteger: return (int64_t)clamped(value, -highestSigned - 1, highestSigned) & mask;
+    }
+}
+
+typedef unsigned (*PackClearColorFn)(unsigned driverFormat, bool sRGB, MTLClearColor color, uint32_t words[2]);
+static PackClearColorFn origPackClearColor;
+static unsigned packClearColor(unsigned driverFormat, bool sRGB, MTLClearColor color, uint32_t words[2]) {
+    const double channels[] = {color.red, color.green, color.blue, color.alpha};
+    for (size_t i = 0; i < sizeof kClearLayouts / sizeof *kClearLayouts; i++) {
+        const ClearLayout *layout = &kClearLayouts[i];
+        if (layout->driverFormat != driverFormat) continue;
+        uint64_t packed = 0;
+        for (unsigned channel = 0, shift = 0; channel < 4 && layout->channelBits[channel]; shift += layout->channelBits[channel++]) {
+            unsigned source = layout->sourceChannels[channel];
+            BOOL encoded = sRGB && source != 3;
+            double value = encoded ? sRGBEncoded(clamped(channels[source], 0, 1)) : channels[source];
+            packed |= packedChannel(value, layout->kind, layout->channelBits[channel]) << shift;
+        }
+        words[0] = (uint32_t)packed, words[1] = packed >> 32;
+        return 1;
+    }
+    return origPackClearColor(driverFormat, sRGB, color, words);
+}
+
+typedef void (*DrawClearFn)(void *device, void *commands, void *texture, unsigned level, unsigned slice, unsigned plane, MTLClearColor color,
+                            const uint32_t *words, bool wordsAreValid);
+static DrawClearFn origDrawClear;
+static uint32_t *(*beginCommands)(void *commands, unsigned words);
+static void (*endCommands)(void *commands, uint32_t *end);
+static void flushCompressionTables(const void *device, void *commands) {
+    // What the driver itself sends before it expands a compressed texture, after waiting for shaders: they may still be filling the table.
+    // The events are CS_PARTIAL_FLUSH, PS_PARTIAL_FLUSH and CACHE_FLUSH_AND_INV; then a SURFACE_SYNC over all memory.
+    enum { kChipFlags = 0xc4, kHasL2Writeback = 0x8000, kWriteBackL2 = 0x40000, kSyncEverything = 0xaee87fc3 };
+    uint16_t chipFlags = *(const uint16_t *)((const char *)device + kChipFlags);
+    const uint32_t flush[] = {0xc0004600, 0x407, 0xc0004600, 0x410, 0xc0004600, 0x16,
+                              0xc0034300, kSyncEverything | (chipFlags & kHasL2Writeback ? kWriteBackL2 : 0), 0xffffffff, 0, 4};
+    uint32_t *next = beginCommands(commands, sizeof flush / sizeof *flush);
+    memcpy(next, flush, sizeof flush);
+    endCommands(commands, next + sizeof flush / sizeof *flush);
+}
+typedef struct { uint32_t offset, size; } CompressionTable;  // the start of the driver's records of a texture's tables; all layers together
+enum { kSampleStates = 0x40, kSampleIndices = 0x48 };  // where a texture keeps the records of its CMASK and its FMASK
+static ptrdiff_t resourceMembers;
+static const CompressionTable *compressionTable(const void *texture, ptrdiff_t table) {
+    return *(const CompressionTable *const *)((const char *)texture + textureMembers + table);
+}
+// A view shares its texture's tables, so its own number of layers doesn't tell their size.
+static uint32_t layersInTables(const void *texture) {
+    id<MTLTexture> owner = (__bridge id<MTLTexture>)texture;
+    while (owner.parentTexture) owner = owner.parentTexture;
+    return (uint32_t)owner.arrayLength;
+}
+static const uint32_t *colorDescriptor(const void *texture) { return (const uint32_t *)((const char *)texture + resourceMembers); }
+static uint32_t firstLayer(const void *texture) { return colorDescriptor(texture)[5] & 0x1fff; }
+typedef struct {
+    uint64_t flags;
+    uint32_t unit, reserved0;  // 0: bytes
+    void *resource;
+    uint64_t address, reserved1[3];
+    uint32_t size, value;
+    uint64_t reserved2[2];
+} MemoryFill;
+static int (*fillMemory)(void *blitter, void *commands, MemoryFill *fill, unsigned event, unsigned reason);
+static void fillCompressionTable(void *device, void *commands, void *texture, ptrdiff_t table, unsigned slice, uint8_t value) {
+    enum { kBlitter = 0x100, kGPUAddress = 0x48, kColorClearEvent = 0x17 };
+    const CompressionTable *record = compressionTable(texture, table);
+    const uint32_t layers = layersInTables(texture), layer = firstLayer(texture) + slice;
+    if (!record || layer >= layers) return;
+    uint32_t layerSize = record->size / layers;
+    uint64_t address = *(const uint64_t *)((char *)texture + resourceMembers + kGPUAddress) + record->offset + (uint64_t)layerSize * layer;
+    MemoryFill fill = {.resource = texture, .address = address, .size = layerSize, .value = value};
+    fillMemory((char *)device + kBlitter, commands, &fill, kColorClearEvent, 0);
+}
+static void drawClear(void *device, void *commands, void *texture, unsigned level, unsigned slice, unsigned plane, MTLClearColor color,
+                      const uint32_t *words, bool wordsAreValid) {
+    // As macOS fills them for a new texture: every sample is stored, and all samples of a texel show the first one.
+    enum { kEverySampleStored = 0xcc, kFirstSample = 0 };
+    fillCompressionTable(device, commands, texture, kSampleStates, slice, kEverySampleStored);
+    fillCompressionTable(device, commands, texture, kSampleIndices, slice, kFirstSample);
+    flushCompressionTables(device, commands);
+    origDrawClear(device, commands, texture, level, slice, plane, color, words, wordsAreValid);
+    flushCompressionTables(device, commands);
+}
+
+static BOOL installClearFix(const char *driverPath) {
+    void *driver = dlopen(driverPath, RTLD_NOLOAD | RTLD_LAZY);
+    if (!driver) return NO;
+    beginCommands = dlsym(driver, "_Z23amdMtlBronzeBeginCmdBufP19BronzeCmdBufInfoRecj");
+    endCommands = dlsym(driver, "_Z21amdMtlBronzeEndCmdBufP19BronzeCmdBufInfoRecPj");
+    fillMemory = dlsym(driver, "_Z20amdMtlBronzeDoMemsetP21BronzeUBMInterfaceRecP19BronzeCmdBufInfoRecP15_UBM_MEMSETINFO22RgpSqttMarkerEventType16RgpBarrierReason");
+    Class texture = objc_getClass("BronzeMtlTexture");
+    Ivar members = texture ? class_getInstanceVariable(texture, "m_members") : NULL, resource = texture ? class_getInstanceVariable(texture, "_res") : NULL;
+    if (!beginCommands || !endCommands || !fillMemory || !members || !resource) return NO;
+    textureMembers = ivar_getOffset(members), resourceMembers = ivar_getOffset(resource);
+    origPackClearColor = (PackClearColorFn)redirect(driver, "_Z32amdMtlBronzePackClearColorValuesjb13MTLClearColorPj", (void *)packClearColor);
+    origDrawClear = (DrawClearFn)redirect(driver, "_Z24amdMtlBronzeDoColorClearP22BronzeDeviceMembersRecP19BronzeCmdBufInfoRecP16BronzeMtlTexturejjj13MTLClearColorPKjb", (void *)drawClear);
+    return origPackClearColor && origDrawClear;
+}
+
+// ---- 18. FMASK of arrays -----------------------------------------------------------------------------------------------
+// A shader finds a layer of an FMASK by the height in the FMASK's descriptor, rounded up to whole tiles. The driver writes the texture's
+// own height there, but the FMASK has as many rows as the color, whose tiles can be higher: 128 rows instead of 64 for 40x40 texels with
+// 8 samples of up to 2 bytes. Shaders then looked up the samples of all layers above the first in the wrong place. The descriptor gets the
+// height that the layers have. Without ../tools/fix_bronze_texture_descriptor.py the driver has no FMASKs on macOS 15 and 26. (a47)
+typedef const uint32_t *(*ColorDescriptorFn)(const void *texture);
+static ColorDescriptorFn origColorDescriptorForFmask;
+static const uint32_t *colorDescriptorForFmask(const void *texture) {  // the driver copies the size and the layers from what this returns
+    enum { kDescriptorWords = 8, kHeightShift = 14, kPitchShift = 13, kSamplesShift = 16, kSizeMask = 0x3fff, kEightSamples = 3 };
+    static _Thread_local uint32_t withRowsOfFmask[kDescriptorWords];
+    const uint32_t *color = origColorDescriptorForFmask(texture);
+    const CompressionTable *indices = compressionTable(texture, kSampleIndices);
+    const uint32_t layers = layersInTables(texture);
+    if (!indices || layers < 2) return color;
+    const uint32_t pitch = (color[4] >> kPitchShift & kSizeMask) + 1, bytesPerTexel = (color[3] >> kSamplesShift & 0xf) == kEightSamples ? 4 : 1;
+    const uint32_t height = (color[2] >> kHeightShift & kSizeMask) + 1, rows = indices->size / layers / (pitch * bytesPerTexel);
+    if (rows <= height || rows > kSizeMask + 1) return color;
+    memcpy(withRowsOfFmask, color, sizeof withRowsOfFmask);
+    withRowsOfFmask[2] = (color[2] & ~((uint32_t)kSizeMask << kHeightShift)) | (rows - 1) << kHeightShift;
+    return withRowsOfFmask;
+}
+
+// dlsym doesn't find the driver's static functions. Its symbol table lies in memory like the rest of the file.
+static void *staticFunction(const struct mach_header_64 *driver, const char *symbol) {
+    const struct segment_command_64 *text = NULL, *linkedit = NULL;
+    const struct symtab_command *table = NULL;
+    const char *at = (const char *)(driver + 1);
+    for (uint32_t i = 0; i < driver->ncmds; i++, at += ((const struct load_command *)at)->cmdsize) {
+        const struct load_command *command = (const struct load_command *)at;
+        const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
+        if (command->cmd == LC_SYMTAB) table = (const struct symtab_command *)command;
+        if (command->cmd == LC_SEGMENT_64 && !strcmp(segment->segname, SEG_TEXT)) text = segment;
+        if (command->cmd == LC_SEGMENT_64 && !strcmp(segment->segname, SEG_LINKEDIT)) linkedit = segment;
+    }
+    if (!text || !linkedit || !table) return NULL;
+    const char *slide = (const char *)driver - text->vmaddr, *file = slide + linkedit->vmaddr - linkedit->fileoff;
+    const struct nlist_64 *symbols = (const struct nlist_64 *)(file + table->symoff);
+    for (uint32_t i = 0; i < table->nsyms; i++)
+        if ((symbols[i].n_type & N_TYPE) == N_SECT && !strcmp(file + table->stroff + symbols[i].n_un.n_strx, symbol)) return (void *)(slide + symbols[i].n_value);
+    return NULL;
+}
+static BOOL installFmaskLayersFix(const struct mach_header_64 *driver) {
+    Class texture = objc_getClass("BronzeMtlTexture");
+    Ivar members = texture ? class_getInstanceVariable(texture, "m_members") : NULL, resource = texture ? class_getInstanceVariable(texture, "_res") : NULL;
+    void *function = staticFunction(driver, "__ZL19DerefMtlTextureRscDPK16BronzeMtlTexture");
+    void **pointer = function ? redirectedCallPointer(function) : NULL;
+    if (!members || !resource || !pointer) return NO;
+    textureMembers = ivar_getOffset(members), resourceMembers = ivar_getOffset(resource);
+    origColorDescriptorForFmask = (ColorDescriptorFn)function;
+    *pointer = (void *)colorDescriptorForFmask;
+    return YES;
+}
+
 // This library is a dependency of the driver, so its initializer runs after the driver is mapped and its classes are
 // registered with the ObjC runtime, but before any driver code runs. No driver loaded: nothing to do.
 __attribute__((constructor)) static void init(void) {
@@ -1369,7 +1567,10 @@ __attribute__((constructor)) static void init(void) {
         BOOL coherence = installCoherenceFix();
         BOOL logicOperation = installLogicOperationFix();
         BOOL fmask = !disabled("AMD_BRONZE_FMASK") && installFmaskFix(name);  // after the view fix, whose init it wraps
-        if (verbose()) fprintf(stderr, "[bronzecompat] logic operations %s, missing FMASK %s\n", logicOperation ? "on" : "off", fmask ? "on" : "off");
+        BOOL clears = !disabled("AMD_BRONZE_CLEARS") && installClearFix(name);
+        BOOL fmaskLayers = !disabled("AMD_BRONZE_FMASK_LAYERS") && installFmaskLayersFix((const struct mach_header_64 *)_dyld_get_image_header(i));
+        if (verbose()) fprintf(stderr, "[bronzecompat] logic operations %s, missing FMASK %s, multisample clears %s, FMASK layers %s\n",
+                               logicOperation ? "on" : "off", fmask ? "on" : "off", clears ? "on" : "off", fmaskLayers ? "on" : "off");
         if (verbose()) fprintf(stderr, "[bronzecompat] view fix %s, sRGB mipmaps %s, trilinear %s, sRGB resolve %s, copy pitch %s, memoryless %s, "
                                "device coherence %s, depth mips %s, default viewports %s\n",
                                origViewInit ? "on" : "off", origGenerateMipmaps ? "on" : "off", origSamplerInit ? "on" : "off",

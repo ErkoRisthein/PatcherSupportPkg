@@ -39,7 +39,7 @@ IVY_BRIDGE_SETS=("11.7.10-3802" "11.7.10-3802-24") IVY_BRIDGE=$EXTENSIONS/AppleI
 KEPLER_SETS=("12.0 Beta 6-3802" "12.0 Beta 6-3802-24") KEPLER=$EXTENSIONS/GeForceAIRPlugin.bundle/Contents/MacOS
 BRONZE_SETS=("12.7.6-GCN-Extended-22" "12.7.6-GCN-Extended-23" "12.7.6-GCN-Extended-24" "12.7.6-GCN-Extended-25"
     "12.5" "12.5-24" "12.5-25" "12.5-GCN-SKL-22" "12.5-GCN-SKL-23" "12.5-GCN-SKL-24" "12.5-GCN-SKL-25")
-BRONZE_LAYOUT_CALLS=10 BRONZE_DEPTH_TABLE_CALLS=3 BRONZE=$EXTENSIONS/AMDMTLBronzeDriver.bundle/Contents/MacOS/AMDMTLBronzeDriver
+BRONZE_LAYOUT_CALLS=10 BRONZE_DEPTH_TABLE_CALLS=3 BRONZE_PACK_CLEAR_CALLS=2 BRONZE_DRAW_CLEAR_CALLS=1 BRONZE_FMASK_DESCRIPTOR_CALLS=1 BRONZE=$EXTENSIONS/AMDMTLBronzeDriver.bundle/Contents/MacOS/AMDMTLBronzeDriver
 # The Darwin whose texture descriptors the set's driver reads untranslated, at Monterey's offsets. No answer for the rest: impostor.dylib
 # translates them in 12.5-25 and 12.5-GCN-SKL, and the sets of macOS 13 and 14 and 12.5-24 stay as they are (FIXES.md, known limitations).
 untranslated_texture_descriptors() { case $1 in 12.7.6-GCN-Extended-2[45]) echo "${1##*-}" ;; esac; }
@@ -163,6 +163,10 @@ for set in "${BRONZE_SETS[@]}"; do
     python3 -I "$HERE/tools/fix_bronze_driver.py" "$driver"
     python3 -I "$HERE/tools/redirect_calls.py" "$driver" "$driver" _AddrComputeSurfaceInfo "$BRONZE_LAYOUT_CALLS"
     python3 -I "$HERE/tools/redirect_calls.py" "$driver" "$driver" _AddrComputeHtileInfo "$BRONZE_DEPTH_TABLE_CALLS"
+    python3 -I "$HERE/tools/redirect_calls.py" "$driver" "$driver" __Z32amdMtlBronzePackClearColorValuesjb13MTLClearColorPj "$BRONZE_PACK_CLEAR_CALLS"
+    python3 -I "$HERE/tools/redirect_calls.py" "$driver" "$driver" \
+        __Z24amdMtlBronzeDoColorClearP22BronzeDeviceMembersRecP19BronzeCmdBufInfoRecP16BronzeMtlTexturejjj13MTLClearColorPKjb "$BRONZE_DRAW_CLEAR_CALLS"
+    python3 -I "$HERE/tools/redirect_calls.py" "$driver" "$driver" __ZL19DerefMtlTextureRscDPK16BronzeMtlTexture "$BRONZE_FMASK_DESCRIPTOR_CALLS"
 done
 python3 -I "$HERE/libAMDIL902/make_parser_fix.py" stock/libAMDIL902.dylib libAMDIL902.dylib
 for set in "${AMD_UNWRAPPED_COMPILER_SETS[@]}"; do

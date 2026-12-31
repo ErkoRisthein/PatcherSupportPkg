@@ -1905,10 +1905,7 @@ static const IGILTextFix kIGILTextFixes[] = {
     {privateMemoryByAddress, "%u access(es) to private memory done by byte address"},
 };
 
-extern "C" void intelatomicsFixIGIL(std::string *text) {
-    if (getenv("INTELTEX_DUMP_KERNELS")) lastIGILForDump = *text;
-    std::string &s = *text;
-    dumpText("INTELTEX_DUMP", "igil", false, ".txt", s);
+static void fixShaderText(std::string &s) {
     if (s.find("PIXELSHADER") != std::string::npos) {
         unsigned n = perPixelSwizzleImmediates(s);
         if (n && logging()) fprintf(stderr, "[inteltex] %u MOV_SWZ with immediate and per-pixel lanes: immediate lanes computed per pixel\n", n);
@@ -1917,6 +1914,25 @@ extern "C" void intelatomicsFixIGIL(std::string *text) {
     if (declareBaseVertex(s) && logging()) fprintf(stderr, "[inteltex] vertex shader reads VERTEXID: BASE_VERTEX_ID declared\n");
     for (const IGILTextFix &fix : kIGILTextFixes)
         if (unsigned n = fix.apply(s); n && logging()) logCount(fix.logFormat, n);
+}
+
+// A tessellated vertex function comes as two shaders, the hull first on Haswell and the domain first on Ivy Bridge, each with a DCL_TEMPS of its own. A fix
+// that adds registers has to see one at a time: the second shader would use registers it doesn't declare, and the compiler crash. (s137)
+static void fixEachShader(std::string &s) {
+    const size_t hull = s.find("\tHULLSHADER "), domain = s.find("\tDOMAINSHADER ");
+    if (hull == std::string::npos || domain == std::string::npos) return fixShaderText(s);
+    const size_t second = std::max(hull, domain);
+    std::string first = s.substr(0, second), last = s.substr(second);
+    fixShaderText(first);
+    fixShaderText(last);
+    s = first + last;
+}
+
+extern "C" void intelatomicsFixIGIL(std::string *text) {
+    if (getenv("INTELTEX_DUMP_KERNELS")) lastIGILForDump = *text;
+    std::string &s = *text;
+    dumpText("INTELTEX_DUMP", "igil", false, ".txt", s);
+    fixEachShader(s);
     eightPixelsAtATime = divideInBranch(s) || asksForItsGroup(s);
     if (eightPixelsAtATime && logging()) fprintf(stderr, "[inteltex] pixel shader with an integer divide in a branch or group instructions: SIMD8 only\n");
     asksForActiveLanes = s.find("\tACTIVECHANNELMASK ") != std::string::npos;
