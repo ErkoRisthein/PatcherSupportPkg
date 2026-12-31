@@ -109,6 +109,11 @@ static IMP nvOriginal(__unsafe_unretained id receiver, IMP a) {
         if (nvTwins[i].a == a) return nvTwins[i].b;
     return a;
 }
+static const unsigned char *driverCode(const struct mach_header_64 *driver, const char *bytes, size_t length) {  // where it first is, or NULL
+    unsigned long size = 0;
+    const unsigned char *text = getsectiondata(driver, "__TEXT", "__text", &size);
+    return text ? memmem(text, size, bytes, length) : NULL;
+}
 #define NVOR(orig, receiver) ((__typeof__(orig))nvOriginal((receiver), (IMP)(orig)))
 #define NVO(orig) NVOR(orig, self)
 
@@ -1111,18 +1116,36 @@ static uint64_t nvResourceID(id self, SEL _cmd) {
     const uint64_t handle = origNVResourceID(self, _cmd);
     return (uint32_t)handle | (uint64_t)nvHandleWord(self, (uint32_t)(handle >> 32)) << 32;
 }
-static void nvArgumentWord(id encoder, id<MTLTexture> texture, NSUInteger index) {
-    if (!texture || (ktaReadsRaw(texture) && !ktaHasLinear && !ktaHasTiled)) return;
-    uint32_t *slot = [(id<MTLArgumentEncoder>)encoder constantDataAtIndex:index];
-    if (slot) slot[1] = nvHandleWord(texture, slot[1]);
+// The driver has just written the entry's second word, by the access in its layout. It isn't read back: one read of this memory takes 70 ns,
+// nearly as long as the driver needs for ten entries. Most textures are only sampled, and theirs stays.
+static ptrdiff_t nvArgumentEncoder = -1;  // where the driver's own object is in its encoder; -1: its code isn't what we know
+static uint32_t nvAccessWord(__unsafe_unretained id encoder, NSUInteger index) {
+    enum { kLayout = 0x20, kAccesses = 0x20 };  // in that object; in the layout: an MTLArgumentAccess for each index
+    static const uint32_t kWords[] = {1, 3, 2};
+    if (nvArgumentEncoder < 0) return ((const uint32_t *)[(id<MTLArgumentEncoder>)encoder constantDataAtIndex:index])[1];
+    const char *object = *(const char *const *)((const char *)(__bridge const void *)encoder + nvArgumentEncoder);
+    const uint64_t access = (*(const uint64_t *const *)(*(const char *const *)(object + kLayout) + kAccesses))[index];
+    return access < sizeof kWords / sizeof *kWords ? kWords[access] : 0;
 }
-static void nvArgumentTexture(id self, SEL _cmd, id texture, NSUInteger index) {
+static void nvArgumentWord(__unsafe_unretained id encoder, __unsafe_unretained id<MTLTexture> texture, NSUInteger index, uint32_t word) {
+    BOOL mayHaveAtomics = NO;
+    if (ktaHasLinear || ktaHasTiled) {
+        const MTLPixelFormat format = texture.pixelFormat;
+        mayHaveAtomics = format == MTLPixelFormatR32Uint || format == MTLPixelFormatR32Sint;
+    }
+    if (!mayHaveAtomics && word != 3) return;
+    const uint32_t changed = nvHandleWord(texture, word);
+    if (changed != word) ((uint32_t *)[(id<MTLArgumentEncoder>)encoder constantDataAtIndex:index])[1] = changed;
+}
+static void nvArgumentTexture(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id texture, NSUInteger index) {
     origNVArgumentTexture(self, _cmd, texture, index);
-    nvArgumentWord(self, texture, index);
+    if (texture) nvArgumentWord(self, texture, index, nvAccessWord(self, index));
 }
-static void nvArgumentTextures(id self, SEL _cmd, const id __unsafe_unretained *textures, NSRange range) {
+static void nvArgumentTextures(__unsafe_unretained id self, SEL _cmd, const id __unsafe_unretained *textures, NSRange range) {
     origNVArgumentTextures(self, _cmd, textures, range);
-    for (NSUInteger i = 0; i < range.length; i++) nvArgumentWord(self, textures[i], range.location + i);
+    const uint32_t word = range.length && nvArgumentEncoder >= 0 ? nvAccessWord(self, range.location) : 0;  // the driver takes the first one's for all
+    for (NSUInteger i = 0; i < range.length; i++)
+        if (textures[i]) nvArgumentWord(self, textures[i], range.location + i, word ?: nvAccessWord(self, range.location + i));
 }
 static void keplerArgumentReadFormats(void) {
     static const char *const kEncoder = "NVMTLIndirectArgumentEncoder", *const kOne = "setTexture:atIndex:", *const kSeveral = "setTextures:withRange:";
@@ -1136,6 +1159,13 @@ static void keplerArgumentReadFormats(void) {
     if (origNVArgumentTexture || !(nvReadsByFormat || ktaOn) || !definesMethod(kEncoder, kOne) || !definesMethod(kEncoder, kSeveral) ||
         !definesMethod(kEncoder, "constantDataAtIndex:"))
         return;
+    // movq 0x20(%rdi), %r8; movl %edx, %r9d; movq 0x20(%r8), %rax; movq (%rax,%r9,8), %rax; xorl %r11d, %r11d; cmpq $2, %rax: the access by the index
+    static const char kAccess[] = "\x4c\x8b\x47\x20\x41\x89\xd1\x49\x8b\x40\x20\x4a\x8b\x04\xc8\x45\x31\xdb\x48\x83\xf8\x02";
+    Ivar object = class_getInstanceVariable(objc_getClass(kEncoder), "_internalEncoder");
+    Dl_info info;
+    if (object && dladdr((__bridge const void *)objc_getClass(kEncoder), &info) &&
+        driverCode((const struct mach_header_64 *)info.dli_fbase, kAccess, sizeof kAccess - 1))
+        nvArgumentEncoder = ivar_getOffset(object);
     origNVArgumentTexture = (void (*)(id, SEL, id, NSUInteger))replaceMethod(kEncoder, kOne, (IMP)nvArgumentTexture);
     origNVArgumentTextures = (void (*)(id, SEL, const id __unsafe_unretained *, NSRange))replaceMethod(kEncoder, kSeveral, (IMP)nvArgumentTextures);
 }
@@ -2312,11 +2342,6 @@ static void visSetMode(__unsafe_unretained id self, SEL _cmd, MTLVisibilityResul
     state->appOffset = offset;
     if (mode == MTLVisibilityResultModeDisabled) NVO(visOrigMode)(self, _cmd, mode, 0);  // the draws set their slots
     else [state->touched addIndex:offset / 8];
-}
-static const unsigned char *driverCode(const struct mach_header_64 *driver, const char *bytes, size_t length) {  // where it first is, or NULL
-    unsigned long size = 0;
-    const unsigned char *text = getsectiondata(driver, "__TEXT", "__text", &size);
-    return text ? memmem(text, size, bytes, length) : NULL;
 }
 // 114. The driver binds a pipeline's buffers again only if its slots aren't those of the one before. But one that doesn't tessellate had
 // unbound them for the tessellation stages, so one that does had no constants after it. With item 113 (tools/fix_kepler_driver.py) buffers are
