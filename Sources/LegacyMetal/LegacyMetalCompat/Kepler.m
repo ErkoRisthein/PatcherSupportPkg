@@ -24,8 +24,8 @@
 //  88. swizzled texture views were nil (MoltenVK: Godot's L8 / LA8 and font textures): swizzled in the header
 //  89. argument encoders said 8-byte alignment, constant buffers bind in 256-byte steps (Godot's glow): 256
 // 103. samplers with pixel coordinates read textures with mip levels at normalized ones (Apple's image filters): a view of one level
+#import "Descriptors.h"
 #import "KeepUntilCompleted.h"
-#import "LegacyMetalCompat.h"
 #import <IOKit/IOKitLib.h>
 #import <objc/message.h>
 #include <ctype.h>
@@ -109,18 +109,28 @@ static IMP nvOriginal(__unsafe_unretained id receiver, IMP a) {
         if (nvTwins[i].a == a) return nvTwins[i].b;
     return a;
 }
+static const unsigned char *driverCode(const struct mach_header_64 *driver, const char *bytes, size_t length) {  // where it first is, or NULL
+    unsigned long size = 0;
+    const unsigned char *text = getsectiondata(driver, "__TEXT", "__text", &size);
+    return text ? memmem(text, size, bytes, length) : NULL;
+}
 #define NVOR(orig, receiver) ((__typeof__(orig))nvOriginal((receiver), (IMP)(orig)))
 #define NVO(orig) NVOR(orig, self)
 
 // What this library keeps about a Kepler encoder: viewports and scissors (item 69), hidden bindings (58, 62), visibility results (59).
 // Every setter and draw asks for it, and an associated object takes longer to find than the driver needs for a draw: each thread
-// remembers its last encoder's. When one goes away all threads forget theirs, since a new encoder can get its address.
+// remembers its last encoder's. When one goes away all threads forget theirs, since a new encoder can get its address. Every encoder gets one
+// of these objects, so it's small, and the tables few need are made when something is first written to them.
+enum { kNVClips = 16, kNVConstants = 32 };
 typedef struct {
-    MTLViewport viewports[16];
-    MTLScissorRect scissors[16];
+    MTLViewport viewport;
+    MTLScissorRect scissor;
+    struct { MTLViewport viewports[kNVClips]; MTLScissorRect scissors[kNVClips]; } *several;  // in place of these, for a count above 1
     NSUInteger viewportCount, scissorCount;  // 0: not set by the app
     BOOL clampsDepth;                        // MTLDepthClipModeClamp (item 95)
 } NVClipState;
+static inline const MTLViewport *nvViewports(const NVClipState *st) { return st->viewportCount > 1 ? st->several->viewports : &st->viewport; }
+static inline const MTLScissorRect *nvScissors(const NVClipState *st) { return st->scissorCount > 1 ? st->several->scissors : &st->scissor; }
 typedef struct {
     uint64_t at[4];  // two addresses, the size, the offset
     uint32_t more;
@@ -137,12 +147,15 @@ NAMED_FOR_DRIVER("KeplerEncoderState")
     BOOL tessellates;                 // the pipeline set last (item 114)
     uint32_t slots, kinds;            // of its vertex function (item 118)
     uint32_t constantsKnown[2];       // which of these the GPU has:
-    NVConstants constants[2][32];     // by the GPU's slot, without and with tessellation, which is for another stage
+    NVConstants *constants[2];        // kNVConstants by the GPU's slot, without and with tessellation, which is for another stage
 }
 @end
 @implementation KeplerEncoderState
 - (void)dealloc {  // when its encoder goes, before the encoder's memory is free
     atomic_fetch_add(&nvEncodersGone, 1);
+    free(clip.several);
+    free(constants[0]);
+    free(constants[1]);
 }
 @end
 static __thread struct { const void *encoder, *state; uint64_t gone; } nvLast;
@@ -209,6 +222,58 @@ typedef void (*EndEncodingIMP)(id, SEL);
 static const void *kPendingResolveCopies = &kPendingResolveCopies;
 
 typedef id (*RenderEncoderIMP)(id, SEL, MTLRenderPassDescriptor *);
+
+// What of a pass the hooks on making its encoder have to do something about; nearly every pass has none of it. The outermost hook (nvSeenEncoder) looks
+// once, and what it saw holds for that call and descriptor only: apps change their descriptors and use them again, and a hook that changes the
+// pass hands on a copy, which is looked at again.
+enum { kPassHasRows = 1, kPassHasLevelResolve = 2, kPassHasDepthLevels = 4, kPassHasCounts = 8 };
+typedef const void *NVRaw;  // an object without ARC's retains
+static __thread struct { NVRaw pass; uint32_t has; } nvSeen;
+static inline NVRaw nvGet(NVRaw object, SEL selector) { return ((NVRaw (*)(NVRaw, SEL))objc_msgSend)(object, selector); }
+static inline NSUInteger nvNumber(NVRaw object, SEL selector) { return ((NSUInteger (*)(NVRaw, SEL))objc_msgSend)(object, selector); }
+static inline NVRaw nvRootTexture(NVRaw texture) {
+    for (NVRaw parent; (parent = nvGet(texture, @selector(parentTexture))); ) texture = parent;
+    return texture;
+}
+static BOOL nvHasLevelsOrLayers(NVRaw texture) {
+    const NVRaw root = nvRootTexture(texture);
+    const NSUInteger type = nvNumber(root, @selector(textureType));
+    return type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray || nvNumber(root, @selector(mipmapLevelCount)) > 1 || nvNumber(root, @selector(arrayLength)) > 1;
+}
+static uint32_t nvLookAtPass(NVRaw pass) {
+    NVRaw all[kPassAttachments];
+    uint32_t has = 0;
+    if (!pass) return 0;
+    passAttachments(pass, all);
+    for (int i = 0; i < kColorAttachments; i++) {
+        const NVRaw texture = all[i] ? nvGet(all[i], @selector(texture)) : NULL, resolve = texture ? nvGet(all[i], @selector(resolveTexture)) : NULL;
+        if (texture && nvGet(nvRootTexture(texture), @selector(buffer))) has |= kPassHasRows;
+        if (resolve && (nvNumber(all[i], @selector(resolveLevel)) || nvGet(resolve, @selector(parentTexture)))) has |= kPassHasLevelResolve;
+    }
+    const NVRaw depth = all[kPassDepth] ? nvGet(all[kPassDepth], @selector(texture)) : NULL, stencil = all[kPassStencil] ? nvGet(all[kPassStencil], @selector(texture)) : NULL;
+    if ((depth && nvHasLevelsOrLayers(depth)) || (stencil && stencil != depth && nvHasLevelsOrLayers(stencil))) has |= kPassHasDepthLevels;
+    return nvGet(pass, @selector(visibilityResultBuffer)) ? has | kPassHasCounts : has;
+}
+static inline uint32_t nvPassHas(__unsafe_unretained MTLRenderPassDescriptor *pass) {
+    return nvSeen.pass == (__bridge NVRaw)pass ? nvSeen.has : nvLookAtPass((__bridge NVRaw)pass);
+}
+static RenderEncoderIMP origNVSeenEncoder, origNVSeenParallelEncoder;
+typedef NVRaw (*NVRawEncoderIMP)(NVRaw, SEL, NVRaw);  // hands the autoreleased encoder on as it is
+static inline NVRaw nvSeenWith(RenderEncoderIMP make, NVRaw self, SEL _cmd, NVRaw pass) {
+    nvSeen.has = nvLookAtPass(pass);
+    nvSeen.pass = pass;
+    const NVRaw encoder = ((NVRawEncoderIMP)(void *)make)(self, _cmd, pass);
+    nvSeen.pass = NULL;
+    return encoder;
+}
+static NVRaw nvSeenEncoder(NVRaw self, SEL _cmd, NVRaw pass) { return nvSeenWith(origNVSeenEncoder, self, _cmd, pass); }
+static NVRaw nvSeenParallelEncoder(NVRaw self, SEL _cmd, NVRaw pass) { return nvSeenWith(origNVSeenParallelEncoder, self, _cmd, pass); }
+static void keplerSeenPasses(void) {  // after the hooks that ask, so that it's outside of them; without it each of them looks for itself
+    static const char *const kBuffer = "NVMTLCommandBuffer", *const kOne = "renderCommandEncoderWithDescriptor:", *const kParallel = "parallelRenderCommandEncoderWithDescriptor:";
+    if (origNVSeenEncoder || !definesMethod(kBuffer, kOne)) return;
+    origNVSeenEncoder = (RenderEncoderIMP)replaceMethod(kBuffer, kOne, (IMP)nvSeenEncoder);
+    if (definesMethod(kBuffer, kParallel)) origNVSeenParallelEncoder = (RenderEncoderIMP)replaceMethod(kBuffer, kParallel, (IMP)nvSeenParallelEncoder);
+}
 
 // Copies each {temporary, destination, level, slice, depth plane, attachment, view of the temporary} of an encoder's pending list to its destination, but for
 // the attachments in its third part, which don't resolve (item 55) or store (item 105).
@@ -324,10 +389,12 @@ static id nvEncoderWithTemporaries(id<MTLCommandBuffer> commandBuffer, MTLRender
     }
     return encoder;
 }
-static id nvRenderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+static id nvRenderEncoder(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained MTLRenderPassDescriptor *descriptor) {
+    if (!(nvPassHas(descriptor) & (kPassHasRows | kPassHasLevelResolve))) return origNVRenderEncoder(self, _cmd, descriptor);
     return nvEncoderWithTemporaries(self, descriptor, ^id(MTLRenderPassDescriptor *d) { return origNVRenderEncoder(self, _cmd, d); });
 }
-static id nvParallelEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+static id nvParallelEncoder(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained MTLRenderPassDescriptor *descriptor) {
+    if (!(nvPassHas(descriptor) & (kPassHasRows | kPassHasLevelResolve))) return origNVParallelEncoder(self, _cmd, descriptor);
     return nvEncoderWithTemporaries(self, descriptor, ^id(MTLRenderPassDescriptor *d) { return origNVParallelEncoder(self, _cmd, d); });
 }
 static void nvStoreActionSet(id encoder, MTLStoreAction action, NSUInteger index) {
@@ -344,7 +411,7 @@ static void nvParallelColorStore(id self, SEL _cmd, MTLStoreAction action, NSUIn
     NVO(origNVParallelColorStore)(self, _cmd, action, index);
     nvStoreActionSet(self, action, index);
 }
-static void nvCopyResolves(id encoder) {  // after its endEncoding
+static void nvCopyResolves(__unsafe_unretained id encoder) {  // after its endEncoding
     NSArray *pending = objc_getAssociatedObject(encoder, kPendingResolveCopies);
     if (!pending) return;
     objc_setAssociatedObject(encoder, kPendingResolveCopies, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1111,18 +1178,36 @@ static uint64_t nvResourceID(id self, SEL _cmd) {
     const uint64_t handle = origNVResourceID(self, _cmd);
     return (uint32_t)handle | (uint64_t)nvHandleWord(self, (uint32_t)(handle >> 32)) << 32;
 }
-static void nvArgumentWord(id encoder, id<MTLTexture> texture, NSUInteger index) {
-    if (!texture || (ktaReadsRaw(texture) && !ktaHasLinear && !ktaHasTiled)) return;
-    uint32_t *slot = [(id<MTLArgumentEncoder>)encoder constantDataAtIndex:index];
-    if (slot) slot[1] = nvHandleWord(texture, slot[1]);
+// The driver has just written the entry's second word, by the access in its layout. It isn't read back: one read of this memory takes 70 ns,
+// nearly as long as the driver needs for ten entries. Most textures are only sampled, and theirs stays.
+static ptrdiff_t nvArgumentEncoder = -1;  // where the driver's own object is in its encoder; -1: its code isn't what we know
+static uint32_t nvAccessWord(__unsafe_unretained id encoder, NSUInteger index) {
+    enum { kLayout = 0x20, kAccesses = 0x20 };  // in that object; in the layout: an MTLArgumentAccess for each index
+    static const uint32_t kWords[] = {1, 3, 2};
+    if (nvArgumentEncoder < 0) return ((const uint32_t *)[(id<MTLArgumentEncoder>)encoder constantDataAtIndex:index])[1];
+    const char *object = *(const char *const *)((const char *)(__bridge const void *)encoder + nvArgumentEncoder);
+    const uint64_t access = (*(const uint64_t *const *)(*(const char *const *)(object + kLayout) + kAccesses))[index];
+    return access < sizeof kWords / sizeof *kWords ? kWords[access] : 0;
 }
-static void nvArgumentTexture(id self, SEL _cmd, id texture, NSUInteger index) {
+static void nvArgumentWord(__unsafe_unretained id encoder, __unsafe_unretained id<MTLTexture> texture, NSUInteger index, uint32_t word) {
+    BOOL mayHaveAtomics = NO;
+    if (ktaHasLinear || ktaHasTiled) {
+        const MTLPixelFormat format = texture.pixelFormat;
+        mayHaveAtomics = format == MTLPixelFormatR32Uint || format == MTLPixelFormatR32Sint;
+    }
+    if (!mayHaveAtomics && word != 3) return;
+    const uint32_t changed = nvHandleWord(texture, word);
+    if (changed != word) ((uint32_t *)[(id<MTLArgumentEncoder>)encoder constantDataAtIndex:index])[1] = changed;
+}
+static void nvArgumentTexture(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id texture, NSUInteger index) {
     origNVArgumentTexture(self, _cmd, texture, index);
-    nvArgumentWord(self, texture, index);
+    if (texture) nvArgumentWord(self, texture, index, nvAccessWord(self, index));
 }
-static void nvArgumentTextures(id self, SEL _cmd, const id __unsafe_unretained *textures, NSRange range) {
+static void nvArgumentTextures(__unsafe_unretained id self, SEL _cmd, const id __unsafe_unretained *textures, NSRange range) {
     origNVArgumentTextures(self, _cmd, textures, range);
-    for (NSUInteger i = 0; i < range.length; i++) nvArgumentWord(self, textures[i], range.location + i);
+    const uint32_t word = range.length && nvArgumentEncoder >= 0 ? nvAccessWord(self, range.location) : 0;  // the driver takes the first one's for all
+    for (NSUInteger i = 0; i < range.length; i++)
+        if (textures[i]) nvArgumentWord(self, textures[i], range.location + i, word ?: nvAccessWord(self, range.location + i));
 }
 static void keplerArgumentReadFormats(void) {
     static const char *const kEncoder = "NVMTLIndirectArgumentEncoder", *const kOne = "setTexture:atIndex:", *const kSeveral = "setTextures:withRange:";
@@ -1136,6 +1221,13 @@ static void keplerArgumentReadFormats(void) {
     if (origNVArgumentTexture || !(nvReadsByFormat || ktaOn) || !definesMethod(kEncoder, kOne) || !definesMethod(kEncoder, kSeveral) ||
         !definesMethod(kEncoder, "constantDataAtIndex:"))
         return;
+    // movq 0x20(%rdi), %r8; movl %edx, %r9d; movq 0x20(%r8), %rax; movq (%rax,%r9,8), %rax; xorl %r11d, %r11d; cmpq $2, %rax: the access by the index
+    static const char kAccess[] = "\x4c\x8b\x47\x20\x41\x89\xd1\x49\x8b\x40\x20\x4a\x8b\x04\xc8\x45\x31\xdb\x48\x83\xf8\x02";
+    Ivar object = class_getInstanceVariable(objc_getClass(kEncoder), "_internalEncoder");
+    Dl_info info;
+    if (object && dladdr((__bridge const void *)objc_getClass(kEncoder), &info) &&
+        driverCode((const struct mach_header_64 *)info.dli_fbase, kAccess, sizeof kAccess - 1))
+        nvArgumentEncoder = ivar_getOffset(object);
     origNVArgumentTexture = (void (*)(id, SEL, id, NSUInteger))replaceMethod(kEncoder, kOne, (IMP)nvArgumentTexture);
     origNVArgumentTextures = (void (*)(id, SEL, const id __unsafe_unretained *, NSRange))replaceMethod(kEncoder, kSeveral, (IMP)nvArgumentTextures);
 }
@@ -2291,9 +2383,9 @@ static KeplerVisibilityState *visNewState(id commandBuffer, id<MTLBuffer> app, K
     state->drawn = [NSMutableIndexSet indexSet];
     return state;
 }
-static id visRenderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+static id visRenderEncoder(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained MTLRenderPassDescriptor *descriptor) {
+    if (!(nvPassHas(descriptor) & kPassHasCounts)) return visOrigEncoder(self, _cmd, descriptor);
     id<MTLBuffer> app = descriptor.visibilityResultBuffer;
-    if (!app) return visOrigEncoder(self, _cmd, descriptor);
     KeplerVisibilityBuffers *buffers = visTakeBuffers(((id<MTLCommandBuffer>)self).device, app);
     if (!buffers) return visOrigEncoder(self, _cmd, descriptor);
     MTLRenderPassDescriptor *redirected = [descriptor copy];
@@ -2312,11 +2404,6 @@ static void visSetMode(__unsafe_unretained id self, SEL _cmd, MTLVisibilityResul
     state->appOffset = offset;
     if (mode == MTLVisibilityResultModeDisabled) NVO(visOrigMode)(self, _cmd, mode, 0);  // the draws set their slots
     else [state->touched addIndex:offset / 8];
-}
-static const unsigned char *driverCode(const struct mach_header_64 *driver, const char *bytes, size_t length) {  // where it first is, or NULL
-    unsigned long size = 0;
-    const unsigned char *text = getsectiondata(driver, "__TEXT", "__text", &size);
-    return text ? memmem(text, size, bytes, length) : NULL;
 }
 // 114. The driver binds a pipeline's buffers again only if its slots aren't those of the one before. But one that doesn't tessellate had
 // unbound them for the tessellation stages, so one that does had no constants after it. With item 113 (tools/fix_kepler_driver.py) buffers are
@@ -2356,14 +2443,16 @@ static uint32_t nvChangedConstants(NVEncoderState state, char *renderer, const c
     else
         for (uint32_t left = state->slots; left; left &= left - 1) {
             const NVConstants c = nvConstantsIn(renderer, __builtin_ctz(left), &to);
-            if (to > 31) continue;
-            state->constants[state->tessellates][to] = c;
+            if (to >= kNVConstants) continue;
+            NVConstants **const table = &state->constants[state->tessellates];
+            if (!*table) *table = calloc(kNVConstants, sizeof **table);
+            (*table)[to] = c;
             state->constantsKnown[state->tessellates] |= 1u << to;
         }
     for (int i = 0; i < kNVBuffers; i++) renderer[kNVBuffersAt + i * kNVBufferSize + 0x27] = function[kGPUSlots + i];
     for (uint32_t left = slots; left; left &= left - 1) {
         const NVConstants c = nvConstantsIn(renderer, __builtin_ctz(left), &to);
-        if (to > 31 || !(state->constantsKnown[tessellates] >> to & 1) || !nvSameConstants(&c, &state->constants[tessellates][to])) changed |= left & -left;
+        if (to >= kNVConstants || !(state->constantsKnown[tessellates] >> to & 1) || !nvSameConstants(&c, &state->constants[tessellates][to])) changed |= left & -left;
     }
     *slotsNoted = state->slots = slots;
     *kindsNoted = state->kinds = kinds;
@@ -2558,7 +2647,7 @@ static const void *const kVisParallelKey = &kVisParallelKey;
 static RenderEncoderIMP visOrigParallelEncoder;
 static EndEncodingIMP visOrigParallelEnd;
 static id (*visOrigPart)(id, SEL);
-static id visParallelEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+static id visParallelEncoder(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained MTLRenderPassDescriptor *descriptor) {
     id<MTLBuffer> app = descriptor.visibilityResultBuffer;
     if (!app) return visOrigParallelEncoder(self, _cmd, descriptor);
     KeplerVisibilityBuffers *buffers = visTakeBuffers(((id<MTLCommandBuffer>)self).device, app);
@@ -2770,12 +2859,14 @@ static void nvClipSpan(double origin, double size, NSUInteger *lo, NSUInteger *h
 static void nvClipApply(__unsafe_unretained id self, const NVClipState *st) {
     MTLScissorRect out[16];
     NSUInteger n = st->viewportCount;
+    const MTLViewport *viewports = nvViewports(st);
+    const MTLScissorRect *scissors = nvScissors(st);
     for (NSUInteger i = 0; i < n; i++) {
         NSUInteger x0, x1, y0, y1;
-        nvClipSpan(st->viewports[i].originX, st->viewports[i].width, &x0, &x1);
-        nvClipSpan(st->viewports[i].originY, st->viewports[i].height, &y0, &y1);
+        nvClipSpan(viewports[i].originX, viewports[i].width, &x0, &x1);
+        nvClipSpan(viewports[i].originY, viewports[i].height, &y0, &y1);
         if (st->scissorCount) {  // a single app rectangle serves every viewport, as the driver repeats slot 0
-            MTLScissorRect r = st->scissors[i < st->scissorCount ? i : st->scissorCount - 1];
+            MTLScissorRect r = scissors[i < st->scissorCount ? i : st->scissorCount - 1];
             x0 = MAX(x0, r.x), y0 = MAX(y0, r.y), x1 = MIN(x1, r.x + r.width), y1 = MIN(y1, r.y + r.height);
         }
         out[i] = (MTLScissorRect){x0, y0, x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0};
@@ -2787,7 +2878,7 @@ static void nvDepthRange(__unsafe_unretained id self, const NVClipState *st);
 static void clipSetViewport(__unsafe_unretained id self, SEL _cmd, MTLViewport viewport) {
     NVO(origClipSetViewport)(self, _cmd, viewport);
     NVClipState *st = &nvState(self)->clip;
-    st->viewports[0] = viewport, st->viewportCount = 1;
+    st->viewport = viewport, st->viewportCount = 1;
     nvClipApply(self, st);
     if (st->clampsDepth) nvDepthRange(self, st);
 }
@@ -2795,22 +2886,24 @@ static void clipSetViewports(__unsafe_unretained id self, SEL _cmd, const MTLVie
     NVO(origClipSetViewports)(self, _cmd, viewports, count);
     if (!viewports || !count) return;
     NVClipState *st = &nvState(self)->clip;
-    st->viewportCount = MIN(count, (NSUInteger)16);
-    memcpy(st->viewports, viewports, st->viewportCount * sizeof *viewports);
+    if (count > 1 && !st->several) st->several = calloc(1, sizeof *st->several);
+    st->viewportCount = MIN(count, (NSUInteger)kNVClips);
+    memcpy((MTLViewport *)nvViewports(st), viewports, st->viewportCount * sizeof *viewports);
     nvClipApply(self, st);
     if (st->clampsDepth) nvDepthRange(self, st);
 }
 static void clipSetScissor(__unsafe_unretained id self, SEL _cmd, MTLScissorRect rect) {
     NVClipState *st = &nvState(self)->clip;
-    st->scissors[0] = rect, st->scissorCount = 1;
+    st->scissor = rect, st->scissorCount = 1;
     if (st->viewportCount) nvClipApply(self, st);
     else NVO(origClipSetScissor)(self, _cmd, rect);
 }
 static void clipSetScissors(__unsafe_unretained id self, SEL _cmd, const MTLScissorRect *rects, NSUInteger count) {
     NVClipState *st = &nvState(self)->clip;
     if (rects && count) {
-        st->scissorCount = MIN(count, (NSUInteger)16);
-        memcpy(st->scissors, rects, st->scissorCount * sizeof *rects);
+        if (count > 1 && !st->several) st->several = calloc(1, sizeof *st->several);
+        st->scissorCount = MIN(count, (NSUInteger)kNVClips);
+        memcpy((MTLScissorRect *)nvScissors(st), rects, st->scissorCount * sizeof *rects);
     }
     if (st->viewportCount && rects && count) nvClipApply(self, st);
     else NVO(origClipSetScissors)(self, _cmd, rects, count);
@@ -2922,9 +3015,10 @@ static void nvDepthRange(__unsafe_unretained id self, const NVClipState *st) {
     char *state = nvMakeRoom && offset >= 0 ? *(char **)((char *)(__bridge void *)self + offset) : NULL;
     if (!state) return;
     enum { kViewports = 16, kWords = 3 * kViewports, kDraw = 0x1000 };
+    const MTLViewport *const viewports = nvViewports(st);
     BOOL whole = YES;
     for (NSUInteger i = 0; i < st->viewportCount; i++)
-        whole &= fmin(st->viewports[i].znear, st->viewports[i].zfar) == 0 && fmax(st->viewports[i].znear, st->viewports[i].zfar) == 1;
+        whole &= fmin(viewports[i].znear, viewports[i].zfar) == 0 && fmax(viewports[i].znear, viewports[i].zfar) == 1;
     uint32_t *const mode = (uint32_t *)(state + 0xad0);
     *mode = whole ? *mode & ~1u : *mode | 1;
     state[0x940] |= 1;  // the next draw sends the clip control again
@@ -2933,7 +3027,7 @@ static void nvDepthRange(__unsafe_unretained id self, const NVClipState *st) {
     if (*(char **)commands + kWords * 4 + kDraw >= *(char **)(commands + 0x88)) nvMakeRoom(commands);
     uint32_t *words = *(uint32_t **)commands;
     for (uint32_t i = 0; i < kViewports; i++) {  // the driver repeats viewport 0 in the slots that aren't set
-        const MTLViewport *v = &st->viewports[i < st->viewportCount ? i : 0];
+        const MTLViewport *v = &viewports[i < st->viewportCount ? i : 0];
         const float range[2] = {(float)fmin(v->znear, v->zfar), (float)fmax(v->znear, v->zfar)};
         *words++ = 0x20020000 | (0xc08 + 16 * i) / 4;
         memcpy(words, range, sizeof range);
@@ -3056,11 +3150,12 @@ static void nvEmptyDepthRegion(id<MTLTexture> texture) {
     uint8_t *object = [texture isKindOfClass:objc_getClass("NVMTLTexture")] ? (uint8_t *)nvDriverObject(texture) : NULL;
     if (object && !(__atomic_load_n(object + 0x371, __ATOMIC_RELAXED) & 4)) __atomic_fetch_or(object + 0x371, 4, __ATOMIC_RELAXED);
 }
-static void nvEmptyDepthRegions(MTLRenderPassDescriptor *pass) {
+static void nvEmptyDepthRegions(__unsafe_unretained MTLRenderPassDescriptor *pass) {
+    if (!(nvPassHas(pass) & kPassHasDepthLevels)) return;
     nvEmptyDepthRegion(pass.depthAttachment.texture);
     nvEmptyDepthRegion(pass.stencilAttachment.texture);
 }
-static id nvDepthEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *pass) {
+static id nvDepthEncoder(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained MTLRenderPassDescriptor *pass) {
     nvEmptyDepthRegions(pass);
     return origNVDepthEncoder(self, _cmd, pass);
 }
@@ -3092,7 +3187,7 @@ static void keplerDepthLevels(void) {
 static EndEncodingIMP origNVDepthPartEnd;
 static ptrdiff_t nvDepthRendererOffset = -1;
 static void (*nvDepthMakeRoom)(void *commands);
-static void nvDepthPartEnd(id self, SEL _cmd) {
+static void nvDepthPartEnd(__unsafe_unretained id self, SEL _cmd) {
     enum { kObject = 0x18, kCommands = 0x20, kDepth = 0xde0, kStencil = 0xe40, kIsPart = 0xa61, kRegion = 0x2d8, kStored = 4, kRoomEnd = 0x88 };
     const char *renderer = *(const char *const *)((const char *)(__bridge const void *)self + nvDepthRendererOffset);
     const char *object = renderer ? *(const char *const *)(renderer + kObject) : NULL;
@@ -3408,6 +3503,7 @@ void installKeplerFixes(void) {
         keplerVisibilitySums();
         keplerTessellationBindings();
         keplerDepthLevels();
+        keplerSeenPasses();
         keplerParallelDepth();
         keplerParallelClears();
         keplerParallelParts();

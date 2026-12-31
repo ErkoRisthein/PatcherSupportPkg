@@ -10,6 +10,9 @@ static MTLRenderPipelineDescriptor *changedPipeline(id<MTLDevice> device, MTLRen
     descriptor = pipelineWithSampleMask(device, descriptor);
     return pipelineWritingCoverage(device, descriptor);
 }
+static BOOL isOrdinaryPass(__unsafe_unretained MTLRenderPassDescriptor *pass) {  // nothing for any of the changes below, as in nearly every pass
+    return pass.defaultRasterSampleCount != 2 && !(pass.renderTargetWidth && pass.renderTargetHeight) && pass.stencilAttachment.clearStencil <= 0xff;
+}
 static MTLRenderPassDescriptor *changedPass(id<MTLCommandBuffer> commandBuffer, MTLRenderPassDescriptor *descriptor) {
     if (!descriptor) return nil;
     descriptor = passWithFourSamples(commandBuffer.device, descriptor);
@@ -61,7 +64,8 @@ static void changePasses(const char *commandBuffer, const char *selector) {
     if (!method) return;
     SEL _cmd = method_getName(method);
     id (*original)(id, SEL, id) = (void *)method_getImplementation(method);
-    method_setImplementation(method, imp_implementationWithBlock(^id(id<MTLCommandBuffer> self, MTLRenderPassDescriptor *descriptor) {
+    method_setImplementation(method, imp_implementationWithBlock(^id(__unsafe_unretained id<MTLCommandBuffer> self, __unsafe_unretained MTLRenderPassDescriptor *descriptor) {
+        if (isOrdinaryPass(descriptor)) return original(self, _cmd, descriptor);
         return original(self, _cmd, changedPass(self, descriptor));
     }));
 }
