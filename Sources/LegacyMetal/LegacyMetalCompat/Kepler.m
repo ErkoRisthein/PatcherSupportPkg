@@ -219,7 +219,8 @@ static void copyOutOfTemporaries(NSArray *pending) {
 
 // 55. On the Kepler driver an MSAA resolve into mip level 1+ takes one sample instead of their average after a pass that draws
 // (clear-only passes and level 0 are right). It resolves into a temporary 2D texture that a blit copies to the level when the encoder
-// ends; with a store action that comes later (MTLStoreActionUnknown), only if that one resolves. Test: s25, n61 on the GTX 770.
+// ends; with a store action that comes later (MTLStoreActionUnknown), only if that one resolves. One layer is enough: this GPU has no
+// multisampled arrays. Test: s25, n61 on the GTX 770.
 static RenderEncoderIMP origNVRenderEncoder, origNVParallelEncoder;
 static EndEncodingIMP origNVRenderEndEncoding, origNVParallelEndEncoding;
 typedef void (*NVColorStoreIMP)(id, SEL, MTLStoreAction, NSUInteger);
