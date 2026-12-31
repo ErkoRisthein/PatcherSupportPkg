@@ -7917,6 +7917,16 @@ private:
         return LLVMBuildZExt(b, subwordBits(LLVMTypeOf(number)) ? number : LLVMBuildBitCast(b, number, i16, ""), i32, "");
     }
 };
+// Instruction selection makes a narrow load of a word that is only used in part, as in `t[i] & 255`, too, unless it is volatile
+static bool isUsedInPart(LLVMValueRef load) {
+    enum { kOpcodeLShr = 21, kOpcodeAShr = 22, kOpcodeAnd = 23, kOpcodeTrunc = 30 };
+    if (LLVMGetTypeKind(LLVMTypeOf(load)) != kTypeKindInteger) return false;
+    for (LLVMUseRef u = LLVMGetFirstUse(load); u; u = LLVMGetNextUse(u)) {
+        const int operation = LLVMIsAInstruction(LLVMGetUser(u)) ? LLVMGetInstructionOpcode(LLVMGetUser(u)) : 0;
+        if (operation == kOpcodeTrunc || operation == kOpcodeAnd || operation == kOpcodeLShr || operation == kOpcodeAShr) return true;
+    }
+    return false;
+}
 static unsigned narrowPrivateAccesses(LLVMModuleRef module) {
     const char *dataLayout = LLVMGetDataLayoutStr(module);
     if (disabled("INTEL_NARROW_PRIVATE_FIX") || !dataLayout) return 0;
@@ -7931,9 +7941,13 @@ static unsigned narrowPrivateAccesses(LLVMModuleRef module) {
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
             for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
                 const bool loads = LLVMIsALoadInst(inst);
-                if ((!loads && !LLVMIsAStoreInst(inst)) || !PrivateWords::isNarrow(LLVMTypeOf(loads ? inst : LLVMGetOperand(inst, 0)))) continue;
+                if (!loads && !LLVMIsAStoreInst(inst)) continue;
+                const bool isNarrow = PrivateWords::isNarrow(LLVMTypeOf(loads ? inst : LLVMGetOperand(inst, 0)));
+                if (!isNarrow && !(loads && isUsedInPart(inst))) continue;
                 LLVMValueRef variable = allocaBase(LLVMGetOperand(inst, loads ? 0 : 1));
-                if (variable && sharing::hasVariableIndex(variable)) accesses.push_back({inst, variable});  // the others end up in registers
+                if (!variable || !sharing::hasVariableIndex(variable)) continue;  // ends up in registers
+                if (isNarrow) accesses.push_back({inst, variable});
+                else LLVMSetVolatile(inst, 1), fixed++;
             }
         PrivateWords words(b, layout, context);
         for (const auto &[access, variable] : accesses) {
