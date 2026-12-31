@@ -162,8 +162,9 @@ static id heapNewTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
     return makingWithoutHiZ([(id<MTLHeap>)self device], descriptor, ^{ return originalHeapNewTexture(self, _cmd, descriptor); });
 }
 
-// On Ivy Bridge all work on faces 1 to 5 of a depth or stencil cube from a heap ends in a GPU error, but none on the slices of an array,
-// which takes the same memory. So such a cube is a view of an array, which makeAliasable is for. (s111)
+// Ivy Bridge's kernel driver takes a heap for a texture with one face. Kernels that reach faces 1 to 5 of a cube from a heap through a flat
+// view, and all work on those faces with depth or stencil, end in a GPU error, but none on the slices of an array, which takes the same
+// memory. So such a cube is a view of an array, which makeAliasable is for. (s111, s127)
 static Class cubeInHeap;  // a view, until its dealloc: that calls makeAliasable, but others may still use the array
 static void makeAliasable(id self, SEL _cmd) { [((id<MTLTexture>)self).parentTexture makeAliasable]; }
 static BOOL isAliasable(id self, SEL _cmd) { return ((id<MTLTexture>)self).parentTexture.isAliasable; }
@@ -172,7 +173,7 @@ static void deallocCube(void *self, SEL _cmd) {
     ((void (*)(void *, SEL))objc_msgSend)(self, _cmd);
 }
 static Class makeCubeInHeap(void) {
-    Class cube = objc_allocateClassPair(objc_getClass(kTexture), "LegacyDepthCubeInHeap", 0);
+    Class cube = objc_allocateClassPair(objc_getClass(kTexture), "LegacyCubeInHeap", 0);
     if (!cube) return Nil;
     class_addMethod(cube, @selector(makeAliasable), (IMP)makeAliasable, "v@:");
     class_addMethod(cube, @selector(isAliasable), (IMP)isAliasable, "B@:");
@@ -183,7 +184,7 @@ static Class makeCubeInHeap(void) {
 static id newCubeInHeap(id self, SEL _cmd, MTLTextureDescriptor *descriptor) NS_RETURNS_RETAINED;
 static id newCubeInHeap(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
     const BOOL cube = descriptor.textureType == MTLTextureTypeCube || descriptor.textureType == MTLTextureTypeCubeArray;
-    if (!cube || !holdsDepthOrStencil(descriptor.pixelFormat)) return originalHeapNewTexture(self, _cmd, descriptor);
+    if (!cube) return originalHeapNewTexture(self, _cmd, descriptor);
     MTLTextureDescriptor *faces = [descriptor copy];
     faces.textureType = MTLTextureType2DArray;
     faces.arrayLength = 6 * MAX(descriptor.arrayLength, (NSUInteger)1);
@@ -193,7 +194,7 @@ static id newCubeInHeap(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
                                                         levels:NSMakeRange(0, descriptor.mipmapLevelCount)
                                                         slices:NSMakeRange(0, faces.arrayLength)];
     if (view) object_setClass(view, cubeInHeap);
-    report("depth or stencil cube in a heap made as an array");
+    report("cube in a heap made as an array");
     return view;
 }
 
