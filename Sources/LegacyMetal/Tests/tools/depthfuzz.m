@@ -2,14 +2,16 @@
 // model kept by the CPU. Prints a line for each check: seed.number, texture | how it was read: right, or what is wrong. Many are wrong with
 // any driver, so compare two builds with depthfuzz-compare.py, which lists what only the second gets wrong. Seeds always give the same steps.
 // SHOW=1 prints the steps, ONLY=<text> keeps to seeds whose textures' descriptions contain it, ARGUMENTS=1 reads through argument buffers too
-// (plain OCLP 3.0.0 aborts on those).
+// (plain OCLP 3.0.0 aborts on those). Passes have one or several layers, all planes of the format or one, may draw through a view, beside a color
+// target, or in parts (a parallel encoder).
 #import "../repro.h"
 
 typedef enum { k2D, kArray, kCube, kMultisampled } Shape;
 typedef enum { kDrawnAndRead, kOnlyDrawn, kOnlyRead } Use;
 typedef enum { kKernel, kArgumentBuffer, kFragment, kVertex, kCopyOut, kReaders } Reader;
 typedef struct { uint32_t level, slice, x, y, w, h; } Region;
-static const char *const kShapeNames[] = {"2D", "array", "cube", "4x"};
+typedef struct { BOOL depth, stencil, color; uint32_t layers; } Attached;  // to a pass
+static const char *const kShapeNames[] = {"2D", "array", "cube", "antialiased"};
 static const char *const kReaderNames[] = {"kernel", "argument buffer", "fragment", "vertex", "copy to a buffer"};
 
 @interface Texture : NSObject {
@@ -116,7 +118,7 @@ static Texture *newTexture(void) {
     }
     t->texture = orDie(inHeap ? [t->heap newTextureWithDescriptor:d] : [device newTextureWithDescriptor:d], nil);
     static const char *const uses[] = {"", " only drawn", " only read"};
-    t->name = [NSString stringWithFormat:@"%s %s %ux%u levels %u slices %u%s%s%s", formatName, kShapeNames[t->shape], t->w, t->h, t->levels, t->slices,
+    t->name = [NSString stringWithFormat:@"%s %s%s %ux%u levels %u slices %u%s%s%s", formatName, kShapeNames[t->shape], samples == 8 ? " 8x" : "", t->w, t->h, t->levels, t->slices,
                                          uses[t->use], inHeap ? " in a heap" : "", t->viewable ? " viewable" : ""];
     t->depth = [NSMutableDictionary new];
     t->stencil = [NSMutableDictionary new];
@@ -183,22 +185,30 @@ static id<MTLRenderPipelineState> readingPass(Shape shape, BOOL stencil, BOOL in
     if (inVertices) d.inputPrimitiveTopology = MTLPrimitiveTopologyClassPoint;
     return made[key] = orDie([device newRenderPipelineStateWithDescriptor:d error:&error], error);
 }
-static id<MTLRenderPipelineState> drawing(void) {
-    NSString *key = [NSString stringWithFormat:@"draw %lu %u", (unsigned long)format, samples];
+static id<MTLRenderPipelineState> drawing(Attached to) {
+    NSString *key = [NSString stringWithFormat:@"draw %lu %u %d%d%d %d", (unsigned long)format, samples, to.depth, to.stencil, to.color, to.layers > 1];
     if (made[key]) return made[key];
     id<MTLLibrary> functions = library(@"draw", @
         "#include <metal_stdlib>\n"
         "using namespace metal;\n"
-        "vertex float4 whole(uint i [[vertex_id]], constant float &z [[buffer(0)]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, z, 1); }\n"
+        "struct Corner { float4 position [[position]]; uint layer [[render_target_array_index]]; };\n"
+        "static float4 corner(uint i, float z) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, z, 1); }\n"
+        "vertex float4 whole(uint i [[vertex_id]], constant float &z [[buffer(0)]]) { return corner(i, z); }\n"
+        "vertex Corner layered(uint i [[vertex_id]], uint layer [[instance_id]], constant float &z [[buffer(0)]]) { return {corner(i, z), layer}; }\n"
         "struct Samples { uint mask [[sample_mask]]; };\n"
-        "fragment Samples masked(constant uint &mask [[buffer(0)]]) { return {mask}; }\n");
+        "struct Colored { float4 color [[color(0)]]; uint mask [[sample_mask]]; };\n"
+        "fragment Samples masked(constant uint &mask [[buffer(0)]]) { return {mask}; }\n"
+        "fragment Colored coloredAndMasked(constant uint &mask [[buffer(0)]]) { return {float4(1), mask}; }\n"
+        "fragment float4 colored() { return float4(1); }\n");
     NSError *error;
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = [functions newFunctionWithName:@"whole"];
-    if (samples > 1) d.fragmentFunction = [functions newFunctionWithName:@"masked"];
+    d.vertexFunction = [functions newFunctionWithName:to.layers > 1 ? @"layered" : @"whole"];
+    if (to.layers > 1) d.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+    if (samples > 1 || to.color) d.fragmentFunction = [functions newFunctionWithName:samples == 1 ? @"colored" : to.color ? @"coloredAndMasked" : @"masked"];
     d.rasterSampleCount = samples;
-    if (hasDepth()) d.depthAttachmentPixelFormat = format;
-    if (hasStencil()) d.stencilAttachmentPixelFormat = format;
+    if (to.color) d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    if (to.depth) d.depthAttachmentPixelFormat = format;
+    if (to.stencil) d.stencilAttachmentPixelFormat = format;
     return made[key] = orDie([device newRenderPipelineStateWithDescriptor:d error:&error], error);
 }
 
@@ -219,12 +229,12 @@ static uint8_t applied(MTLStencilOperation operation, uint8_t value, uint8_t ref
         default: return value;
     }
 }
-static void drawOnce(id<MTLRenderCommandEncoder> encoder, Texture *t, Region part, uint8_t cleared) {
+static void drawOnce(id<MTLRenderCommandEncoder> encoder, Texture *t, Region part, Attached to, uint8_t cleared) {
     MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
     MTLStencilDescriptor *s = [MTLStencilDescriptor new];
-    d.depthCompareFunction = hasDepth() && chance(60) ? pick(8) : MTLCompareFunctionAlways;
-    d.depthWriteEnabled = hasDepth() && chance(75);
-    BOOL tested = hasStencil() && chance(80);
+    d.depthCompareFunction = to.depth && chance(60) ? pick(8) : MTLCompareFunctionAlways;
+    d.depthWriteEnabled = to.depth && chance(75);
+    BOOL tested = to.stencil && chance(80);
     if (tested) {
         s.stencilCompareFunction = chance(50) ? MTLCompareFunctionAlways : pick(8);
         s.depthStencilPassOperation = pick(8);
@@ -234,55 +244,101 @@ static void drawOnce(id<MTLRenderCommandEncoder> encoder, Texture *t, Region par
     }
     uint32_t left = pick(part.w), top = pick(part.h), right = left + 1 + pick(part.w - left), bottom = top + 1 + pick(part.h - top);
     uint8_t reference = chance(75) ? pick(256) : cleared;
-    uint32_t mask = samples > 1 ? pick(15) + 1 : 1;
+    uint32_t mask = samples > 1 ? pick((1u << samples) - 1) + 1 : 1;
     float z = pick(5) * 0.25f;
+    [encoder setRenderPipelineState:drawing(to)];
     [encoder setDepthStencilState:[device newDepthStencilStateWithDescriptor:d]];
     [encoder setStencilReferenceValue:reference];
     [encoder setScissorRect:(MTLScissorRect){left, top, right - left, bottom - top}];
     [encoder setVertexBytes:&z length:sizeof z atIndex:0];
     if (samples > 1) [encoder setFragmentBytes:&mask length:sizeof mask atIndex:0];
-    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:to.layers];
     step(@"  draw %u,%u-%u,%u z %g, depth test %lu write %d, stencil %d test %lu pass %lu depth fail %lu fail %lu ref %u, samples %x", left, top, right, bottom, z,
          (unsigned long)d.depthCompareFunction, d.depthWriteEnabled, tested, (unsigned long)s.stencilCompareFunction, (unsigned long)s.depthStencilPassOperation,
          (unsigned long)s.depthFailureOperation, (unsigned long)s.stencilFailureOperation, reference, mask);
-    float *depth = depthOf(t, part);
-    uint8_t *stencil = stencilOf(t, part);
-    for (uint32_t y = top; y < bottom; y++)
-        for (uint32_t i = (y * part.w + left) * samples; i < (y * part.w + right) * samples; i++) {
-            if (!(mask >> i % samples & 1)) continue;
-            if (tested && !passes(s.stencilCompareFunction, reference, stencil[i])) {
-                stencil[i] = applied(s.stencilFailureOperation, stencil[i], reference);
-                continue;
+    for (const uint32_t end = part.slice + to.layers; part.slice < end; part.slice++) {
+        float *depth = depthOf(t, part);
+        uint8_t *stencil = stencilOf(t, part);
+        for (uint32_t y = top; y < bottom; y++)
+            for (uint32_t i = (y * part.w + left) * samples; i < (y * part.w + right) * samples; i++) {
+                if (!(mask >> i % samples & 1)) continue;
+                if (tested && !passes(s.stencilCompareFunction, reference, stencil[i])) {
+                    stencil[i] = applied(s.stencilFailureOperation, stencil[i], reference);
+                    continue;
+                }
+                BOOL visible = !to.depth || passes(d.depthCompareFunction, z, depth[i]);
+                if (tested) stencil[i] = applied(visible ? s.depthStencilPassOperation : s.depthFailureOperation, stencil[i], reference);
+                if (visible && d.depthWriteEnabled) depth[i] = z;
             }
-            BOOL visible = !hasDepth() || passes(d.depthCompareFunction, z, depth[i]);
-            if (tested) stencil[i] = applied(visible ? s.depthStencilPassOperation : s.depthFailureOperation, stencil[i], reference);
-            if (visible && d.depthWriteEnabled) depth[i] = z;
-        }
+    }
+}
+static Attached pickAttached(Texture *t) {
+    Attached to = {.depth = hasDepth(), .stencil = hasStencil(), .color = chance(25), .layers = 1};
+    if (to.depth && to.stencil && chance(30)) *(chance(50) ? &to.depth : &to.stencil) = NO;
+    if (t->slices > 1 && !to.color && chance(30)) to.layers = t->slices;
+    return to;
+}
+static id<MTLTexture> colorTarget(Region part) {
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:part.w height:part.h mipmapped:NO];
+    if (samples > 1) d.textureType = MTLTextureType2DMultisample, d.sampleCount = samples;
+    d.usage = MTLTextureUsageRenderTarget, d.storageMode = MTLStorageModePrivate;
+    return [device newTextureWithDescriptor:d];
+}
+static id<MTLTexture> viewForPass(Texture *t, Region *part) {  // of one level and slice, or of all from there on; the part's place in it
+    const BOOL alone = samples > 1 || chance(50);
+    const NSRange levels = {part->level, alone ? 1 : t->levels - part->level}, slices = {part->slice, alone ? 1 : t->slices - part->slice};
+    part->level = part->slice = 0;
+    return [t->texture newTextureViewWithPixelFormat:format textureType:samples > 1 ? MTLTextureType2DMultisample : alone ? MTLTextureType2D : MTLTextureType2DArray levels:levels slices:slices];
+}
+static void drawSome(MTLRenderPassDescriptor *pass, Texture *t, Region part, Attached to, uint32_t draws, uint8_t cleared) {
+    const uint32_t parts = chance(15) ? 1 + pick(3) : 0;
+    if (!parts) {
+        id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        for (; draws; draws--) drawOnce(encoder, t, part, to, cleared);
+        return [encoder endEncoding];
+    }
+    id<MTLParallelRenderCommandEncoder> parallel = [commands parallelRenderCommandEncoderWithDescriptor:pass];
+    for (uint32_t i = 0; i < parts; i++) {
+        step(@"  part %u", i);
+        id<MTLRenderCommandEncoder> encoder = [parallel renderCommandEncoder];
+        for (uint32_t n = pick(draws + 1); n; n--) drawOnce(encoder, t, part, to, cleared);
+        [encoder endEncoding];
+    }
+    [parallel endEncoding];
 }
 static void pass(Texture *t, Region part, BOOL first) {
     const NSUInteger n = part.w * part.h * samples;
     const BOOL clearsDepth = first || chance(25), clearsStencil = first || chance(25);
     const float depth = pick(5) * 0.25f;
     const uint8_t stencil = pick(256);
+    const Attached to = first ? (Attached){hasDepth(), hasStencil(), NO, 1} : pickAttached(t);
+    if (to.layers > 1) part.slice = 0;
+    Region place = part;
+    const BOOL throughView = !first && t->viewable && chance(30);
+    id<MTLTexture> target = throughView ? viewForPass(t, &place) : t->texture;
+    if (to.layers > 1 && target.textureType == MTLTextureType2D) target = t->texture, place = part;
     MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
     for (int i = 0; i < 2; i++) {
-        if (i ? !hasStencil() : !hasDepth()) continue;
+        if (i ? !to.stencil : !to.depth) continue;
         MTLRenderPassAttachmentDescriptor *attachment = i ? (id)d.stencilAttachment : (id)d.depthAttachment;
-        attachment.texture = t->texture;
-        attachment.level = part.level;
-        attachment.slice = part.slice;
+        attachment.texture = target;
+        attachment.level = place.level;
+        attachment.slice = place.slice;
         attachment.loadAction = (i ? clearsStencil : clearsDepth) ? MTLLoadActionClear : MTLLoadActionLoad;
         attachment.storeAction = MTLStoreActionStore;
     }
     d.depthAttachment.clearDepth = depth;
     d.stencilAttachment.clearStencil = stencil;
-    if (hasDepth() && clearsDepth) for (NSUInteger i = 0; i < n; i++) depthOf(t, part)[i] = depth;
-    if (hasStencil() && clearsStencil) memset(stencilOf(t, part), stencil, n);
-    step(@"pass on %@ %@: depth %@, stencil %@", t->name, text(part), clearsDepth ? @(depth) : @"loaded", clearsStencil ? @(stencil) : @"loaded");
-    id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:d];
-    [encoder setRenderPipelineState:drawing()];
-    for (uint32_t draws = pick(first ? 2 : 4); draws; draws--) drawOnce(encoder, t, part, stencil);
-    [encoder endEncoding];
+    if (to.color) d.colorAttachments[0].texture = colorTarget(part), d.colorAttachments[0].loadAction = MTLLoadActionClear;
+    if (to.layers > 1) d.renderTargetArrayLength = to.layers;
+    for (Region layer = part; layer.slice < part.slice + to.layers; layer.slice++) {
+        if (to.depth && clearsDepth) for (NSUInteger i = 0; i < n; i++) depthOf(t, layer)[i] = depth;
+        if (to.stencil && clearsStencil) memset(stencilOf(t, layer), stencil, n);
+    }
+    step(@"pass on %@ %@: depth %@, stencil %@%@%@%@", t->name, text(part), !to.depth ? @"not attached" : clearsDepth ? @(depth) : @"loaded",
+         !to.stencil ? @"not attached" : clearsStencil ? @(stencil) : @"loaded", to.layers > 1 ? [NSString stringWithFormat:@", %u layers", to.layers] : @"",
+         target == t->texture ? @"" : @", through a view", to.color ? @", with color" : @"");
+    drawSome(d, t, part, to, pick(first ? 2 : 4), stencil);
 }
 static Region pickRegion(Region part, uint32_t w, uint32_t h) {  // not larger than w x h; half of them as large as possible
     BOOL whole = chance(50);
@@ -464,7 +520,7 @@ static void run(uint32_t seed) {
     for (int i = 0; i < 4; i++) pick(2);
     const uint32_t f = pick(4);
     format = formats[f], formatName = names[f];
-    samples = chance(20) ? 4 : 1;
+    samples = chance(80) ? 1 : chance(75) ? 4 : 8;
     failedOnGPU = NO;
     checks = [NSMutableArray new];
     steps = [NSMutableString new];
