@@ -40,6 +40,7 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         id<MTLDevice> dev = reproDevice(argc, argv, "AMD");
         if (!dev) return SKIP(bug, "no such GPU");
+        if ([dev.name containsString:@"HD Graphics 4000"] && !getenv("A44_ANY_GPU")) return SKIP(bug, "without the Intel adapter this can hang %s (A44_ANY_GPU=1 runs it)", dev.name.UTF8String);
         const char *name = dev.name.UTF8String;
         id<MTLCommandQueue> queue = [dev newCommandQueue];
         id<MTLBuffer> a = [dev newBufferWithLength:kInts * 4 options:0], b = [dev newBufferWithLength:kInts * 4 options:0];
