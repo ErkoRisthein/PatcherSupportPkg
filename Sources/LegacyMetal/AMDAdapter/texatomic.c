@@ -648,8 +648,8 @@ enum { kModuleFunctions = 0x18, kFunctionValueType = 0x18, kFunctionParent = 0x2
        kBlockParent = 0x38, kInstructionNode = 0x18, kInstructionParent = 0x28 };
 enum { kTypeStruct = 13, kTypeArray = 14, kTypePointer = 15 };  // Type::TypeID @8
 enum { kValueArgument = 0, kValueFunction = 5, kValueGlobalVariable = 8, kValueInstruction = 24 };  // SubclassID; an instruction's is kValueInstruction + opcode
-enum { kOpcodeAlloca = 29, kOpcodeLoad = 30, kOpcodeGEP = 32, kOpcodeBitCast = 47, kOpcodeSelect = 55 };
-enum { kMaxHandleArrays = 8, kMaxHandleElements = 32, kMaxHandleLoads = 256, kMaxUsers = 64 };
+enum { kOpcodeAlloca = 29, kOpcodeLoad = 30, kOpcodeStore = 31, kOpcodeGEP = 32, kOpcodeIntToPtr = 46, kOpcodeBitCast = 47, kOpcodePHI = 53, kOpcodeSelect = 55 };
+enum { kMaxHandleVariables = 32, kMaxPointerSteps = 8, kMaxHandleArrays = 8, kMaxHandleElements = 32, kMaxHandleLoads = 256, kMaxUsers = 64 };
 
 static void *nextNode(void *node) { return *(void **)((char *)node + 8); }
 static void *prevNode(void *node) { return *(void **)node; }  // ilist_node_base: Prev @0, Next @8
@@ -719,6 +719,53 @@ static bool knownBase(void *pointer, int depth) {
 
 typedef struct { void *argument, *arrayType, *handleType; unsigned length; } HandleArray;
 
+// Where a shader picks between an array's element and a texture that is an argument of its own (`c ? t[i] : u`), the front end puts u into a variable and
+// picks between the addresses. libAMDIL902 can't load it from there: what was written to u got lost (i146).
+typedef struct { void *address, *argument; } HandleVariable;
+static bool isStoredThrough(void *pointer, int steps) {
+    for (void *use = firstUse(pointer); use; use = nextUse(use)) {
+        void *user = api.getUser(use);
+        if (isInstruction(user, kOpcodeStore)) return true;
+        const bool leadsOn = isInstruction(user, kOpcodeBitCast) || isInstruction(user, kOpcodeGEP) || isInstruction(user, kOpcodePHI) || isInstruction(user, kOpcodeSelect);
+        if (leadsOn && (!steps || isStoredThrough(user, steps - 1))) return true;
+    }
+    return false;
+}
+static void *onlyArgumentIn(void *variable) {  // or NULL if something else may be stored there
+    void *argument = NULL;
+    for (void *use = firstUse(variable); use; use = nextUse(use)) {
+        void *user = api.getUser(use);
+        if (isInstruction(user, kOpcodeStore)) {
+            if (argument || operand(user, 1) != variable || subclassID(operand(user, 0)) != kValueArgument) return NULL;
+            argument = operand(user, 0);
+        } else if (!isInstruction(user, kOpcodeLoad) && !isInstruction(user, kOpcodeCall) && isStoredThrough(user, kMaxPointerSteps)) {
+            return NULL;
+        }
+    }
+    return argument;
+}
+
+// Whether a select picks between the address of a variable and one in an argument: each is known, but libAMDIL902 loads from both as if they were in an argument.
+enum { kInVariable = 1, kInArgument = 2 };
+static unsigned memoriesOf(void *pointer, int depth) {
+    for (int steps = 0; steps < 64; steps++) {
+        if (subclassID(pointer) == kValueArgument) return kInArgument;
+        if (isInstruction(pointer, kOpcodeAlloca)) return kInVariable;
+        const bool isStep = isInstruction(pointer, kOpcodeGEP) || isInstruction(pointer, kOpcodeBitCast), isSelect = isInstruction(pointer, kOpcodeSelect);
+        if ((!isStep && !isSelect) || hungOffUses(pointer) || numOperands(pointer) < 1) return 0;
+        if (isSelect) return depth < 4 && numOperands(pointer) == 3 ? memoriesOf(operand(pointer, 1), depth + 1) | memoriesOf(operand(pointer, 2), depth + 1) : 0;
+        pointer = operand(pointer, 0);
+    }
+    return 0;
+}
+
+// LLVM may load a handle as a number and turn that into the handle: what the function works with then is the inttoptr.
+static void *handleFrom(void *load, void *i64) {
+    if (typeOf(load) != i64) return load;
+    void *use = firstUse(load), *user = use ? api.getUser(use) : NULL;
+    return user && !nextUse(use) && isInstruction(user, kOpcodeIntToPtr) ? user : load;
+}
+
 static unsigned fixFunctionHandleLoads(void *function, void *i64) {
     if (hasLazyArguments(function)) api.buildLazyArguments(function);
     char *args = *(char **)((char *)function + kFunctionArgs);
@@ -738,7 +785,9 @@ static unsigned fixFunctionHandleLoads(void *function, void *i64) {
     if (!numArrays) return 0;
     // Collect first, rewrite after: the rewrite inserts instructions into the lists being walked.
     void *loads[kMaxHandleLoads];
-    unsigned numLoads = 0;
+    HandleVariable variables[kMaxHandleVariables];
+    unsigned numLoads = 0, numVariables = 0;
+    const bool findsVariables = !disabled("AMD_MIXED_CHOICE_FIX");
     char *blocks = (char *)function + kFunctionBlocks;
     for (char *bn = nextNode(blocks); bn != blocks; bn = nextNode(bn)) {
         char *block = bn - kBlockNode, *insts = block + kBlockInstructions;
@@ -746,21 +795,28 @@ static unsigned fixFunctionHandleLoads(void *function, void *i64) {
         for (char *in = nextNode(insts); in != insts; in = nextNode(in)) {
             char *inst = in - kInstructionNode;
             if (*(void **)(inst + kInstructionParent) != block) return 0;
+            if (findsVariables && isInstruction(inst, kOpcodeAlloca) && numVariables < kMaxHandleVariables) {
+                void *argument = onlyArgumentIn(inst);
+                if (argument) variables[numVariables++] = (HandleVariable){inst, argument};
+            }
             if (!isInstruction(inst, kOpcodeLoad) || hungOffUses(inst) || numOperands(inst) != 1) continue;
             bool matches = false;
-            for (unsigned a = 0; a < numArrays; a++) matches |= typeOf(inst) == arrays[a].handleType;
-            if (matches && !knownBase(operand(inst, 0), 0) && numLoads < kMaxHandleLoads) loads[numLoads++] = inst;
+            for (unsigned a = 0; a < numArrays; a++) matches |= typeOf(handleFrom(inst, i64)) == arrays[a].handleType;
+            if (!matches || numLoads == kMaxHandleLoads) continue;
+            const bool isMixed = findsVariables && memoriesOf(operand(inst, 0), 0) == (kInVariable | kInArgument);
+            if (isMixed || !knownBase(operand(inst, 0), 0)) loads[numLoads++] = inst;
         }
     }
     unsigned fixed = 0;
     for (unsigned l = 0; l < numLoads; l++) {
-        void *load = loads[l], *pointer = operand(load, 0), *handle = typeOf(load);
+        void *load = loads[l], *loaded = handleFrom(load, i64), *pointer = operand(load, 0), *handle = typeOf(loaded);
         void *pointerType = api.pointerTypeGet(handle, 0);
+        if (loaded != load && findsVariables && typeOf(pointer) == api.pointerTypeGet(i64, 0)) pointer = api.castCreate(kOpcodeBitCast, pointer, pointerType, &kNoName, load);
         if (typeOf(pointer) != pointerType) continue;  // only private (address space 0) pointers to the handle
         void *users[kMaxUsers];
         unsigned numUsers = 0;
         bool tooMany = false;
-        for (void *use = firstUse(load); use; use = nextUse(use)) {
+        for (void *use = firstUse(loaded); use; use = nextUse(use)) {
             if (numUsers == kMaxUsers) { tooMany = true; break; }
             void *user = api.getUser(use);
             bool seen = false;
@@ -768,7 +824,7 @@ static unsigned fixFunctionHandleLoads(void *function, void *i64) {
             if (!seen) users[numUsers++] = user;
         }
         if (tooMany || !numUsers) continue;
-        void *position = load, *value = load, *zero = api.constantIntGet(i64, 0, false);
+        void *position = loaded, *value = loaded, *zero = api.constantIntGet(i64, 0, false);
         for (unsigned a = 0; a < numArrays; a++) {
             if (arrays[a].handleType != handle) continue;
             for (unsigned k = 0; k < arrays[a].length; k++) {
@@ -787,7 +843,15 @@ static unsigned fixFunctionHandleLoads(void *function, void *i64) {
                 position = value;
             }
         }
-        for (unsigned u = 0; u < numUsers; u++) api.replaceUsesOfWith(users[u], load, value);
+        for (unsigned v = 0; v < numVariables; v++) {
+            if (typeOf(variables[v].address) != pointerType || typeOf(variables[v].argument) != handle) continue;
+            void *same = api.cmpCreate(kOpcodeICmp, kPredicateEQ, pointer, variables[v].address, &kNoName, NULL);
+            api.insertAfter(same, position);
+            void *selectOperands[3] = {same, variables[v].argument, value};
+            value = position = createInstruction(handle, kOpcodeSelect, selectOperands, 3, 96);
+            api.insertAfter(value, same);
+        }
+        for (unsigned u = 0; u < numUsers; u++) api.replaceUsesOfWith(users[u], loaded, value);
         fixed++;
     }
     return fixed;
@@ -1601,7 +1665,7 @@ static unsigned exactUnpackNorm(void *module) {
 // too, as ANGLE writes them) each variable-index store becomes one conditional store per element,
 // `p[k] = i == k ? v : p[k]`, and each variable-index load a chain of selects (left indexed, SC merged them across the
 // constant-index stores). A select between element pointers counts as a variable index. Read-only arrays stay.
-enum { kOpcodeStore = 31, kMaxArrayLength = 32, kMaxIndexed = 64, kAllocaAllocatedType = 0x38, kGEPSourceType = 0x38 };
+enum { kMaxArrayLength = 32, kMaxIndexed = 64, kAllocaAllocatedType = 0x38, kGEPSourceType = 0x38 };
 typedef struct { void *access, *array; } IndexedAccess;
 
 static bool isAllocaInstruction(void *v) { return isInstruction(v, kOpcodeAlloca); }
@@ -1674,7 +1738,6 @@ static void *storedArrayElement(void *pointer, void *i64, void **index, int *con
 // of a `ulong t[20]`, each with the 20 accesses below, kept it busy forever (a46). Numbers in pairs of words it leaves alone.
 typedef struct { void *type, *slotType; } SlotAccess;  // slotType: NULL if the elements are read and written as what they are
 static bool makesPointersOfNumbers(char *function) {
-    enum { kOpcodeIntToPtr = 46 };
     char *blocks = function + kFunctionBlocks;
     for (char *bn = nextNode(blocks); bn != blocks; bn = nextNode(bn)) {
         char *insts = bn - kBlockNode + kBlockInstructions;
@@ -2249,7 +2312,7 @@ enum { kOpcodeUDiv = 17, kOpcodeSDiv = 18, kOpcodeURem = 20, kOpcodeSRem = 21, k
 // arguments, loads (not from private arrays), lanes of such vectors, zext, nuw add / mul / shl, lshr / udiv / urem of
 // an exact value, and / or / xor of exact values (and: either), phis and selects of exact values. Those compare and
 // divide right natively; rewriting them anyway hid loop trip counts (Apple's MPS kernels came out wrong and slower).
-enum { kOpcodeExtractElementValue = 59, kOpcodePHI = 53, kOpcodeOr2 = 27, kOpcodeXor2 = 28 };
+enum { kOpcodeExtractElementValue = 59, kOpcodeOr2 = 27, kOpcodeXor2 = 28 };
 static void *anyOperand(void *user, unsigned i) {  // fixed or hung-off (phi) operands
     if (!hungOffUses(user)) return operand(user, i);
     char *uses = *(char **)((char *)user - sizeof(void *));

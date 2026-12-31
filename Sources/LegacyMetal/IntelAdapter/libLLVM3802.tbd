@@ -4,7 +4,7 @@ targets:         [ x86_64-macos ]
 install-name:    '/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/3802/Libraries/libLLVM.dylib'
 exports:
   - targets:     [ x86_64-macos ]
-    symbols:     [ '__ZN4llvm6legacy11PassManager3runERNS_6ModuleE', _LLVMGetNamedFunction, _LLVMAppendBasicBlockInContext, _LLVMMoveBasicBlockAfter, _LLVMGetFirstFunction,
+    symbols:     [ '__ZN4llvm6legacy11PassManager3runERNS_6ModuleE', '__ZN4llvm10BasicBlock28replaceSuccessorsPhiUsesWithEPS0_', _LLVMGetNamedFunction, _LLVMAppendBasicBlockInContext, _LLVMMoveBasicBlockAfter, _LLVMGetFirstFunction,
                    _LLVMGetNextFunction, _LLVMGetValueName, _LLVMGetFirstBasicBlock, _LLVMGetNextBasicBlock,
                    _LLVMGetFirstInstruction, _LLVMGetNextInstruction, _LLVMIsALoadInst, _LLVMIsAStoreInst, _LLVMGetAlignment,
                    _LLVMSetAlignment, _LLVMGetPointerAddressSpace, _LLVMGetIntTypeWidth, _LLVMGetFirstUse, _LLVMGetNextUse, _LLVMGetUser,
@@ -51,5 +51,6 @@ exports:
                    '__ZN4llvm24createStructurizeCFGPassEb',
                    '__ZN4llvm33initializeLoopInfoWrapperPassPassERNS_12PassRegistryE',
                    '_LLVMGetGlobalPassRegistry', _LLVMGetTypeContext, _LLVMVoidTypeInContext,
-                   _LLVMIsUndef, _LLVMInstructionClone, _LLVMSetIsInBounds, _LLVMAddCFGSimplificationPass, _LLVMAddInstructionCombiningPass ]
+                   _LLVMIsUndef, _LLVMInstructionClone, _LLVMSetIsInBounds, _LLVMAddCFGSimplificationPass, _LLVMAddInstructionCombiningPass,
+                   _LLVMIsAIntToPtrInst, _LLVMIsAPtrToIntInst, _LLVMAddAggressiveDCEPass ]
 ...
