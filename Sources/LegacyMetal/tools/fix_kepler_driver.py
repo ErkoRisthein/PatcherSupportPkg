@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""fix_kepler_driver.py <GeForceMTLDriver>: six changes to the Kepler driver's file, the guard bands (n20, n23), the depth clamp (n70), the pauses in
-its command programs (n66), the last layer of cube arrays (n94), buffers bound for stages that don't read them (n106) and the base instance
-after a texture change (n107).
+"""fix_kepler_driver.py <GeForceMTLDriver>: seven changes to the Kepler driver's file, the guard bands (n20, n23), the depth clamp (n70), the pauses in
+its command programs (n66), the last layer of cube arrays (n94), buffers bound for stages that don't read them (n106), the base instance
+after a texture change (n107) and constants bound for all stages in copies (n112).
 
 The driver sets SET_VIEWPORT_CLIP_CONTROL (method 0x193c) to 0x49d, or 0xc9d before a viewport is set. Bit 7 makes the viewport itself the
 guard band, so triangles across its edge are drawn as fans and edge pixels run the fragment function more than once; bit 10 culls wide
@@ -32,6 +32,10 @@ the renderer (0x942) says that another one was selected since, if the pipeline u
 sends changed textures selects the fragment function's, and clears the byte after it (0x943, "textures changed"), but doesn't set this one.
 Now it does; a shorter end of its loop over the two stages makes the room.
 
+The driver's own draws for copies bind its table of constants for all five stages, too, though they have a vertex and a fragment function only:
+three of five bindings that no stage uses up. The function that binds it is called with its object in r15 by the ten copy routines and by nobody
+else; for those it now stops after two stages. The code for this is where the function that unbinds was.
+
 Done here rather than in memory: macOS may end a process that rewrites its code pages. Stops if not all places are there; sign the file
 afterwards.
 """
@@ -59,6 +63,20 @@ GROUPS = 13
 # addq $8, %rax; movq %rax, 8(%rdi); retq
 UNBIND = (bytes.fromhex("554889e54885f6747383bed808000000746a4531c049c7c2e1ffffff4531c9428a8c16ff0800"),
           bytes.fromhex("83fa027520488b4708c7007f0d012031c94885f60f95c1c1e1048948044883c00848894708c3"))
+
+# The function that binds the driver's table for five stages (4 bytes of a table each): its start, where its loop starts and where it ends. After
+# (r11: 4 bytes a stage): at 0x0a a jump to AT_START, at 0x78 one to AT_LOOP, at 0xeb cmpq %r11, %rcx. The two pieces do what the jumps
+# replaced, and end with a jump back.
+TABLE = ((0x00, bytes.fromhex("554889e5415741564154534c8b66084c8b7620")), (0x78, bytes.fromhex("49b86e0e03a000000100")),
+         (0xe4, bytes.fromhex("83c2e04883c1044883f91475a64829d04989")))
+# pushq %rbx; movq 8(%rsi), %r12; movl $0x14, %ebx; cmpq %rdi, %r15; jne over the next; movl $8, %ebx
+AT_START = bytes.fromhex("534c8b6608bb140000004939ff7505bb08000000")
+AT_LOOP = bytes.fromhex("49b86e0e03a0000001004989db")  # movabsq $0x10000a0030e6e, %r8; movq %rbx, %r11
+COMPARE = bytes.fromhex("4c39d990")
+
+
+def jump(at, to):
+    return b"\xe9" + struct.pack("<i", to - at - 5)
 
 
 def add(to, register, number, then=1):  # r[to] = r[register] + number; then: 4 sends it, too
@@ -92,10 +110,21 @@ for old, new in (*CLIP, TEXTURES):
         sys.exit(f"{path}: {data.count(old)} places with {old.hex()}, want {EACH}: not a driver build this knows")
     data = data.replace(old, new)
 
+table = data.find(TABLE[0][1])
+if any(data.count(old) != 1 or data.find(old) != table + at for at, old in TABLE):
+    sys.exit(f"{path}: not the function that binds the driver's table: not a driver build this knows")
+room = data.find(UNBIND[0]) + len(UNBIND[1]) + 15 & ~15
 for old, new in (CUBE_LAYERS, UNBIND):
     if data.count(old) != 1 or data.count(new):
         sys.exit(f"{path}: {data.count(old)} places with {old.hex()}, want 1: not a driver build this knows")
     data = data.replace(old, new)
+
+loop = room + len(AT_START) + 5
+data = bytearray(data)
+for at, new in ((table + 0x0A, jump(table + 0x0A, room)), (table + 0x78, jump(table + 0x78, loop) + b"\x90" * 5), (table + 0xEB, COMPARE),
+                (room, AT_START + jump(loop - 5, table + 0x0F)), (loop, AT_LOOP + jump(loop + len(AT_LOOP), table + 0x82))):
+    data[at : at + len(new)] = new
+data = bytes(data)
 
 words = list(struct.unpack(f"<{len(data) // 4}I", data[: len(data) // 4 * 4]))
 groups = [i for i in range(len(words) - 2) if all(w & ~LAST == PIPE_NOP for w in words[i : i + 3])]
@@ -113,4 +142,4 @@ data = struct.pack(f"<{len(words)}I", *words) + data[len(words) * 4 :]
 
 open(path, "wb").write(data)
 print(f"{path}: viewport clip control changed at {EACH * len(CLIP)} places, PIPE_NOP taken out at {GROUPS}, layers of cube arrays corrected, "
-      f"buffers bound for one stage, base instance kept after textures at {EACH}")
+      f"buffers bound for one stage, base instance kept after textures at {EACH}, constants of copies bound for two stages")
