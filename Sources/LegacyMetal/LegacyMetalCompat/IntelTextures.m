@@ -86,20 +86,24 @@ static void runNow(id<MTLTexture> texture, id<MTLCommandBuffer> before, void (^e
 }
 // Ivy Bridge GPUs write a HiZ block of 8x4 texels only when a draw covers more than its first two rows: always with 16-bit depth, with 32-bit
 // depth where the block holds the byte 0xfe. A texture whose height leaves one or two rows over had those tested against what the memory held
-// before. So the HiZ of a new one is cleared through a view that says it has whole blocks, for which there is room. (s126)
+// before. So the HiZ of a new one is cleared through a view that says it has whole blocks, for which there is room. (s126) Antialiased textures
+// store each sample as a texel of its own, 4 as 2x2 and 8 as 4x2, so their blocks have fewer pixels.
 // LEGACY_METAL_INTEL_LAST_DEPTH_ROWS=0 turns it off for 32-bit depth.
 static BOOL clears32BitBlocks;
-enum { kBlockWidth = 8, kBlockHeight = 4, kDepthSize = 0x4c };  // the last in m_Info: from bit 4 on the width - 1, from bit 18 on the height - 1
+enum { kDepthSize = 0x4c };  // in m_Info: from bit 4 on the width - 1, from bit 18 on the height - 1
+static NSUInteger blockWidth(id<MTLTexture> texture) { return texture.sampleCount > 4 ? 2 : texture.sampleCount > 1 ? 4 : 8; }
+static NSUInteger blockHeight(id<MTLTexture> texture) { return texture.sampleCount > 2 ? 2 : 4; }
 static BOOL endsInHalfBlock(id<MTLTexture> texture) {
-    const NSUInteger rowsLeft = texture.height % kBlockHeight;
-    if (!hasHiZFlags || !rowsLeft || rowsLeft > kBlockHeight / 2 || texture.sampleCount > 1) return NO;
+    const NSUInteger rowsLeft = texture.height % blockHeight(texture);
+    if (!hasHiZFlags || !rowsLeft || rowsLeft > blockHeight(texture) / 2) return NO;
     return (texture.pixelFormat == MTLPixelFormatDepth16Unorm || (clears32BitBlocks && isDepth(texture.pixelFormat))) && hasHiZ(texture);
 }
 static NSUInteger *side(id<MTLTexture> texture, const char *name) {
     return (NSUInteger *)((char *)(__bridge void *)texture + ivar_getOffset(class_getInstanceVariable(object_getClass(texture), name)));
 }
+static NSUInteger roundedUp(NSUInteger side, NSUInteger block) { return (side + block - 1) / block * block; }
 static id<MTLTexture> viewOfWholeBlocks(id<MTLTexture> texture) {
-    const NSUInteger width = (texture.width + kBlockWidth - 1) / kBlockWidth * kBlockWidth, height = (texture.height + kBlockHeight - 1) / kBlockHeight * kBlockHeight;
+    const NSUInteger width = roundedUp(texture.width, blockWidth(texture)), height = roundedUp(texture.height, blockHeight(texture));
     id<MTLTexture> view = [texture newTextureViewWithPixelFormat:texture.pixelFormat];
     *side(view, "_width") = width;
     *side(view, "_height") = height;
@@ -124,8 +128,8 @@ static void clearNewTexture(id<MTLTexture> texture) {
 // pass that needs nothing of what is in the texture. It goes without HiZ if its first pass does. After that one, the driver's clears leave out
 // all blocks that a side cuts off, with 16-bit depth.
 static BOOL cutsBlocks(id<MTLTexture> texture) {
-    return hasHiZFlags && (texture.width % kBlockWidth || texture.height % kBlockHeight) && texture.pixelFormat == MTLPixelFormatDepth16Unorm &&
-           texture.sampleCount == 1 && hasHiZ(texture);
+    return hasHiZFlags && (texture.width % blockWidth(texture) || texture.height % blockHeight(texture)) &&
+           texture.pixelFormat == MTLPixelFormatDepth16Unorm && hasHiZ(texture);
 }
 static void clearTextureInHeap(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, MTLLoadAction loadAction) {
     if (!texture.heap) return;
