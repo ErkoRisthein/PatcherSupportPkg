@@ -28,7 +28,7 @@ void installIntelCommandBuffers(void);       // IntelCommandBuffers.m
 void installIntelFrameworks(void);           // IntelFrameworks.m
 void installIvyBridgeDraws(void);            // IvyBridgeDraws.m
 void installIvyBridgeWaits(void);            // IvyBridgeWaits.m
-void installIvyBridgeViewports(void);        // IvyBridgeViewports.m
+void installIntelViewports(void);            // IntelViewports.m
 void installDescriptorChanges(void);         // Descriptors.m
 void installIvyBridgeArgumentBuffers(void);  // IvyBridgeArgumentBindings.m
 void installHaswellNilArguments(void);       // HaswellNilArguments.m

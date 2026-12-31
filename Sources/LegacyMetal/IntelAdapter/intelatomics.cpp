@@ -2465,7 +2465,7 @@ static uint64_t fnv1a(const unsigned char *p, size_t n) {
 // instead, and the compiler crashed, or filled the memory until the Mac restarted (i113; the stock compiler too). So such sides are
 // turned round before the pass sees them.
 static bool (*originalRecoverEndifBlock)(void *pass, void *loop, void *manager);
-enum { kLoopBlocks = 0x20, kDeletePass = 1, kRunOnLoop = 17 };  // the loop's list of blocks, its start first; the pass's virtual functions
+enum { kLoopBlocks = 0x20, kDeletePass = 1, kRunOnLoop = 17, kRunOnFunction = 17 };  // the loop's list of blocks, its start first; the pass's virtual functions
 static LLVMValueRef onlyBranchTo(LLVMBasicBlockRef block) {
     LLVMUseRef use = LLVMGetFirstUse(LLVMBasicBlockAsValue(block));
     return use && !LLVMGetNextUse(use) ? LLVMIsABranchInst(LLVMGetUser(use)) : nullptr;
@@ -2510,6 +2510,32 @@ static void hookRecoverEndifBlock(void *igil) {  // the function has no exported
     if (logging()) fprintf(stderr, "[inteltex] libIGIL-Metal: IGILEndifBlockRecovery %s\n", originalRecoverEndifBlock ? "hooked" : "NOT hooked");
 }
 
+// ---- IGILMergeLoads (libIGIL-Metal) ------------------------------------------------------------------------------------
+// This pass makes one read of two neighbouring ones, of textures and samplers too, after which the plugin knew neither: what was read from them was 0. Such
+// reads are left where a variable picks from an array of them, next to elements at fixed places, also those of a loop that was unrolled (i135). The pass leaves
+// reads that aren't aligned, so these aren't while it runs.
+static bool (*originalMergeLoads)(void *pass, LLVMValueRef f);
+static bool isHandleType(LLVMTypeRef type);
+static bool mergeLoads(void *pass, LLVMValueRef f) {
+    std::vector<std::pair<LLVMValueRef, unsigned>> alignments;
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst))
+            if (LLVMIsALoadInst(inst) && isHandleType(LLVMTypeOf(inst))) alignments.push_back({inst, LLVMGetAlignment(inst)}), LLVMSetAlignment(inst, 1);
+    const bool changed = originalMergeLoads(pass, f);
+    for (const auto &[load, alignment] : alignments) LLVMSetAlignment(load, alignment);
+    if (alignments.size() > 1 && logging()) fprintf(stderr, "[inteltex] %zu load(s) of textures or samplers kept from IGILMergeLoads\n", alignments.size());
+    return changed;
+}
+static void hookMergeLoads(void *igil) {
+    void *(*makePass)(void *) = (void *(*)(void *))dlsym(igil, "_Z24createIGILMergeLoadsPassPN4llvm19AnnotationBlockInfoE");
+    if (makePass && !disabled("INTEL_FIXED_ELEMENT_FIX")) {
+        void *pass = makePass(nullptr), **functions = *(void ***)pass;
+        originalMergeLoads = (decltype(originalMergeLoads))hookFunction((unsigned char *)functions[kRunOnFunction], (void *)mergeLoads);
+        ((void (*)(void *))functions[kDeletePass])(pass);
+    }
+    if (logging()) fprintf(stderr, "[inteltex] libIGIL-Metal: IGILMergeLoads %s\n", originalMergeLoads ? "hooked" : "NOT hooked");
+}
+
 // The back-end hooks, once libIGIL-Metal is loaded (the plugin loads it on demand).
 static bool installIntoBackEnd(void *igil) {
     unsigned char *valueUsed = (unsigned char *)dlsym(igil, "_ZN19IGILHelperFunctions11isValueUsedERNSt3__13setIPN4llvm5ValueENS0_4lessIS4_EENS0_9allocatorIS4_EEEEPKS3_SC_NS3_17use_iterator_implIKNS2_3UseEEESG_");
@@ -2523,6 +2549,7 @@ static bool installIntoBackEnd(void *igil) {
                                                                                  kGetDependencyPrologue, sizeof kGetDependencyPrologue);
     if (logging()) fprintf(stderr, "[inteltex] libIGIL-Metal: getDependency %s\n", originalGetDependency ? "hooked" : "NOT hooked");
     hookRecoverEndifBlock(igil);
+    hookMergeLoads(igil);
     unsigned char *lower = (unsigned char *)dlsym(igil, "_ZNK4llvm18IGILTargetLowering16LowerImageAtomicEjNS_7SDValueERNS_12SelectionDAGE");
     unsigned char *print = (unsigned char *)dlsym(igil, "_ZN4llvm14IGILUAVSurface12PrintOperandERNS_11raw_ostreamEjPNS_16IGILRegisterInfoE");
     constantValue = (uint64_t(*)(const void *, const SDValue &, void *, bool &))dlsym(
@@ -8000,6 +8027,10 @@ public:
         LLVMValueRef indices[2] = {LLVMConstInt(i64, 0, false), LLVMBuildZExt(b, LLVMBuildLShr(b, chosen, constant(3), ""), i64, "")};
         return LLVMBuildLoad(b, LLVMBuildInBoundsGEP(b, array, indices, 2, ""), "");
     }
+    bool isAt(LLVMValueRef pointer, unsigned long long bytes) {
+        LLVMValueRef fixed = offset(pointer);
+        return LLVMIsAConstantInt(fixed) && LLVMConstIntGetZExtValue(fixed) == bytes;
+    }
     bool isAtFixedMultipleOf(LLVMValueRef pointer, unsigned bytes) {
         LLVMValueRef fixed = offset(pointer);
         return LLVMIsAConstantInt(fixed) && LLVMConstIntGetZExtValue(fixed) % bytes == 0;
@@ -8139,9 +8170,10 @@ static unsigned chooseBufferOffsets(LLVMModuleRef module) {
     return fixed;
 }
 
-// The plugin follows an array's textures and samplers through an index and through a select of their addresses, but a phi of them, as from a
-// choice in a choice, ended it (i121). Their load is done at a chosen index. The front end may pick between local copies of the elements, one
-// variable each: those variables become the elements first.
+// The plugin follows an array's textures and samplers through an index. A choice between their addresses ended it: a phi, as from a choice in a choice
+// (i121), and a select, as from any choice between two textures (i136). Their load is done at a chosen index. The front end may pick between local copies
+// of the elements, one variable each: those variables become the elements first. So does a copy of a whole array, as a function gets that takes it by value:
+// where a variable also picked from the array itself, what was read through the copy was 0 (i137).
 static bool isHandleArray(LLVMValueRef v) {
     LLVMTypeRef type = LLVMTypeOf(v), array = LLVMGetTypeKind(type) == kTypeKindPointer ? LLVMGetElementType(type) : type;
     return LLVMIsAArgument(v) && LLVMGetTypeKind(array) == kTypeKindArray && isHandleType(LLVMGetElementType(array));
@@ -8153,10 +8185,15 @@ static LLVMValueRef elementOfHandleArray(LLVMValueRef v) {  // the address v was
         if (!LLVMIsAConstantInt(LLVMGetOperand(from, k))) return nullptr;
     return from;
 }
+static unsigned long long placeOfHandle(LLVMValueRef load) {  // a load that elementOfHandleArray knows
+    LLVMValueRef address = LLVMGetOperand(load, 0);
+    return LLVMConstIntGetZExtValue(LLVMGetOperand(address, (unsigned)LLVMGetNumOperands(address) - 1));
+}
 // An atomic on an element that a variable picks is done on the chosen one: a branch for each, as the tag of step 1 names one texture (i130). So is
 // everything else with an array's writable textures. The plugin looks the element's number up in private memory, and iCBE takes it from one
 // thread: threads that picked different ones all wrote to the first one's, and where a constant picks, some wrote to a number that no texture has, which
-// hung the GPU (i132). In vertex functions there, samples with a picked sampler are too: iCBE took both vertices of a pair to the first one's sampler (i134).
+// hung the GPU (i132). In vertex functions samples with a picked sampler are too, on Haswell as well: iCBE took both vertices of a pair to the first one's
+// sampler (i134).
 static bool isTextureAtomic(LLVMValueRef inst) {
     const std::string name = LLVMIsACallInst(inst) ? calledName(inst) : "";
     return coherent::hasPrefix(name, "air.atomic_") && name.find("_explicit_texture_") != std::string::npos;
@@ -8220,6 +8257,11 @@ static void doForEachElement(LLVMBuilderRef b, LLVMContextRef context, LLVMValue
     LLVMInstructionEraseFromParent(access);
     if (!LLVMGetFirstUse(handle)) LLVMInstructionEraseFromParent(handle);
 }
+static bool loadsHandle(LLVMValueRef inst) {
+    if (!LLVMIsALoadInst(inst)) return false;
+    LLVMTypeRef type = LLVMTypeOf(inst);
+    return isHandleType(type) || (LLVMGetTypeKind(type) == kTypeKindInteger && LLVMGetIntTypeWidth(type) == 64);
+}
 struct HandleCopy { LLVMValueRef variable, element = nullptr; std::vector<LLVMValueRef> writes; bool isPicked = false; };  // writes: and lifetime marks
 static bool isLifetimeMark(LLVMValueRef inst) { return LLVMIsACallInst(inst) && coherent::hasPrefix(calledName(inst), "llvm.lifetime."); }
 static bool followCopy(LLVMValueRef pointer, HandleCopy &copy, std::set<LLVMValueRef> &seen) {  // false if it isn't one element's copy throughout
@@ -8259,6 +8301,30 @@ static void dropHandleCopies(LLVMBuilderRef b, LLVMValueRef f) {
         LLVMInstructionEraseFromParent(copy.variable);
     }
 }
+struct ArrayCopy { LLVMValueRef variable, array = nullptr; std::set<unsigned long long> places; std::vector<LLVMValueRef> loads, writes; };  // writes: and lifetime marks
+static bool followArrayCopy(choices::Offsets &offsets, LLVMValueRef pointer, ArrayCopy &copy) {  // false if anything but elements of one array, each at its own place, is put there
+    constexpr unsigned kHandleSize = 8;
+    for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
+        LLVMValueRef user = LLVMGetUser(u);
+        if (loadsHandle(user)) copy.loads.push_back(user);
+        else if (isLifetimeMark(user)) copy.writes.push_back(user);
+        else if (choices::isStep(user)) {
+            if (!followArrayCopy(offsets, user, copy)) return false;
+        } else {
+            LLVMValueRef element = LLVMIsAStoreInst(user) && LLVMGetOperand(user, 1) == pointer ? elementOfHandleArray(LLVMGetOperand(user, 0)) : nullptr;
+            LLVMValueRef array = element ? LLVMGetOperand(element, 0) : nullptr;
+            if (!array || (copy.array && copy.array != array)) return false;
+            const unsigned long long place = placeOfHandle(LLVMGetOperand(user, 0));
+            if (!offsets.isAt(pointer, place * kHandleSize)) return false;
+            copy.array = array, copy.places.insert(place), copy.writes.push_back(user);
+        }
+    }
+    return true;
+}
+static void eraseWithSteps(LLVMValueRef pointer) {
+    while (LLVMUseRef use = LLVMGetFirstUse(pointer)) eraseWithSteps(LLVMGetUser(use));
+    LLVMInstructionEraseFromParent(pointer);
+}
 // `load` may have loaded the handle as a number. In vertex and fragment functions the plugin takes a texture made from one for a writable one.
 static void replaceHandleLoad(LLVMBuilderRef b, LLVMValueRef load, LLVMValueRef handle) {
     if (LLVMTypeOf(load) == LLVMTypeOf(handle)) {
@@ -8272,10 +8338,83 @@ static void replaceHandleLoad(LLVMBuilderRef b, LLVMValueRef load, LLVMValueRef 
     }
     LLVMInstructionEraseFromParent(load);
 }
-static bool loadsHandle(LLVMValueRef inst) {
-    if (!LLVMIsALoadInst(inst)) return false;
-    LLVMTypeRef type = LLVMTypeOf(inst);
-    return isHandleType(type) || (LLVMGetTypeKind(type) == kTypeKindInteger && LLVMGetIntTypeWidth(type) == 64);
+// The front end may have moved an element's load into both sides of a branch.
+static LLVMValueRef onlyLoadOf(LLVMValueRef phi) {  // one of the loads, if all sources of the phi load the same element
+    LLVMValueRef first = nullptr;
+    for (unsigned i = 0, n = LLVMCountIncoming(phi); i < n; i++) {
+        LLVMValueRef load = LLVMGetIncomingValue(phi, i), element = elementOfHandleArray(load);
+        if (!element) return nullptr;
+        if (!first) first = load;
+        else if (LLVMGetOperand(element, 0) != LLVMGetOperand(elementOfHandleArray(first), 0) || placeOfHandle(load) != placeOfHandle(first)) return nullptr;
+    }
+    return first;
+}
+static void loadOnceAfterBranches(LLVMBuilderRef b, LLVMValueRef f) {
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb)) {
+        LLVMValueRef afterPhis = LLVMGetFirstInstruction(bb);
+        while (LLVMIsAPHINode(afterPhis)) afterPhis = LLVMGetNextInstruction(afterPhis);
+        for (LLVMValueRef phi = LLVMGetFirstInstruction(bb), next; LLVMIsAPHINode(phi); phi = next) {
+            next = LLVMGetNextInstruction(phi);
+            LLVMValueRef load = onlyLoadOf(phi);
+            if (!load) continue;
+            LLVMValueRef address = LLVMInstructionClone(LLVMGetOperand(load, 0)), moved = LLVMInstructionClone(load);
+            LLVMPositionBuilderBefore(b, afterPhis);
+            LLVMInsertIntoBuilder(b, address), LLVMInsertIntoBuilder(b, moved);
+            LLVMSetOperand(moved, 0, address);
+            LLVMReplaceAllUsesWith(phi, moved);
+            LLVMInstructionEraseFromParent(phi);
+        }
+    }
+}
+static unsigned dropArrayCopies(LLVMBuilderRef b, LLVMTargetDataRef layout, LLVMValueRef f) {
+    choices::Offsets offsets(b, layout, LLVMGetTypeContext(LLVMTypeOf(f)));
+    std::vector<ArrayCopy> copies;
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+            ArrayCopy copy = {inst};
+            if (LLVMIsAAllocaInst(inst) && followArrayCopy(offsets, inst, copy) && copy.array && copy.places.size() == LLVMGetArrayLength(LLVMGetElementType(LLVMTypeOf(copy.array))))
+                copies.push_back(copy);
+        }
+    for (const ArrayCopy &copy : copies) {
+        for (LLVMValueRef load : copy.loads) replaceHandleLoad(b, load, offsets.elementFor(load, copy.array));
+        for (LLVMValueRef write : copy.writes) LLVMInstructionEraseFromParent(write);
+    }
+    for (const ArrayCopy &copy : copies) eraseWithSteps(copy.variable);  // last: `offsets` knows the steps by their addresses
+    return (unsigned)copies.size();
+}
+// The rewrites of accesses to an entry function's arrays of textures and samplers don't see those of a function that gets the array, a copy of it or an element.
+// The plugin inlines every function later, so these are inlined before.
+static LLVMTypeRef withoutStructs(LLVMTypeRef type) {  // around a single value
+    while (LLVMGetTypeKind(type) == kTypeKindStruct && LLVMCountStructElementTypes(type) == 1) type = LLVMStructGetTypeAtIndex(type, 0);
+    return type;
+}
+static bool holdsHandles(LLVMTypeRef type) {  // an array of them, by reference or by value
+    type = withoutStructs(LLVMGetTypeKind(type) == kTypeKindPointer ? LLVMGetElementType(type) : type);
+    return LLVMGetTypeKind(type) == kTypeKindArray && isHandleType(withoutStructs(LLVMGetElementType(type)));
+}
+static bool passesHandlesOn(LLVMValueRef f) {
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+            LLVMValueRef callee = LLVMIsACallInst(inst) ? LLVMGetCalledValue(inst) : nullptr;
+            if (!callee || !LLVMIsAFunction(callee) || LLVMIsDeclaration(callee)) continue;
+            for (unsigned k = 0; k < LLVMCountParams(callee); k++) {
+                LLVMValueRef argument = LLVMGetOperand(inst, k);
+                if (holdsHandles(LLVMTypeOf(argument)) || (LLVMIsALoadInst(argument) && isHandleType(LLVMTypeOf(argument)))) return true;
+            }
+        }
+    return false;
+}
+static unsigned inlineHandleArrayCallees(LLVMModuleRef module) {
+    if (disabled("INTEL_HANDLE_CHOICE_FIX")) return 0;
+    std::vector<LLVMValueRef> callers;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) if (passesHandlesOn(f)) callers.push_back(f);
+    const unsigned inlined = (unsigned)inlineCallees(module, callers);
+    if (!inlined) return 0;
+    LLVMPassManagerRef passes = LLVMCreatePassManager();
+    LLVMAddInstructionCombiningPass(passes);  // elements are found by their place in the array itself, not in a struct around it
+    LLVMRunPassManager(passes, module);
+    LLVMDisposePassManager(passes);
+    return inlined;
 }
 static unsigned indexChosenHandles(LLVMModuleRef module) {
     const char *dataLayout = LLVMGetDataLayoutStr(module);
@@ -8285,12 +8424,15 @@ static unsigned indexChosenHandles(LLVMModuleRef module) {
     LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
     unsigned fixed = 0;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        loadOnceAfterBranches(b, f);
         dropHandleCopies(b, f);
+        fixed += dropArrayCopies(b, layout, f);
         std::vector<std::pair<LLVMValueRef, LLVMValueRef>> loads;  // and the array each reads
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
             for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
-                if (!loadsHandle(inst) || !choices::Offsets::isPickedByPhi(LLVMGetOperand(inst, 0))) continue;
-                std::vector<LLVMValueRef> arrays = choices::buffersOf(LLVMGetOperand(inst, 0));
+                LLVMValueRef address = loadsHandle(inst) ? LLVMGetOperand(inst, 0) : nullptr;
+                if (!address || !(choices::Offsets::isPickedByPhi(address) || choices::Offsets::isPickedBySelect(address))) continue;
+                std::vector<LLVMValueRef> arrays = choices::buffersOf(address);
                 if (arrays.size() == 1 && isHandleArray(arrays[0])) loads.push_back({inst, arrays[0]});
             }
         choices::Offsets offsets(b, layout, context);
@@ -8309,10 +8451,10 @@ static unsigned accessesToPickedElements(LLVMModuleRef module) {
     unsigned fixed = 0;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
         std::vector<PickedAccess> accesses;
-        const bool isVertexOnIvyBridge = ivyBridgePlugin && isEntry(module, "air.vertex", f);
+        const bool isVertex = isEntry(module, "air.vertex", f);
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
             for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
-                LLVMValueRef textures = arrayPickedFrom(inst, kTextureOperand), samplers = isVertexOnIvyBridge ? arrayPickedFrom(inst, kSamplerOperand) : nullptr;
+                LLVMValueRef textures = arrayPickedFrom(inst, kTextureOperand), samplers = isVertex ? arrayPickedFrom(inst, kSamplerOperand) : nullptr;
                 if (textures && (isTextureAtomic(inst) || isWritableArray(module, textures))) accesses.push_back({inst, textures, kTextureOperand});
                 else if (samplers) accesses.push_back({inst, samplers, kSamplerOperand});
             }
@@ -8325,49 +8467,6 @@ static unsigned accessesToPickedElements(LLVMModuleRef module) {
     LLVMDisposeTargetData(layout);
     LLVMDisposeBuilder(b);
     return fixed;
-}
-
-// ---- fixed elements of an array beside picked ones -------------------------------------------------------------------
-// Where a variable picks from an array of textures, the plugin reads all of the array's handles from private memory. It made one read of two handles whose
-// places follow each other, after which it knew neither texture, and what was read from them was 0 (i135). It doesn't where the later place is read first.
-static bool isPickedFrom(LLVMValueRef array) {
-    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(LLVMGetParamParent(array)); bb; bb = LLVMGetNextBasicBlock(bb))
-        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
-            if (!loadsHandle(inst) || elementOfHandleArray(inst)) continue;
-            const std::vector<LLVMValueRef> arrays = choices::buffersOf(LLVMGetOperand(inst, 0));
-            if (std::find(arrays.begin(), arrays.end(), array) != arrays.end()) return true;
-        }
-    return false;
-}
-static unsigned long long placeOfHandle(LLVMValueRef load) {
-    LLVMValueRef address = LLVMGetOperand(load, 0);
-    return LLVMConstIntGetZExtValue(LLVMGetOperand(address, (unsigned)LLVMGetNumOperands(address) - 1));
-}
-static void loadLastPlaceFirst(LLVMBuilderRef b, std::vector<LLVMValueRef> loads) {  // of one array, in one block
-    LLVMPositionBuilderBefore(b, loads[0]);
-    std::stable_sort(loads.begin(), loads.end(), [](LLVMValueRef one, LLVMValueRef other) { return placeOfHandle(one) > placeOfHandle(other); });
-    for (LLVMValueRef load : loads) {
-        LLVMValueRef address = LLVMInstructionClone(LLVMGetOperand(load, 0)), moved = LLVMInstructionClone(load);
-        LLVMInsertIntoBuilder(b, address), LLVMInsertIntoBuilder(b, moved);
-        LLVMSetOperand(moved, 0, address);
-        LLVMReplaceAllUsesWith(load, moved);
-    }
-    for (LLVMValueRef load : loads) LLVMInstructionEraseFromParent(load);
-}
-static unsigned fixedElementsBesidePicked(LLVMModuleRef module) {
-    if (disabled("INTEL_FIXED_ELEMENT_FIX")) return 0;
-    LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
-    unsigned moved = 0;
-    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
-        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb)) {
-            std::map<LLVMValueRef, std::vector<LLVMValueRef>> fixedLoads;  // of each array
-            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst))
-                if (LLVMValueRef address = LLVMIsALoadInst(inst) ? elementOfHandleArray(inst) : nullptr) fixedLoads[LLVMGetOperand(address, 0)].push_back(inst);
-            for (const auto &[array, loads] : fixedLoads)
-                if (loads.size() > 1 && isPickedFrom(array)) loadLastPlaceFirst(b, loads), moved += (unsigned)loads.size();
-        }
-    LLVMDisposeBuilder(b);
-    return moved;
 }
 
 // ---- reads of private memory after a store at a run-time index --------------------------------------------------------
@@ -8918,6 +9017,25 @@ static void hookMayMove(void *iCBE) {
     if (entry) originalMayMove = (decltype(originalMayMove))hookFunction(entry, (void *)mayMove, prologue, sizeof prologue);
     if (logging()) fprintf(stderr, "[inteltex] iCBE CanBeSinked %s\n", originalMayMove ? "hooked" : "NOT hooked");
 }
+// iCBE's last step reorders the finished instructions (USC::ISAScheduler). It notes the flags an instruction uses in groups of eight lanes: of a
+// copy from or to a whole flag register, one lane wide itself, only the first group. A kernel that picks a texture or a sampler at run time saves
+// the flags, finds the first lane and puts them back; a comparison of the other lanes went past the save, its result was lost and older flags
+// decided for those lanes (i139). Now such a copy uses all four groups. A register range: its first group, their number and their type.
+enum { kRangeStart = 8, kRangeCount = 9, kRangeType = 10, kFlagGroups = 0x1a, kGroupsOfFlagRegister = 4 };
+static void (*originalNoteRegisters)(unsigned char *operand, int which, const void *instruction, void *decoder);
+static void noteRegisters(unsigned char *operand, int which, const void *instruction, void *decoder) {
+    originalNoteRegisters(operand, which, instruction, decoder);
+    if (operand[kRangeType] != kFlagGroups) return;
+    operand[kRangeStart] &= ~(kGroupsOfFlagRegister - 1);
+    operand[kRangeCount] = kGroupsOfFlagRegister;
+}
+static void hookNoteRegisters(void *iCBE) {
+    if (disabled("INTEL_FLAG_COPY_FIX")) return;
+    unsigned char *entry = (unsigned char *)dlsym(iCBE, "_ZN3USC12ISAScheduler9COpndInfo21InitializeRegIteratorENS0_11OpndRegTypeEPKNS0_9CInstInfoERNS_"
+                                                        "25CGen6EUInstructionDecoderE");
+    if (entry) originalNoteRegisters = (decltype(originalNoteRegisters))hookFunction(entry, (void *)noteRegisters);
+    if (logging()) fprintf(stderr, "[inteltex] iCBE InitializeRegIterator %s\n", originalNoteRegisters ? "hooked" : "NOT hooked");
+}
 static void installICBEHook() {
     static bool done;
     if (done) return;
@@ -8927,7 +9045,7 @@ static void installICBEHook() {
         void *h = dlopen(path, RTLD_NOLOAD | RTLD_LAZY);
         if (!h) h = dlopen(path, RTLD_LAZY);
         unsigned char *entry = h ? (unsigned char *)dlsym(h, "CompilePixelShaderOpenGL") : nullptr;
-        if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h);
+        if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h);
         if (entry) originalCompilePixelShaderIVB = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShaderIVB);
         if (logging()) fprintf(stderr, "[inteltex] Ivy Bridge iCBE CompilePixelShaderOpenGL %s\n", originalCompilePixelShaderIVB ? "hooked" : "NOT hooked");
         return;
@@ -8937,7 +9055,7 @@ static void installICBEHook() {
     for (const char *path : kICBEPaths) if ((h = dlopen(path, RTLD_NOLOAD | RTLD_LAZY))) break;
     for (const char *path : kICBEPaths) if (!h && (h = dlopen(path, RTLD_LAZY))) break;  // the plugin loads it on demand
     unsigned char *entry = h ? (unsigned char *)dlsym(h, "CompilePixelShaderOpenGL") : nullptr;
-    if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h);
+    if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h);
     if (entry) originalCompilePixelShader = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShader);
     if (logging()) fprintf(stderr, "[inteltex] iCBE CompilePixelShaderOpenGL %s\n", originalCompilePixelShader ? "hooked" : "NOT hooked");
 }
@@ -10139,6 +10257,8 @@ static const ModuleFix kModuleFixes[] = {
     {packSignedFields, "%u snorm10a2 pack(s) done field by field"},
     {exactMadSat, "%u madsat / mulhi / madhi call(s) done with 32-bit operations"},
     {exact64BitMultiplies, "%u 64-bit multiply / mulhi / madhi call(s) built from 32-bit limbs"},
+    {inlineHandleArrayCallees, "%u function(s) that are passed textures or samplers of an array inlined"},  // before the rewrites that look at where a handle comes from
+    {indexChosenHandles, "%u texture/sampler load(s) from a chosen place in an array done at a chosen index"},
     {cubeReads, "%u cube read(s) given the hardware's coordinates"},
     {noteFlatCubes, "%u"},
     {describeWritableReads, "%u read(s) of read_write textures given their level in x"},
@@ -10172,9 +10292,7 @@ static const ModuleFix kModuleFixes[] = {
     {selectBufferIndices, "%u select(s) of pointers into one buffer turned into a selected index or loads of both fields"},  // after flattenBranchChains, whose selects can pick pointers
     {splitBufferChoices, "%u access(es) through a pointer chosen between buffers done per buffer"},  // after the two rewrites above, which make and remove such selects
     {chooseBufferOffsets, "%u access(es) in a kernel through a pointer selected within a buffer done at a selected offset"},  // after the split, which leaves such pointers
-    {indexChosenHandles, "%u texture/sampler load(s) from a chosen place in an array done at a chosen index"},
     {accessesToPickedElements, "%u call(s) with a writable texture or a sampler that a variable picks from an array done with a branch for each"},  // after the loads at a chosen index
-    {fixedElementsBesidePicked, "%u load(s) of textures or samplers at fixed places in arrays that a variable picks from too done last place first", kIvyBridgeOnly},  // after those that still pick
     {keepBufferSteps, "%u load(s) in a vertex/fragment function done at an offset in bytes from the buffer's start"},
     {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
     {volatilePrivateReloads, "%u load(s) from private variables that are copied and stored to at a run-time index made volatile"},

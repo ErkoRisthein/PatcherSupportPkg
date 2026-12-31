@@ -51,7 +51,8 @@ void clearThroughTemporaries(IntelPass *pass) {
 
 // The drivers clear these formats in blocks of 8 or 16 bytes, in a rectangle as many times narrower. They set the rectangle for the first one
 // in a pass alone, and targets with the same clear color get its number of texels per block, too: others are cleared in part, or past their
-// end. So only the format with the most bytes stays in the pass, and the others are cleared before it. (s133)
+// end. So only the format with the most bytes stays in the pass, and the others are cleared before it. In a layered pass Haswell's driver clears
+// only the targets with the first one's color right, the others not from layer 1 on: these are cleared before it, too. (s133)
 static NSUInteger bytesClearedInBlocks(MTLRenderPassColorAttachmentDescriptor *a) {
     if (a.loadAction != MTLLoadActionClear) return 0;
     switch (a.texture.pixelFormat) {
@@ -61,29 +62,38 @@ static NSUInteger bytesClearedInBlocks(MTLRenderPassColorAttachmentDescriptor *a
         default: return 0;
     }
 }
-void clearFormatsApart(IntelPass *pass) {
-    const NSUInteger layers = pass->asked.renderTargetArrayLength;
-    if (layers > 1 && isIvyBridgeDriver()) return;  // it doesn't clear layered passes in blocks, Haswell's does
+static BOOL isSameColor(MTLClearColor a, MTLClearColor b) { return a.red == b.red && a.green == b.green && a.blue == b.blue && a.alpha == b.alpha; }
+static void clearBeforePass(IntelPass *pass, NSUInteger i) {
+    MTLRenderPassColorAttachmentDescriptor *a = currentPass(pass).colorAttachments[i];
+    MTLRenderPassDescriptor *clear = [MTLRenderPassDescriptor renderPassDescriptor];
+    clear.renderTargetArrayLength = pass->asked.renderTargetArrayLength;
+    clear.colorAttachments[0].texture = a.texture;
+    clear.colorAttachments[0].level = a.level;
+    clear.colorAttachments[0].slice = a.slice;
+    clear.colorAttachments[0].depthPlane = a.depthPlane;
+    clear.colorAttachments[0].loadAction = MTLLoadActionClear;
+    clear.colorAttachments[0].storeAction = MTLStoreActionStore;
+    clear.colorAttachments[0].clearColor = a.clearColor;
+    [driverEncoder(pass->commandBuffer, clear) endEncoding];
+    changePass(pass).colorAttachments[i].loadAction = MTLLoadActionLoad;
+}
+void clearTargetsApart(IntelPass *pass) {
+    const BOOL isLayered = pass->asked.renderTargetArrayLength > 1;
+    if (isLayered && isIvyBridgeDriver()) return;  // it doesn't clear layered passes in blocks, and gets every color right
     NSUInteger sizes = 0;
     for EACH_COLOR(i, pass) sizes |= bytesClearedInBlocks(currentPass(pass).colorAttachments[i]);
-    if (!(sizes & (sizes - 1))) return;  // one size at most, as in most passes
+    MTLRenderPassColorAttachmentDescriptor *kept = nil;  // the first target that the pass itself clears
     for EACH_COLOR(i, pass) {
         MTLRenderPassColorAttachmentDescriptor *a = currentPass(pass).colorAttachments[i];
+        if (a.loadAction != MTLLoadActionClear) continue;
         const NSUInteger bytes = bytesClearedInBlocks(a);
-        const BOOL isLargest = 2 * bytes > sizes;
-        if (!bytes || isLargest) continue;
-        MTLRenderPassDescriptor *clear = [MTLRenderPassDescriptor renderPassDescriptor];
-        clear.renderTargetArrayLength = layers;
-        clear.colorAttachments[0].texture = a.texture;
-        clear.colorAttachments[0].level = a.level;
-        clear.colorAttachments[0].slice = a.slice;
-        clear.colorAttachments[0].depthPlane = a.depthPlane;
-        clear.colorAttachments[0].loadAction = MTLLoadActionClear;
-        clear.colorAttachments[0].storeAction = MTLStoreActionStore;
-        clear.colorAttachments[0].clearColor = a.clearColor;
-        [driverEncoder(pass->commandBuffer, clear) endEncoding];
-        changePass(pass).colorAttachments[i].loadAction = MTLLoadActionLoad;
-        report("color target of a smaller format cleared before its pass");
+        const BOOL hasSmallerFormat = bytes && 2 * bytes <= sizes, hasOtherColor = isLayered && kept && !isSameColor(kept.clearColor, a.clearColor);
+        if (hasSmallerFormat || hasOtherColor) {
+            clearBeforePass(pass, i);
+            report("color target %s cleared before its pass", hasSmallerFormat ? "of a smaller format" : "of a layered pass with another color");
+        } else if (!kept) {
+            kept = a;
+        }
     }
 }
 

@@ -123,7 +123,7 @@ static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) 
     for (NSUInteger i = 0; i < kColorAttachments; i++)
         if (colors[i].texture) pass.colors |= 1 << i;
     clearThroughTemporaries(&pass);
-    clearFormatsApart(&pass);
+    clearTargetsApart(&pass);
     resolveThroughTemporaries(&pass);
     render3DLevelsThroughTemporaries(&pass);
     if (pass.hasDepth || pass.hasStencil) renderStencilThroughTemporary(&pass);

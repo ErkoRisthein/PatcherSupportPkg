@@ -89,7 +89,7 @@ void textureWrittenByBlit(id<MTLBlitCommandEncoder> blit, id<MTLTexture> texture
 void texturesWrittenByPass(IntelPass *pass);
 // IntelColorTargets.m
 void clearThroughTemporaries(IntelPass *pass);
-void clearFormatsApart(IntelPass *pass);
+void clearTargetsApart(IntelPass *pass);
 void resolveThroughTemporaries(IntelPass *pass);
 void render3DLevelsThroughTemporaries(IntelPass *pass);
 // IntelStencilTargets.m
@@ -111,4 +111,4 @@ BOOL copySamplesByDrawing(id<MTLBlitCommandEncoder> blit, Place from, MTLSize si
 // IntelResolves.m
 void resolveAllSamples(id<MTLRenderCommandEncoder> encoder);
 uint32_t samplesOfPass(const char *driverEncoder);
-char *driverEncoderOf(id<MTLRenderCommandEncoder> encoder);  // Ivy Bridge: the C++ encoder behind it, NULL if its layout isn't the known one
+char *driverEncoderOf(id<MTLRenderCommandEncoder> encoder);  // the C++ encoder behind it, NULL if its layout isn't the known one

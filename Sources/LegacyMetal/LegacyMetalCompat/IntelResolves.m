@@ -4,13 +4,13 @@
 #import "IntelDrivers.h"
 
 // In the C++ encoder behind an MTLIGAccelRenderCommandEncoder, read in the disassembly of the 11.7.10 driver
-enum { kPass = 0x990, kSamplesOfPass = kPass + 0x4ac, kState = kPass + 0x4bc, kDepthOptions = kPass + 0xd30, kStencilOptions = kPass + 0xde0 };
+enum { kPass = 0x990, kState = kPass + 0x4bc, kDepthOptions = kPass + 0xd30, kStencilOptions = kPass + 0xde0 };
 enum { kHasResolveOptions = 1u << 26, kSamplesShift = 28 };
 static const uint64_t kSamplesMask = 0x1fULL << kSamplesShift;
 typedef struct { uint64_t place, resource; } ResolveOptions;  // place: slice, level, samples; the rest isn't used here
 static BOOL knowsLayout(Ivar encoder) {
-    enum { kLengthOfAllFields = 13418 };  // the encoder's type encoding lists them
-    return encoder && strlen(ivar_getTypeEncoding(encoder)) == kLengthOfAllFields;
+    enum { kLengthOfAllFields = 13418 };  // Ivy Bridge's type encoding lists them; Haswell's says nothing, so who uses it looks at the code instead
+    return encoder && (isHaswellDriver() || strlen(ivar_getTypeEncoding(encoder)) == kLengthOfAllFields);
 }
 char *driverEncoderOf(id<MTLRenderCommandEncoder> encoder) {
     static ptrdiff_t offset = -1;  // of the pointer to it
@@ -23,7 +23,10 @@ char *driverEncoderOf(id<MTLRenderCommandEncoder> encoder) {
     return offset < 0 ? NULL : *(char **)((char *)(__bridge void *)encoder + offset);
 }
 
-uint32_t samplesOfPass(const char *driverEncoder) { return *(const uint32_t *)(driverEncoder + kSamplesOfPass); }
+uint32_t samplesOfPass(const char *driverEncoder) {
+    enum { kOnIvyBridge = 0xe3c, kOnHaswell = 0xedc };
+    return *(const uint32_t *)(driverEncoder + (isIvyBridgeDriver() ? kOnIvyBridge : kOnHaswell));
+}
 
 static BOOL setSamples(ResolveOptions *options, uint32_t samples) {
     const BOOL isFilled = options->resource && options->resource != UINT64_MAX && (options->place & kSamplesMask) >> kSamplesShift == 1;

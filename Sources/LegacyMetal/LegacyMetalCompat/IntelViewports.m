@@ -4,13 +4,24 @@
 // rectangles are worked out anew after each change. (s132)
 #import "IntelDrivers.h"
 
-// In the C++ encoder behind an MTLIGAccelRenderCommandEncoder, read in the disassembly of the 11.7.10 driver
-enum { kWidth = 0xe40, kHeight = 0xe44, kInViewports = 0x1d60, kInScissors = 0x1de0, kDrawn = 0x119f0, kViewportCount = 0x11d64, kScissored = 0x11d6a, kViewports = 0x11d70 };
+// In the C++ encoder behind an MTLIGAccelRenderCommandEncoder, read in the disassembly of the 11.7.10 driver and of the 12.5 and 12.7.6 ones
+typedef struct { uint32_t width, height, inViewports, inScissors, drawn, viewportCount, scissored; } Places;
+static const Places kIvyBridge = {0xe40, 0xe44, 0x1d60, 0x1de0, 0x119f0, 0x11d64, 0x11d6a};
+static const Places kHaswell = {0xee0, 0xee4, 0x1e88, 0x1f08, 0x133b0, 0x136d8, 0x136de};
+static Places places;
+static BOOL areNamedBy(IMP setsScissor) {  // its machine code, with that of the function it calls right after it, uses every one of them
+    enum { kCodeLength = 0x280 };
+    uint32_t each[sizeof places / sizeof(uint32_t)];
+    memcpy(each, &places, sizeof places);
+    for (size_t i = 0; i < sizeof each / sizeof *each; i++)
+        if (!memmem((const void *)setsScissor, kCodeLength, &each[i], sizeof each[i])) return NO;
+    return YES;
+}
 enum { kMostViewports = 16 };
 typedef struct { uint16_t x0, y0, x1, y1; } Pixels;  // including the last ones
 static const Pixels kNone = {1, 0, 0, 0};            // as the driver has it
-static uint32_t targetWidth(const char *encoder) { return *(const uint32_t *)(encoder + kWidth); }
-static uint32_t targetHeight(const char *encoder) { return *(const uint32_t *)(encoder + kHeight); }
+static uint32_t targetWidth(const char *encoder) { return *(const uint32_t *)(encoder + places.width); }
+static uint32_t targetHeight(const char *encoder) { return *(const uint32_t *)(encoder + places.height); }
 
 static BOOL span(double from, double to, uint32_t size, uint16_t *first, uint16_t *last) {  // NO: nothing of it is in the target
     from = fmin(fmax(from, 0), size), to = fmin(fmax(to, 0), size);
@@ -33,25 +44,24 @@ static Pixels pixelsInScissor(const char *encoder, const MTLScissorRect *scissor
 }
 
 static void drawInsideBoth(char *encoder) {
-    const Pixels *inViewports = (const Pixels *)(encoder + kInViewports), *inScissors = (const Pixels *)(encoder + kInScissors);
-    Pixels *drawn = (Pixels *)(encoder + kDrawn);
-    const uint32_t count = MIN(*(const uint32_t *)(encoder + kViewportCount), (uint32_t)kMostViewports);
+    const Pixels *inViewports = (const Pixels *)(encoder + places.inViewports), *inScissors = (const Pixels *)(encoder + places.inScissors);
+    Pixels *drawn = (Pixels *)(encoder + places.drawn);
+    const uint32_t count = MIN(*(const uint32_t *)(encoder + places.viewportCount), (uint32_t)kMostViewports);
     for (uint32_t i = 0; i < count; i++) {
         const Pixels a = inViewports[i], b = inScissors[i];
         drawn[i] = (Pixels){MAX(a.x0, b.x0), MAX(a.y0, b.y0), MIN(a.x1, b.x1), MIN(a.y1, b.y1)};
         const BOOL isWholeTarget = !drawn[i].x0 && !drawn[i].y0 && drawn[i].x1 + 1u == targetWidth(encoder) && drawn[i].y1 + 1u == targetHeight(encoder);
-        if (!isWholeTarget) *(uint16_t *)(encoder + kScissored) |= 1u << i;
+        if (!isWholeTarget) *(uint16_t *)(encoder + places.scissored) |= 1u << i;
     }
 }
 static char *encoderWithTarget(id<MTLRenderCommandEncoder> self) {
     char *encoder = driverEncoderOf(self);
     return encoder && targetWidth(encoder) && targetHeight(encoder) ? encoder : NULL;
 }
-static void viewportsChanged(id<MTLRenderCommandEncoder> self, NSUInteger count) {
+static void viewportsChanged(id<MTLRenderCommandEncoder> self, const MTLViewport *viewports, NSUInteger count) {
     char *encoder = encoderWithTarget(self);
     if (!encoder) return;
-    const MTLViewport *viewports = (const MTLViewport *)(encoder + kViewports);
-    for (NSUInteger i = 0; i < MIN(count, (NSUInteger)kMostViewports); i++) ((Pixels *)(encoder + kInViewports))[i] = pixelsInViewport(encoder, &viewports[i]);
+    for (NSUInteger i = 0; i < MIN(count, (NSUInteger)kMostViewports); i++) ((Pixels *)(encoder + places.inViewports))[i] = pixelsInViewport(encoder, &viewports[i]);
     drawInsideBoth(encoder);
 }
 static void scissorsChanged(id<MTLRenderCommandEncoder> self, const MTLScissorRect *scissors, NSUInteger count) {
@@ -59,19 +69,19 @@ static void scissorsChanged(id<MTLRenderCommandEncoder> self, const MTLScissorRe
     if (!encoder || !scissors || !count) return;
     const BOOL isForAll = count == 1;  // viewports, also those set later
     for (NSUInteger i = 0; i < (isForAll ? kMostViewports : MIN(count, (NSUInteger)kMostViewports)); i++)
-        ((Pixels *)(encoder + kInScissors))[i] = pixelsInScissor(encoder, &scissors[isForAll ? 0 : i]);
+        ((Pixels *)(encoder + places.inScissors))[i] = pixelsInScissor(encoder, &scissors[isForAll ? 0 : i]);
     drawInsideBoth(encoder);
 }
 
 static void (*originalSetViewport)(id self, SEL _cmd, MTLViewport viewport);
 static void setViewport(__unsafe_unretained id self, SEL _cmd, MTLViewport viewport) {
     originalSetViewport(self, _cmd, viewport);
-    viewportsChanged(self, 1);
+    viewportsChanged(self, &viewport, 1);
 }
 static void (*originalSetViewports)(id self, SEL _cmd, const MTLViewport *viewports, NSUInteger count);
 static void setViewports(__unsafe_unretained id self, SEL _cmd, const MTLViewport *viewports, NSUInteger count) {
     originalSetViewports(self, _cmd, viewports, count);
-    if (viewports) viewportsChanged(self, count);
+    if (viewports) viewportsChanged(self, viewports, count);
 }
 static void (*originalSetScissor)(id self, SEL _cmd, MTLScissorRect scissor);
 static void setScissor(__unsafe_unretained id self, SEL _cmd, MTLScissorRect scissor) {
@@ -84,9 +94,11 @@ static void setScissors(__unsafe_unretained id self, SEL _cmd, const MTLScissorR
     scissorsChanged(self, scissors, count);
 }
 
-void installIvyBridgeViewports(void) {
+void installIntelViewports(void) {
     static const char kEncoder[] = "MTLIGAccelRenderCommandEncoder";
-    if (!isIvyBridgeDriver() || switchedOff("LEGACY_METAL_VIEWPORTS")) return;
+    if (!(isIvyBridgeDriver() || isHaswellDriver()) || switchedOff("LEGACY_METAL_VIEWPORTS")) return;
+    places = isIvyBridgeDriver() ? kIvyBridge : kHaswell;
+    if (!areNamedBy([objc_getClass(kEncoder) instanceMethodForSelector:@selector(setScissorRect:)])) return report("the Intel driver's viewports aren't at the known places");
     originalSetViewport = (void *)replaceMethod(kEncoder, "setViewport:", (IMP)setViewport);
     originalSetViewports = (void *)replaceMethod(kEncoder, "setViewports:count:", (IMP)setViewports);
     originalSetScissor = (void *)replaceMethod(kEncoder, "setScissorRect:", (IMP)setScissor);

@@ -123,6 +123,8 @@ static void limitEncoderLods(void) {
 // CHAL_INTEL::ChalContext::PatchSamplerObject copies a sampler argument into a compute kernel's sampler state, but not its compare
 // function (depth compares always gave 0) nor its LOD PreClamp Enable (the filter choice ignored lodMinClamp). Both are copied after
 // it. ../tools/redirect_calls.py makes the driver call it through a pointer. (s50, s51)
+// For a kernel's integer cube it makes the sampler clamp and sets its color key, but in the sampler object itself, so all later passes got that,
+// too. It only reads the object's memory otherwise, so it gets a copy. (i140)
 typedef struct {
     ptrdiff_t heapOffset;  // of the state heap in tagCHALCommandPacket
     size_t length;
@@ -135,12 +137,17 @@ static const KnownFunction kIvyBridge = {0x1f0, 40, {
     0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0xff, 0x87, 0x64, 0x06, 0x00, 0x00, 0x4c, 0x8b, 0x12,
     0x4d, 0x85, 0xd2, 0x0f, 0x84, 0xf9, 0x03, 0x00, 0x00, 0x4c, 0x8b, 0x89, 0xf0, 0x01, 0x00, 0x00, 0x44, 0x8b, 0x5e, 0x0c}};
 static const KnownFunction *known;
-typedef void (*PatchSampler)(void *, const void *, const void *, void *, const void *);
+typedef struct { void *sampler; uint16_t minLod, maxLod; } SamplerArgument;
+typedef void (*PatchSampler)(void *, const void *, const SamplerArgument *, void *, const void *);
 static PatchSampler originalPatchSampler;
+enum { kSamplerObjectSize = 72 };
 
-static void patchSampler(void *context, const void *patchInfo, const void *argument, void *packet, const void *textures) {
-    originalPatchSampler(context, patchInfo, argument, packet, textures);
-    void *sampler = argument ? *(void *const *)argument : NULL;
+static void patchSampler(void *context, const void *patchInfo, const SamplerArgument *argument, void *packet, const void *textures) {
+    void *sampler = argument ? argument->sampler : NULL;
+    _Alignas(16) char object[kSamplerObjectSize];
+    if (sampler) memcpy(object, sampler, sizeof object);
+    const SamplerArgument copy = sampler ? (SamplerArgument){object, argument->minLod, argument->maxLod} : (SamplerArgument){0};
+    originalPatchSampler(context, patchInfo, &copy, packet, textures);
     char *heap = packet ? *(char **)((char *)packet + known->heapOffset) : NULL;
     if (!sampler || !heap) return;
     const uint32_t *from = samplerState(sampler);
@@ -151,6 +158,7 @@ static void patchSampler(void *context, const void *patchInfo, const void *argum
 }
 
 static void fixComputeSamplers(void) {
+    if (class_getInstanceSize(objc_getClass("MTLIGSampler")) != kSamplerObjectSize) return report("the driver's sampler objects aren't the known ones");
     void *function = dlsym(RTLD_DEFAULT, "_ZN10CHAL_INTEL11ChalContext18PatchSamplerObjectEPKNS_20tagArgumentPatchInfoERK16"
                                          "sSamplerArgumentPNS_20tagCHALCommandPacketEPK16sTextureArgument");
     known = isIvyBridgeDriver() ? &kIvyBridge : &kHaswell;
