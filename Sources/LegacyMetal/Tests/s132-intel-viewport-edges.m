@@ -8,7 +8,8 @@
 enum { kWidth = 40, kHeight = 24, kViewports = 3 };
 static const double kStarts[] = {-70, -30, -12.75, -1, 0, 0.5, 6.25, 23.5, 24, 39, 40, 41.5, 70};
 static const double kSizes[] = {0.25, 1, 7.5, 12.75, 30, 50, 71};
-static const MTLScissorRect kScissors[] = {{0, 0, kWidth, kHeight}, {0, 0, 0, 0}, {0, 3, 0, 9}, {5, 0, 9, 0}, {0, 0, 1, 1}, {3, 5, 20, 11}, {39, 23, 1, 1}, {40, 24, 0, 0}};
+static const MTLScissorRect kScissors[] = {{0, 0, kWidth, kHeight}, {0, 0, 0, 0}, {0, 3, 0, 9}, {5, 0, 9, 0}, {0, 0, 1, 1}, {3, 5, 20, 11}, {39, 23, 1, 1}, {40, 24, 0, 0},
+    {5, 22, 9, 2}, {33, 5, 7, 9}};  // the last two beside the viewport in one direction only
 #define COUNT(array) (int)(sizeof array / sizeof *array)
 static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace metal;\n"
     "struct V { float4 position [[position]]; uint viewport [[viewport_array_index]]; };\n"
