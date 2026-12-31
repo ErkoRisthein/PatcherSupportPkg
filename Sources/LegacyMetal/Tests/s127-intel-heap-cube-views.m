@@ -1,4 +1,4 @@
-// s127-intel-heap-cube-views: a compute kernel must reach every face of a cube from a heap through a 2D or 2D-array view. Ivy Bridge's kernel
+// s127-intel-heap-cube-views: a compute kernel must reach every face of a cube from a heap through a 2D or 2D-array view. Ivy Bridge's and Haswell's kernel
 // driver took the heap for a texture with one face: kernels that used faces 1 to 5 ended in a GPU error ("Internal Error"), and everything
 // after them in the command buffer was lost. Fix: LegacyMetalCompat/IntelTextures.m. Checks: a kernel reads each face through a view and
 // writes it through another one; a copy later in the same command buffer finds what it wrote, there and nowhere else. Cubes and cube arrays,
@@ -30,7 +30,7 @@ static id<MTLTexture> newCube(id<MTLDevice> dev, const Case *c, id<MTLHeap> *hea
     d.storageMode = MTLStorageModePrivate, d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     if (!c->inHeap) return [dev newTextureWithDescriptor:d];
     MTLHeapDescriptor *size = [MTLHeapDescriptor new];
-    size.size = [dev heapTextureSizeAndAlignWithDescriptor:d].size, size.storageMode = MTLStorageModePrivate;
+    size.size = [dev heapTextureSizeAndAlignWithDescriptor:d].size, size.storageMode = MTLStorageModePrivate, size.hazardTrackingMode = MTLHazardTrackingModeTracked;
     *heap = [dev newHeapWithDescriptor:size];
     return [*heap newTextureWithDescriptor:d];
 }
