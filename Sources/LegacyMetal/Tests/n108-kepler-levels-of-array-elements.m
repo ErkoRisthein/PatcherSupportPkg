@@ -66,7 +66,8 @@ int main(int argc, char **argv) { @autoreleasepool {
         {@"flatRotated", MTLTextureType2D, 1}, {@"flatNonuniform", MTLTextureType2D, 1}, {@"turnChosen", MTLTextureType2D, 1}, {@"turnMixed", MTLTextureType2D, 1}, {@"flatLoop", MTLTextureType2D, 1}, {@"flatDrawn", MTLTextureType2D, 1},
         {@"layersPicked", MTLTextureType2DArray, 3}, {@"cubesPicked", MTLTextureTypeCube, 6}, {@"deepPicked", MTLTextureType3D, kSide}, {@"turnPicked", MTLTextureType2D, 1}, {@"turnFirst", MTLTextureType2D, 1}, {@"turnFixed", MTLTextureType2D, 1},
     };
-    const MTLPixelFormat turned[kElements] = {MTLPixelFormatR32Float, MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA16Float};
+    const BOOL readsAllFormats = dev.readWriteTextureSupport >= MTLReadWriteTextureTier2;  // others can only read and write R32 formats in one texture
+    const MTLPixelFormat turned[kElements] = {MTLPixelFormatR32Float, readsAllFormats ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatR32Float, readsAllFormats ? MTLPixelFormatRGBA16Float : MTLPixelFormatR32Float};
     const NSUInteger levelsOf[kElements] = {kMostLevels, 3, kMostLevels};
     NSMutableString *failures = [NSMutableString string];
     unsigned checked = 0;
@@ -139,7 +140,7 @@ int main(int argc, char **argv) { @autoreleasepool {
                             if (!isTurned) right = *(const float *)is == (float)(10000 * (e + 1) + 1000 * (l + 1) + 100 * z + 16 * y + x);
                             else if (([c.name isEqualToString:@"turnFirst"] || [c.name isEqualToString:@"turnFixed"]) && l) right = !memcmp(was, is, size);
                             else if (size == 8) right = *(const uint64_t *)is == 0x38003a0038003a00;  // 1 - 0.25, 1 - 0.5
-                            else if (e == 0) right = *(const float *)is == 1 - *(const float *)was;
+                            else if (textures[e].pixelFormat == MTLPixelFormatR32Float) right = *(const float *)is == 1 - *(const float *)was;
                             else for (NSUInteger n = 0; n < 4; n++) right &= is[n] == 255 - was[n];
                             checked++;
                             if (!right && !wrong++) first = [NSString stringWithFormat:@"element %lu, level %lu at %lu, %lu, %lu: 0x%08x", e, l, x, y, z, *(const uint32_t *)is];
