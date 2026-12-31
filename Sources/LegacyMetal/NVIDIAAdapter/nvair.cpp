@@ -658,6 +658,27 @@ static unsigned fixSamplerStateWords(LLVMModuleRef module, Gen &g) {
     return fixed;
 }
 
+// ---- 64-bit lane numbers --------------------------------------------------------------------------------------------
+// The back end takes the wrong lane when a vector's lane is picked or set by a long or ulong only known at run time: such
+// numbers become 32-bit ones. NVAIR_LANE_NUMBER_FIX. (n93, a43)
+static unsigned narrowLaneNumbers(LLVMModuleRef module, Gen &g) {
+    std::vector<std::pair<LLVMValueRef, unsigned>> found;  // the instruction and which operand the number is
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                const unsigned place = LLVMIsAExtractElementInst(inst) ? 1 : LLVMIsAInsertElementInst(inst) ? 2 : 0;
+                LLVMValueRef number = place ? LLVMGetOperand(inst, place) : nullptr;
+                if (number && LLVMTypeOf(number) == g.i64 && !LLVMIsAConstantInt(number)) found.push_back({inst, place});
+            }
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    for (auto &use : found) {
+        LLVMPositionBuilderBefore(b, use.first);
+        LLVMSetOperand(use.first, use.second, LLVMBuildTrunc(b, LLVMGetOperand(use.first, use.second), g.i32, ""));
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)found.size();
+}
+
 // ---- threadgroup bools (IntelAdapter's widenThreadgroupBools) -------------------------------------------------------
 // A value stored to an i1 threadgroup global and read back never arrived on Kepler: such globals become volatile i8
 // (the i1 one stays, unused and renamed: the plugin keeps pointers into the module). NVAIR_THREADGROUP_BOOL_FIX. (a10)
@@ -1584,6 +1605,17 @@ static bool onlyWrites(LLVMValueRef call) {
     for (unsigned i = 0; i < LLVMGetNumArgOperands(call); i++) only &= !pointsTo(LLVMTypeOf(LLVMGetOperand(call, i)), 0);
     return only;
 }
+// The blocks that `next` leads to from a block, over the allowed ones
+static std::vector<bool> reached(const std::vector<std::vector<unsigned>> &next, unsigned from, const std::vector<bool> &allowed) {
+    std::vector<bool> found(next.size());
+    for (std::vector<unsigned> work(1, from); !work.empty();) {
+        const unsigned block = work.back();
+        work.pop_back();
+        for (unsigned to : next[block])
+            if (allowed[to] && !found[to]) found[to] = true, work.push_back(to);
+    }
+    return found;
+}
 // A function's blocks by number, for the question which ones can run after an instruction's
 struct Flow {
     std::map<LLVMBasicBlockRef, unsigned> number;
@@ -1597,17 +1629,7 @@ struct Flow {
                 for (unsigned i = 0, n = LLVMGetNumSuccessors(term); i < n; i++) next[entry.second].push_back(number[LLVMGetSuccessor(term, i)]);
     }
     unsigned of(LLVMValueRef inst) const { return number.at(LLVMGetInstructionParent(inst)); }
-    std::vector<bool> after(LLVMValueRef inst) const {  // its own block too when that one is in a loop
-        std::vector<bool> reached(next.size());
-        std::vector<unsigned> work(1, of(inst));
-        while (!work.empty()) {
-            unsigned block = work.back();
-            work.pop_back();
-            for (unsigned to : next[block])
-                if (!reached[to]) reached[to] = true, work.push_back(to);
-        }
-        return reached;
-    }
+    std::vector<bool> after(LLVMValueRef inst) const { return reached(next, of(inst), std::vector<bool>(next.size(), true)); }  // its own block too when that one is in a loop
 };
 // Whether demoting these discards helps and can't hurt: something after one of them needs the quad's other lanes, and no
 // discarded lane can be kept in a loop, by a discard that was its way out or by the result of a write that it skips (n78).
@@ -3786,6 +3808,120 @@ static unsigned rewriteSubtractedNots(LLVMModuleRef module, Gen &g) {
     return (unsigned)subs.size();
 }
 
+// ---- a constant minus a shifted 64-bit value ------------------------------------------------------------------------
+// For C - (x << n), and C + x * k where k's low half is -(1 << n), the back end negates the shifted value's low half while it
+// adds it, which carries for 0 where C + 0 doesn't: the high half comes out 1 too large, an address 4 GB off, whenever the low
+// half is 0. x * k < C and the like go wrong the same way, and it's enough that C's low half is a constant. The product's goes
+// through the opaque min, so that the product stays an instruction of its own. NVAIR_SHIFTED_BORROW_FIX. (n95)
+static unsigned hideShiftedSubtrahends(LLVMModuleRef module, Gen &g) {
+    enum { kAdd = 8, kSub = 10, kMul = 12, kShl = 20, kAnd = 23, kOr = 24, kXor = 25, kTrunc = 30, kZExt = 31, kSExt = 32, kICmp = 42, kSelect = 46, kUnequal = 33 };
+    // a lane of a constant, if it is one
+    auto constantLane = [](LLVMValueRef c, unsigned lane, unsigned long long &k) {
+        c = LLVMIsAConstantDataVector(c) ? LLVMGetElementAsConstant(c, lane) : LLVMIsAConstantVector(c) ? LLVMGetOperand(c, lane) : c;
+        if (LLVMIsAConstantInt(c)) k = LLVMConstIntGetZExtValue(c);
+        return LLVMIsAConstantInt(c) != nullptr;
+    };
+    auto constantOf = [&](LLVMValueRef v, unsigned lane) {  // the one in v's second operand, 0 if there is none
+        unsigned long long k = 0;
+        constantLane(LLVMGetOperand(v, 1), lane, k);
+        return k;
+    };
+    // whether the low half of a lane of v is a constant, as that of (y << 48) + 1
+    std::function<bool(LLVMValueRef, unsigned, int)> lowIsConstant = [&](LLVMValueRef v, unsigned lane, int depth) {
+        if (LLVMIsAConstant(v)) return true;
+        if (!LLVMIsAInstruction(v) || depth > 8) return false;
+        const int op = LLVMGetInstructionOpcode(v);
+        if (op != kAdd && op != kSub && op != kMul && op != kShl && op != kAnd && op != kOr && op != kXor) return false;
+        unsigned long long k;
+        if (constantLane(LLVMGetOperand(v, 1), lane, k)) {
+            if (op == kShl ? k >= 32 : (op == kMul || op == kAnd) && !(unsigned)k) return true;
+            if (op == kOr && (unsigned)k == ~0u) return true;
+        }
+        return lowIsConstant(LLVMGetOperand(v, 0), lane, depth + 1) && lowIsConstant(LLVMGetOperand(v, 1), lane, depth + 1);
+    };
+    // whether a lane of v is x times such a k, or for a negative one takes its low half from there
+    std::function<bool(LLVMValueRef, unsigned, bool, int)> isProduct = [&](LLVMValueRef v, unsigned lane, bool negative, int depth) {
+        if (!LLVMIsAInstruction(v) || depth > 8) return false;
+        const int op = LLVMGetInstructionOpcode(v);
+        if (op == kMul || op == kShl) {
+            unsigned long long k = constantOf(v, lane);
+            if (op == kShl) k = k && k < 32 ? 1ull << k : 0;
+            const unsigned low = negative ? -(unsigned)k : (unsigned)k;
+            return low > 1 && !(low & (low - 1));
+        }
+        if (!negative) return false;
+        auto from = [&](unsigned operand) { return isProduct(LLVMGetOperand(v, operand), lane, true, depth + 1); };
+        if (op == kTrunc || op == kZExt || op == kSExt) return (intLanes(LLVMTypeOf(LLVMGetOperand(v, 0)), 32) || intLanes(LLVMTypeOf(LLVMGetOperand(v, 0)), 64)) && from(0);
+        if (op == kAnd) return (unsigned)constantOf(v, lane) == ~0u && from(0);
+        return op == kOr ? from(0) || from(1) : op == kSelect && (from(1) || from(2));
+    };
+    std::vector<std::pair<LLVMValueRef, unsigned>> todo;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                const int op = LLVMGetInstructionOpcode(inst);
+                if (op != kAdd && op != kSub && (op != kICmp || LLVMGetICmpPredicate(inst) <= kUnequal)) continue;
+                const unsigned lanes = intLanes(LLVMTypeOf(LLVMGetOperand(inst, 0)), 64);
+                for (unsigned at = 0; at < 2; at++) {  // the product's place
+                    LLVMValueRef v = LLVMGetOperand(inst, at), other = LLVMGetOperand(inst, !at);
+                    bool any = false;
+                    for (unsigned i = 0; i < lanes && !any; i++)
+                        any = lowIsConstant(other, i, 0) && (isProduct(v, i, true, 0) || (op == kSub && at && isProduct(v, i, false, 0)));
+                    if (any) { todo.push_back({inst, at}); break; }
+                }
+            }
+    if (todo.empty()) return 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    for (auto [inst, at] : todo) {
+        LLVMPositionBuilderBefore(b, inst);
+        LLVMValueRef v = LLVMGetOperand(inst, at);
+        // a comparison may need the high half only, and would drop a hidden low one: both are hidden there
+        const bool both = LLVMGetInstructionOpcode(inst) == kICmp;
+        auto hidden = [&](LLVMValueRef x) {
+            auto half = [&](LLVMValueRef h) { return LLVMBuildZExt(b, g.opaqueMin(b, LLVMBuildTrunc(b, h, g.i32, ""), g.c32(~0u)), g.i64, ""); };
+            LLVMValueRef high = both ? LLVMBuildShl(b, half(LLVMBuildLShr(b, x, g.c64(32), "")), g.c64(32), "") : LLVMBuildAnd(b, x, g.c64(~0ull << 32), "");
+            return LLVMBuildOr(b, high, half(x), "");
+        };
+        if (LLVMGetTypeKind(LLVMTypeOf(v)) != LLVMVectorTypeKind) { LLVMSetOperand(inst, at, hidden(v)); continue; }
+        LLVMValueRef lanes = LLVMGetUndef(LLVMTypeOf(v));
+        for (unsigned i = 0, n = LLVMGetVectorSize(LLVMTypeOf(v)); i < n; i++)
+            lanes = LLVMBuildInsertElement(b, lanes, hidden(LLVMBuildExtractElement(b, v, g.c32(i), "")), g.c32(i), "");
+        LLVMSetOperand(inst, at, lanes);
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)todo.size();
+}
+
+// ---- one 32-bit value extended to 64 bits both ways -----------------------------------------------------------------
+// The high half of zext(x) << n and that of sext(x) are both x shifted right by 32 - n or 31, and the back end took the signed
+// one for both: 2 * ulong(x) >= y - int(x) compared a negative number. The zero-extended x goes through the opaque min, so
+// that they're two values. NVAIR_BOTH_EXTENSIONS_FIX. (n96)
+static unsigned hideSecondExtensions(LLVMModuleRef module, Gen &g) {
+    enum { kZExt = 31, kSExt = 32 };
+    std::vector<LLVMValueRef> todo;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                if (LLVMGetInstructionOpcode(inst) != kZExt || !isInt(LLVMTypeOf(inst), 64)) continue;
+                LLVMValueRef x = LLVMGetOperand(inst, 0);
+                if (!isInt(LLVMTypeOf(x), 32) || LLVMIsAConstant(x)) continue;
+                for (LLVMUseRef u = LLVMGetFirstUse(x); u; u = LLVMGetNextUse(u)) {
+                    LLVMValueRef user = LLVMGetUser(u);
+                    if (!LLVMIsAInstruction(user) || LLVMGetInstructionOpcode(user) != kSExt) continue;
+                    todo.push_back(inst);
+                    break;
+                }
+            }
+    if (todo.empty()) return 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    for (LLVMValueRef inst : todo) {
+        LLVMPositionBuilderBefore(b, inst);
+        LLVMSetOperand(inst, 0, g.opaqueMin(b, LLVMGetOperand(inst, 0), g.c32(~0u)));
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)todo.size();
+}
+
 // ---- an unsigned division of a sign-extended 8- or 16-bit value -----------------------------------------------------
 // The back end divides an unsigned division of a sign-extended i8/i16 in floating point as if it had 16 significant
 // bits, wrong for negative values: the dividend goes through the opaque min, hiding the sext. NVAIR_SEXT_DIVIDEND_FIX.
@@ -4220,6 +4356,69 @@ static unsigned buildGroupFunctions(LLVMModuleRef module, Gen &g) {
     return built;
 }
 
+// NVIDIA's back end takes a vote for an ordinary instruction and unrolls a loop around it when it can work out the number of
+// turns, odd turns first: lanes with different numbers of turns then vote in each other's. So the way out of such a loop
+// depends on a vote too, which is never 0. Not for loops that all lanes leave in the same turn. NVAIR_VOTE_LOOPS. (n92, i112)
+static LLVMValueRef countedPhi(LLVMValueRef v) {  // the join behind a counter, before or after its step
+    while (LLVMIsAInstruction(v) && !LLVMIsAPHINode(v) && LLVMGetNumOperands(v) && !LLVMIsACallInst(v) && !LLVMIsALoadInst(v))
+        v = LLVMGetOperand(v, LLVMIsAConstantInt(LLVMGetOperand(v, 0)) && LLVMGetNumOperands(v) > 1);
+    return LLVMIsAPHINode(v);
+}
+static bool sameTurnsForAll(LLVMValueRef condition) {  // a counter from a constant to a constant
+    if (!LLVMIsAICmpInst(condition)) return true;  // no number of turns to work out
+    LLVMValueRef a = LLVMGetOperand(condition, 0), b = LLVMGetOperand(condition, 1);
+    LLVMValueRef counter = countedPhi(a) ? countedPhi(a) : countedPhi(b);
+    if (!counter || (!LLVMIsAConstantInt(a) && !LLVMIsAConstantInt(b))) return false;
+    for (unsigned i = 0; i < LLVMCountIncoming(counter); i++) {
+        LLVMValueRef from = LLVMGetIncomingValue(counter, i);
+        if (!LLVMIsAConstantInt(from) && countedPhi(from) != counter) return false;
+    }
+    return true;
+}
+static unsigned keepTurnsTogether(Gen &g) {
+    LLVMValueRef shuffle = LLVMGetNamedFunction(g.module, "llvm.nvvm.shfl.i32");
+    std::map<LLVMValueRef, std::vector<LLVMValueRef>> votes;  // by function
+    if (shuffle)
+        for (LLVMValueRef call : callsTo(shuffle, 4))
+            if (LLVMGetOperand(call, 3) == g.c32(kVoteMask)) votes[LLVMGetBasicBlockParent(LLVMGetInstructionParent(call))].push_back(call);
+    std::map<LLVMValueRef, bool> waysOut;  // the branches, and whether they leave when their condition is true
+    for (auto &entry : votes) {
+        const Flow flow(entry.first);
+        const size_t count = flow.next.size();
+        std::vector<std::vector<unsigned>> previous(count);
+        for (unsigned i = 0; i < count; i++)
+            for (unsigned to : flow.next[i]) previous[to].push_back(i);
+        for (LLVMValueRef vote : entry.second) {
+            const unsigned block = flow.of(vote);
+            for (std::vector<bool> inside(count, true); inside[block];) {  // from the outermost loop around it to the innermost
+                const std::vector<bool> after = reached(flow.next, block, inside), before = reached(previous, block, inside);
+                if (!after[block]) break;
+                std::vector<bool> loop(count), inner(count);
+                for (unsigned i = 0; i < count; i++) inner[i] = loop[i] = after[i] && before[i];
+                for (auto &b : flow.number) {
+                    if (!loop[b.second]) continue;
+                    for (unsigned from : previous[b.second]) inner[b.second] = inner[b.second] && loop[from];  // without the block it starts with
+                    LLVMValueRef end = LLVMGetBasicBlockTerminator(b.first);
+                    if (LLVMGetInstructionOpcode(end) != kOpBr || !LLVMIsConditional(end) || sameTurnsForAll(LLVMGetCondition(end))) continue;
+                    const bool first = loop[flow.next[b.second][0]], second = loop[flow.next[b.second][1]];
+                    if (first != second) waysOut[end] = second;
+                }
+                if (inner == loop) break;
+                inside = inner;
+            }
+        }
+    }
+    for (auto &way : waysOut) {
+        LLVMBuilderRef b = g.b = LLVMCreateBuilderInContext(g.context);
+        LLVMPositionBuilderBefore(b, way.first);
+        SimdGroup s = {g, nullptr, false};
+        LLVMValueRef nobody = LLVMBuildICmp(b, LLVMIntEQ, s.vote(), g.c32(0), ""), condition = LLVMGetCondition(way.first);
+        LLVMSetCondition(way.first, way.second ? LLVMBuildOr(b, condition, nobody, "") : LLVMBuildAnd(b, condition, LLVMBuildNot(b, nobody, ""), ""));
+        LLVMDisposeBuilder(b), g.b = nullptr;
+    }
+    return (unsigned)waysOut.size();
+}
+
 // SHFL.IDX $d, $s, kVoteLane, kVoteMask -> VOTE.ANY $d (of the predicate that is always true), and S2R $d, SR_CTAid.Z ->
 // S2R $d, SR_THREAD_KILL: the join flag, the condition and the destination stay where they are, and each writes one 32-bit
 // register. The driver tells the plugin which code to make (target data, second word): 0x300 for GK104, GK106 and GK107,
@@ -4304,6 +4503,8 @@ static const ModuleFix kModuleFixes[] = {
     {"NVAIR_DIVISOR_ONE_FIX", guardDivisorOne, "[nvair] %u remainder(s) guarded for a divisor of 1\n", false},
     {"NVAIR_SEXT_DIVIDEND_FIX", hideSignExtendedDividends, "[nvair] %u unsigned division(s) of a sign-extended value given an opaque dividend\n", false},
     {"NVAIR_SUB_NOT_FIX", rewriteSubtractedNots, "[nvair] %u subtraction(s) of a bitwise not made x + (y + 1)\n", false},
+    {"NVAIR_SHIFTED_BORROW_FIX", hideShiftedSubtrahends, "[nvair] %u 64-bit product(s) added to or compared with a constant made opaque\n", false},
+    {"NVAIR_BOTH_EXTENSIONS_FIX", hideSecondExtensions, "[nvair] %u zero-extended value(s) that are also sign-extended made opaque\n", false},
     {"NVAIR_SATURATED_PRODUCT_FIX", hideSaturatedProducts, "[nvair] %u product(s) given to a saturating add/subtract through an opaque value\n", false},
     {"NVAIR_NARROW_VECTOR_FIX", scalarizeNarrowVectors, "[nvair] %u operation(s) on 2-4 lane 8/16-bit vectors done lane by lane\n", false},
     {"NVAIR_NARROW_DIVISION_FIX", widenNarrowDivisions, "[nvair] %u division(s)/remainder(s) of 8/16-bit values made 32-bit\n", false},
@@ -4314,6 +4515,7 @@ static const ModuleFix kModuleFixes[] = {
     {"NVAIR_INTRINSICS", [](LLVMModuleRef, Gen &g) { return defineMissingIntrinsics(g); }, "[nvair] %u intrinsic(s) given bodies\n", true},
     {"NVAIR_I64_FIX", fixWideInstructions, "[nvair] %u 64-bit instruction(s) rewritten\n", true},
     {"NVAIR_SAMPLER_STATE_FIX", fixSamplerStateWords, "[nvair] %u constexpr sampler(s) in the [2 x i64] form rewritten as i64\n", false},
+    {"NVAIR_LANE_NUMBER_FIX", narrowLaneNumbers, "[nvair] %u 64-bit lane number(s) made 32-bit\n", false},
     {"NVAIR_THREADGROUP_BOOL_FIX", widenThreadgroupBools, "[nvair] %u threadgroup bool(s) widened to i8\n", false},
     {nullptr, fixGradientSamples, "[nvair] %u 3D / cube gradient sample(s) done at their level\n", false},  // NVAIR_GRADIENT_FIX, NVAIR_CUBE_GRADIENT_FIX
     {"NVAIR_NARROW_JOIN_FIX", hideNarrowJoins, "[nvair] %u extended 8/16-bit value(s) at branch joins made opaque\n", false},
@@ -4344,6 +4546,7 @@ static int hookedRun(void *self, LLVMModuleRef module) {
     if (module) {
         Gen g = makeGen(module);
         bool inliningNeeded = false;
+        const unsigned votesBefore = votesMade;
         for (const ModuleFix &fix : kModuleFixes) {
             if (fix.switchName && disabled(fix.switchName)) continue;
             unsigned count = fix.apply(module, g);
@@ -4352,6 +4555,10 @@ static int hookedRun(void *self, LLVMModuleRef module) {
             if (fix.logFormat && logging()) fprintf(stderr, fix.logFormat, count);
         }
         if (inliningNeeded) inlineBodies(module);
+        if (votesMade > votesBefore && !disabled("NVAIR_VOTE_LOOPS")) {
+            const unsigned ways = keepTurnsTogether(g);
+            if (ways && logging()) fprintf(stderr, "[nvair] %u way(s) out of loops with votes made uncountable\n", ways);
+        }
         if (logging()) logBareIntrinsics(module);
     }
     int changed = passManagerRun(self, module);

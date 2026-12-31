@@ -66,28 +66,30 @@ static const unsigned char kProviderUUIDs[][16] = {
 static const unsigned char kProviderTextHashes[][32] = {{
     0x50, 0x56, 0x8d, 0x67, 0x34, 0x16, 0xa4, 0xeb, 0x65, 0x13, 0xf5, 0x0d, 0xe0, 0x9c, 0x43, 0x2e,
     0x75, 0x3a, 0x0a, 0x00, 0xd0, 0x3c, 0x23, 0x75, 0x11, 0xf4, 0x28, 0x44, 0xab, 0x8f, 0x84, 0x74}, {
+    0xb3, 0x56, 0xcb, 0x8c, 0x43, 0x3a, 0xcd, 0x04, 0x06, 0x56, 0xc1, 0x77, 0x79, 0x3b, 0x85, 0xe4,
+    0xc8, 0xe0, 0x70, 0xf8, 0x02, 0xa3, 0x9c, 0x6d, 0x12, 0x96, 0x41, 0x5d, 0x3e, 0xb7, 0x73, 0x24}, {
+    0x23, 0x22, 0xea, 0x4d, 0x24, 0xda, 0xd2, 0x82, 0xcf, 0x6b, 0xe6, 0x3f, 0x7f, 0x2a, 0x1b, 0xd5,
+    0x7a, 0x01, 0x2a, 0xb2, 0x49, 0xd7, 0x20, 0xd5, 0x7b, 0xe8, 0xf4, 0x2c, 0x5a, 0x49, 0x8e, 0x53}, {
+    0x94, 0x28, 0x38, 0x25, 0xed, 0x67, 0x18, 0x6c, 0xa0, 0x82, 0xfe, 0xe5, 0x96, 0x11, 0x95, 0x9f,
+    0xa2, 0x20, 0x94, 0xd8, 0x70, 0x85, 0x9e, 0x80, 0x63, 0x1c, 0x5a, 0xbd, 0xd3, 0xa0, 0xf5, 0x17}, {
+    0x91, 0xb8, 0x3c, 0xa5, 0x94, 0x35, 0x0c, 0x35, 0x66, 0xa9, 0x88, 0x1e, 0x57, 0x17, 0x7e, 0xe0,
+    0xe9, 0x90, 0x92, 0x4f, 0x4f, 0x60, 0x18, 0x5f, 0x6a, 0xa8, 0x05, 0x49, 0xed, 0xdc, 0x94, 0xe7}, {
+    0x59, 0x10, 0x49, 0xe2, 0x60, 0x28, 0xb7, 0xf2, 0x24, 0x65, 0xbc, 0x91, 0xdf, 0x6b, 0xae, 0xa8,
+    0x37, 0x98, 0x66, 0x07, 0x15, 0x0e, 0x58, 0x8c, 0x90, 0xde, 0xeb, 0x20, 0x6c, 0x3e, 0x92, 0xd5}, {
+    0x2e, 0x89, 0x00, 0x37, 0x9f, 0x4e, 0xe8, 0x51, 0xd9, 0xf5, 0x8b, 0xa7, 0x04, 0xf0, 0x14, 0xa0,
+    0x32, 0xc1, 0xf7, 0xeb, 0x56, 0x2d, 0x6a, 0xb8, 0x04, 0x61, 0xf1, 0x2c, 0x11, 0xbb, 0x25, 0x6e}, {
     0xa1, 0xaf, 0x87, 0x92, 0xe7, 0xa8, 0x6b, 0x85, 0xbc, 0x4e, 0x2b, 0xf0, 0x16, 0xa4, 0x89, 0x1a,
     0xb8, 0x8c, 0x40, 0xe4, 0x03, 0xce, 0x9f, 0x38, 0xf3, 0x07, 0x2e, 0xad, 0x6a, 0x6d, 0xf5, 0x8a}, {
-    0x9c, 0xb2, 0xc7, 0xe0, 0xa8, 0x73, 0x86, 0x3d, 0x21, 0x15, 0xe9, 0x5c, 0xb9, 0xdc, 0x3a, 0x00,
-    0x9c, 0xf0, 0xa2, 0xa8, 0xa3, 0x78, 0xb0, 0xb3, 0x0f, 0x3e, 0xbf, 0x2c, 0xc1, 0xc8, 0x3a, 0x0e}, {
-    0x6e, 0x92, 0xba, 0x9a, 0xde, 0xfb, 0xc2, 0xac, 0xa5, 0x7d, 0x9d, 0x44, 0xad, 0xa4, 0xf9, 0x75,
-    0x7d, 0x7d, 0x52, 0x30, 0x80, 0x26, 0x5d, 0xda, 0xd4, 0x40, 0xee, 0x04, 0xd3, 0x52, 0xd3, 0xba}, {
-    0x6b, 0xf3, 0x63, 0xfe, 0xea, 0xcf, 0xf4, 0xec, 0xba, 0x38, 0x52, 0x27, 0xfa, 0x02, 0x8d, 0x92,
-    0xa3, 0x04, 0xb2, 0xd1, 0x04, 0xe4, 0xb9, 0xa5, 0x84, 0x6b, 0xde, 0x65, 0x3b, 0x01, 0xf4, 0xff}, {
-    0xa4, 0x3d, 0x2c, 0x72, 0x79, 0x20, 0x58, 0x12, 0x26, 0x61, 0xbe, 0x4c, 0xb2, 0xf8, 0xec, 0xc6,
-    0x7f, 0x54, 0xdd, 0xfb, 0x8a, 0xb5, 0x7c, 0xd9, 0xe2, 0x7b, 0x39, 0x40, 0xf0, 0x4d, 0x19, 0xb8}, {
-    0x69, 0xab, 0x44, 0x9e, 0xd4, 0xa1, 0xa7, 0x09, 0xc5, 0xa0, 0x07, 0x2b, 0x72, 0xd7, 0xcd, 0xf2,
-    0x08, 0x9d, 0x51, 0x71, 0xe9, 0xf7, 0x87, 0x8d, 0x43, 0x84, 0xd6, 0x91, 0x81, 0xb1, 0xa3, 0x55}, {
     0xe4, 0x38, 0x93, 0xcb, 0x0b, 0x79, 0xed, 0x81, 0x99, 0xad, 0x29, 0x80, 0x13, 0xb2, 0xe1, 0xcc,
     0xc3, 0x7c, 0xa5, 0x51, 0x03, 0x46, 0x90, 0x06, 0x40, 0x6c, 0xbb, 0xb1, 0xa2, 0x76, 0x9c, 0x49}, {
-    0x6a, 0xa9, 0xa0, 0xd1, 0x29, 0x3a, 0xba, 0xed, 0x38, 0xc9, 0x34, 0xc6, 0x85, 0xed, 0xa9, 0x9a,
-    0xdf, 0xa6, 0xcd, 0xa5, 0x32, 0x57, 0x48, 0x10, 0xce, 0x48, 0xfc, 0x3c, 0x03, 0x1c, 0x28, 0x40}, {
+    0x1e, 0x39, 0xb8, 0xdd, 0x7f, 0x80, 0xbd, 0xf4, 0x0b, 0x9f, 0x20, 0xcf, 0xce, 0x77, 0xb5, 0x6b,
+    0xb7, 0x33, 0x0b, 0xeb, 0x1e, 0xf9, 0x31, 0xde, 0xc2, 0x4a, 0xdb, 0xc0, 0xcd, 0x4e, 0x11, 0x3b}, {
     0x56, 0xdf, 0x17, 0x9a, 0x64, 0x0a, 0x63, 0x55, 0xd7, 0x6f, 0xd8, 0x90, 0x65, 0xb5, 0x7e, 0x5e,
     0x35, 0x19, 0xa7, 0x1e, 0x11, 0xd3, 0x46, 0x93, 0xf5, 0xdb, 0x32, 0x73, 0x5f, 0xfc, 0x36, 0x2a}, {
-    0xc3, 0xda, 0x20, 0xae, 0x57, 0x35, 0x5d, 0x94, 0x3d, 0xe6, 0xdf, 0xe7, 0x51, 0x0c, 0xb8, 0xc0,
-    0xbd, 0xf1, 0x96, 0x0f, 0xb5, 0xb6, 0x7e, 0x8e, 0x9d, 0xbe, 0xa9, 0x49, 0x51, 0x58, 0xcd, 0x38}};
-// 12.7.6-GCN-Extended: stock; patches 1-8; and without patch 4, 5, 6, 7 or 8 (the tests' "without the fix"). 12.5: stock, patches 1-8.
-// 12.5-25 and 12.5-GCN-25: stock, patches 2-8 (OCLP's own stub stands in for patch 1).
+    0x77, 0x6b, 0x7f, 0x54, 0x5d, 0xe8, 0xbf, 0xc7, 0x1f, 0x2c, 0x1a, 0x65, 0xea, 0x52, 0x22, 0xa6,
+    0xa0, 0x94, 0x0e, 0x9e, 0x6d, 0x54, 0x03, 0x54, 0xc0, 0xf2, 0x0b, 0x63, 0xa1, 0x9f, 0xe3, 0x6b}};
+// 12.7.6-GCN-Extended: stock; patches 1-9; and without patch 4, 5, 6, 7, 8 or 9 (the tests' "without the fix"). 12.5: stock, patches 1-9.
+// 12.5-25 and 12.5-GCN-25: stock, patches 2-9 (OCLP's own stub stands in for patch 1).
 
 static bool isProviderUUID(const unsigned char *uuid) {
     for (size_t k = 0; k < sizeof kProviderUUIDs / sizeof kProviderUUIDs[0]; k++)
@@ -919,7 +921,7 @@ static unsigned shiftIntegerGatherCoords(void *module) {
 // nearest samples at level 0 at the footprint's texel centres, found in face space with Metal's face selection: a
 // centre past an edge moves onto the neighbouring face's edge row. Corners, where gather is undefined, give one of the
 // three texels.
-enum { kOpcodeAdd = 11, kOpcodeSub = 13, kOpcodeMul2 = 15, kOpcodeShl = 23, kOpcodeLShr = 24, kOpcodeTrunc = 36, kValueConstantInt = 18 };  // binary operators, a cast and a value of LLVM 5
+enum { kOpcodeAdd = 11, kOpcodeSub = 13, kOpcodeMul2 = 15, kOpcodeShl = 23, kOpcodeLShr = 24, kOpcodeOr = 27, kOpcodeTrunc = 36, kValueConstantInt = 18 };  // binary operators, a cast and a value of LLVM 5
 enum { kOpcodeFAdd = 12, kCubeFMul = 16, kOpcodeAndBits = 26, kOpcodeOrBits = 27, kOpcodeXor = 28, kOpcodeFCmp = 52, kOpcodeExtractValue = 62,
        kPredicateOGT = 2, kPredicateOGE = 3, kPredicateOLT = 4 };
 
@@ -1667,6 +1669,38 @@ static void *storedArrayElement(void *pointer, void *i64, void **index, int *con
     return NULL;
 }
 
+// libAMDIL902 follows each 64-bit number to all its uses, since it could be an address, along every path again: 8 stores and 32 loads at variable indexes
+// of a `ulong t[20]`, each with the 20 accesses below, kept it busy forever (a46). Numbers in pairs of words it leaves alone.
+typedef struct { void *type, *slotType; } SlotAccess;  // slotType: NULL if the elements are read and written as what they are
+static bool makesPointersOfNumbers(char *function) {
+    enum { kOpcodeIntToPtr = 46 };
+    char *blocks = function + kFunctionBlocks;
+    for (char *bn = nextNode(blocks); bn != blocks; bn = nextNode(bn)) {
+        char *insts = bn - kBlockNode + kBlockInstructions;
+        for (char *in = nextNode(insts); in != insts; in = nextNode(in)) if (isInstruction(in - kInstructionNode, kOpcodeIntToPtr)) return true;
+    }
+    return false;
+}
+static SlotAccess slotAccessFor(void *element, void *context, bool keepsNumbersWhole) {
+    if (element != api.getInt64Ty(context) || keepsNumbersWhole || !api.vectorTypeGet || !api.castCreate) return (SlotAccess){element, NULL};
+    void *pair = api.vectorTypeGet(api.getInt32Ty(context), 2);
+    return (SlotAccess){pair, api.pointerTypeGet(pair, 0)};
+}
+static void *as(void *type, void *value, void *before) {
+    return type && typeOf(value) != type ? api.castCreate(kOpcodeBitCast, value, type, &kNoName, before) : value;
+}
+
+static void *wideLane(void *vector, void *index, void *before);
+static void *elementRead(void *value, void *element, void *before) {  // put together from its words: cast back whole, `& 255` of it crashed libAMDIL902
+    enum { kLow, kHigh, kWordBits = 32 };
+    if (typeOf(value) == element) return value;
+    void *i32 = api.getInt32Ty(api.getContext(before));
+    void *low = api.castCreate(kOpcodeZExt, wideLane(value, api.constantIntGet(i32, kLow, false), before), element, &kNoName, before);
+    void *high = api.castCreate(kOpcodeZExt, wideLane(value, api.constantIntGet(i32, kHigh, false), before), element, &kNoName, before);
+    void *raised = api.binaryCreate(kOpcodeShl, high, api.constantIntGet(element, kWordBits, false), &kNoName, before);
+    return api.binaryCreate(kOpcodeOr, raised, low, &kNoName, before);
+}
+
 static unsigned privateArrayIndexedStores(void *module) {
     if (disabled("AMD_PRIVATE_STORE_FIX") || !api.gepCreate || !api.selectInit) return 0;
     unsigned rewritten = 0;
@@ -1675,7 +1709,7 @@ static unsigned privateArrayIndexedStores(void *module) {
         char *function = fn - kFunctionNode, *blocks = function + kFunctionBlocks;
         if (*(void **)(function + kFunctionParent) != module) return rewritten;  // layout mismatch: leave the module alone
         if (nextNode(blocks) == blocks) continue;
-        void *i64 = api.getInt64Ty(api.getContext(function));
+        void *context = api.getContext(function), *i64 = api.getInt64Ty(context);
         IndexedAccess stores[kMaxIndexed], loads[kMaxIndexed];
         unsigned numStores = 0, numLoads = 0;
         for (char *bn = nextNode(blocks); bn != blocks; bn = nextNode(bn)) {
@@ -1695,6 +1729,7 @@ static unsigned privateArrayIndexedStores(void *module) {
                 if (load && numLoads < kMaxIndexed) loads[numLoads++] = (IndexedAccess){inst, array};
             }
         }
+        const bool keepsNumbersWhole = makesPointersOfNumbers(function);
         // The arrays written at a variable index: all their variable-index accesses become constant-index ones.
         void *arrays[kMaxIndexed];
         unsigned numArrays = 0;
@@ -1712,10 +1747,12 @@ static unsigned privateArrayIndexedStores(void *module) {
             storedArrayElement(operand(store, 1), i64, &index, &constant, store);  // builds the select of indexes if needed
             if (!index) continue;
             void *indexType = typeOf(index);
+            const SlotAccess access = slotAccessFor(element, context, keepsNumbersWhole);
+            value = as(access.type, value, store);
             for (unsigned k = 0; k < arrayLength(type); k++) {  // p[k] = i == k ? v : p[k]
-                void *slot = privateArraySlot(array, indexType, k, store);
+                void *slot = as(access.slotType, privateArraySlot(array, indexType, k, store), store);
                 char *old = api.userNew(96, 1);
-                api.loadInst(old, element, slot, &kNoName, false, store);
+                api.loadInst(old, access.type, slot, &kNoName, false, store);
                 void *hit = api.cmpCreate(kOpcodeICmp, kPredicateEQ, index, api.constantIntGet(indexType, k, false), &kNoName, store);
                 char *merged = api.userNew(96, 3);
                 api.selectInit(merged, hit, value, old, &kNoName, store);
@@ -1738,10 +1775,11 @@ static unsigned privateArrayIndexedStores(void *module) {
             storedArrayElement(operand(load, 0), i64, &index, &constant, load);
             if (!index) continue;
             void *indexType = typeOf(index), *value = NULL;
+            const SlotAccess access = slotAccessFor(element, context, keepsNumbersWhole);
             for (unsigned k = 0; k < arrayLength(type); k++) {  // v = p[0]; v = i == k ? p[k] : v
-                void *slot = privateArraySlot(array, indexType, k, load);
+                void *slot = as(access.slotType, privateArraySlot(array, indexType, k, load), load);
                 char *read = api.userNew(96, 1);
-                api.loadInst(read, element, slot, &kNoName, false, load);
+                api.loadInst(read, access.type, slot, &kNoName, false, load);
                 if (!value) {
                     value = read;
                     continue;
@@ -1751,7 +1789,7 @@ static unsigned privateArrayIndexedStores(void *module) {
                 api.selectInit(merged, hit, read, value, &kNoName, load);
                 value = merged;
             }
-            api.replaceAllUsesWith(load, value);
+            api.replaceAllUsesWith(load, elementRead(value, element, load));
             api.eraseFromParent(load);
             rewritten++;
         }
@@ -1909,7 +1947,6 @@ static unsigned halfTanhsInRange(void *module) {
 // (a14). air.rotate becomes (x << m) | (x >> ((width - m) & (width - 1))), m = n & (width - 1). Rotates that can't meet
 // the bug stay calls (of 0 or ~0, or by a constant that isn't a nonzero multiple of 8): as shifts folded to constants
 // they could leave an i64 setcc that no select pattern takes.
-enum { kOpcodeOr = 27 };
 static bool constantIntValue(void *v, uint64_t *value);
 static unsigned rotatesAsShifts(void *module) {
     if (disabled("AMD_ROTATE_FIX") || !api.binaryCreate || !api.splat) return 0;
@@ -2460,15 +2497,21 @@ static unsigned narrowUnsignedConstants(void *module) {
 }
 
 // libAMDIL902 crashes on a lane of a 64-bit vector whose number is only known at run time (`wide[i] = x`, and `x = wide[i]` for a vector that
-// isn't read from memory just then). Each lane is compared with the number instead. (a43, i122)
+// isn't read from a buffer just then). Each lane is compared with the number instead. (a43, i122, i127)
 enum { kOpcodeInsertElement = 60, kMostWideLanes = 4 };
+static unsigned pointerAddressSpace(void *pointerType);
+static bool isReadFromBuffer(void *v) {
+    enum { kDevice = 1, kConstant = 2 };
+    const unsigned space = isInstruction(v, kOpcodeLoad) ? pointerAddressSpace(typeOf(operand(v, 0))) : 0;
+    return space == kDevice || space == kConstant;
+}
 static bool pickedAtRunTime(void *inst) {
     const bool puts = isInstruction(inst, kOpcodeInsertElement);
     uint64_t constant;
     if ((!puts && !isInstruction(inst, kOpcodeExtractElement)) || hungOffUses(inst) || numOperands(inst) != (puts ? 3 : 2)) return false;
     void *vector = operand(inst, 0), *lane = elementType(typeOf(vector));
     return typeID(lane) == kTypeInteger && intBits(lane) == 64 && arrayLength(typeOf(vector)) <= kMostWideLanes &&
-           !constantIntValue(operand(inst, puts ? 2 : 1), &constant) && (puts || !isInstruction(vector, kOpcodeLoad));
+           !constantIntValue(operand(inst, puts ? 2 : 1), &constant) && (puts || !isReadFromBuffer(vector));
 }
 static void *wideLane(void *vector, void *index, void *before) {
     void *lane = api.userNew(96, 2);
@@ -2515,6 +2558,62 @@ static unsigned wideLanesByIndex(void *module) {
             }
         }
         api.replaceAllUsesWith(inst, result);
+        api.eraseFromParent(inst);
+    }
+    return count;
+}
+
+// libAMDIL902 makes a char or short 64 bits wide without its sign, and keeps only 8 bits of a short, when it came out of a 32-bit number (a45). Such a
+// number, also when it is written as a shift up and down again, is extended to 32 bits, and the upper half is made of copies of its sign.
+enum { kOpcodeWidenSign = 38, kNarrowByte = 8, kNarrowHalfword = 16, kWordBits = 32 };
+static bool shiftedByConstant(void *v, unsigned opcode, uint64_t *by) {
+    return isInstruction(v, opcode) && !hungOffUses(v) && numOperands(v) == 2 && constantIntValue(operand(v, 1), by);
+}
+static void *laneOrSelf(void *type) { return typeID(type) == kTypeVector ? elementType(type) : type; }
+static void *narrowSignedSource(void *inst, unsigned *bits) {  // what `inst` extends from its lowest *bits bits to 64, or NULL
+    void *lane = laneOrSelf(typeOf(inst));
+    if (typeID(lane) != kTypeInteger || intBits(lane) != 64) return NULL;
+    if (isInstruction(inst, kOpcodeWidenSign) && !hungOffUses(inst) && numOperands(inst) == 1) {
+        *bits = intBits(laneOrSelf(typeOf(operand(inst, 0))));
+        return *bits == kNarrowByte || *bits == kNarrowHalfword ? operand(inst, 0) : NULL;
+    }
+    uint64_t down, up;
+    if (!shiftedByConstant(inst, kOpcodeAShr, &down) || !shiftedByConstant(operand(inst, 0), kOpcodeShl, &up) || down != up) return NULL;
+    *bits = (unsigned)(64 - down);
+    return *bits == kNarrowByte || *bits == kNarrowHalfword ? operand(operand(inst, 0), 0) : NULL;
+}
+static void *sameInEveryLane(void *type, uint64_t value) {
+    void *constant = api.constantIntGet(laneOrSelf(type), value, false);
+    return typeID(type) == kTypeVector ? api.splat((unsigned)arrayLength(type), constant) : constant;
+}
+static unsigned signsOfWidenedNumbers(void *module) {
+    if (disabled("AMD_WIDE_SIGN_FIX") || !api.binaryCreate || !api.castCreate || !api.splat || !api.vectorTypeGet || !api.getInt8Ty) return 0;
+    enum { kMax = 1024 };
+    void *found[kMax];
+    unsigned count = 0, bits;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *fn = nextNode(functions); fn != functions; fn = nextNode(fn)) {
+        char *function = fn - kFunctionNode, *blocks = function + kFunctionBlocks;
+        if (*(void **)(function + kFunctionParent) != module) return 0;  // layout mismatch: leave the module alone
+        for (char *bn = nextNode(blocks); bn != blocks; bn = nextNode(bn)) {
+            char *block = bn - kBlockNode, *insts = block + kBlockInstructions;
+            if (*(void **)(block + kBlockParent) != function) return 0;
+            for (char *in = nextNode(insts); in != insts; in = nextNode(in)) {
+                char *inst = in - kInstructionNode;
+                if (*(void **)(inst + kInstructionParent) != block) return 0;
+                if (count < kMax && narrowSignedSource(inst, &bits)) found[count++] = inst;
+            }
+        }
+    }
+    for (unsigned c = 0; c < count; c++) {
+        void *inst = found[c], *wide = typeOf(inst), *source = narrowSignedSource(inst, &bits), *context = api.getContext(inst);
+        void *narrow = bits == kNarrowByte ? api.getInt8Ty(context) : api.getInt16Ty(context), *word = api.getInt32Ty(context);
+        if (typeID(wide) == kTypeVector) narrow = api.vectorTypeGet(narrow, (unsigned)arrayLength(wide)), word = api.vectorTypeGet(word, (unsigned)arrayLength(wide));
+        if (typeOf(source) != narrow) source = api.castCreate(kOpcodeTrunc, source, narrow, &kNoName, inst);
+        void *low = api.castCreate(kOpcodeWidenSign, source, word, &kNoName, inst);
+        void *high = api.binaryCreate(kOpcodeAShr, low, sameInEveryLane(word, kWordBits - 1), &kNoName, inst);
+        void *upper = api.binaryCreate(kOpcodeShl, api.castCreate(kOpcodeZExt, high, wide, &kNoName, inst), sameInEveryLane(wide, kWordBits), &kNoName, inst);
+        api.replaceAllUsesWith(inst, api.binaryCreate(kOpcodeOrBits, upper, api.castCreate(kOpcodeZExt, low, wide, &kNoName, inst), &kNoName, inst));
         api.eraseFromParent(inst);
     }
     return count;
@@ -3477,6 +3576,7 @@ static const ModuleFix kModuleFixes[] = {
     {zextShiftHalves, "%u zext shift(s) built from halves"},
     {constantMinMax, "%u min/max/clamp call(s) with constant arguments folded"},
     {wideLanesByIndex, "%u lane(s) of 64-bit vectors picked with comparisons"},
+    {signsOfWidenedNumbers, "%u char(s) or short(s) made 64 bits wide in halves"},
     {wideCompares, "%u 64-bit comparison(s) done on the 32-bit halves"},
     {wideBitBranches, "%u branch(es) on bits of a 64-bit value tested through extract_bits"},
     {shiftedDividends, "%u signed division(s) of a cut 64-bit value: dividend built from the halves"},

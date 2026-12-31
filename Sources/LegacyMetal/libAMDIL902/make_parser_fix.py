@@ -45,6 +45,8 @@ level and no gradients. Fix: the same count as getTexAddr's.
 8. Samplers written in a shader blend mip levels only in the middle between them (Tests/i115): GenerateHwSamplerFromAIREncoding sets
 SQ_IMG_SAMP_WORD1.PERF_MIP to 6 + the anisotropy, as the driver does for the app's samplers (s19, fixed in AMDBronzeCompat).
 Fix: PERF_MIP stays 0.
+9. Negative indices from a computed pointer (Tests/a44): where a pointer is chosen between two buffers or walks through one, a load, store or atomic takes
+its offset from the pointer as an unsigned 32-bit number, so p[-1] is 4 GB further on. Fix: such an offset is added to the pointer first.
 
 The input is the stock 12.5 file or the 12.5-GCN-25 one (Tahoe), which is the stock file with OCLP's stub at the
 start of initializeIABArgTypeSet (0x7dbbc: return 0). The GCN-25 output keeps that stub and leaves out patch 1.
@@ -55,6 +57,7 @@ usage: python3 make_parser_fix.py <stock 12.5 or 12.5-GCN-25 libAMDIL902.dylib> 
        PARSERFIX_SKIP_BFE_GUARD=1: without patch 6 (the same for c05)
        PARSERFIX_SKIP_COMPUTED_OFFSET=1: without patch 7 (the same for i115)
        PARSERFIX_SKIP_EXACT_TRILINEAR=1: without patch 8
+       PARSERFIX_SKIP_NEGATIVE_INDEX=1: without patch 9 (the same for a44)
 """
 
 import hashlib
@@ -293,6 +296,42 @@ if os.environ.get("PARSERFIX_SKIP_EXACT_TRILINEAR") != "1":
     off = TRILINEAR_SITE - BASE
     assert data[off : off + len(TRILINEAR_SITE_BYTES)] == TRILINEAR_SITE_BYTES
     data[off : off + len(TRILINEAR_SITE_BYTES)] = b"\x90" * len(TRILINEAR_SITE_BYTES)
+# Patch 9: ILTargetLowering::getRsrcDescNode splits the address of a load, store or atomic into a base and an offset. Where the base is an address of its own
+# (a pointer chosen between two buffers, or a loop's), its callers cut the offset to an unsigned 32-bit number. A wrapper adds an offset that can be negative to
+# the base instead; a constant on top of it that isn't negative stays the offset, so that the fields of a struct share one base.
+SPLIT_SITE, SPLIT_SITE_BYTES = 0x4FFA0D3B10F6, bytes.fromhex("55" "4889e5" "4157")  # pushq %rbp ; movq %rsp,%rbp ; pushq %r15
+GET_NODE, GET_CONSTANT, SIGN_BIT_IS_ZERO = 0x4FFA0D5D2270, 0x4FFA0D5D4F20, 0x4FFA0D5DCA70  # llvm::SelectionDAG's
+CAVE9 = CAVE + 0x400
+split = bytearray(bytes.fromhex(
+    "55 4889e5 53 4154 4155 4156 4157 4883ec28"  # push the callee-saved registers ; 0x28 bytes of locals
+    "4889cb 4d89c4 4d89cd 4989f6 4c8b7d10"  # rbx = &offset ; r12 = &base ; r13 = &options ; r14 = the load, store or atomic ; r15 = the DAG
+    "ff7518 4157 e842010000 4883c410"  # call the original function
+    "8845d0 84c0 0f84fc000000"  # nothing to do when it returns false,
+    "41f6450201 0f84f1000000"  # when the base isn't an address of its own (options bit 16 clear),
+    "4889df e8fb000000 0f85e3000000 4c89e7 e8ed000000 0f85d5000000"  # when offset or base aren't 64-bit,
+    "0f1003 0f1145b0 488d7db0 e8e9000000 84c0 0f85bd000000"  # or when the offset can't be negative (part = offset)
+    "48c745c000000000 418b463c 8945c8"  # SDLoc: no debug location, the node's order
+    "4531ed 488b0b 6683791834 752f 4c8b7120"  # r13 = constant = null ; is the offset an ISD::ADD
+    "498b4e28 0fb74118 83f80a 7405 83f820 7519"  # whose operand 1 is a Constant or TargetConstant
+    "498d7e28 e8a6000000 84c0 740c"  # that isn't negative?
+    "4d8b6e28 410f1006 0f1145b0"  # then constant = operand 1 and part = operand 0
+    "0f1045b0 410f100c24 4883ec20 0f110c24 0f11442410 4c89ff be34000000 488d55c0 b906000000 4531c0 4531c9 e800000000 4883c420 49890424 4189542408"  # base = getNode(ISD::ADD, i64, base, part)
+    "4d85ed 7524 6a00 6a00 4c89ff 31f6 488d55c0 b906000000 4531c0 4531c9 e800000000 4883c410 4989c5"  # no constant: constant = getConstant(0, i64)
+    "4c892b c7430800000000"  # offset = constant
+    "8a45d0 488d65d8 415f 415e 415d 415c 5b 5d c3"  # return what the original did
+    "488b07 8b4f08 48c1e104 48034828 803906 c3"  # is64bit(rdi = &value): flags of its type == MVT::i64
+    "55 488b37 8b5708 4c89ff 31c9 e800000000 5d c3"  # isPositive(rdi = &value): SelectionDAG::SignBitIsZero(value, 0)
+    "55 4889e5 4157 e900000000"  # the original: its first three instructions, then on in it
+))
+for at, target in ((0xF1, GET_NODE), (0x120, GET_CONSTANT), (0x166, SIGN_BIT_IS_ZERO), (0x173, SPLIT_SITE + 6)):
+    assert split[at] in (0xE8, 0xE9) and split[at + 1 : at + 5] == bytes(4)
+    split[at + 1 : at + 5] = struct.pack("<i", target - (CAVE9 + at + 5))
+if os.environ.get("PARSERFIX_SKIP_NEGATIVE_INDEX") != "1":
+    off = SPLIT_SITE - BASE
+    assert data[off : off + 6] == SPLIT_SITE_BYTES
+    assert data[CAVE9 - BASE : CAVE9 - BASE + len(split) + 16] == bytes(len(split) + 16), "cave 9 is not free"
+    data[CAVE9 - BASE : CAVE9 - BASE + len(split)] = split
+    data[off : off + 6] = b"\xe9" + struct.pack("<i", CAVE9 - (SPLIT_SITE + 5)) + b"\x90"
 open(sys.argv[2], "wb").write(data)
 patch1 = "OCLP's stub kept instead of patch 1" if gcn25 else f"cave {len(code)} bytes at {hex(cave)}"
 print(f"{patch1}; text pin {text_pin(data)[1]} (re-sign the output: its signature is stale)")
