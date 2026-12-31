@@ -30,7 +30,7 @@
 #include "MemoryLimit.h"
 
 enum { LLVMIntEQ = 32, LLVMIntNE, LLVMIntUGT, LLVMIntUGE, LLVMIntULT, LLVMIntULE, LLVMIntSGT, LLVMIntSGE, LLVMIntSLT, LLVMIntSLE };
-enum { LLVMInternalLinkage = 8 };
+enum { LLVMExternalLinkage = 0, LLVMInternalLinkage = 8 };
 enum { LLVMIntegerTypeKind = 8 };
 static const unsigned LLVMAttributeFunctionIndex = ~0u;
 enum { LLVMUDiv = 14, LLVMSDiv = 15, LLVMURem = 17, LLVMSRem = 18, LLVMShl = 20, LLVMLShr = 21, LLVMAShr = 22, LLVMTrunc = 30, LLVMZExt = 31, LLVMSExt = 32 };
@@ -1170,6 +1170,8 @@ static unsigned fixGradientSamples(LLVMModuleRef module, Gen &g) {
 // A depth comparison at a level or bias other than a constant 0 returned the depth: a .lod one is done at level 0
 // (exact for one-level shadow maps), a .bias one in fragment functions at the implicit level. NVAIR_COMPARE_LEVEL_FIX.
 // (i03)
+static LLVMValueRef samplerOf(LLVMValueRef v);
+static bool isComparingSampler(LLVMValueRef sampler);  // item 117: one that compares at any level
 static unsigned fixDepthCompareLevels(LLVMModuleRef module, Gen &g) {
     static const char kPrefix[] = "llvm.nvvm.sample.compare.tex.";
     bool compute = LLVMGetNamedMetadataNumOperands(module, "air.kernel") != 0;
@@ -1203,7 +1205,9 @@ static unsigned fixDepthCompareLevels(LLVMModuleRef module, Gen &g) {
         std::vector<LLVMValueRef> calls = callsTo(f, (int)count);
         for (LLVMValueRef call : calls) {
             LLVMValueRef level = LLVMGetOperand(call, count - 1);
-            if (level == zero) continue;  // compares already
+            // Compares already, or was looked at before: in the later passes there's no sampler, or its handle.
+            LLVMValueRef sampler = samplerOf(LLVMGetOperand(call, 1));
+            if (level == zero || !(LLVMIsAArgument(sampler) || LLVMIsAGlobalVariable(sampler)) || isComparingSampler(sampler)) continue;
             if (!bias) {
                 LLVMSetOperand(call, count - 1, zero);
             } else {
@@ -1228,23 +1232,24 @@ static unsigned fixDepthCompareLevels(LLVMModuleRef module, Gen &g) {
 // n76). NVAIR_COMPARE_GRADIENT_FIX. (i78, n05)
 // Parameters: (texture, sampler, i32, coord, [i32 layer,] float reference, dPdx, dPdy, [float min LOD clamp,]
 // [i1 offset?, int2 offset,] i32); the 3802 runtime compiler's forms have no clamp, the newer front ends' have.
-struct GradientCompareForm { const char *air, *shape; bool cube, array; };
-static const GradientCompareForm kGradientCompareForms[] = {
+struct CompareForm { const char *air, *shape; bool cube, array; };
+static const CompareForm kGradientCompareForms[] = {
     {"air.sample_compare_depth_2d_grad.f32", "2d", false, false},
     {"air.sample_compare_depth_2d_array_grad.f32", "2d.array", false, true},
     {"air.sample_compare_depth_cube_grad.f32", "cube", true, false},
     {"air.sample_compare_depth_cube_array_grad.f32", "cube.array", true, true},
 };
-struct GradientCompareLayout {
+struct CompareLayout {
     unsigned reference;  // the parameter index of the depth reference
     int offsetFlag;      // of the i1 has-offset parameter, -1 for cubes
+    int levelFlag;       // of the i1 that says whether a level or a bias follows, -1 with gradients (after the reference; then a level clamp or none)
     bool pair;           // the newer front ends' { float, i8 } result
     LLVMTypeRef result;
     unsigned samplerSpace;
 };
 enum { kCompareCoordParam = 3, kCompareLayerParam = 4 };
 // Whether the declaration's type is one of the forms above, and where its parameters are.
-static bool gradientCompareLayout(Gen &g, LLVMTypeRef type, const GradientCompareForm &form, GradientCompareLayout &out) {
+static bool gradientCompareLayout(Gen &g, LLVMTypeRef type, const CompareForm &form, CompareLayout &out) {
     enum { kStructKind = 10, kPointerKind = 12 };
     LLVMTypeRef f32 = LLVMFloatTypeInContext(g.context), v2i = LLVMVectorType(g.i32, 2);
     LLVMTypeRef coordType = LLVMVectorType(f32, form.cube ? 3 : 2);
@@ -1257,7 +1262,7 @@ static bool gradientCompareLayout(Gen &g, LLVMTypeRef type, const GradientCompar
         (form.array && !isInt(params[kCompareLayerParam], 32)))
         return false;
     unsigned next = after + (params[after] == f32 ? 1 : 0);  // past the clamp, if any
-    out.offsetFlag = -1;
+    out.offsetFlag = out.levelFlag = -1;
     if (!form.cube) {  // i1 has-offset, int2 offset, i32
         if (count != next + 3 || !isInt(params[next], 1) || params[next + 1] != v2i || !isInt(params[next + 2], 32)) return false;
         out.offsetFlag = (int)next;
@@ -1281,25 +1286,13 @@ static bool constantTexelOffset(LLVMValueRef call, int offsetFlag, bool *offset)
     *offset = LLVMConstIntGetZExtValue(flag) && !LLVMIsAConstantAggregateZero(value);
     return !*offset || LLVMIsAConstantDataVector(value) || LLVMIsAConstantVector(value);
 }
-// The call as the library's level form at level 0 (llvm.nvvm.sample.compare.tex.<shape>[.offset].lod), its result in
-// the call's type.
-static LLVMValueRef levelZeroCompare(Gen &g, LLVMBuilderRef b, LLVMValueRef call, const GradientCompareForm &form,
-                                     const GradientCompareLayout &layout, bool offset) {
+// The call as the library's level form (llvm.nvvm.sample.compare.tex.<shape>[.offset].lod, or .bias), its result in the call's type.
+static LLVMValueRef compareWithLevel(Gen &g, LLVMBuilderRef b, LLVMValueRef call, const CompareForm &form, const CompareLayout &layout, bool offset,
+                                     LLVMValueRef sampler, LLVMValueRef level, const char *kind = "lod") {
     LLVMTypeRef f32 = LLVMFloatTypeInContext(g.context), v4 = LLVMVectorType(f32, 4), v2i = LLVMVectorType(g.i32, 2);
-    LLVMTypeRef texturePointer = LLVMPointerType(LLVMInt8TypeInContext(g.context), 1);
-    LLVMTypeRef samplerPointer = LLVMPointerType(LLVMInt8TypeInContext(g.context), layout.samplerSpace);
+    auto bytePointer = [&](unsigned space) { return LLVMPointerType(LLVMInt8TypeInContext(g.context), space); };
     char name[112];
-    snprintf(name, sizeof name, "llvm.nvvm.sample.compare.tex.%s%s.lod.v4f32.p1i8.p%ui8", form.shape, offset ? ".offset" : "",
-             layout.samplerSpace);
-    LLVMTypeRef lodParams[7];
-    unsigned n = 0;
-    lodParams[n++] = texturePointer, lodParams[n++] = samplerPointer, lodParams[n++] = form.cube ? v4 : LLVMVectorType(f32, 2);
-    if (form.array) lodParams[n++] = g.i32;
-    lodParams[n++] = f32;
-    if (offset) lodParams[n++] = v2i;
-    lodParams[n++] = f32;
-    LLVMValueRef lod = g.intrinsic(name, v4, lodParams, n);
-    LLVMPositionBuilderBefore(b, call);
+    snprintf(name, sizeof name, "llvm.nvvm.sample.compare.tex.%s%s.%s.v4f32.p1i8.p%ui8", form.shape, offset ? ".offset" : "", kind, layout.samplerSpace);
     LLVMValueRef coord = LLVMGetOperand(call, kCompareCoordParam);
     if (form.cube) {  // float3 -> float4
         LLVMValueRef packed = LLVMConstNull(v4);
@@ -1308,16 +1301,18 @@ static LLVMValueRef levelZeroCompare(Gen &g, LLVMBuilderRef b, LLVMValueRef call
         coord = packed;
     }
     LLVMValueRef args[7];
-    unsigned a = 0;
-    args[a++] = LLVMBuildBitCast(b, LLVMGetOperand(call, 0), texturePointer, "");
-    args[a++] = LLVMBuildBitCast(b, LLVMGetOperand(call, 1), samplerPointer, "");
-    args[a++] = coord;
-    if (form.array) args[a++] = LLVMGetOperand(call, kCompareLayerParam);
-    args[a++] = LLVMGetOperand(call, layout.reference);
+    LLVMTypeRef types[7];
+    unsigned n = 0;
+    args[n++] = LLVMBuildBitCast(b, LLVMGetOperand(call, 0), bytePointer(1), "");
+    args[n++] = LLVMBuildBitCast(b, sampler, bytePointer(layout.samplerSpace), "");
+    args[n++] = coord;
+    if (form.array) args[n++] = LLVMGetOperand(call, kCompareLayerParam);
+    args[n++] = LLVMGetOperand(call, layout.reference);
     if (offset)  // none where the flag, which may be computed too, is off
-        args[a++] = LLVMBuildSelect(b, LLVMGetOperand(call, layout.offsetFlag), LLVMGetOperand(call, layout.offsetFlag + 1), LLVMConstNull(v2i), "");
-    args[a++] = LLVMConstReal(f32, 0.0);
-    LLVMValueRef value = LLVMBuildExtractElement(b, LLVMBuildCall(b, lod, args, a, ""), g.c32(0), "");
+        args[n++] = LLVMBuildSelect(b, LLVMGetOperand(call, layout.offsetFlag), LLVMGetOperand(call, layout.offsetFlag + 1), LLVMConstNull(v2i), "");
+    args[n++] = level;
+    for (unsigned k = 0; k < n; k++) types[k] = LLVMTypeOf(args[k]);
+    LLVMValueRef value = LLVMBuildExtractElement(b, LLVMBuildCall(b, g.intrinsic(name, v4, types, n), args, n, ""), g.c32(0), "");
     if (!layout.pair) return value;
     LLVMValueRef whole = LLVMBuildInsertValue(b, LLVMGetUndef(layout.result), value, 0, "");
     if (LLVMCountStructElementTypes(layout.result) > 1 && isInt(LLVMStructGetTypeAtIndex(layout.result, 1), 8))
@@ -1330,7 +1325,7 @@ static unsigned fixGradientCompares(LLVMModuleRef module, Gen &g) {
     for (const auto &form : kGradientCompareForms) {
         LLVMValueRef f = LLVMGetNamedFunction(module, form.air);
         if (!f || !LLVMIsDeclaration(f) || !LLVMGetFirstUse(f)) continue;
-        GradientCompareLayout layout;
+        CompareLayout layout;
         if (!gradientCompareLayout(g, LLVMGetElementType(LLVMTypeOf(f)), form, layout)) continue;
         for (LLVMValueRef call : callsTo(f)) {
             bool offset;
@@ -1339,13 +1334,236 @@ static unsigned fixGradientCompares(LLVMModuleRef module, Gen &g) {
                 offset = true;
             }
             if (!b) b = LLVMCreateBuilderInContext(g.context);
-            LLVMValueRef value = levelZeroCompare(g, b, call, form, layout, offset);
+            LLVMPositionBuilderBefore(b, call);
+            LLVMValueRef value = compareWithLevel(g, b, call, form, layout, offset, LLVMGetOperand(call, 1), LLVMConstReal(LLVMFloatTypeInContext(g.context), 0.0));
             LLVMReplaceAllUsesWith(call, value);
             LLVMInstructionEraseFromParent(call);
             fixed++;
         }
     }
     if (b) LLVMDisposeBuilder(b);
+    return fixed;
+}
+
+// ---- depth comparisons at a level through a sampler that compares ----------------------------------------------------
+// The driver's sampler records name the comparison but don't have the hardware's switch for it, without which a lookup at an
+// explicit level or with a bias returns the depth (implicit levels, level 0 and gathers compare anyway); with it, plain
+// samples compare too. So a comparison at a level gets a copy of its constexpr sampler, whose highest level is one that says
+// so to LegacyMetalCompat (item 117), which sets the switch: 14.992, above every texture's last. For a sampler of the app at
+// index n (below 8), the entry point gets a hidden one at n + 8, where LegacyMetalCompat binds the same sampler with the switch.
+// NVAIR_COMPARE_AT_LEVEL. (i115, n109)
+static long metadataFieldAfter(const std::vector<LLVMValueRef> &f, const char *key, unsigned skip);
+static LLVMValueRef rebuildWithTypes(LLVMModuleRef module, LLVMValueRef function, std::vector<LLVMTypeRef> &types, const char *suffix);
+static bool updateEntryPoint(Gen &g, void *node, LLVMValueRef rebuilt, std::vector<LLVMValueRef> &args);
+static const CompareForm kLevelCompareForms[] = {
+    {"air.sample_compare_depth_2d.f32", "2d", false, false},
+    {"air.sample_compare_depth_2d_array.f32", "2d.array", false, true},
+    {"air.sample_compare_depth_cube.f32", "cube", true, false},
+    {"air.sample_compare_depth_cube_array.f32", "cube.array", true, true},
+};
+enum { kSwitchedHighest = 0x4B7F, kHighestLevelShift = 40 };  // half floats
+enum { kSamplerCount = 16, kHiddenSampler = 8 };
+static const char kComparingCopy[] = ".nvcompare", kComparingArgument[] = "__nvcs";
+static LLVMValueRef samplerOf(LLVMValueRef v) {  // the parameter or the constexpr sampler's global
+    enum { kOpBitCast = 41 };
+    while (LLVMIsACastInst(v) || (LLVMIsAConstantExpr(v) && LLVMGetConstOpcode(v) == kOpBitCast)) v = LLVMGetOperand(v, 0);
+    return v;
+}
+static bool isComparingSampler(LLVMValueRef sampler) {
+    LLVMValueRef v = samplerOf(sampler);
+    const char *name = LLVMGetValueName(v), *end = strstr(name, kComparingCopy);
+    return (LLVMIsAGlobalVariable(v) && end && !end[sizeof kComparingCopy - 1]) || (LLVMIsAArgument(v) && startsWith(name, kComparingArgument));
+}
+static float fromHalf(unsigned half) { return half >> 10 & 31 ? ldexpf(1024 + (half & 1023), (int)(half >> 10 & 31) - 25) : ldexpf(half & 1023, -24); }
+// The copy of a sampler state; null for one the shader gets from the app
+static LLVMValueRef comparingSampler(LLVMModuleRef module, Gen &g, LLVMValueRef sampler, float *highest) {
+    LLVMValueRef global = LLVMIsAGlobalVariable(samplerOf(sampler)), state = global ? LLVMGetInitializer(global) : nullptr;
+    if (!state || !LLVMIsAConstantInt(state) || LLVMTypeOf(state) != g.i64) return nullptr;
+    const unsigned long long bits = LLVMConstIntGetZExtValue(state), mask = 0xffffull << kHighestLevelShift;
+    *highest = fromHalf((unsigned)(bits >> kHighestLevelShift) & 0x7fff);
+    const std::string name = std::string(LLVMGetValueName(global)) + kComparingCopy;
+    if (LLVMValueRef made = LLVMGetNamedGlobal(module, name.c_str())) return made;
+    LLVMValueRef copy = LLVMAddGlobalInAddressSpace(module, g.i64, name.c_str(), LLVMGetPointerAddressSpace(LLVMTypeOf(global)));
+    LLVMSetInitializer(copy, LLVMConstInt(g.i64, (bits & ~mask) | (unsigned long long)kSwitchedHighest << kHighestLevelShift, 0));
+    LLVMSetGlobalConstant(copy, 1);
+    LLVMSetLinkage(copy, LLVMGetLinkage(global));
+    LLVMSetAlignment(copy, 8);
+    LLVMValueRef entry[2] = {LLVMMDStringInContext(g.context, "air.sampler_state", 17), copy};
+    LLVMAddNamedMetadataOperand(module, "air.sampler_states", LLVMMDNodeInContext(g.context, entry, 2));
+    return copy;
+}
+// Parameters: (texture, sampler, i32, coord, [i32 layer,] float reference, [i1 offset?, int2 offset,] i1 level?, float level or bias, ...)
+static bool levelCompareLayout(Gen &g, LLVMTypeRef type, const CompareForm &form, CompareLayout &out) {
+    LLVMTypeRef f32 = LLVMFloatTypeInContext(g.context), params[16];
+    const unsigned count = LLVMCountParamTypes(type);
+    out.reference = form.array ? 5 : 4, out.offsetFlag = form.cube ? -1 : (int)out.reference + 1, out.levelFlag = (int)out.reference + (form.cube ? 1 : 3);
+    if (count > 16 || (int)count < out.levelFlag + 2) return false;
+    LLVMGetParamTypes(type, params);
+    if (params[out.reference] != f32 || params[out.levelFlag] != g.i1 || params[out.levelFlag + 1] != f32) return false;
+    if (!form.cube && (params[out.offsetFlag] != g.i1 || params[out.offsetFlag + 1] != LLVMVectorType(g.i32, 2))) return false;
+    out.result = LLVMGetReturnType(type);
+    out.pair = LLVMGetTypeKind(out.result) == 10;  // struct: the newer front ends' { float, i8 }
+    out.samplerSpace = LLVMGetPointerAddressSpace(params[1]);
+    return out.pair || out.result == f32;
+}
+// The comparisons that need the switch: with gradients, at a level or, in fragment functions, with a bias, other than a constant 0
+struct LevelCompare { LLVMValueRef call; const CompareForm *form; CompareLayout layout; bool isBias; };
+static std::vector<LevelCompare> levelCompares(LLVMModuleRef module, Gen &g) {
+    const bool isKernel = LLVMGetNamedMetadataNumOperands(module, "air.kernel") != 0;
+    std::vector<LevelCompare> out;
+    auto collect = [&](const CompareForm &form, bool (*layoutOf)(Gen &, LLVMTypeRef, const CompareForm &, CompareLayout &)) {
+        LLVMValueRef f = LLVMGetNamedFunction(module, form.air);
+        LevelCompare c = {nullptr, &form, {}, false};
+        if (!f || !LLVMGetFirstUse(f) || !layoutOf(g, LLVMGetElementType(LLVMTypeOf(f)), form, c.layout)) return;
+        for (LLVMValueRef call : callsTo(f)) {
+            if (c.layout.levelFlag >= 0) {
+                LLVMValueRef isLevel = LLVMGetOperand(call, c.layout.levelFlag), level = LLVMGetOperand(call, c.layout.levelFlag + 1);
+                if (!LLVMIsAConstantInt(isLevel) || level == LLVMConstReal(LLVMTypeOf(level), 0.0)) continue;
+                c.isBias = !LLVMConstIntGetZExtValue(isLevel);
+                if (c.isBias && isKernel) continue;
+            }
+            c.call = call;
+            out.push_back(c);
+        }
+    };
+    for (const CompareForm &form : kLevelCompareForms) collect(form, levelCompareLayout);
+    for (const CompareForm &form : kGradientCompareForms) collect(form, gradientCompareLayout);
+    return out;
+}
+// The level that a comparison's gradients select (no anisotropy)
+static LLVMValueRef gradientLevel(Gen &g, LLVMBuilderRef b, const LevelCompare &c) {
+    LLVMTypeRef f32 = LLVMFloatTypeInContext(g.context);
+    FloatGen fg{g, b, f32};
+    LLVMValueRef texture = LLVMGetOperand(c.call, 0), dx = LLVMGetOperand(c.call, c.layout.reference + 1), dy = LLVMGetOperand(c.call, c.layout.reference + 2);
+    LLVMValueRef clamp = LLVMGetOperand(c.call, c.layout.reference + 3), w = textureSize(fg, "width", c.form->shape, texture), level;
+    if (c.form->cube) {
+        level = cubeLod(fg, LLVMGetOperand(c.call, kCompareCoordParam), dx, dy, w);
+    } else {
+        LLVMValueRef h = textureSize(fg, "height", c.form->shape, texture);
+        auto spread = [&](LLVMValueRef v) { return fg.add(fg.sq(fg.mul(fg.lane(v, 0), w)), fg.sq(fg.mul(fg.lane(v, 1), h))); };
+        level = fg.lodOfSquare(fg.max(spread(dx), spread(dy)));
+    }
+    return LLVMTypeOf(clamp) == f32 ? fg.max(level, clamp) : level;
+}
+// Folds the functions that compare through a sampler they are given into their callers, up to the entry points, which have
+// the samplers' indices. (The plugin inlines every call, but only after the pass that knows the samplers.) They stay, unused:
+// the plugin may have pointers to them.
+static void foldCompares(LLVMModuleRef module, Gen &g) {
+    static const unsigned alwaysInline = LLVMGetEnumAttributeKindForName("alwaysinline", 12), noInline = LLVMGetEnumAttributeKindForName("noinline", 8);
+    std::set<LLVMValueRef> done;
+    for (const char *list : {"air.kernel", "air.fragment", "air.vertex"})
+        for (EntryPoint &entry : entryPoints(module, list)) done.insert(entry.function);
+    for (;;) {
+        std::map<LLVMValueRef, decltype(LLVMGetLinkage(nullptr))> folded;
+        for (const LevelCompare &c : levelCompares(module, g)) {
+            LLVMValueRef f = LLVMGetBasicBlockParent(LLVMGetInstructionParent(c.call));
+            if (LLVMIsAArgument(samplerOf(LLVMGetOperand(c.call, 1))) && !done.count(f)) folded[f] = LLVMGetLinkage(f);
+        }
+        if (folded.empty()) return;
+        std::vector<LLVMValueRef> others;  // the library's bodies of AIR functions, which stay calls
+        for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+            if (LLVMGetEnumAttributeAtIndex(f, LLVMAttributeFunctionIndex, alwaysInline)) others.push_back(f);
+        for (LLVMValueRef f : others) LLVMRemoveEnumAttributeAtIndex(f, LLVMAttributeFunctionIndex, alwaysInline);
+        for (auto &f : folded) {
+            done.insert(f.first);
+            LLVMSetLinkage(f.first, LLVMExternalLinkage);  // the inliner deletes only what it knows all uses of
+            LLVMRemoveEnumAttributeAtIndex(f.first, LLVMAttributeFunctionIndex, noInline);
+            LLVMAddAttributeAtIndex(f.first, LLVMAttributeFunctionIndex, LLVMCreateEnumAttribute(g.context, alwaysInline, 0));
+        }
+        inlineBodies(module);
+        for (auto &f : folded) {
+            LLVMRemoveEnumAttributeAtIndex(f.first, LLVMAttributeFunctionIndex, alwaysInline);
+            LLVMSetLinkage(f.first, f.second);
+        }
+        for (LLVMValueRef f : others) LLVMAddAttributeAtIndex(f, LLVMAttributeFunctionIndex, LLVMCreateEnumAttribute(g.context, alwaysInline, 0));
+    }
+}
+// The entry points' hidden samplers for the app's that such comparisons use: by parameter
+static std::map<LLVMValueRef, LLVMValueRef> hiddenSamplers(LLVMModuleRef module, Gen &g, const std::vector<LevelCompare> &compares) {
+    std::map<LLVMValueRef, LLVMValueRef> out;
+    for (const char *list : {"air.kernel", "air.fragment", "air.vertex"})
+        for (EntryPoint &entry : entryPoints(module, list)) {
+            struct Sampler { LLVMValueRef argument; long index; };
+            std::map<LLVMValueRef, Sampler> samplers;  // the app's, by parameter
+            std::map<long, LLVMValueRef> hidden;       // those of an earlier pass, by index
+            bool used[kSamplerCount] = {false};
+            for (LLVMValueRef arg : entry.args) {
+                std::vector<LLVMValueRef> f = metadataOperands(arg);
+                if (f.size() < 2 || !isString(f[1], "air.sampler") || !LLVMIsAConstantInt(f[0])) continue;
+                const long index = metadataFieldAfter(f, "air.location_index", 1), count = metadataFieldAfter(f, "air.location_index", 2);
+                const unsigned long long p = LLVMConstIntGetZExtValue(f[0]);
+                if (index < 0 || p >= LLVMCountParams(entry.function)) continue;
+                LLVMValueRef param = LLVMGetParam(entry.function, (unsigned)p);
+                if (argumentNamed(f, kComparingArgument)) hidden[index] = param;
+                else if (count <= 1) samplers[param] = {arg, index};
+                for (long k = index; k < index + (count > 0 ? count : 1) && k < kSamplerCount; k++) used[k] = true;
+            }
+            std::map<LLVMValueRef, long> needed;
+            for (const LevelCompare &c : compares) {
+                if (LLVMGetBasicBlockParent(LLVMGetInstructionParent(c.call)) != entry.function) continue;
+                LLVMValueRef param = samplerOf(LLVMGetOperand(c.call, 1));
+                auto at = samplers.find(param);
+                if (at == samplers.end() || at->second.index >= kHiddenSampler) continue;
+                const long place = at->second.index + kHiddenSampler;
+                if (hidden.count(place)) out[param] = hidden[place];
+                else if (!used[place]) needed[param] = place;
+            }
+            if (needed.empty()) continue;
+            const unsigned params = LLVMCountParams(entry.function);
+            std::vector<unsigned> own;  // the parameters' numbers: the new function's have the same
+            std::vector<LLVMValueRef> args = entry.args;
+            std::vector<LLVMTypeRef> types(params);
+            LLVMGetParamTypes(LLVMGetElementType(LLVMTypeOf(entry.function)), types.data());
+            for (auto &n : needed) {
+                std::vector<LLVMValueRef> f = metadataOperands(samplers[n.first].argument);
+                own.push_back((unsigned)LLVMConstIntGetZExtValue(f[0]));
+                f[0] = g.c32((unsigned)types.size());
+                for (size_t k = 1; k + 1 < f.size(); k++) {
+                    if (isString(f[k], "air.location_index")) f[k + 1] = g.c32((unsigned)n.second);
+                    if (isString(f[k], "air.arg_name")) f[k + 1] = LLVMMDStringInContext(g.context, kComparingArgument, sizeof kComparingArgument - 1);
+                }
+                args.push_back(LLVMMDNodeInContext(g.context, f.data(), (unsigned)f.size()));
+                types.push_back(LLVMTypeOf(n.first));
+            }
+            LLVMValueRef rebuilt = rebuildWithTypes(module, entry.function, types, ".nvcs");
+            if (!updateEntryPoint(g, entry.node, rebuilt, args)) continue;
+            for (size_t k = 0; k < own.size(); k++) {
+                LLVMValueRef made = LLVMGetParam(rebuilt, params + (unsigned)k);
+                LLVMSetValueName(made, kComparingArgument);
+                out[LLVMGetParam(rebuilt, own[k])] = made;
+            }
+        }
+    return out;
+}
+static unsigned compareAtLevels(LLVMModuleRef module, Gen &g) {
+    if (levelCompares(module, g).empty()) return 0;
+    foldCompares(module, g);
+    const std::vector<LevelCompare> compares = levelCompares(module, g);
+    const std::map<LLVMValueRef, LLVMValueRef> hidden = hiddenSamplers(module, g, compares);
+    LLVMTypeRef f32 = LLVMFloatTypeInContext(g.context);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    unsigned fixed = 0;
+    for (const LevelCompare &c : compares) {
+        float highest = INFINITY;  // the app's sampler keeps its own
+        LLVMValueRef given = LLVMGetOperand(c.call, 1);
+        auto at = hidden.find(samplerOf(given));
+        LLVMValueRef sampler = at != hidden.end() ? at->second : comparingSampler(module, g, given, &highest);
+        const bool isClamped = highest < fromHalf(kSwitchedHighest);
+        if (!sampler || (c.isBias && isClamped)) continue;
+        bool offset = false;
+        if (!constantTexelOffset(c.call, c.layout.offsetFlag, &offset)) offset = true;
+        LLVMPositionBuilderBefore(b, c.call);
+        LLVMValueRef level = c.layout.levelFlag >= 0 ? LLVMGetOperand(c.call, c.layout.levelFlag + 1) : gradientLevel(g, b, c);
+        if (isClamped) {
+            LLVMValueRef most = LLVMConstReal(f32, highest);
+            level = LLVMBuildSelect(b, LLVMBuildFCmp(b, LLVMRealOLT, level, most, ""), level, most, "");
+        }
+        LLVMValueRef value = compareWithLevel(g, b, c.call, *c.form, c.layout, offset, sampler, level, c.isBias ? "bias" : "lod");
+        LLVMReplaceAllUsesWith(c.call, value);
+        LLVMInstructionEraseFromParent(c.call);
+        fixed++;
+    }
+    LLVMDisposeBuilder(b);
     return fixed;
 }
 
@@ -4791,6 +5009,7 @@ static const ModuleFix kModuleFixes[] = {
     {"NVAIR_LARGE_COPY_LOOP", loopLargeCopies, "[nvair] %u large copy(ies) made word loops\n", true},
     {"NVAIR_NARROW_PRIVATE_ARRAY_FIX", widenNarrowPrivateArrays, "[nvair] %u private byte / halfword array(s) with masked loads (or on 32-bit words)\n", false},
     {"NVAIR_COUNT_ZERO_FIX", defineCountOfZero, "[nvair] %u clz/ctz call(s) made defined for 0\n", false},
+    {"NVAIR_COMPARE_AT_LEVEL", compareAtLevels, "[nvair] %u depth comparison(s) at a level given a sampler that compares there\n", false},  // before the next two, for the rest
     {"NVAIR_COMPARE_GRADIENT_FIX", fixGradientCompares, "[nvair] %u gradient comparison(s) made at level 0\n", false},
     {"NVAIR_COMPARE_LEVEL_FIX", fixDepthCompareLevels, "[nvair] %u depth comparison(s) moved to a level that compares\n", false},
 };
