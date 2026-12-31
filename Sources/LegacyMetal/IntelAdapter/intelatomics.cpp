@@ -385,7 +385,6 @@ public:
         std::string value = reg.empty() ? lane : held != lanes.end() ? held->second : whole(reg) + lane.substr(reg.size());
         return token.find('-') < start ? "-" + value : value;
     }
-    bool isSet(const std::string &lane) const { return lanes.count(lane) || registers.count(operandRegister(lane)); }
     void execute(const std::string &opcode, const std::vector<std::string> &ops) {
         std::string reg = operandRegister(ops[0]);
         if (reg.empty()) return;
@@ -404,8 +403,13 @@ public:
             return;
         }
         std::string before = target == reg ? "" : "|" + target + "|" + whole(reg);  // some lanes keep their values
+        const std::string copied = opcode == "MOV" && target == reg && ops.size() == 2 ? operandRegister(ops[1]) : "";
+        std::map<std::string, std::string> copies;
+        if (!copied.empty() && ops[1] == " " + copied)
+            for (const char *lane : {".x", ".y", ".z", ".w"}) copies[reg + lane] = of(copied + lane);
         for (const char *lane : {".x", ".y", ".z", ".w"}) lanes.erase(reg + lane);
         registers[reg] = named(expression + before);
+        for (const auto &[lane, value] : copies) lanes[lane] = value;
         if (opcode == "MOV_SWZ" && target == reg && sources.size() == 4)
             for (int k = 0; k < 4; k++) lanes[reg + "." + "xyzw"[k]] = sources[k];
     }
@@ -975,7 +979,7 @@ static unsigned vertexBufferWrites(std::string &s) {
 // `t[pick].read(at)` and `t[pick + 1].read(at)` or `u.read(at)`, and since i135's fix `t[0]` and `t[1]` next to a picked one (i145). It seems to take t[...] for
 // t0's kind: with a buffer texture as the first one, the reads of an array of other textures failed, too, as in a loop over its elements. Each further read gets a
 // copy of the place that iCBE doesn't see through: bits flipped and flipped back, others for each copy, since it would join equal ones. On Haswell the plugin
-// copies the place for every read, so equal places are found by their values.
+// copies the place for every read and may work it out twice, so equal places are found by their values.
 static unsigned separateBufferPlaces(std::string &s) {
     static const std::string kPicked = " t[";
     enum { kFlippedBits = 0x55550000 };
@@ -994,9 +998,7 @@ static unsigned separateBufferPlaces(std::string &s) {
         const std::string place = isPicked || (isRead && s.find("\tDCL_RESOURCE" + ops[2] + ", BUFFER,") != std::string::npos) ? operandRegister(ops[1]) : "";
         bool isSamePlace = false;
         if (!place.empty() && ops[1] == " " + place) {
-            std::string at;
-            for (const char *lane : {".x", ".y", ".z", ".w"}) at += (values.isSet(place + lane) ? values.of(place + lane) : "unset") + ",";  // a buffer has no y and z
-            const auto [known, isFirst] = places.insert({at, isPicked});
+            const auto [known, isFirst] = places.insert({values.of(place + ".x"), isPicked});  // a buffer has no y and z
             isSamePlace = !isFirst && (isPicked || known->second);
             known->second |= isPicked;
         }
