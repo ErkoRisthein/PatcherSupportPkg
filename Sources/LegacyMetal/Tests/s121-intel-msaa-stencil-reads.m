@@ -2,7 +2,8 @@
 // Ivy Bridge's driver brings it to where shaders read it for compute functions only; the others got what was there before, or 0. Fix:
 // LegacyMetalCompat (IntelDepthWriteOut.m), a compute read first.
 // Checks: Stencil8 and Depth32Float_Stencil8, 4 and 8 samples, four sizes; cleared, cleared and half drawn over, and drawn over again in a pass that
-// loads; read by a kernel, a vertex and a fragment function in the same command buffer and in the next; every sample. Argument: GPU name.
+// loads, into the texture itself and through a view of it; read by a kernel, a vertex and a fragment function in the same command buffer and in the
+// next; every sample. Argument: GPU name.
 #import "repro.h"
 
 typedef enum { kCleared, kDrawn, kDrawnAgain, kHistories } History;
@@ -110,16 +111,17 @@ static void encodeRead(id<MTLCommandBuffer> commands, id<MTLTexture> stencil, Re
     [render endEncoding];
 }
 
-static long wrongSamples(MTLPixelFormat format, NSUInteger samples, MTLSize size, History history, Reader reader, BOOL inNextBuffer) {  // -1: the GPU failed
+static long wrongSamples(MTLPixelFormat format, NSUInteger samples, MTLSize size, History history, Reader reader, BOOL inNextBuffer, BOOL throughView) {  // -1: the GPU failed
     const MTLTextureUsage usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
     id<MTLTexture> texture = newTarget(format, size, samples, usage);
     id<MTLTexture> stencil = format == MTLPixelFormatStencil8 ? texture : [texture newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
+    id<MTLTexture> target = throughView ? [texture newTextureViewWithPixelFormat:format] : texture;
     const BOOL hasDepth = format == MTLPixelFormatDepth32Float_Stencil8;
     id<MTLRenderPipelineState> drawing = newPipeline(@"fullScreen", nil, format, samples);
     id<MTLBuffer> out = [dev newBufferWithLength:size.width * size.height * samples * sizeof(uint32_t) options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> commands = [queue commandBuffer];
-    drawPass(commands, texture, hasDepth, drawing, NO, history == kCleared ? (MTLScissorRect){0} : (MTLScissorRect){0, 0, size.width, size.height / 2}, firstValue());
-    if (history == kDrawnAgain) drawPass(commands, texture, hasDepth, drawing, YES, (MTLScissorRect){0, 0, size.width / 2, size.height}, secondValue());
+    drawPass(commands, target, hasDepth, drawing, NO, history == kCleared ? (MTLScissorRect){0} : (MTLScissorRect){0, 0, size.width, size.height / 2}, firstValue());
+    if (history == kDrawnAgain) drawPass(commands, target, hasDepth, drawing, YES, (MTLScissorRect){0, 0, size.width / 2, size.height}, secondValue());
     if (inNextBuffer) [commands commit], commands = [queue commandBuffer];
     encodeRead(commands, stencil, reader, out);
     if (!reproRun(commands)) return -1;
@@ -141,15 +143,15 @@ int main(int argc, char **argv) {
         int reads = 0, wrongReads = 0;
         NSString *first = nil;
         for (int f = 0; f < 2; f++) for (NSUInteger samples = 4; samples <= 8; samples *= 2) for (int s = 0; s < 4; s++) for (History h = 0; h < kHistories; h++)
-            for (Reader r = 0; r < kReaders; r++) for (int next = 0; next < 2; next++) @autoreleasepool {
+            for (Reader r = 0; r < kReaders; r++) for (int next = 0; next < 2; next++) for (int view = 0; view < 2; view++) @autoreleasepool {
                 if (![dev supportsTextureSampleCount:samples]) continue;
                 const MTLPixelFormat format = f ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatStencil8;
-                const long wrong = wrongSamples(format, samples, kSizes[s], h, r, next);
+                const long wrong = wrongSamples(format, samples, kSizes[s], h, r, next, view);
                 reads++, round_++;
                 if (!wrong) continue;
                 wrongReads++;
-                NSString *what = [NSString stringWithFormat:@"%s with %lu samples, %lux%lu, %s, read by a %s function in the %s command buffer: %@", f ? "Depth32Float_Stencil8" : "Stencil8",
-                                  samples, kSizes[s].width, kSizes[s].height, kHistoryNames[h], kReaderNames[r], next ? "next" : "same", wrong < 0 ? @"the GPU failed" : [NSString stringWithFormat:@"%ld samples wrong", wrong]];
+                NSString *what = [NSString stringWithFormat:@"%s with %lu samples, %lux%lu, %s%s, read by a %s function in the %s command buffer: %@", f ? "Depth32Float_Stencil8" : "Stencil8",
+                                  samples, kSizes[s].width, kSizes[s].height, kHistoryNames[h], view ? " through a view" : "", kReaderNames[r], next ? "next" : "same", wrong < 0 ? @"the GPU failed" : [NSString stringWithFormat:@"%ld samples wrong", wrong]];
                 if (getenv("SHOW")) printf("%s\n", what.UTF8String);
                 if (!first) first = what;
             }

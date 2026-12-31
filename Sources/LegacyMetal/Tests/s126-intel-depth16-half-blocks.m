@@ -3,8 +3,9 @@
 // HiZ holds the byte 0xfe. In a texture whose height leaves one or two rows over, those were tested against what the memory held before. Fix:
 // LegacyMetalCompat/IntelTextures.m and IntelDepthCopies.m. Checks: textures of 13 to 16 rows, cleared or filled by a copy, then one draw that
 // passes or fails everywhere; in memory of a heap filled with a byte before the first pass, or after it, one slice or the last of three, and
-// textures without a heap. Only for Intel GPUs. Textures that had a pass before, Depth32Float_Stencil8 and the byte 0xfe are only
-// for Ivy Bridge: a Haswell GPU hung soon after the first of these. Argument: GPU name.
+// textures without a heap; and antialiased ones, whose pixels have two rows of samples each, in memory that another depth texture was drawn in.
+// Only for Intel GPUs. Textures that had a pass before, antialiased ones, Depth32Float_Stencil8 and the byte 0xfe are only for Ivy Bridge: a
+// Haswell GPU hung soon after the first of these. Argument: GPU name.
 #import "repro.h"
 
 enum { kBytesPerRow = 256, kMostRows = 16, kUntilReused = 600 };
@@ -12,7 +13,8 @@ static const float kBefore = 0.75f;
 static const uint8_t kFillings[] = {0x05, 0x46, 0x7d, 0xff, 0xfe};  // HiZ that says nearer, two kinds of it, one that says nothing, and one that 32-bit draws leave
 static NSString *const kSource =
     @"#include <metal_stdlib>\nusing namespace metal;\n"
-    "vertex float4 full(uint i [[vertex_id]], constant float &z [[buffer(0)]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, z, 1); }\n";
+    "vertex float4 full(uint i [[vertex_id]], constant float &z [[buffer(0)]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, z, 1); }\n"
+    "fragment float4 white() { return 1; }\n";
 
 typedef struct { MTLCompareFunction test; float depth, want; } Draw;
 static const Draw kDraws[] = {
@@ -104,6 +106,83 @@ static NSString *whatIsWrong(id<MTLCommandQueue> queue, const Format *format, id
     return nil;
 }
 
+// Antialiased: another texture of whole blocks leaves its depth in the memory, half of the time after a first pass on the tested one. Then one
+// draw passes everywhere, which its color shows.
+enum { kSamples = 4, kWhole = 24, kParts = 6, kLeftovers = 128 };
+typedef struct { id<MTLTexture> depth, color, resolved; } Target;
+static Target targetOf(id<MTLDevice> dev, NSUInteger width, NSUInteger height) {  // its depth comes from a heap
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:width height:height mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate, d.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> resolved = [dev newTextureWithDescriptor:d];
+    d.textureType = MTLTextureType2DMultisample, d.sampleCount = kSamples;
+    return (Target){nil, [dev newTextureWithDescriptor:d], resolved};
+}
+static id<MTLRenderCommandEncoder> passOnTarget(id<MTLCommandBuffer> cb, Target target, id<MTLRenderPipelineState> pipeline, id<MTLDepthStencilState> test) {
+    MTLRenderPassDescriptor *pass = passOn(target.depth, 0, MTLLoadActionClear);
+    pass.colorAttachments[0].texture = target.color, pass.colorAttachments[0].resolveTexture = target.resolved;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear, pass.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+    id<MTLRenderCommandEncoder> encoder = [cb renderCommandEncoderWithDescriptor:pass];
+    [encoder setRenderPipelineState:pipeline];
+    [encoder setDepthStencilState:test];
+    return encoder;
+}
+static void drawAt(id<MTLRenderCommandEncoder> encoder, float depth) {
+    [encoder setVertexBytes:&depth length:sizeof depth atIndex:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+}
+static NSString *whatIsWrongAntialiased(id<MTLCommandQueue> queue, id<MTLLibrary> library, NSUInteger height, id<MTLDepthStencilState> less, id<MTLDepthStencilState> always) {
+    id<MTLDevice> dev = queue.device;
+    const NSUInteger width = 18, bytes = kBytesPerRow * height;
+    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+    p.vertexFunction = [library newFunctionWithName:@"full"], p.fragmentFunction = [library newFunctionWithName:@"white"], p.rasterSampleCount = kSamples;
+    p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm, p.depthAttachmentPixelFormat = MTLPixelFormatDepth16Unorm;
+    id<MTLRenderPipelineState> pipeline = [dev newRenderPipelineStateWithDescriptor:p error:nil];
+    if (!pipeline) return @"no pipeline";
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth16Unorm width:width height:height mipmapped:NO];
+    d.textureType = MTLTextureType2DMultisample, d.sampleCount = kSamples, d.storageMode = MTLStorageModePrivate, d.usage = MTLTextureUsageRenderTarget;
+    MTLTextureDescriptor *whole = [d copy];
+    whole.width = whole.height = kWhole;
+    MTLHeapDescriptor *h = [MTLHeapDescriptor new];
+    h.size = [dev heapTextureSizeAndAlignWithDescriptor:whole].size, h.storageMode = MTLStorageModePrivate, h.hazardTrackingMode = MTLHazardTrackingModeTracked;
+    Target other = targetOf(dev, kWhole, kWhole), target = targetOf(dev, width, height);
+    id<MTLBuffer> out = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    srandom(1);
+    for (int n = 0; n < kLeftovers; n++) @autoreleasepool {
+        id<MTLHeap> heap = [dev newHeapWithDescriptor:h];
+        id<MTLTexture> used = n % 2 ? [heap newTextureWithDescriptor:d] : nil;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (used) {
+            target.depth = used;
+            [passOnTarget(cb, target, pipeline, less) endEncoding];
+            [used makeAliasable];
+        }
+        other.depth = [heap newTextureWithDescriptor:whole];
+        id<MTLRenderCommandEncoder> encoder = passOnTarget(cb, other, pipeline, always);
+        for (int i = 0; i < kParts; i++) {
+            const NSUInteger x = random() % kWhole, y = random() % kWhole, w = 1 + random() % (kWhole - x), rows = 1 + random() % (kWhole - y);
+            [encoder setScissorRect:(MTLScissorRect){x, y, w, rows}];
+            drawAt(encoder, random() % 256 / 255.f);
+        }
+        [encoder endEncoding];
+        if (!reproRun(cb)) return cb.error.localizedDescription ?: @"the commands failed";
+        [other.depth makeAliasable];
+        target.depth = used ?: [heap newTextureWithDescriptor:d];
+        cb = [queue commandBuffer];
+        encoder = passOnTarget(cb, target, pipeline, less);
+        drawAt(encoder, 0.5f);
+        [encoder endEncoding];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromTexture:target.resolved sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(width, height, 1) toBuffer:out
+              destinationOffset:0 destinationBytesPerRow:kBytesPerRow destinationBytesPerImage:bytes];
+        [blit endEncoding];
+        if (!reproRun(cb)) return cb.error.localizedDescription ?: @"the commands failed";
+        for (NSUInteger y = 0; y < height; y++) for (NSUInteger x = 0; x < width; x++)
+            if (((const uint8_t *)out.contents)[y * kBytesPerRow + 4 * x] != 255)
+                return [NSString stringWithFormat:@"0.500 drawn over %.3f if less isn't there at (%lu,%lu), leftover %d%s", kBefore, x, y, n + 1, used ? ", used before" : ""];
+    }
+    return nil;
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     const char *bug = "s126-intel-depth16-half-blocks";
     id<MTLDevice> dev = reproDevice(argc, argv, "Intel");
@@ -152,5 +231,13 @@ int main(int argc, char **argv) { @autoreleasepool {
                                    c.isCopied ? "filled by a copy" : "cleared", wrong.UTF8String);
         }
     }
-    return PASS(bug, "%s: %d depth textures in heaps and %d others are tested against their depth in all rows", name, inHeaps, formatCount * kUntilReused);
+    int antialiased = 0;
+    MTLDepthStencilDescriptor *writes = [MTLDepthStencilDescriptor new];
+    writes.depthCompareFunction = MTLCompareFunctionAlways, writes.depthWriteEnabled = YES;
+    for (NSUInteger height = 13; isIvyBridge && height <= kMostRows; height++, antialiased += kLeftovers) {
+        NSString *wrong = whatIsWrongAntialiased(queue, library, height, tests[0], [dev newDepthStencilStateWithDescriptor:writes]);
+        if (wrong) return FAIL(bug, "%s: Depth16Unorm 18x%lu with %d samples, in a heap where another was drawn: %s", name, height, kSamples, wrong.UTF8String);
+    }
+    return PASS(bug, "%s: %d depth textures in heaps, %d others and %d antialiased ones are tested against their depth in all rows", name, inHeaps,
+                formatCount * kUntilReused, antialiased);
 }}
