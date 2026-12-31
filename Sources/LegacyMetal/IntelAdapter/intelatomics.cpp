@@ -1002,41 +1002,6 @@ static void prepareInputs(void *state, const void *request) {
     originalPrepareInputs(state, &ordered);
 }
 
-// ---- the samplers that go with each texture ------------------------------------------------------------------------------
-// The description of a texture lists its samplers. If a shader uses several of its own with a texture, the plugin names only the first, and the
-// driver sets up the others without looking at the texture: a second sampler lost the last texel of each face of an integer cube (i143).
-static const std::string kTextureDeclaration = "\tDCL_RESOURCE t", kSamplerList = "SAMPLER_NUM, [";
-static std::set<unsigned long> numbersIn(const std::string &list) {  // "0, 1", or "4294967295" for none
-    std::set<unsigned long> numbers;
-    for (size_t at = 0; (at = list.find_first_of("0123456789", at)) != std::string::npos; at = list.find(',', at)) numbers.insert(strtoul(&list[at], nullptr, 10));
-    numbers.erase(UINT32_MAX);
-    return numbers;
-}
-static unsigned completeSamplerLists(std::string &s) {
-    if (disabled("INTEL_SAMPLER_LIST_FIX")) return 0;
-    std::map<unsigned long, std::set<unsigned long>> used;  // by texture
-    for (size_t at = 0; (at = s.find(", t", at)) != std::string::npos; at++) {
-        char *end;
-        const unsigned long texture = strtoul(&s[at + 3], &end, 10);
-        if (end != &s[at + 3] && !strncmp(end, ", s", 3) && isdigit((unsigned char)end[3])) used[texture].insert(strtoul(end + 3, nullptr, 10));
-    }
-    unsigned completed = 0;
-    for (const auto &[texture, samplers] : used) {
-        const size_t declaration = s.find(kTextureDeclaration + std::to_string(texture) + ",");
-        const size_t list = s.find(kSamplerList, declaration), start = list + kSamplerList.size(), end = s.find(']', start);
-        if (declaration == std::string::npos || list == std::string::npos || list > s.find('}', declaration)) continue;
-        std::set<unsigned long> all = numbersIn(s.substr(start, end - start));
-        const size_t before = all.size();
-        all.insert(samplers.begin(), samplers.end());
-        if (all.size() == before) continue;
-        std::string numbers;
-        for (const unsigned long number : all) numbers += (numbers.empty() ? "" : ", ") + std::to_string(number);
-        s.replace(start, end - start, numbers);
-        completed++;
-    }
-    return completed;
-}
-
 // ---- samplers of integer cubes in kernels --------------------------------------------------------------------------------
 // The hardware looks up 2x2 texels even for a nearest sample. At a cube's corner one is missing, and an integer format then gives 0, unless the
 // sampler has a color key. iCBE gives one to a sampler written in a kernel, and the driver to one of the app's, if it goes with an integer cube.
@@ -1048,19 +1013,20 @@ struct SampledTextures {
 };
 static thread_local std::map<unsigned long, SampledTextures> texturesOfSampler;  // by its number in the kernel iCBE compiles next on this thread
 static std::map<unsigned long, SampledTextures> texturesBySampler(const std::string &s) {
-    static const std::string kPlace = "LOCATION_INDEX, ";
+    static const std::string kDeclaration = "\tDCL_RESOURCE t", kPlace = "LOCATION_INDEX, ", kList = "SAMPLER_NUM, [";
     std::map<unsigned long, SampledTextures> samplers;
-    for (size_t at = 0; (at = s.find(kTextureDeclaration, at)) != std::string::npos; at++) {
+    for (size_t at = 0; (at = s.find(kDeclaration, at)) != std::string::npos; at++) {
         const std::string declaration = s.substr(at, s.find('}', at) - at), title = lineAt(declaration, 0);
-        const size_t place = declaration.find(kPlace), list = declaration.find(kSamplerList);
+        const size_t place = declaration.find(kPlace), list = declaration.find(kList);
         if (list == std::string::npos) continue;
         const bool isCube = title.find(", CUBE") != std::string::npos, isInteger = title.find(", UINT") != std::string::npos || title.find(", SINT") != std::string::npos;
         const bool isExtra = declaration.find("EMULATION_ARGUMENT, FALSE") == std::string::npos;  // in a list of its own
         unsigned index, element;
         const bool hasSlot = !isExtra && place != std::string::npos && sscanf(&declaration[place + kPlace.size()], "%u, %u", &index, &element) == 2 && index + element < 32;
-        for (const unsigned long sampler : numbersIn(declaration.substr(list + kSamplerList.size()))) {
-            samplers[sampler].slots |= hasSlot ? 1u << (index + element) : 0;
-            samplers[sampler].hasIntegerCube |= isCube && isInteger;
+        for (size_t number = list + kList.size(); number != std::string::npos; number = declaration.find_first_of("0123456789", declaration.find(',', number))) {
+            SampledTextures &textures = samplers[strtoul(&declaration[number], nullptr, 10)];  // 4294967295 if there are none, which no sampler has
+            textures.slots |= hasSlot ? 1u << (index + element) : 0;
+            textures.hasIntegerCube |= isCube && isInteger;
         }
     }
     return samplers;
@@ -2150,7 +2116,6 @@ static const IGILTextFix kIGILTextFixes[] = {
     {writesToArraysOfCubes, "%u cube(s) of an array that a kernel writes declared as 2D arrays"},
     {markFlatCubesOfArgumentBuffers, "%u cube(s) of an argument buffer that a kernel reads marked as such"},
     {vertexBufferWrites, "%u buffer texture(s) written in a vertex function declared as 1D"},
-    {completeSamplerLists, "%u texture(s) given all samplers they are used with"},
     {storedConstantVectors, "%u vector(s) of constants that a vertex function stores given a lane that isn't one"},
     {highHalvesOfSmallProducts, "%u product(s) with a small constant given their high half"},
     {privateMemoryByAddress, "%u access(es) to private memory done by byte address"},
@@ -2621,6 +2586,31 @@ static void hookMergeLoads(void *igil) {
     if (logging()) fprintf(stderr, "[inteltex] libIGIL-Metal: IGILMergeLoads %s\n", originalMergeLoads ? "hooked" : "NOT hooked");
 }
 
+// ---- the samplers of each texture (libIGIL-Metal) ----------------------------------------------------------------------
+// The description of a texture lists the samplers it is used with, and the driver sets up a sampler for the first texture that lists it. The plugin asks for
+// a sampler's number by that of the app's argument, but those written in the shader have none and share -1: every texture got the first of them in its
+// list instead of its own, so integer cubes kept losing their corners (i143). The number is in what GetSampler returns just before.
+typedef SDValue (*GetSampler)(const void *self, SDValue sampler, SDValue, SDValue, const SDLoc *, void *dag, unsigned *argument, unsigned *);
+static GetSampler originalGetSampler;
+static unsigned (*originalGetSamplerIndex)(const void *samplers, unsigned argument);
+static thread_local bool isWrittenInShader;
+static thread_local unsigned writtenSampler;  // its number, if so
+static SDValue getSampler(const void *self, SDValue sampler, SDValue first, SDValue second, const SDLoc *where, void *dag, unsigned *argument, unsigned *place) {
+    const SDValue result = originalGetSampler(self, sampler, first, second, where, dag, argument, place);
+    isWrittenInShader = *argument == UINT32_MAX;
+    if (isWrittenInShader) writtenSampler = (unsigned)constantValue(self, result, dag, isWrittenInShader);
+    return result;
+}
+static unsigned getSamplerIndex(const void *samplers, unsigned argument) { return isWrittenInShader ? writtenSampler : originalGetSamplerIndex(samplers, argument); }
+static void hookSamplerLists(void *igil) {
+    unsigned char *sampler = (unsigned char *)dlsym(igil, "_ZNK4llvm18IGILTargetLowering10GetSamplerENS_7SDValueES1_S1_NS_5SDLocERNS_12SelectionDAGERjS5_");
+    unsigned char *index = (unsigned char *)dlsym(igil, "_ZN4llvm18IGILSamplerSurface15GetSamplerIndexEj");
+    static const unsigned char kStart[] = {0x55, 0x48, 0x89, 0xe5, 0x4c, 0x8b, 0x07, 0x48, 0x83, 0xc7, 0x08, 0x31, 0xc0};
+    if (sampler && index && constantValue && !disabled("INTEL_SAMPLER_LIST_FIX")) originalGetSampler = (GetSampler)hookFunction(sampler, (void *)getSampler);
+    if (originalGetSampler) originalGetSamplerIndex = (decltype(originalGetSamplerIndex))hookFunction(index, (void *)getSamplerIndex, kStart, sizeof kStart);
+    if (logging()) fprintf(stderr, "[inteltex] libIGIL-Metal: GetSamplerIndex %s\n", originalGetSamplerIndex ? "hooked" : "NOT hooked");
+}
+
 // The back-end hooks, once libIGIL-Metal is loaded (the plugin loads it on demand).
 static bool installIntoBackEnd(void *igil) {
     unsigned char *valueUsed = (unsigned char *)dlsym(igil, "_ZN19IGILHelperFunctions11isValueUsedERNSt3__13setIPN4llvm5ValueENS0_4lessIS4_EENS0_9allocatorIS4_EEEEPKS3_SC_NS3_17use_iterator_implIKNS2_3UseEEESG_");
@@ -2639,6 +2629,7 @@ static bool installIntoBackEnd(void *igil) {
     unsigned char *print = (unsigned char *)dlsym(igil, "_ZN4llvm14IGILUAVSurface12PrintOperandERNS_11raw_ostreamEjPNS_16IGILRegisterInfoE");
     constantValue = (uint64_t(*)(const void *, const SDValue &, void *, bool &))dlsym(
         igil, "_ZNK4llvm18IGILTargetLowering27get64bitConstantFromSDValueERKNS_7SDValueERNS_12SelectionDAGERb");
+    hookSamplerLists(igil);
     if (!lower || !print || !constantValue) return false;
     originalPrintUAVOperand = (void (*)(void *, void *, unsigned, void *))hookFunction(print, (void *)hookedPrintUAVOperand);
     if (originalPrintUAVOperand)
@@ -9377,8 +9368,9 @@ static void hookCubeSamplers(void *iCBE) {
 }
 // A vertex function reads a multisampled texture with two messages: LD_MCS fetches the texel's sample table, LD2DMS reads the sample. The last source of
 // such an instruction is the message's header, a copy of r0. But CGen7CPSampleInstruction::Initialize plans four sources for LD2DMS where it needs five (for
-// newer chips it does), so the table was the last one, and the sampler took texel offsets and a channel mask from it. In a branch a lane that isn't taken has no
-// table: its register holds what the thread before left there, and the read got 0 or garbage (i144). The fifth source is the header of the LD_MCS before it.
+// newer chips it does), so the table was the last one, and the sampler took texel offsets and a channel mask from it. The table fills only a
+// part of its register, and none of it for a lane that a branch leaves out: the rest is what the thread before left there, and the read got 0 or garbage
+// (i144). The fifth source is the header of the LD_MCS before it.
 enum { kInstructionSources = 0x20, kInstructionSourceCount = 0x30, kOpcodeFetchSampleTable = 0x100, kOpcodeReadSample = 0xd2, kSourcesOfFetch = 2, kPlannedSources = 4 };
 struct LIRSource { uint32_t reg; uint8_t rest[4]; };
 static const void *vertexTextureInstruction;  // the vtable of USC::CGen7CPSampleInstruction
@@ -9426,7 +9418,7 @@ static void installICBEHook() {
         void *h = dlopen(path, RTLD_NOLOAD | RTLD_LAZY);
         if (!h) h = dlopen(path, RTLD_LAZY);
         unsigned char *entry = h ? (unsigned char *)dlsym(h, "CompilePixelShaderOpenGL") : nullptr;
-        if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h), hookPickedNumbers(h), hookCubeSamplers(h);
+        if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h), hookPickedNumbers(h), hookCubeSamplers(h), hookSampleReads(h);
         if (entry) originalCompilePixelShaderIVB = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShaderIVB);
         if (logging()) fprintf(stderr, "[inteltex] Ivy Bridge iCBE CompilePixelShaderOpenGL %s\n", originalCompilePixelShaderIVB ? "hooked" : "NOT hooked");
         return;
