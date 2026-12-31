@@ -2572,6 +2572,7 @@ struct ArgumentBufferSlot {  // one pointer or handle of an argument buffer, rea
     LLVMValueRef kindNode;  // the member's !{n, !"air.buffer", !"air.location_index", id, count, ...}
     LLVMValueRef param = nullptr;
     LLVMTypeRef type = nullptr;  // the pointer or handle type at the path: the hidden parameter's type
+    unsigned count = 0;  // of an array of textures or samplers, whose path leads to the array: its length
 };
 
 
@@ -2617,6 +2618,33 @@ static int handleSlotKind(LLVMValueRef kind, LLVMTypeRef element, long &id, std:
     return id >= 0 && LLVMGetTypeKind(element) == kAbPointerKind ? slot : -1;
 }
 
+// What a struct around one thing holds (metal::array, metal::texture2d, metal::sampler), and the path to it.
+static LLVMTypeRef unwrapped(LLVMTypeRef type, std::vector<unsigned> &path) {
+    while (LLVMGetTypeKind(type) == kAbStructKind && LLVMCountStructElementTypes(type) == 1) {
+        type = LLVMStructGetTypeAtIndex(type, 0);
+        path.push_back(0);
+    }
+    return type;
+}
+// An array of textures or samplers becomes one hidden parameter, an array like the ones that functions take as arguments. (s140)
+static bool handleArraySlot(LLVMValueRef kind, LLVMTypeRef element, ArgumentBufferSlot &slot) {
+    std::vector<LLVMValueRef> f = metadataOperands(kind);
+    if (f.size() < 2 || disabled("INTEL_IVB_ARGUMENT_BUFFER_ARRAYS")) return false;
+    const bool isTexture = isString(f[1], "air.texture");
+    const long id = fieldAfter(f, "air.location_index"), count = fieldAfter(f, "air.location_index", 2);
+    LLVMTypeRef array = unwrapped(element, slot.path);
+    if ((!isTexture && !isString(f[1], "air.sampler")) || LLVMGetTypeKind(array) != kAbArrayKind) return false;
+    std::vector<unsigned> ignored;
+    LLVMTypeRef handle = unwrapped(LLVMGetElementType(array), ignored);
+    if (id < 0 || count < 1 || count != (long)LLVMGetArrayLength(array) || LLVMGetTypeKind(handle) != kAbPointerKind) return false;
+    slot.kind = isTexture ? kSlotTexture : kSlotSampler;
+    slot.id = (unsigned)id;
+    slot.count = (unsigned)count;
+    slot.kindNode = kind;
+    slot.type = LLVMPointerType(LLVMArrayType(handle, slot.count), 0);
+    return true;
+}
+
 // A struct element that is only padding: [n x i8].
 static bool bytePadding(LLVMTypeRef type) {
     return LLVMGetTypeKind(type) == kAbArrayKind && LLVMGetTypeKind(LLVMGetElementType(type)) == kAbIntegerKind &&
@@ -2628,7 +2656,7 @@ static bool bytePadding(LLVMTypeRef type) {
 // `device array<T, 1> &x [[id(0)]]; uint length [[id(1)]];`) is a packed struct with explicit padding instead, whose
 // members are matched to elements by byte offset (i82). False for a layout this pass doesn't follow.
 static bool argumentBufferSlots(LLVMValueRef info, LLVMTypeRef structType, unsigned bufferIndex, std::vector<ArgumentBufferSlot> &out,
-                                LLVMTargetDataRef td) {
+                                std::vector<ArgumentBufferSlot> &arrays, LLVMTargetDataRef td) {
     std::vector<StructInfoMember> members;
     if (!structInfoMembers(info, members) || LLVMGetTypeKind(structType) != kAbStructKind) return false;
     unsigned elements = LLVMCountStructElementTypes(structType);
@@ -2665,21 +2693,26 @@ static bool argumentBufferSlots(LLVMValueRef info, LLVMTypeRef structType, unsig
             out.back().type = pointer;
             continue;
         }
+        ArgumentBufferSlot array = {0, bufferIndex, 0, 0, {e}, nullptr};
+        if (members[m].kind && handleArraySlot(members[m].kind, element, array)) {
+            arrays.push_back(array);
+            continue;
+        }
         if (!members[m].nested) continue;
         std::vector<StructInfoMember> nested;
         if (!structInfoMembers(members[m].nested, nested) || nested.size() != 1 || !nested[0].kind || !isBufferKind(nested[0].kind, id))
             continue;  // a nested struct of something else
         if (LLVMGetTypeKind(element) != kAbStructKind || LLVMCountStructElementTypes(element) != 1) return false;
-        LLVMTypeRef array = LLVMStructGetTypeAtIndex(element, 0);
-        if (LLVMGetTypeKind(array) != kAbArrayKind || LLVMGetTypeKind(LLVMGetElementType(array)) != kAbPointerKind ||
-            nested[0].count != (long)LLVMGetArrayLength(array))
+        LLVMTypeRef pointers = LLVMStructGetTypeAtIndex(element, 0);
+        if (LLVMGetTypeKind(pointers) != kAbArrayKind || LLVMGetTypeKind(LLVMGetElementType(pointers)) != kAbPointerKind ||
+            nested[0].count != (long)LLVMGetArrayLength(pointers))
             return false;
         // the __elems member's id counts from the array's own first id (!"air.indirect_argument", i32 3 for
         // array<constant B *, 3> b [[id(3)]]), which an argument buffer with two arrays needs
         long first = members[m].firstId > 0 ? members[m].firstId : 0;
-        for (unsigned j = 0; j < LLVMGetArrayLength(array); j++) {
+        for (unsigned j = 0; j < LLVMGetArrayLength(pointers); j++) {
             out.push_back({kSlotBuffer, bufferIndex, (unsigned)(first + id) + j, 0, {e, 0, j}, nested[0].kind});
-            out.back().type = LLVMGetElementType(array);
+            out.back().type = LLVMGetElementType(pointers);
         }
     }
     return true;
@@ -2714,6 +2747,45 @@ static bool slotLoad(LLVMValueRef load, LLVMValueRef from) {
     if (!LLVMIsALoadInst(load) || LLVMGetOperand(load, 0) != from) return false;
     LLVMTypeRef t = LLVMTypeOf(load);
     return LLVMGetTypeKind(t) == kAbPointerKind || (LLVMGetTypeKind(t) == kAbIntegerKind && LLVMGetIntTypeWidth(t) == 64);
+}
+
+// The loads of an array's elements, also at a run-time index and through several GEPs in a row, which inlined functions leave.
+struct ElementLoad { LLVMValueRef load, index; ArgumentBufferSlot *array; };
+static bool isZero(LLVMValueRef value) { return LLVMIsAConstantInt(value) && LLVMConstIntGetZExtValue(value) == 0; }
+// The array that `way` (the indices after the argument buffer's own) leads into, and the index in it. Indices left out at the end are 0.
+static ArgumentBufferSlot *arrayAt(const std::vector<LLVMValueRef> &way, std::vector<ArgumentBufferSlot *> &arrays, LLVMValueRef *index) {
+    for (ArgumentBufferSlot *array : arrays) {
+        const size_t depth = array->path.size();
+        bool isRight = true;
+        for (size_t i = 0; i < std::max(depth, way.size()); i++) {
+            if (i == depth) continue;
+            const unsigned long long wanted = i < depth ? array->path[i] : 0;
+            if (i < way.size() ? !LLVMIsAConstantInt(way[i]) || LLVMConstIntGetZExtValue(way[i]) != wanted : wanted != 0) isRight = false;
+        }
+        *index = depth < way.size() ? way[depth] : nullptr;
+        if (isRight) return array;
+    }
+    return nullptr;
+}
+static void findElementLoads(LLVMValueRef pointer, const std::vector<LLVMValueRef> &way, std::vector<ArgumentBufferSlot *> &arrays, std::vector<ElementLoad> &out) {
+    LLVMValueRef index = nullptr;
+    ArgumentBufferSlot *array = arrayAt(way, arrays, &index);
+    for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
+        LLVMValueRef user = LLVMGetUser(u);
+        if (array && slotLoad(user, pointer)) out.push_back({user, index, array});
+        if (array && LLVMIsABitCastInst(user))
+            for (LLVMUseRef w = LLVMGetFirstUse(user); w; w = LLVMGetNextUse(w))
+                if (slotLoad(LLVMGetUser(w), user)) out.push_back({LLVMGetUser(w), index, array});
+        if (!LLVMIsAGetElementPtrInst(user) || LLVMGetOperand(user, 0) != pointer) continue;
+        std::vector<LLVMValueRef> longer = way;
+        LLVMValueRef first = LLVMGetOperand(user, 1);
+        if (!isZero(first)) {  // a step from the element that `way` ends at; from the argument buffer's own start, another argument buffer
+            if (way.empty() || !isZero(way.back())) continue;
+            longer.back() = first;
+        }
+        for (int i = 2; i < LLVMGetNumOperands(user); i++) longer.push_back(LLVMGetOperand(user, i));
+        findElementLoads(user, longer, arrays, out);
+    }
 }
 
 // ---- program-scope constants in vertex and fragment functions on Ivy Bridge -----------------------------------------
@@ -2885,6 +2957,27 @@ static LLVMValueRef withMoreParameters(LLVMModuleRef module, LLVMValueRef functi
     return longer;
 }
 
+// Everything that uses the pointer or handle that `load` read uses `value` instead. The builder stands before the load.
+static void replaceMemberLoad(LLVMBuilderRef builder, LLVMValueRef load, LLVMValueRef value) {
+    LLVMTypeRef loaded = LLVMTypeOf(load);
+    if (loaded == LLVMTypeOf(value)) {
+        LLVMReplaceAllUsesWith(load, value);
+    } else if (LLVMGetTypeKind(loaded) == kAbIntegerKind) {  // an i64 copy: its inttoptr to the handle type is the value
+        std::vector<LLVMValueRef> handles;
+        for (LLVMUseRef w = LLVMGetFirstUse(load); w; w = LLVMGetNextUse(w))
+            if (LLVMGetInstructionOpcode(LLVMGetUser(w)) == kOpIntToPtr && LLVMTypeOf(LLVMGetUser(w)) == LLVMTypeOf(value))
+                handles.push_back(LLVMGetUser(w));
+        for (LLVMValueRef h : handles) {
+            LLVMReplaceAllUsesWith(h, value);
+            LLVMInstructionEraseFromParent(h);
+        }
+        if (LLVMGetFirstUse(load)) LLVMReplaceAllUsesWith(load, LLVMBuildPtrToInt(builder, value, loaded, ""));
+    } else {
+        LLVMReplaceAllUsesWith(load, LLVMBuildBitCast(builder, value, loaded, ""));
+    }
+    LLVMInstructionEraseFromParent(load);
+}
+
 static unsigned ivbArgumentBuffers(LLVMModuleRef module) {
     if (disabled("INTEL_IVB_ARGUMENT_BUFFER_FIX")) return 0;
     inlineArgumentBufferCallees(module);
@@ -2923,16 +3016,18 @@ static unsigned ivbArgumentBuffers(LLVMModuleRef module) {
             buffers[(unsigned)index] = {(unsigned)param, f[info]};
         }
         if (!ok || buffers.empty()) return;
-        std::vector<ArgumentBufferSlot> slots;
+        std::vector<ArgumentBufferSlot> slots, arrays;
         for (auto &b : buffers) {
             LLVMTypeRef type = LLVMTypeOf(LLVMGetParam(function, b.second.first));
             if (LLVMGetTypeKind(type) != kAbPointerKind ||
-                !argumentBufferSlots(b.second.second, LLVMGetElementType(type), b.first, slots, layout)) { ok = false; break; }
+                !argumentBufferSlots(b.second.second, LLVMGetElementType(type), b.first, slots, arrays, layout)) { ok = false; break; }
         }
-        if (!ok || slots.empty()) return;
-        std::sort(slots.begin(), slots.end(), [](const ArgumentBufferSlot &a, const ArgumentBufferSlot &b) {
+        if (!ok || (slots.empty() && arrays.empty())) return;
+        const auto isBefore = [](const ArgumentBufferSlot &a, const ArgumentBufferSlot &b) {
             return a.bufferIndex != b.bufferIndex ? a.bufferIndex < b.bufferIndex : a.id < b.id;
-        });
+        };
+        std::sort(slots.begin(), slots.end(), isBefore);
+        std::sort(arrays.begin(), arrays.end(), isBefore);
         // counted down per kind, in order of argument buffer index and id (as IvyBridgeArgumentEncoder.m does)
         int next[kSlotKinds] = {30, 30, 15};
         int lowest[kSlotKinds] = {!strcmp(list, "air.vertex") ? 17 : 0, 0, 0};
@@ -2946,6 +3041,16 @@ static unsigned ivbArgumentBuffers(LLVMModuleRef module) {
             if (logging()) fprintf(stderr, "[inteltex] %s: %zu argument-buffer pointers/handles, not enough free indices\n",
                                    LLVMGetValueName(function), slots.size());
             return;
+        }
+        // the arrays in what is left, each at the highest indices in a row; one that doesn't fit is left as it was
+        std::vector<ArgumentBufferSlot *> placed;
+        for (ArgumentBufferSlot &array : arrays) {
+            int &n = next[array.kind], free = 0;
+            const int from = n;
+            for (; n >= 0 && free < (int)array.count; n--) free = used[array.kind].count((unsigned)n) ? 0 : free + 1;
+            array.hidden = (unsigned)(n + 1);
+            if (free == (int)array.count) placed.push_back(&array);
+            else n = from;
         }
         // the pointer loads: load(GEP(argument buffer, 0, member[, element])), or through a bitcast of it
         struct SlotLoad { LLVMValueRef first, cast; ArgumentBufferSlot *second; };
@@ -2978,15 +3083,22 @@ static unsigned ivbArgumentBuffers(LLVMModuleRef module) {
                 }
             }
         }
-        if (loads.empty()) return;
+        std::vector<ElementLoad> elementLoads;
+        for (auto &b : buffers) {
+            std::vector<ArgumentBufferSlot *> own;
+            for (ArgumentBufferSlot *array : placed)
+                if (array->bufferIndex == b.first) own.push_back(array);
+            if (!own.empty()) findElementLoads(LLVMGetParam(function, b.second.first), {}, own, elementLoads);
+        }
+        if (loads.empty() && elementLoads.empty()) return;
         std::vector<ArgumentBufferSlot *> hidden;  // slots that get a parameter, in parameter order
         for (auto &l : loads)
             if (std::find(hidden.begin(), hidden.end(), l.second) == hidden.end()) hidden.push_back(l.second);
+        for (auto &l : elementLoads)
+            if (std::find(hidden.begin(), hidden.end(), l.array) == hidden.end()) hidden.push_back(l.array);
         // the new function: the old parameters, then one per loaded slot; the body moves over
         std::vector<LLVMTypeRef> hiddenTypes;
-        for (ArgumentBufferSlot *s : hidden)
-            for (auto &l : loads)
-                if (l.second == s) { hiddenTypes.push_back(s->type ? s->type : LLVMTypeOf(l.first)); break; }
+        for (ArgumentBufferSlot *s : hidden) hiddenTypes.push_back(s->type);
         const std::string name = LLVMGetValueName(function);
         LLVMValueRef rewrittenFn = withMoreParameters(module, function, hiddenTypes);
         std::vector<LLVMValueRef> newArgs = args;
@@ -2996,41 +3108,31 @@ static unsigned ivbArgumentBuffers(LLVMModuleRef module) {
             char hiddenName[48];
             snprintf(hiddenName, sizeof hiddenName, "__ivbab_%u_%u", s->bufferIndex, s->id);
             LLVMSetValueName(s->param, hiddenName);
+            if (s->count)
+                for (const char *attribute : {"byval", "nocapture", "readonly"})
+                    LLVMAddAttributeAtIndex(rewrittenFn, params + (unsigned)h + 1,
+                                            LLVMCreateEnumAttribute(context, LLVMGetEnumAttributeKindForName(attribute, strlen(attribute)), 0));
             std::vector<LLVMValueRef> f = metadataOperands(s->kindNode);
             f[0] = LLVMConstInt(i32, params + h, 0);
             for (size_t k = 0; k + 1 < f.size(); k++) {
                 if (isString(f[k], "air.location_index") && k + 2 < f.size()) {
                     f[k + 1] = LLVMConstInt(i32, s->hidden, 0);
-                    f[k + 2] = LLVMConstInt(i32, 1, 0);
+                    f[k + 2] = LLVMConstInt(i32, std::max(s->count, 1u), 0);
                 }
                 if (isString(f[k], "air.arg_name")) f[k + 1] = LLVMMDStringInContext(context, hiddenName, (unsigned)strlen(hiddenName));
             }
             newArgs.push_back(LLVMMDNodeInContext(context, f.data(), (unsigned)f.size()));
         }
         LLVMBuilderRef builder = LLVMCreateBuilderInContext(context);
+        for (const ElementLoad &l : elementLoads) {
+            LLVMPositionBuilderBefore(builder, l.load);
+            LLVMValueRef place[] = {LLVMConstInt(i32, 0, 0), l.index ? l.index : LLVMConstInt(i32, 0, 0)};
+            replaceMemberLoad(builder, l.load, LLVMBuildLoad(builder, LLVMBuildInBoundsGEP(builder, l.array->param, place, 2, ""), ""));
+        }
         for (auto &l : loads) {
             LLVMValueRef gep = l.cast ? LLVMGetOperand(l.cast, 0) : LLVMGetOperand(l.first, 0), param = l.second->param;
-            LLVMTypeRef loaded = LLVMTypeOf(l.first);
-            if (loaded == LLVMTypeOf(param)) {
-                LLVMReplaceAllUsesWith(l.first, param);
-            } else if (LLVMGetTypeKind(loaded) == kAbIntegerKind) {  // an i64 copy: its inttoptr to the handle type is the parameter
-                std::vector<LLVMValueRef> handles;
-                for (LLVMUseRef w = LLVMGetFirstUse(l.first); w; w = LLVMGetNextUse(w))
-                    if (LLVMGetInstructionOpcode(LLVMGetUser(w)) == kOpIntToPtr && LLVMTypeOf(LLVMGetUser(w)) == LLVMTypeOf(param))
-                        handles.push_back(LLVMGetUser(w));
-                for (LLVMValueRef h : handles) {
-                    LLVMReplaceAllUsesWith(h, param);
-                    LLVMInstructionEraseFromParent(h);
-                }
-                if (LLVMGetFirstUse(l.first)) {
-                    LLVMPositionBuilderBefore(builder, l.first);
-                    LLVMReplaceAllUsesWith(l.first, LLVMBuildPtrToInt(builder, param, loaded, ""));
-                }
-            } else {
-                LLVMPositionBuilderBefore(builder, l.first);
-                LLVMReplaceAllUsesWith(l.first, LLVMBuildBitCast(builder, param, loaded, ""));
-            }
-            LLVMInstructionEraseFromParent(l.first);
+            LLVMPositionBuilderBefore(builder, l.first);
+            replaceMemberLoad(builder, l.first, param);
             if (l.cast && !LLVMGetFirstUse(l.cast)) LLVMInstructionEraseFromParent(l.cast);
             if (LLVMIsAGetElementPtrInst(gep) && !LLVMGetFirstUse(gep)) LLVMInstructionEraseFromParent(gep);  // not the argument buffer itself
         }
@@ -3043,8 +3145,8 @@ static unsigned ivbArgumentBuffers(LLVMModuleRef module) {
         if (!LLVMGetFirstUse(function)) LLVMDeleteFunction(function);
         rewritten++;
         if (logging()) {
-            fprintf(stderr, "[inteltex] %s: %zu argument-buffer pointer/handle load(s) read hidden argument(s)", name.c_str(), loads.size());
-            for (ArgumentBufferSlot *s : hidden) fprintf(stderr, " %u.%u->%c%u", s->bufferIndex, s->id, "bts"[s->kind], s->hidden);
+            fprintf(stderr, "[inteltex] %s: %zu argument-buffer pointer/handle load(s) read hidden argument(s)", name.c_str(), loads.size() + elementLoads.size());
+            for (ArgumentBufferSlot *s : hidden) fprintf(stderr, s->count ? " %u.%u->%c%u x %u" : " %u.%u->%c%u", s->bufferIndex, s->id, "bts"[s->kind], s->hidden, s->count);
             fprintf(stderr, "\n");
         }
     });

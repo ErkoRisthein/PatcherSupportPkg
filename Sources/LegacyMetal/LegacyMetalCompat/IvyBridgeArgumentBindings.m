@@ -2,9 +2,9 @@
 //
 // The Intel adapter (../IntelAdapter) makes each buffer, texture and sampler an argument buffer refers to a hidden parameter of the
 // function: buffers at free indices counted down from 30 (vertex functions keep 0-16), textures from 30, samplers from 15, in order
-// of argument buffer index and id. Here each pipeline works the same indices out from its reflection, and each draw or dispatch binds
+// of argument buffer index and id. Arrays of textures and samplers come after them, each at free indices in a row. Here each pipeline works the same indices out from its reflection, and each draw or dispatch binds
 // what the tokens in the argument buffers name (IvyBridgeArgumentEncoder.m) there and puts back what the app had bound.
-// Not covered: nested argument buffers, arrays of textures or samplers. LEGACY_METAL_ARGUMENT_BUFFERS=0 turns it off.
+// Not covered: nested argument buffers. LEGACY_METAL_ARGUMENT_BUFFERS=0 turns it off.
 #import "IvyBridgeArgumentBuffers.h"
 #import "IntelDrivers.h"
 #include <objc/message.h>
@@ -18,12 +18,35 @@ static BOOL abIsVertexDescriptorBuffer(MTLArgument *argument) {
     return argument.type == MTLArgumentTypeBuffer && [argument.name hasPrefix:@"vertexBuffer."];
 }
 
+typedef struct { NSUInteger kind, buffer, id, offset, count; } ABMember;  // count: of an array of textures or samplers, 0 if it isn't one
+static void abSortMembers(NSMutableData *members) {  // by argument buffer index and id
+    qsort_b(members.mutableBytes, members.length / sizeof(ABMember), sizeof(ABMember), ^int(const void *x, const void *y) {
+        const ABMember *a = x, *b = y;
+        if (a->buffer != b->buffer) return a->buffer < b->buffer ? -1 : 1;
+        return a->id < b->id ? -1 : a->id > b->id;
+    });
+}
+static const ABSlot *abSlotOf(NSData *slots, NSUInteger memberId, NSUInteger kind) {
+    const ABSlot *s = slots.bytes;
+    for (NSUInteger k = 0; k < slots.length / sizeof(ABSlot); k++)
+        if (s[k].id == memberId && s[k].kind == kind) return &s[k];
+    return NULL;
+}
+// The highest free indices in a row for an array, from *next down, which then stands below them; -1 if there are none
+static int abPlaceForArray(const BOOL *used, int *next, NSUInteger count) {
+    NSUInteger free = 0;
+    for (int n = *next; n >= 0; n--) {
+        free = used[n] ? 0 : free + 1;
+        if (free == count) return *next = n - 1, n;
+    }
+    return -1;
+}
+
 // The adapter's hidden indices for one stage, from its reflection arguments: buffers counted down from 30 (17 the
 // lowest in a vertex function), textures from 30 and samplers from 15, over the indices the function uses.
 static void abStageBindings(NSArray<MTLArgument *> *arguments, uint8_t stage, NSMutableData *out) {
     BOOL used[4][31] = {{NO}};  // by kAB* kind
-    typedef struct { NSUInteger kind, buffer, id, offset; } Pointer;
-    NSMutableData *pointers = [NSMutableData data];
+    NSMutableData *pointers = [NSMutableData data], *arrays = [NSMutableData data];
     for (MTLArgument *a in arguments) {
         int kind = a.type == MTLArgumentTypeBuffer ? kABPointer : a.type == MTLArgumentTypeTexture ? kABTexture
                    : a.type == MTLArgumentTypeSampler ? kABSampler : kABConstant;
@@ -34,16 +57,19 @@ static void abStageBindings(NSArray<MTLArgument *> *arguments, uint8_t stage, NS
         if (!type || a.index >= 31) continue;
         // the members the adapter rewrites: pointers, metal::array structs of pointers, and textures and samplers
         NSMutableIndexSet *ids = [NSMutableIndexSet indexSet], *handles = [NSMutableIndexSet indexSet];
+        NSMutableArray<MTLStructMember *> *handleArrays = [NSMutableArray array];
         for (MTLStructMember *m in type.members) {
             if (m.dataType == MTLDataTypePointer) [ids addIndex:m.argumentIndex];
             if (m.dataType == MTLDataTypeTexture || m.dataType == MTLDataTypeSampler) [handles addIndex:m.argumentIndex];
+            if (m.dataType == MTLDataTypeArray && (m.arrayType.elementType == MTLDataTypeTexture || m.arrayType.elementType == MTLDataTypeSampler))
+                [handleArrays addObject:m];
             if (m.dataType != MTLDataTypeStruct || m.structType.members.count != 1) continue;
             MTLStructMember *inner = m.structType.members.firstObject;
             if (inner.dataType != MTLDataTypeArray || inner.arrayType.elementType != MTLDataTypePointer) continue;
             for (NSUInteger j = 0; j < inner.arrayType.arrayLength; j++)
                 [ids addIndex:m.argumentIndex + inner.argumentIndex + j * MAX(inner.arrayType.argumentIndexStride, (NSUInteger)1)];
         }
-        if (!ids.count && !handles.count) continue;
+        if (!ids.count && !handles.count && !handleArrays.count) continue;
         NSMutableData *flat = [NSMutableData data];
         NSUInteger size, align;
         abFlatten(type, 0, flat, &size, &align);
@@ -51,26 +77,36 @@ static void abStageBindings(NSArray<MTLArgument *> *arguments, uint8_t stage, NS
         for (NSUInteger k = 0; k < flat.length / sizeof(ABSlot); k++)
             if ((s[k].kind == kABPointer && [ids containsIndex:s[k].id]) ||
                 ((s[k].kind == kABTexture || s[k].kind == kABSampler) && [handles containsIndex:s[k].id])) {
-                Pointer p = {s[k].kind, a.index, s[k].id, s[k].offset};
+                ABMember p = {s[k].kind, a.index, s[k].id, s[k].offset, 0};
                 [pointers appendBytes:&p length:sizeof p];
             }
+        for (MTLStructMember *m in handleArrays) {
+            const NSUInteger handle = m.arrayType.elementType == MTLDataTypeTexture ? kABTexture : kABSampler;
+            const ABSlot *first = abSlotOf(flat, m.argumentIndex, handle);
+            if (!first) continue;
+            ABMember array = {handle, a.index, m.argumentIndex, first->offset, m.arrayType.arrayLength};
+            [arrays appendBytes:&array length:sizeof array];
+        }
     }
-    NSUInteger n = pointers.length / sizeof(Pointer);
-    if (!n) return;
-    Pointer *p = pointers.mutableBytes;
-    qsort_b(p, n, sizeof(Pointer), ^int(const void *x, const void *y) {
-        const Pointer *a = x, *b = y;
-        if (a->buffer != b->buffer) return a->buffer < b->buffer ? -1 : 1;
-        return a->id < b->id ? -1 : a->id > b->id;
-    });
+    abSortMembers(pointers);
+    abSortMembers(arrays);
+    const ABMember *p = pointers.bytes;
     int next[4] = {0, 30, 30, 15}, lowest[4] = {0, stage == 0 ? 17 : 0, 0, 0};
     NSMutableData *bindings = [NSMutableData data];
-    for (NSUInteger k = 0; k < n; k++) {
+    for (NSUInteger k = 0; k < pointers.length / sizeof(ABMember); k++) {
         NSUInteger kind = p[k].kind;
         while (next[kind] >= lowest[kind] && used[kind][next[kind]]) next[kind]--;
         if (next[kind] < lowest[kind]) return;  // the adapter left this function alone
         ABBinding b = {stage, (uint8_t)p[k].buffer, (uint8_t)next[kind]--, (uint8_t)kind, (uint32_t)p[k].offset};
         [bindings appendBytes:&b length:sizeof b];
+    }
+    const ABMember *array = arrays.bytes;
+    for (NSUInteger k = 0; k < arrays.length / sizeof(ABMember); k++) {
+        const int first = abPlaceForArray(used[array[k].kind], &next[array[k].kind], array[k].count);
+        for (NSUInteger j = 0; first >= 0 && j < array[k].count; j++) {
+            ABBinding b = {stage, (uint8_t)array[k].buffer, (uint8_t)(first + j), (uint8_t)array[k].kind, (uint32_t)(array[k].offset + j * sizeof(uint64_t))};
+            [bindings appendBytes:&b length:sizeof b];
+        }
     }
     [out appendData:bindings];
 }

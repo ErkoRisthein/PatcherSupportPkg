@@ -519,7 +519,7 @@ The rest of `LegacyMetalCompat/`: one file per subject, weak-loaded by the GPU's
 
 | Tests | GPUs | Problem | Fix | Off switch |
 |---|---|---|---|---|
-| s14, s60, s61, s86, s95 | Ivy Bridge | The driver has no argument buffers (MoltenVK, Safari's WebGPU). | The adapter makes hidden parameters of what they refer to, and each draw or dispatch binds it (`IvyBridgeArgument*.m`). Not nested ones, nor arrays of textures or samplers. | `LEGACY_METAL_ARGUMENT_BUFFERS=0` |
+| s14, s60, s61, s86, s95, s140 | Ivy Bridge | The driver has no argument buffers (MoltenVK, Safari's WebGPU). | The adapter makes hidden parameters of what they refer to, and each draw or dispatch binds it (`IvyBridgeArgument*.m`). An array of textures or samplers becomes an array of hidden parameters. Not nested ones, nor arrays of structs. | `LEGACY_METAL_ARGUMENT_BUFFERS=0` |
 | s33 | Haswell | A nil buffer in an argument buffer crashes the driver (Blender's Cycles). | The slot is cleared (`HaswellNilArguments.m`). | `LEGACY_METAL_NIL_ARGUMENTS=0` |
 | i13 | Ivy Bridge | After an indirect draw, direct draws keep its base instance. | They are made indirect too (`IvyBridgeDraws.m`). | `LEGACY_METAL_IVY_BRIDGE_DRAWS=0` |
 | s88 | Ivy Bridge | A pipeline with 32 vertex inputs hangs the app. | The driver's loop ends (`IvyBridgeDraws.m`). | `LEGACY_METAL_IVY_BRIDGE_DRAWS=0` |
@@ -566,7 +566,7 @@ The rest of `LegacyMetalCompat/`: one file per subject, weak-loaded by the GPU's
 | Ivy Bridge, Haswell | Tested on one desktop HD 4000 (Sequoia and Tahoe: the test suite, the fuzz corpora with 3,700 kernels, WebGL 2.0.1 and the WebGPU CTS in Chrome and Safari), nativocrea's MacBookPro9,2 earlier, and two Iris Pro MacBook Pros (11,5 with an R9 M370X, and 11,4). Other models and the sets for macOS 13 and 14 (`11.7.10-3802`, `12.7.6-3802`) are untested. | thanks to nativocrea |
 | Iris Pro | Safari loses WebGL until it restarts after a 16384x16384 canvas. | — |
 | Intel | Shadow lookups with a bias lose the bias, since the compiler can't compute an LOD; only mipmapped shadow maps are affected. | i03 |
-| Ivy Bridge | Arrays of textures or samplers and nested argument buffers inside argument buffers aren't emulated; what ANGLE and Safari's WebGPU put there is. | — |
+| Ivy Bridge | Nested argument buffers, arrays of structs with textures, samplers or buffers in them, and arrays of textures or samplers longer than what is free of the 31 and 16 places inside argument buffers aren't emulated; what ANGLE and Safari's WebGPU put there is. | — |
 | Haswell | An integer cube texture sampled with a nearest sampler that has a border reads 0 in the last corner texel of every face. | s34 and i99 fix it for all other nearest samplers. WebGL and WebGPU have no borders |
 | GCN 1-3 | A shader with a function table ends the compiler service, so the app gets no reason and waits for Metal's retries. | n90 fails, with plain OCLP 3.0.0 too |
 | Ivy Bridge, Haswell | A vertex function's `write()` at a level above 0 goes to level 0, and in fragment functions a `read()` of a `read_write` cube array at one reads level 0. | i118 with `VERTEX_WRITES=1` |
