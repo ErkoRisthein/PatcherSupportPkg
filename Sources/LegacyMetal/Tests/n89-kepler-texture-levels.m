@@ -1,8 +1,8 @@
 // n89-kepler-texture-levels: a write at a level above 0, and a read of a read_write texture at one, went to level 0, since the plugin goes
 // through a surface of one level and drops the level (some of RealityKit's functions and Siri's blur write so). Fix: GeForceAIRCompat
 // NVAIR_TEXTURE_LEVELS and LegacyMetalCompat item 101. Checks in kernels and a fragment function: every texel of every level of 2D, 3D and
-// cube textures, levels that differ per thread, levels a texture doesn't have (nothing is written), two textures in turn in one encoder, an
-// app's own buffer at the index the fix uses, and that textures go away. Argument: GPU name (default: NVIDIA).
+// cube textures, levels that differ per thread, levels a texture doesn't have (nothing is written), shaders with one constant level, two textures in turn in
+// one encoder, an app's own buffer at the index the fix uses, and that textures go away. Argument: GPU name (default: NVIDIA).
 #import "repro.h"
 
 enum { kSide = 16, kLevels = 5 };
@@ -26,6 +26,12 @@ static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace meta
     "    const uint2 p = uint2(at.xy); for (uint l = 0; l < 5; l++) if (all(p < (16u >> l))) t.write(value(uint3(p, 0), l, base), p, l); }\n"
     "kernel void copies(texture2d<float, access::read_write> t [[texture(0)]], constant uint &unused [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
     "    for (uint l = 1; l < 5; l++) if (all(p < (16u >> l))) { float4 v = t.read(p, l); t.write(v + 100, p, l); } }\n"
+    // one level only, known when the shader is built
+    "constant uint kLevel [[function_constant(0)]];\n"
+    "kernel void one(texture2d<float, access::write> t [[texture(3)]], constant uint &base [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    if (all(p < (16u >> kLevel))) t.write(value(uint3(p, 0), kLevel, base), p, kLevel); }\n"
+    "kernel void oneCopy(texture2d<float, access::read_write> t [[texture(3)]], constant uint &unused [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    if (kLevel && all(p < (16u >> kLevel))) { float4 v = t.read(p, kLevel); t.write(v + 100, p, kLevel); } }\n"
     "kernel void apps(device float4 *out [[buffer(0)]], constant float4 *mine [[buffer(30)]], uint2 p [[thread_position_in_grid]]) { out[p.x] = mine[p.x]; }\n";
 
 static id<MTLDevice> dev;
@@ -104,6 +110,29 @@ int main(int argc, char **argv) {
             for (uint32_t i = 0; i < 2; i++)
                 if ((wrong = wrongTexels(both[i], 1000 * (i + 2) + 10, 0, &first))) return FAIL(bug, "%s: %s: %d texels of texture %u wrong, %s", name, kinds[k].kernel.UTF8String, wrong, i, first.UTF8String);
             if (memcmp(out.contents, own, sizeof own)) return FAIL(bug, "%s: %s: the app's own buffer 30 isn't there afterwards", name, kinds[k].kernel.UTF8String);
+        }
+
+        // shaders with one constant level: one for each level writes it, then one for each reads and writes it
+        id<MTLTexture> levels = texture(MTLTextureType2D, MTLPixelFormatR32Float);
+        for (int copy = 0; copy < 1 + (dev.readWriteTextureSupport != MTLReadWriteTextureTierNone); copy++) {
+            const uint32_t base = 30;
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+            for (uint32_t level = 0; level < kLevels; level++) {
+                MTLFunctionConstantValues *constants = [MTLFunctionConstantValues new];
+                [constants setConstantValue:&level type:MTLDataTypeUInt atIndex:0];
+                id<MTLFunction> f = [lib newFunctionWithName:copy ? @"oneCopy" : @"one" constantValues:constants error:&err];
+                id<MTLComputePipelineState> p = f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
+                if (!p) return FAIL(bug, "%s: constant level %u: %s", name, level, err.localizedDescription.UTF8String);
+                [ce setComputePipelineState:p];
+                [ce setTexture:levels atIndex:3];
+                [ce setBytes:&base length:4 atIndex:0];
+                [ce dispatchThreads:MTLSizeMake(kSide, kSide, 1) threadsPerThreadgroup:MTLSizeMake(8, 4, 1)];
+            }
+            [ce endEncoding];
+            if (!reproRun(cb)) return FAIL(bug, "%s: constant levels: command buffer failed", name);
+            if ((wrong = wrongTexels(levels, base, copy ? 100 : 0, &first)))
+                return FAIL(bug, "%s: constant levels%s: %d texels wrong, %s", name, copy ? ", read_write" : "", wrong, first.UTF8String);
         }
 
         // read and written at a level, and a fragment function

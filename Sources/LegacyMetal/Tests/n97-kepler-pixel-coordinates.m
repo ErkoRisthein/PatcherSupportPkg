@@ -76,6 +76,8 @@ static NSArray<id<MTLSamplerState>> *samplers(id<MTLDevice> dev) {
 }
 static bool isNear(float got, float want) { return fabsf(got - want) < 0.001f; }
 
+// Its GPU can't change the order of a texture's channels
+static bool isIvyBridge(id<MTLDevice> device) { return [device.name containsString:@"HD Graphics 4000"] || [device.name containsString:@"HD Graphics 2500"]; }
 static NSString *fault(id<MTLCommandQueue> queue, Kind kind, int format, const Way *way, Stage stage) {
     const bool isDepth = kFormats[format].format == MTLPixelFormatDepth32Float, isVolume = kind == kVolume;
     NSString *type = isVolume ? @"texture3d<float>" : isDepth ? @"depth2d<float>" : @"texture2d<float>", *sample = @(way->sample);
@@ -96,9 +98,9 @@ static NSString *fault(id<MTLCommandQueue> queue, Kind kind, int format, const W
     @try {
         view = shown(texture(queue, kind, format), kind);
     } @catch (NSException *e) {  // an unfixed stack has no swizzled ones
-        return e.reason ?: @"no such view";
+        if (!isIvyBridge(queue.device)) return e.reason ?: @"no such view";
     }
-    if (!view) return @"no such view";
+    if (!view) return kind == kSwizzled && isIvyBridge(queue.device) ? nil : @"no such view";
     id<MTLBuffer> items = [queue.device newBufferWithLength:kItems * sizeof(Item) options:0], out = [queue.device newBufferWithLength:kItems * 8 options:0];
     float want[kItems];
     const int width = sizeAt(kWidth, first), height = sizeAt(kHeight, first);
