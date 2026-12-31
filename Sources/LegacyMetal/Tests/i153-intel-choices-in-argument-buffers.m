@@ -5,9 +5,9 @@
 enum { kElements = 4, kSide = 8, kThreads = 64, kOrders = 2 };
 // Args holds textures of 1 (a), 2 (b), 3-6 (t) and samplers of levels 0 (s), 1 (p), 2-3 (ss), each level 100 more than the one before. c0 holds 50, c1 60.
 enum { kIdA, kIdB, kIdT, kIdS = kIdT + kElements, kIdP, kIdSS, kIdC0 = kIdSS + 2, kIdC1, kSingle = kIdS };
-// inner points to another argument buffer, with textures of 8 (x) and 9-10 (l): only with I153_INNER=1 and on Ivy Bridge. Without the fix that may hang the GPU, and
+// inner points to two other argument buffers, with textures of 8 (x) and 9-10 (l), and of 11 and 12-13: only with I153_INNER=1 and on Ivy Bridge. Without the fix that may hang the GPU, and
 // Haswell's driver has one level of argument buffers.
-enum { kIdInner = kIdC1 + 1, kInnerTextures = 3, kTextures = kSingle + 1 + kInnerTextures };
+enum { kIdInner = kIdC1 + 1, kInnerBuffers = 2, kInnerTextures = 3, kTextures = kSingle + 1 + kInnerBuffers * kInnerTextures };
 typedef struct { const char *name, *body; uint32_t wanted[4]; } Way;  // wanted: for each pick
 #define READ " r = uint(c.read(uint2(1)).x);"
 #define SECOND " uint(c.read(uint2(1)).x);"
@@ -30,10 +30,12 @@ static const Way kWays[] = {
     {"one of two buffers, branches with more in them", "constant uint *c; if (pick & 1) { c = g.c0; NOTE(1); } else { c = g.c1; NOTE(2); } r = c[pick];", {60, 51, 62, 53}},
 };
 static const Way kInnerWays[] = {
-    {"a texture or an inner one", "T c = pick & 1 ? g.a : g.inner->x;" READ, {8, 1, 8, 1}},
-    {"one of a list, another or an inner one", "T c; if (pick & 1) { c = g.t[pick & 3]; } else { c = pick & 2 ? g.t[1] : g.inner->x; }" READ, {8, 4, 4, 6}},
-    {"two of an inner list", "T c; if (pick & 1) { c = g.inner->l[1]; } else { c = g.inner->l[0]; }" READ, {9, 10, 9, 10}},
-    {"two of an inner list or another one", "T c = u; if (pick & 2) { NOTE(5); if (pick & 1) c = g.inner->l[1]; else c = g.inner->l[0]; }" READ, {7, 7, 9, 10}},
+    {"a texture or an inner one", "T c = pick & 1 ? g.a : g.inner[0]->x;" READ, {8, 1, 8, 1}},
+    {"one of a list, another or an inner one", "T c; if (pick & 1) { c = g.t[pick & 3]; } else { c = pick & 2 ? g.t[1] : g.inner[0]->x; }" READ, {8, 4, 4, 6}},
+    {"two of an inner list", "T c; if (pick & 1) { c = g.inner[0]->l[1]; } else { c = g.inner[0]->l[0]; }" READ, {9, 10, 9, 10}},
+    {"two of an inner list or another one", "T c = u; if (pick & 2) { NOTE(5); if (pick & 1) c = g.inner[0]->l[1]; else c = g.inner[0]->l[0]; }" READ, {7, 7, 9, 10}},
+    {"a picked inner buffer's", "T c = g.inner[pick & 1]->x;" READ, {8, 11, 8, 11}},
+    {"one of a chosen inner buffer's list", "constant Inner *chosen = g.inner[0]; if (pick & 1) { chosen = g.inner[1]; NOTE(6); } T c = chosen->l[pick >> 1];" READ, {9, 12, 10, 13}},
 };
 static const char *const kStages[] = {"kernel", "vertex", "fragment"};
 #define ARGUMENTS "constant Args &g [[buffer(2)]], T u [[texture(0)]], T levels [[texture(1)]], device uint *out [[buffer(0)]], constant uint *in [[buffer(1)]]"
@@ -100,14 +102,16 @@ static Args argumentsFor(id<MTLFunction> function, BOOL hasInner) {
         [encoder setBuffer:buffer offset:0 atIndex:kIdC0 + k], [args.members addObject:buffer];
     }
     if (!hasInner) return args;
-    id<MTLArgumentEncoder> inner = [encoder newArgumentEncoderForBufferAtIndex:kIdInner];
-    id<MTLBuffer> buffer = [device newBufferWithLength:inner.encodedLength options:MTLResourceStorageModeShared];
-    [inner setArgumentBuffer:buffer offset:0];
-    for (uint32_t k = 0; k < kInnerTextures; k++) {
-        id<MTLTexture> texture = numberedTexture(device, kSingle + 1 + k);
-        [inner setTexture:texture atIndex:k], [args.members addObject:texture];
+    for (uint32_t k = 0; k < kInnerBuffers; k++) {
+        id<MTLArgumentEncoder> inner = [encoder newArgumentEncoderForBufferAtIndex:kIdInner + k];
+        id<MTLBuffer> buffer = [device newBufferWithLength:inner.encodedLength options:MTLResourceStorageModeShared];
+        [inner setArgumentBuffer:buffer offset:0];
+        for (uint32_t t = 0; t < kInnerTextures; t++) {
+            id<MTLTexture> texture = numberedTexture(device, kSingle + 1 + k * kInnerTextures + t);
+            [inner setTexture:texture atIndex:t], [args.members addObject:texture];
+        }
+        [encoder setBuffer:buffer offset:0 atIndex:kIdInner + k], [args.members addObject:buffer];
     }
-    [encoder setBuffer:buffer offset:0 atIndex:kIdInner], [args.members addObject:buffer];
     return args;
 }
 static NSString *nameOf(int stage) { return @[@"inKernel", @"inVertex", @"inFragment"][stage]; }
@@ -145,7 +149,7 @@ static void run(id<MTLCommandQueue> queue, id pipeline, int stage, Args args, id
 }
 static NSString *faultOf(id<MTLCommandQueue> queue, Way way, int stage, BOOL hasInner) {
     NSError *error = nil;
-    id<MTLLibrary> library = [queue.device newLibraryWithSource:[reproUniqueComment() stringByAppendingFormat:kSource, hasInner ? " constant Inner *inner [[id(12)]];" : "", way.body] options:nil error:&error];
+    id<MTLLibrary> library = [queue.device newLibraryWithSource:[reproUniqueComment() stringByAppendingFormat:kSource, hasInner ? " array<constant Inner *, 2> inner [[id(12)]];" : "", way.body] options:nil error:&error];
     if (!library) return error.localizedDescription;
     id pipeline = pipelineOf(library, stage, &error);
     if (!pipeline) return [NSString stringWithFormat:@"doesn't build: %@", error.localizedDescription];

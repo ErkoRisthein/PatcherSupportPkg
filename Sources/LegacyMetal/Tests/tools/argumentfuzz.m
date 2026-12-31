@@ -2,6 +2,7 @@
 // Argument buffers hold constants of several types, textures, buffers, arrays of both and pointers to (arrays of) other argument buffers, with ids in
 // order or with gaps, beside textures and buffers bound directly at random places. Shaders only read, so that a fault shows as a wrong number.
 // argumentfuzz <first seed> <last seed> [GPU name] [SHOW=1: print the shaders] [CHOICES=1: also choices between members, i153]
+// [CHOICES=2: and what argument buffers that a variable picks refer to]
 // [BUILD=1: only build them]
 #import "../repro.h"
 
@@ -146,6 +147,7 @@ static NSString *constantRead(Member *m, NSString *name, uint32_t lane) {
     if (m.kind == kUint3 || m.kind == kFloat4) return [NSString stringWithFormat:@"uint(%@[%u])", name, lane];
     return m.kind == kUint ? name : [NSString stringWithFormat:@"uint(%@)", name];
 }
+static NSString *const kTexelRead = @".read(uint2(i % 8, i / 8)).x", *const kNumberRead = @"[i]";
 static NSString *randomRead(Content *content, NSString *way, Value *value) {  // a member read through `way` ("a->", "a.")
     const NSUInteger k = randomBelow((uint32_t)content.set.members.count);
     Member *m = content.set.members[k];
@@ -156,7 +158,16 @@ static NSString *randomRead(Content *content, NSString *way, Value *value) {  //
     if (m.kind == kSet) return randomRead(held[0], [name stringByAppendingString:@"->"], value);
     const NSUInteger picked = m.kind == kSets ? randomBelow((uint32_t)m.inner.members.count) : 0;
     Member *constant = m.kind == kSets ? m.inner.members[picked] : nil;
-    if (constant && constant.kind < kTexture && how) {  // only its constants: what a picked argument buffer refers to isn't emulated on Ivy Bridge
+    if (constant && constant.kind >= kTexture && constant.kind <= kBuffers && how && getenv("CHOICES") && atoi(getenv("CHOICES")) > 1) {
+        const BOOL isTexture = constant.kind == kTexture || constant.kind == kTextures, isList = constant.kind == kTextures || constant.kind == kBuffers;
+        const uint32_t place = randomBelow(constant.count);
+        const int howInside = isList ? (int)randomBelow(3) : 0;
+        Value first = element(((Content *)held[0]).values[picked], 1000, howInside, place), second = element(((Content *)held[1]).values[picked], 1000, howInside, place);
+        *value = addTo(^(uint32_t i) { return ((how == 1 ? kPick : i % 2) ? second : first)(i); }, isTexture ? 0 : 500);
+        NSString *inside = isList ? [NSString stringWithFormat:@"[%@]", placeIn(constant.count, howInside, place)] : @"";
+        return [name stringByAppendingFormat:@"[%@]->%@%@%@", placeIn(2, how, 0), constant.name, inside, isTexture ? kTexelRead : kNumberRead];
+    }
+    if (constant && constant.kind < kTexture && how) {
         const uint32_t innerLane = randomBelow(constant.kind == kUint3 ? 3 : 4), more = constant.kind == kUint3 || constant.kind == kFloat4 ? innerLane : 0;
         *value = ^(uint32_t i) { return [((Content *)held[how == 1 ? kPick : i % 2]).values[picked][0] unsignedIntValue] + more; };
         return constantRead(constant, [name stringByAppendingFormat:@"[%@]->%@", placeIn(2, how, 0), constant.name], innerLane);
@@ -171,7 +182,6 @@ static NSString *randomRead(Content *content, NSString *way, Value *value) {  //
     return constantRead(m, name, lane);
 }
 
-static NSString *const kTexelRead = @".read(uint2(i % 8, i / 8)).x", *const kNumberRead = @"[i]";
 typedef struct { NSString *condition; BOOL (^holds)(uint32_t i); } Condition;
 static Condition randomCondition(void) {
     const uint32_t bit = 1u << randomBelow(4), limit = randomBelow(kThreads);
