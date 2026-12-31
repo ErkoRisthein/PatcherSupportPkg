@@ -44,6 +44,10 @@ static const Way kInnerWays[] = {
     {"a picked inner buffer's or the outer one's",
         "T c = pick & 1 ? g.inner[0]->x : g.inner[1]->l[1]; r = NUMBER(c); T d = other ? g.a : g.inner[pick & 1]->l[pick & 1]; r = r * 20 + NUMBER(d);"
         " T e = g.inner[pick & 1]->l[pick & 1]; if (pick != 3) { if (other) e = g.inner[pick & 1]->l[1]; else e = g.a; } r = r * 20 + NUMBER(e);", {5381, 3461, 5230, 3233}},
+    {"an inner buffer's that a loop picks anew",
+        "constant Inner *s = g.inner[0]; for (uint k = 0; k < 2 + other; k++) { if ((pick >> k) & 1) s = g.inner[k]; r = r * 20 + NUMBER(s->l[k & 1]); }", {190, 190, 3872, 3872}},
+    {"two inner buffers' that a loop swaps",
+        "constant Inner *s = g.inner[pick & 1], *t = g.inner[other]; for (uint k = 0; k < 2 + other; k++) { r = r * 20 + NUMBER(s->l[k & 1]); constant Inner *u = s; s = t; t = u; }", {190, 250, 3869, 5072}},
 };
 static const char *const kStages[] = {"kernel", "vertex", "fragment"};
 #define ARGUMENTS "constant Args &g [[buffer(2)]], T u [[texture(0)]], T levels [[texture(1)]], device uint *out [[buffer(0)]], constant uint *in [[buffer(1)]]"
