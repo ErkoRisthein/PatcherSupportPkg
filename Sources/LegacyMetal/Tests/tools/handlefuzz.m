@@ -3,6 +3,7 @@
 // read, sampled, gathered, compared or asked for their size at an element that is fixed, that a constant picks, that each thread picks or that a loop counts, in
 // branches, in functions that get the array or the texture, and through a choice between two; some arrays stay unused. Shaders only read, and loops have fixed ends, so that a fault shows as a wrong number.
 // handlefuzz <first seed> <last seed> [GPU name] [SHOW=1: print the shaders] [BUILD=1: build them without running] [APART=1: name the wrong steps]
+// [OWN=1: samplers that are written in the shader, too; other shaders for the same seeds]
 #import "../repro.h"
 
 enum { kSide = 8, kThreads = kSide * kSide, kPick = 1, kMaxPlaces = 31 };
@@ -179,7 +180,9 @@ static uint32_t clamped(int64_t place, uint32_t count) { return place < 0 ? 0 : 
 static Term sampleOf(Access a) {  // sampler 1 clamps to zero, so that a place outside tells which sampler was used
     const BOOL canLeave = a.shape->holds != kNumbers && a.shape->form != kCube, isOutside = canLeave && isChance(25), isFixed = isChance(50);
     const BOOL isMoved = canLeave && !isOutside && a.shape->form == kSquare && isChance(30);
-    const uint32_t sampler = randomBelow(3), used = isFixed ? sampler : (kPick + sampler) % 3;
+    uint32_t sampler = randomBelow(3), used = isFixed ? sampler : (kPick + sampler) % 3;
+    const BOOL isKnownLimit = used == 1 && a.shape->holds == kNumbers && a.shape->form != kCube;  // borders of integer textures, see FIXES.md
+    if (isKnownLimit) sampler = (sampler + 1) % 3, used = 2;
     const int right = isMoved ? (int)randomBelow(4) - 2 : 0, down = isMoved ? (int)randomBelow(4) - 2 : 0;
     NSString *how = [NSString stringWithFormat:isFixed ? @"samplers[%u]" : @"samplers[(pick + %u) %% 3]", sampler];
     NSString *offset = isMoved ? [NSString stringWithFormat:@", int2(%d, %d)", right, down] : @"";
@@ -188,6 +191,37 @@ static Term sampleOf(Access a) {  // sampler 1 clamps to zero, so that a place o
         const int64_t x = isOutside ? a.side : (int64_t)xAt(a, i) + right, y = isOutside ? a.rows : (int64_t)yAt(a, i) + down;
         const uint32_t nearestX = clamped(x, a.side), nearestY = clamped(y, a.rows);
         return used == 1 && (nearestX != x || nearestY != y) ? 0u : texel(a.number(i), placeAt(a, i, nearestX, nearestY));
+    }};
+}
+typedef enum { kEdge, kZero, kSameTexel } Beyond;  // what a sampler gives two whole textures further on
+typedef struct { const char *name, *settings; BOOL isSmooth; Beyond beyond; } OwnSampler;
+static const OwnSampler kOwnSamplers[] = {
+    {"sharp", "mip_filter::nearest", NO, kEdge},
+    {"sharpAround", "address::repeat, mip_filter::nearest", NO, kSameTexel},
+    {"sharpZero", "address::clamp_to_zero, mip_filter::nearest", NO, kZero},
+    {"smooth", "filter::linear, mip_filter::nearest", YES, kEdge},
+    {"smoothAround", "address::repeat, filter::linear, mip_filter::nearest", YES, kSameTexel},
+    {"smoothMirror", "address::mirrored_repeat, filter::linear, mip_filter::nearest", YES, kSameTexel},
+};
+enum { kOwnSamplerCount = sizeof kOwnSamplers / sizeof *kOwnSamplers };
+static NSString *ownSamplers(void) {
+    NSMutableString *text = [NSMutableString string];
+    for (int k = 0; k < kOwnSamplerCount; k++) [text appendFormat:@"constexpr sampler %s(%s);\n", kOwnSamplers[k].name, kOwnSamplers[k].settings];
+    return text;
+}
+static BOOL suits(OwnSampler sampler, const Shape *shape) {
+    return shape->holds != kNumbers || (!sampler.isSmooth && (sampler.beyond != kZero || shape->form == kCube));  // without FIXES.md's limit, as above
+}
+static Term ownSampleOf(Access a) {  // with a sampler of the shader; smooth ones give a texel, too, at its center
+    const BOOL isOutside = a.shape->holds != kNumbers && a.shape->form != kCube && isChance(40);
+    OwnSampler sampler;
+    do sampler = kOwnSamplers[randomBelow(kOwnSamplerCount)]; while (!suits(sampler, a.shape));
+    const Beyond beyond = sampler.beyond;
+    NSString *text = [NSString stringWithFormat:@"%@.sample(%s, %@%@%@)", a.texture, sampler.name, coordinatesText(a, isOutside), sliceText(a.shape), levelText(a)];
+    return (Term){asNumber(a.shape, text), ^(uint32_t i) {
+        if (isOutside && beyond == kZero) return 0u;
+        const BOOL isLast = isOutside && beyond == kEdge;
+        return texel(a.number(i), placeAt(a, i, isLast ? a.side - 1 : xAt(a, i), isLast ? a.rows - 1 : yAt(a, i)));
     }};
 }
 static Term gatherOf(Access a) {  // the 2x2 texels right of and below a texel, or the last ones of the row or column; maybe each compared with a limit
@@ -224,7 +258,7 @@ static Term accessTo(const Shape *shape, NSString *texture, Value number) {
     if (way < 10) return sizeOf(a);
     if (way < 25 && isSampled && shape->form == kSquare && !level) return gatherOf(a);
     if (way < 45 && shape->holds == kDepth) return comparisonOf(a);
-    if (way < 75 && isSampled) return sampleOf(a);
+    if (way < 75 && isSampled) return getenv("OWN") && isChance(70) ? ownSampleOf(a) : sampleOf(a);
     return readOf(a);
 }
 static NSString *arrayType(Group *g) { return [NSString stringWithFormat:@"array<%s, %u>", g.shape->type, g.count]; }
@@ -334,11 +368,11 @@ static int runSeed(uint32_t seed) {  // the number of wrong threads, or -1
                        : @"struct Out { float4 p [[position]]; float size [[point_size]]; };\nvertex Out run(uint i [[vertex_id]], %@) {\n    uint r = 0;\n%@    FINISH;\n    return {float4(0), 1};\n}\n";
     const BOOL isApart = getenv("APART") != NULL;
     NSString *store = isApart ? @"#define STEP(...) (out[r++ * 64 + i] = __VA_ARGS__)\n#define FINISH\n" : @"#define STEP(...) (r = r * 7 + __VA_ARGS__)\n#define FINISH out[i] = r\n";
-    NSString *source = [NSString stringWithFormat:@"%@%@#include <metal_stdlib>\nusing namespace metal;\nconstexpr sampler isBelow(compare_func::less, mip_filter::nearest);\nstatic uint2 spot(uint i, uint side, uint rows) { return uint2(i %% side, i / side %% rows); }\n"
+    NSString *source = [NSString stringWithFormat:@"%@%@#include <metal_stdlib>\nusing namespace metal;\nconstexpr sampler isBelow(compare_func::less, mip_filter::nearest);\n%@static uint2 spot(uint i, uint side, uint rows) { return uint2(i %% side, i / side %% rows); }\n"
         "static float3 towards(uint face, float2 at) {\n    const float u = at.x * 2 - 1, v = at.y * 2 - 1;\n    return face < 2 ? (face ? float3(-1, -v, u) : float3(1, -v, -u)) : face < 4 ? (face == 3 ? float3(u, -1, -v) : float3(u, 1, v))\n"
         "        : (face == 5 ? float3(-u, -v, -1) : float3(u, -v, 1));\n}\n%@%@"
         "vertex float4 whole(uint i [[vertex_id]]) { return float4(float(i & 1) * 4 - 1, float(i >> 1) * 4 - 1, 0, 1); }\nfragment float4 white() { return 1; }\n",
-        reproUniqueComment(), store, shader.helpers, [NSString stringWithFormat:format, arguments, shader.body]];
+        reproUniqueComment(), store, ownSamplers(), shader.helpers, [NSString stringWithFormat:format, arguments, shader.body]];
     if (getenv("SHOW")) printf("%s\n", source.UTF8String);
     NSError *error = nil;
     id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];
