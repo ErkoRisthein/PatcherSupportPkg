@@ -1,8 +1,9 @@
-// s112-intel-heap-depth-reads: on Ivy Bridge shaders don't see what passes drew into a depth texture from a heap, with the driver's own code
-// too: it stays in the HiZ, which the kernel driver writes out only for textures with memory of their own. Fix: LegacyMetalCompat/
-// IntelDepthWriteOut.m copies a texel out, which makes it do that, before other work. Checks, for five shapes of Depth32Float and Depth16Unorm:
-// depth read by a fragment function in the next pass and in the next command buffer, by a compute function, and by the pass that tests it; and
-// that a buffer in the memory of a depth texture that is done with (makeAliasable) keeps what a copy writes there. Argument: GPU name.
+// s112-intel-heap-depth-reads: on Ivy Bridge and Haswell shaders don't see what passes drew into a depth texture from a heap when they read it
+// through a view: the kernel driver finds what is left to write out by the texture's id, and the view has another. On Haswell a copy of more than
+// 128 KB is also overtaken by depth drawn before it into another texture in the same memory. Fixes: LegacyMetalCompat/IntelTextures.m,
+// IntelCopies.m. Checks, for five shapes of Depth32Float and Depth16Unorm: depth read by a fragment function in the next pass and in the next
+// command buffer, by a compute function, and by the pass that tests it; and that what a copy puts into the memory of a depth texture that is
+// done with (makeAliasable) stays there: from a buffer or texture, into a buffer or texture. Argument: GPU name.
 #import "repro.h"
 
 static const char *const bug = "s112-intel-heap-depth-reads";
@@ -98,26 +99,60 @@ static NSString *wrongRead(id<MTLCommandQueue> queue, States s, Shape shape, id<
     if (!reproRun(cb)) return cb.error.localizedDescription ?: @"the commands failed";
     return isRight(out.contents, depths) ? nil : [NSString stringWithFormat:@"%s doesn't see the depth drawn into slice %lu", kReads[read], slice];
 }
-// A depth texture is drawn and given up; then a buffer takes its memory. Nothing of the depth may land there afterwards.
-static NSString *overwritten(id<MTLCommandQueue> queue, States s, Shape shape, MTLPixelFormat format, Depths depths) {
-    MTLTextureDescriptor *d = depthTexture(shape, format);
-    id<MTLHeap> heap = heapFor(queue.device, d);
-    const NSUInteger length = heap.size;
-    id<MTLBuffer> wanted = [queue.device newBufferWithLength:length options:0], got = [queue.device newBufferWithLength:length options:0];
-    memset(wanted.contents, 0x5a, length);
+// A depth texture is drawn and given up; then a copy fills something else in its memory. Nothing of the depth may land there afterwards.
+enum { kSide = 256, kRow = kSide * 4, kFilled = kSide * kRow };  // 256 KB
+enum { BufferToBuffer, TextureToBuffer, BufferToTexture, TextureToTexture, Copies };
+static const char *const kCopies[] = {"buffer to buffer", "texture to buffer", "buffer to texture", "texture to texture"};
+static const MTLSize kAll = {kSide, kSide, 1};
+static const MTLOrigin kStart = {0, 0, 0};
+static void upload(id<MTLBlitCommandEncoder> blit, id<MTLBuffer> from, id<MTLTexture> to) {
+    [blit copyFromBuffer:from sourceOffset:0 sourceBytesPerRow:kRow sourceBytesPerImage:kFilled sourceSize:kAll
+               toTexture:to destinationSlice:0 destinationLevel:0 destinationOrigin:kStart];
+}
+static void download(id<MTLBlitCommandEncoder> blit, id<MTLTexture> from, id<MTLBuffer> to) {
+    [blit copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:kStart sourceSize:kAll toBuffer:to destinationOffset:0
+        destinationBytesPerRow:kRow destinationBytesPerImage:kFilled];
+}
+static MTLTextureDescriptor *colors(void) {
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:kSide height:kSide mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate, d.usage = MTLTextureUsageShaderRead;
+    return d;
+}
+static NSString *overwritten(id<MTLCommandQueue> queue, States s, Shape shape, MTLPixelFormat format, Depths depths, int copy) {
+    id<MTLDevice> dev = queue.device;
+    MTLHeapDescriptor *h = [MTLHeapDescriptor new];
+    h.size = 8 * kFilled, h.storageMode = MTLStorageModePrivate, h.hazardTrackingMode = MTLHazardTrackingModeTracked;
+    id<MTLHeap> heap = [dev newHeapWithDescriptor:h];
+    id<MTLBuffer> wanted = [dev newBufferWithLength:kFilled options:0], got = [dev newBufferWithLength:kFilled options:0];
+    memset(wanted.contents, 0x5a, kFilled);
+    id<MTLTexture> source = [dev newTextureWithDescriptor:colors()];
     id<MTLCommandBuffer> cb = [queue commandBuffer];
-    id<MTLTexture> texture = [heap newTextureWithDescriptor:d];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    upload(blit, wanted, source);
+    [blit endEncoding];
+    if (!reproRun(cb)) return cb.error.localizedDescription ?: @"the first copy failed";
+    cb = [queue commandBuffer];
+    id<MTLTexture> texture = [heap newTextureWithDescriptor:depthTexture(shape, format)];
     drawHalf(cb, s, texture, 0, depths);
     [texture makeAliasable];
-    id<MTLBuffer> next = [heap newBufferWithLength:length options:MTLResourceStorageModePrivate];
-    if (!next) return @"no buffer in the memory of a texture that was given up";
-    for (int out = 0; out < 2; out++) {
-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        [blit copyFromBuffer:out ? next : wanted sourceOffset:0 toBuffer:out ? got : next destinationOffset:0 size:length];
-        [blit endEncoding];
-    }
+    const BOOL intoBuffer = copy == BufferToBuffer || copy == TextureToBuffer;
+    id<MTLBuffer> buffer = intoBuffer ? [heap newBufferWithLength:kFilled options:MTLResourceStorageModePrivate] : nil;
+    id<MTLTexture> target = intoBuffer ? nil : [heap newTextureWithDescriptor:colors()];
+    if (!buffer && !target) return @"nothing fits into the memory of a texture that was given up";
+    blit = [cb blitCommandEncoder];
+    if (copy == BufferToBuffer) [blit copyFromBuffer:wanted sourceOffset:0 toBuffer:buffer destinationOffset:0 size:kFilled];
+    if (copy == TextureToBuffer) download(blit, source, buffer);
+    if (copy == BufferToTexture) upload(blit, wanted, target);
+    if (copy == TextureToTexture)
+        [blit copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:kStart sourceSize:kAll toTexture:target destinationSlice:0 destinationLevel:0 destinationOrigin:kStart];
+    [blit endEncoding];
+    blit = [cb blitCommandEncoder];
+    if (buffer) [blit copyFromBuffer:buffer sourceOffset:0 toBuffer:got destinationOffset:0 size:kFilled];
+    else download(blit, target, got);
+    [blit endEncoding];
     if (!reproRun(cb)) return cb.error.localizedDescription ?: @"the commands failed";
-    return memcmp(got.contents, wanted.contents, length) ? @"the buffer that took its memory was written over" : nil;
+    if (!memcmp(got.contents, wanted.contents, kFilled)) return nil;
+    return [NSString stringWithFormat:@"what a copy from %s put into its memory was written over", kCopies[copy]];
 }
 
 int main(int argc, char **argv) { @autoreleasepool {
@@ -157,8 +192,10 @@ int main(int argc, char **argv) { @autoreleasepool {
             NSString *wrong = wrongRead(queue, s, shape, [heapFor(dev, d) newTextureWithDescriptor:d], slice, read, depths);
             if (wrong) return FAIL(bug, "%s: %s %s from a heap: %s", name, shape.name, f ? "Depth16Unorm" : "Depth32Float", wrong.UTF8String);
         }
-        NSString *wrong = overwritten(queue, s, shape, format, (Depths){0.75, 0.25});
-        if (wrong) return FAIL(bug, "%s: %s %s from a heap: %s", name, shape.name, f ? "Depth16Unorm" : "Depth32Float", wrong.UTF8String);
+        for (int copy = 0; copy < Copies; copy++) @autoreleasepool {
+            NSString *wrong = overwritten(queue, s, shape, format, (Depths){0.75, 0.25}, copy);
+            if (wrong) return FAIL(bug, "%s: %s %s from a heap: %s", name, shape.name, f ? "Depth16Unorm" : "Depth32Float", wrong.UTF8String);
+        }
     }
     return PASS(bug, "%s: %d reads of depth textures from heaps see what was drawn, and their memory can be used again", name, count);
 }}
