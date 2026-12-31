@@ -1288,7 +1288,7 @@ static BOOL installLogicOperationFix(void) {
 // place. The driver writes a descriptor only for textures that have an FMASK, and depth and stencil never do. Shaders of the
 // others see whatever is at that index; since the table is only made for its first descriptor, that can be address 0. On the
 // FirePro D300 and D500 such reads reset the GPU (reported by etho-ya and turbogizzmo, whose AMDMTLFix stops it this way:
-// github.com/turbogizzmo/AMDMTLFix). The R9 M370X reads right either way. So the driver's own function writes an empty
+// github.com/turbogizzmo/AMDMTLFix). The R9 M370X only resets at times. So the driver's own function writes an empty
 // descriptor for each of these textures. Test: a39.
 static void (*setTableDescriptor)(void *device, unsigned table, unsigned index, unsigned dwords, const void *descriptor, bool locked);
 static ptrdiff_t textureMembers;
