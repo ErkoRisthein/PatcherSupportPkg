@@ -1,15 +1,18 @@
 // wide-numbers [GPU name (default: NVIDIA)]: 72 small functions around 64-bit and narrow numbers (indexes, switches, loop counters, arguments, arrays,
 // vectors), the same text compiled as Metal and as C++: every result against the CPU's, in a kernel, a vertex and a fragment function. The fuzzer only
-// has 32-bit indexes, counters and switches. NAME=x: that function only; SHOW=1: its source too.
+// has 32-bit indexes, counters and switches. And 24 around private arrays (in structs, of structs, 2D, 3D, cleared, copied, through pointers) of six
+// element types. ONLY=numbers or arrays; NAME=x: that function only; SHOW=1: its source too.
 //   clang++ -std=c++20 -fobjc-arc -O1 -Wno-everything -I. -framework Foundation -framework Metal -framework CoreGraphics tools/wide-numbers.mm -o build/wide-numbers
 #include "stages.h"
 #include <algorithm>
+#include <vector>
 typedef unsigned long ulong; typedef unsigned char uchar;
 #define V(t) typedef t t##2 __attribute__((ext_vector_type(2))); typedef t t##3 __attribute__((ext_vector_type(3))); typedef t t##4 __attribute__((ext_vector_type(4)));
 V(uint) V(ulong) V(long) V(ushort) V(uchar) V(float)
 #define constant static const
 #define thread
 #define PRELUDE(...) static const char *const kPrelude = #__VA_ARGS__; __VA_ARGS__
+#define ARRAYS_PRELUDE(...) static const char *const kArraysPrelude = #__VA_ARGS__; __VA_ARGS__
 PRELUDE(
 constant uint kWords[16] = {3u, 0xffffffffu, 17u, 0x80000000u, 5u, 99u, 1234567u, 0u, 42u, 0xdeadbeefu, 7u, 8u, 0x7fffffffu, 11u, 65536u, 65535u};
 constant ulong kWide[9] = {1ul, 0xffffffffffffffful, 0x100000000ul, 77ul, 0x8000000000000000ul, 0xfffffffful, 12345678901234567ul, 0ul, 9ul};
@@ -99,14 +102,75 @@ F("ushort3 array by long", ushort3 t[3]; for (long k = 0; k < 3; k++) { t[k].x =
 F("ulong2 array by ulong", ulong2 t[3]; for (ulong k = 0; k < 3ul; k++) { t[k].x = ulong(a) << k; t[k].y = ulong(b) * k; } t[ulong(b) % 3ul][ulong(c) % 2ul] = c; const ulong2 v = t[ulong(a) % 3ul]; return v.x * 3ul + v[ulong(b >> 4) % 2ul];)
 F("float4 array as a matrix", float4 m[4]; for (ulong k = 0; k < 4ul; k++) { m[k].x = float(a & 255u) + float(k); m[k].y = float(b & 255u); m[k].z = float(k * 3ul); m[k].w = 1.0f; } m[ulong(a) % 4ul][ulong(b) % 4ul] = 500.0f; float4 r = m[0] + m[1] * 2.0f + m[2] * 3.0f + m[3] * 4.0f; return ulong(r.x) + ulong(r.y) * 10007ul + ulong(r[ulong(c) % 4ul]) * 1000003ul;)
 };
+// Private memory: arrays of structs, arrays in structs, arrays of 2 and 3 dimensions, cleared and copied ones, of each type E
+ARRAYS_PRELUDE(
+template <typename T> struct Of { static T made(uint n) { return T(n & 0xffffffu); } static ulong bits(T x) { return ulong(x); } };
+template <> struct Of<uint2> { static uint2 made(uint n) { uint2 v; v.x = n; v.y = n * 40503u; return v; } static ulong bits(uint2 v) { return ulong(v.x) | (ulong(v.y) << 32); } };
+template <typename T> __attribute__((noinline)) static void setOne(thread T *row, uint at, T value) { row[at] = value; }
+)
+#define made Of<E>::made
+#define bits Of<E>::bits
+#define ADD(x) r = r * 1000003ul + bits(x)
+template <typename E> static const std::vector<Case> &arrays() { static const std::vector<Case> cases = {
+F("E[2][3]", E t[2][3]; for (uint j = 0; j < 2u; j++) for (uint k = 0; k < 3u; k++) t[j][k] = made(b + j * 7u + k); t[b % 2u][c % 3u] = made(a); ulong r = bits(t[a % 2u][(a >> 4) % 3u]); for (uint j = 0; j < 2u; j++) for (uint k = 0; k < 3u; k++) ADD(t[j][k]); return r;)
+F("E[7][3]", E t[7][3]; for (uint j = 0; j < 7u; j++) for (uint k = 0; k < 3u; k++) t[j][k] = made(b + j * 7u + k); t[b % 7u][c % 3u] = made(a); ulong r = bits(t[a % 7u][(a >> 4) % 3u]); for (uint j = 0; j < 7u; j++) for (uint k = 0; k < 3u; k++) ADD(t[j][k]); return r;)
+F("E[3][3][3]", E t[3][3][3]; for (uint h = 0; h < 3u; h++) for (uint j = 0; j < 3u; j++) for (uint k = 0; k < 3u; k++) t[h][j][k] = made(b + h * 50u + j * 7u + k); t[a % 3u][b % 3u][c % 3u] = made(a); ulong r = bits(t[c % 3u][a % 3u][b % 3u]); for (uint h = 0; h < 3u; h++) for (uint j = 0; j < 3u; j++) for (uint k = 0; k < 3u; k++) ADD(t[h][j][k]); return r;)
+F("E[4][16]", E t[4][16]; for (uint j = 0; j < 4u; j++) for (uint k = 0; k < 16u; k++) t[j][k] = made(b + j * 70u + k); t[b % 4u][c % 16u] = made(a); ulong r = bits(t[a % 4u][(a >> 4) % 16u]); for (uint k = 0; k < 16u; k++) ADD(t[c % 4u][k]); return r;)
+F("E[7][3] by ulong and ushort", E t[7][3]; for (uint j = 0; j < 7u; j++) for (uint k = 0; k < 3u; k++) t[j][k] = made(b + j * 7u + k); t[ulong(b) % 7ul][ushort(c % 3u)] = made(a); ulong r = bits(t[ushort(a % 7u)][ulong(a >> 4) % 3ul]); for (uint j = 0; j < 7u; j++) ADD(t[j][c % 3u]); return r;)
+F("E[7][3], one index constant", E t[7][3]; for (uint j = 0; j < 7u; j++) for (uint k = 0; k < 3u; k++) t[j][k] = made(b + j * 7u + k); t[b % 7u][1] = made(a); t[4][c % 3u] = made(c); ulong r = bits(t[a % 7u][2]); ADD(t[a % 7u][1]); ADD(t[4][b % 3u]); ADD(t[0][a % 3u]); return r;)
+F("E[7][3] cleared", E t[7][3] = {}; t[b % 7u][c % 3u] = made(a); t[c % 7u][a % 3u] = made(b); ulong r = bits(t[a % 7u][b % 3u]); for (uint j = 0; j < 7u; j++) for (uint k = 0; k < 3u; k++) ADD(t[j][k]); return r;)
+F("E[15] cleared", E t[15] = {}; t[b % 15u] = made(a); t[c % 15u] = made(b); ulong r = bits(t[a % 15u]); for (uint k = 0; k < 15u; k++) ADD(t[k]); return r;)
+F("struct {E[3][5]; uint}", struct S { E t[3][5]; uint n; }; S s; s.n = c; for (uint j = 0; j < 3u; j++) for (uint k = 0; k < 5u; k++) s.t[j][k] = made(b + j * 7u + k); s.t[b % 3u][c % 5u] = made(a); ulong r = bits(s.t[a % 3u][(a >> 4) % 5u]) + s.n; for (uint j = 0; j < 3u; j++) for (uint k = 0; k < 5u; k++) ADD(s.t[j][k]); return r;)
+F("struct {uint; E[15]}", struct S { uint n; E t[15]; }; S s; s.n = c; for (uint k = 0; k < 15u; k++) s.t[k] = made(b + k); s.t[c % 15u] = made(a); ulong r = bits(s.t[a % 15u]) + s.n; for (uint k = 0; k < 15u; k++) ADD(s.t[k]); return r;)
+F("struct {uint; E[15]} cleared", struct S { uint n; E t[15]; }; S s = {}; s.t[c % 15u] = made(a); s.t[b % 15u] = made(c); s.n += b; ulong r = bits(s.t[a % 15u]) + s.n; for (uint k = 0; k < 15u; k++) ADD(s.t[k]); return r;)
+F("struct {E[8]; uint; E[3]}", struct S { E t[8]; uint n; E u[3]; }; S s; s.n = c; for (uint k = 0; k < 8u; k++) s.t[k] = made(b + k); for (uint k = 0; k < 3u; k++) s.u[k] = made(c + k); s.t[c % 8u] = s.u[a % 3u]; s.u[b % 3u] = s.t[a % 8u]; ulong r = s.n; for (uint k = 0; k < 8u; k++) ADD(s.t[k]); for (uint k = 0; k < 3u; k++) ADD(s.u[k]); return r;)
+F("struct {E, E, E}[5]", struct S { E x; E y; E z; }; S t[5]; for (uint j = 0; j < 5u; j++) { t[j].x = made(b + j); t[j].y = made(c + j); t[j].z = made(a + j); } t[b % 5u].y = made(a); t[c % 5u].z = t[a % 5u].x; ulong r = 1; for (uint j = 0; j < 5u; j++) { ADD(t[j].x); ADD(t[j].y); ADD(t[j].z); } ADD(t[a % 5u].z); return r;)
+F("struct {E, E, E}[5] cleared", struct S { E x; E y; E z; }; S t[5] = {}; t[b % 5u].y = made(a); t[c % 5u].z = made(b); ulong r = 1; for (uint j = 0; j < 5u; j++) { ADD(t[j].x); ADD(t[j].y); ADD(t[j].z); } ADD(t[a % 5u].z); return r;)
+F("struct {E; E[2]}[5]", struct S { E x; E q[2]; }; S t[5]; for (uint j = 0; j < 5u; j++) { t[j].x = made(b + j); t[j].q[0] = made(c + j); t[j].q[1] = made(a + j); } t[b % 5u].q[c % 2u] = made(a); t[c % 5u].x = t[a % 5u].q[b % 2u]; ulong r = 1; for (uint j = 0; j < 5u; j++) { ADD(t[j].x); ADD(t[j].q[0]); ADD(t[j].q[1]); } ADD(t[a % 5u].q[a % 2u]); return r;)
+F("struct {uchar; {E; ushort}[2]; E[3]}[3]", struct I { E v; ushort k; }; struct S { uchar g; I i[2]; E w[3]; }; S t[3]; for (uint j = 0; j < 3u; j++) { t[j].g = uchar(b >> j); for (uint k = 0; k < 2u; k++) { t[j].i[k].v = made(b + j * 9u + k); t[j].i[k].k = ushort(c >> k); } for (uint k = 0; k < 3u; k++) t[j].w[k] = made(c + j * 5u + k); } t[a % 3u].i[b % 2u].v = made(a); t[b % 3u].i[c % 2u].k = 777; t[c % 3u].w[a % 3u] = made(b); ulong r = t[a % 3u].g; for (uint j = 0; j < 3u; j++) { r += t[j].g; for (uint k = 0; k < 2u; k++) { ADD(t[j].i[k].v); r += t[j].i[k].k; } for (uint k = 0; k < 3u; k++) ADD(t[j].w[k]); } ADD(t[b % 3u].w[c % 3u]); return r + t[c % 3u].i[a % 2u].k;)
+F("copy of {uint; E[15]}", struct S { uint n; E t[15]; }; S s; s.n = c; for (uint k = 0; k < 15u; k++) s.t[k] = made(b + k); S o = s; o.t[a % 15u] = made(a); o.n++; s.t[b % 15u] = made(c); ulong r = s.n + o.n * 3ul; for (uint k = 0; k < 15u; k++) { ADD(s.t[k]); ADD(o.t[k]); } return r;)
+F("copy of {E[3][5]; uint}", struct S { E t[3][5]; uint n; }; S s; s.n = c; for (uint j = 0; j < 3u; j++) for (uint k = 0; k < 5u; k++) s.t[j][k] = made(b + j * 7u + k); S o = s; o.t[a % 3u][b % 5u] = made(a); s = o; s.t[c % 3u][a % 5u] = made(b); ulong r = s.n; for (uint j = 0; j < 3u; j++) for (uint k = 0; k < 5u; k++) { ADD(s.t[j][k]); ADD(o.t[j][k]); } return r;)
+F("copy inside {E; E[2]}[5]", struct S { E x; E q[2]; }; S t[5]; for (uint j = 0; j < 5u; j++) { t[j].x = made(b + j); t[j].q[0] = made(c + j); t[j].q[1] = made(a + j); } t[a % 5u] = t[b % 5u]; const S o = t[c % 5u]; t[2] = o; ulong r = bits(o.q[a % 2u]); for (uint j = 0; j < 5u; j++) { ADD(t[j].x); ADD(t[j].q[0]); ADD(t[j].q[1]); } return r;)
+F("one of two structs", struct S { uint n; E t[4]; }; S x; S y; x.n = a; y.n = b; for (uint k = 0; k < 4u; k++) { x.t[k] = made(a + k); y.t[k] = made(b + k); } S s; if (c & 1u) s = x; else s = y; s.t[a % 4u] = made(c); ulong r = s.n; for (uint k = 0; k < 4u; k++) ADD(s.t[k]); return r;)
+F("pointer to a row", E t[7][3]; for (uint j = 0; j < 7u; j++) for (uint k = 0; k < 3u; k++) t[j][k] = made(b + j * 7u + k); thread E *row = t[a % 7u]; row[b % 3u] = made(a); row = t[c % 7u]; ulong r = bits(row[a % 3u]); for (uint j = 0; j < 7u; j++) for (uint k = 0; k < 3u; k++) ADD(t[j][k]); return r;)
+F("pointer to a struct", struct S { E x; E q[2]; }; S t[5]; for (uint j = 0; j < 5u; j++) { t[j].x = made(b + j); t[j].q[0] = made(c + j); t[j].q[1] = made(a + j); } thread S *p = &t[a % 5u]; p->q[b % 2u] = made(a); p = t + c % 4u; p[1].x = made(c); ulong r = bits(p->q[a % 2u]); for (uint j = 0; j < 5u; j++) { ADD(t[j].x); ADD(t[j].q[0]); ADD(t[j].q[1]); } return r;)
+F("set by a function", struct S { uint n; E t[3][4]; }; S s; s.n = c; for (uint j = 0; j < 3u; j++) for (uint k = 0; k < 4u; k++) s.t[j][k] = made(b + j * 7u + k); setOne(s.t[a % 3u], b % 4u, E(made(a))); setOne(&s.t[0][0], c % 4u, E(made(c))); ulong r = s.n; for (uint j = 0; j < 3u; j++) for (uint k = 0; k < 4u; k++) ADD(s.t[j][k]); return r;)
+F("two arrays side by side", E x[5]; E y[2][4]; for (uint k = 0; k < 5u; k++) x[k] = made(a + k); for (uint j = 0; j < 2u; j++) for (uint k = 0; k < 4u; k++) y[j][k] = made(b + j * 9u + k); x[c % 5u] = y[a % 2u][b % 4u]; y[b % 2u][c % 4u] = x[a % 5u]; ulong r = 1; for (uint k = 0; k < 5u; k++) ADD(x[k]); for (uint j = 0; j < 2u; j++) for (uint k = 0; k < 4u; k++) ADD(y[j][k]); return r;)
+}; return cases; }
+#undef made
+#undef bits
+#undef ADD
+static const struct { const char *type; const std::vector<Case> &cases; } kArrays[] = {{"uint", arrays<uint>()}, {"float", arrays<float>()}, {"ushort", arrays<ushort>()}, {"uchar", arrays<uchar>()}, {"ulong", arrays<ulong>()}, {"uint2", arrays<uint2>()}};
+
+typedef struct { id<MTLDevice> dev; id<MTLCommandQueue> queue; id<MTLBuffer> in, out; int shaders, wrong; } Run;
+static void check(Run &run, const Case &k, const char *type) { @autoreleasepool {
+    NSString *name = type ? [@(k.name) stringByReplacingOccurrencesOfString:@"E" withString:@(type)] : @(k.name);
+    if (getenv("NAME") && ![name isEqual:@(getenv("NAME"))]) return;
+    NSError *error = nil;
+    NSString *before = type ? [NSString stringWithFormat:@"%s\ntypedef %s E;\n#define made Of<E>::made\n#define bits Of<E>::bits\n#define ADD(x) r = r * 1000003ul + bits(x)\n", kArraysPrelude, type] : @(kPrelude);
+    NSString *text = inEveryStage([NSString stringWithFormat:@"typedef device const uint *IN;\n%@\nstatic ulong f(uint a, uint b, uint c, uint i) { %s }\nstatic void work(uint i, IN in, device ulong *out) { const uint a = in[i], b = a * 1664525u + 1013904223u, c = b ^ (b >> 13); out[i] = f(a, b, c, i); }\n", before, k.text]);
+    if (getenv("SHOW")) puts(text.UTF8String);
+    id<MTLLibrary> library = [run.dev newLibraryWithSource:text options:nil error:&error];
+    if (!library) { printf("%s: %.300s\n", name.UTF8String, error.localizedDescription.UTF8String); run.wrong++; return; }
+    const uint *n = (const uint *)run.in.contents;
+    for (int stage = 0; stage < kStages; stage++) {
+        run.shaders++;
+        memset(run.out.contents, 0, run.out.length);
+        if (!runInStage(run.queue, library, (Stage)stage, run.in, run.out, &error)) { printf("%-44s %-17s %.160s\n", name.UTF8String, kStageNames[stage], error.localizedDescription.UTF8String ?: "the GPU failed"); run.wrong++; continue; }
+        int bad = 0, first = 0; ulong want0 = 0;
+        for (uint i = 0; i < kItems; i++) { const uint a = n[i], b = a * 1664525u + 1013904223u, c = b ^ (b >> 13); const ulong want = k.f(a, b, c, i); if (((ulong *)run.out.contents)[i] != want && !bad++) first = i, want0 = want; }
+        if (bad) { run.wrong++; printf("%-44s %-17s %3d of %d wrong, item %d: %#lx, want %#lx\n", name.UTF8String, kStageNames[stage], bad, kItems, first, ((ulong *)run.out.contents)[first], want0); }
+    }
+} }
 int main(int argc, char **argv) { @autoreleasepool {
-    id<MTLDevice> dev = reproDevice(argc, argv, "NVIDIA"); id<MTLCommandQueue> queue = [dev newCommandQueue]; const char *only = getenv("NAME");
-    id<MTLBuffer> in = [dev newBufferWithLength:kItems * 4 options:0], out = [dev newBufferWithLength:kItems * 8 options:0]; uint *n = (uint *)in.contents;
-    for (uint i = 0; i < kItems; i++) n[i] = i < 24 ? (i < 12 ? i : 0u - (i - 11)) : i * 2246822519u; int shaders = 0, wrong = 0;
-    for (const Case &k : kCases) @autoreleasepool { if (only && strcmp(only, k.name)) continue; NSError *error = nil;
-        NSString *text = inEveryStage([NSString stringWithFormat:@"typedef device const uint *IN;\n%s\nstatic ulong f(uint a, uint b, uint c, uint i) { %s }\nstatic void work(uint i, IN in, device ulong *out) { const uint a = in[i], b = a * 1664525u + 1013904223u, c = b ^ (b >> 13); out[i] = f(a, b, c, i); }\n", kPrelude, k.text]);
-        if (getenv("SHOW")) puts(text.UTF8String); id<MTLLibrary> library = [dev newLibraryWithSource:text options:nil error:&error]; if (!library) { printf("%s: %.300s\n", k.name, error.localizedDescription.UTF8String); wrong++; continue; }
-        for (int stage = 0; stage < kStages; stage++) { shaders++; memset(out.contents, 0, out.length); if (!runInStage(queue, library, (Stage)stage, in, out, &error)) { printf("%-30s %-17s %.160s\n", k.name, kStageNames[stage], error.localizedDescription.UTF8String ?: "the GPU failed"); wrong++; continue; }
-            int bad = 0, first = 0; ulong want0 = 0; for (uint i = 0; i < kItems; i++) { const uint a = n[i], b = a * 1664525u + 1013904223u, c = b ^ (b >> 13); const ulong want = k.f(a, b, c, i); if (((ulong *)out.contents)[i] != want && !bad++) first = i, want0 = want; }
-            if (bad) { wrong++; printf("%-30s %-17s %3d of %d wrong, item %d: %#lx, want %#lx\n", k.name, kStageNames[stage], bad, kItems, first, ((ulong *)out.contents)[first], want0); } } }
-    printf("%d of %d shaders wrong\n", wrong, shaders); return wrong != 0; } }
+    id<MTLDevice> dev = reproDevice(argc, argv, "NVIDIA");
+    if (!dev) return SKIP("wide-numbers", "no such GPU");
+    Run run = {dev, [dev newCommandQueue], [dev newBufferWithLength:kItems * 4 options:0], [dev newBufferWithLength:kItems * 8 options:0], 0, 0};
+    uint *n = (uint *)run.in.contents;
+    for (uint i = 0; i < kItems; i++) n[i] = i < 24 ? (i < 12 ? i : 0u - (i - 11)) : i * 2246822519u;
+    const char *only = getenv("ONLY");
+    if (!only || !strcmp(only, "numbers")) for (const Case &k : kCases) check(run, k, nullptr);
+    if (!only || !strcmp(only, "arrays")) for (const auto &group : kArrays) for (const Case &k : group.cases) check(run, k, group.type);
+    printf("%d of %d shaders wrong\n", run.wrong, run.shaders);
+    return run.wrong != 0;
+} }
