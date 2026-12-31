@@ -78,7 +78,8 @@ static void copyLayers(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> source
     [blit endEncoding];
 }
 void copyIntoTemporary(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> source, Subresource from, id<MTLTexture> temporary) {
-    copyLayers(commandBuffer, source, from, temporary, (Subresource){0, 0, 0}, MTLSizeMake(temporary.width, temporary.height, 1), temporary.arrayLength);
+    copyLayers(commandBuffer, source, from, temporary, (Subresource){0, 0, 0}, MTLSizeMake(widthAt(source, from.level), heightAt(source, from.level), 1),
+               temporary.arrayLength);
 }
 void copyOutOfTemporary(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> temporary, id<MTLTexture> target, Subresource to) {
     copyLayers(commandBuffer, temporary, (Subresource){0, 0, 0}, target, to, MTLSizeMake(widthAt(target, to.level), heightAt(target, to.level), 1),

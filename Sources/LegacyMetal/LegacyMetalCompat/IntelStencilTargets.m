@@ -7,7 +7,7 @@ static BOOL hasSeparateStencil(id<MTLTexture> texture) {
     return texture.pixelFormat == MTLPixelFormatStencil8 || texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
 }
 
-// The driver clears only the first layer of Stencil8 in a layered pass.
+// A layered pass clears stencil in its first layer alone, unless it clears depth as well.
 static void clearEachLayer(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, uint32_t value) {
     for (NSUInteger slice = 0; slice < texture.arrayLength; slice++) {
         MTLRenderPassDescriptor *clear = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -19,6 +19,9 @@ static void clearEachLayer(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> te
         [driverEncoder(commandBuffer, clear) endEncoding];
     }
 }
+
+// The driver and the GPU disagree on where the stencil of an array's slices lies when its height is one more than a multiple of 16.
+static NSUInteger heightForLayers(NSUInteger height, NSUInteger layers) { return layers > 1 && height % 16 == 1 ? height + 1 : height; }
 
 void renderStencilThroughTemporary(IntelPass *pass) {
     MTLRenderPassDescriptor *current = currentPass(pass);
@@ -35,7 +38,7 @@ void renderStencilThroughTemporary(IntelPass *pass) {
     const Subresource place = {level, slice, 0};
     const NSUInteger layers = layersFrom(pass, target, place);
     id<MTLTexture> temporary =
-        temporaryTarget(commandBuffer.device, target.pixelFormat, widthAt(target, level), heightAt(target, level), target.sampleCount, layers);
+        temporaryTarget(commandBuffer.device, target.pixelFormat, widthAt(target, level), heightForLayers(heightAt(target, level), layers), target.sampleCount, layers);
     if (!temporary) return;
     BOOL loads = NO, stores = NO;
     for (MTLRenderPassAttachmentDescriptor *a in @[stencil, depth]) {
@@ -50,7 +53,8 @@ void renderStencilThroughTemporary(IntelPass *pass) {
         a.texture = temporary;
         a.level = a.slice = a.depthPlane = 0;
     }
-    if (layers > 1 && target.pixelFormat == MTLPixelFormatStencil8 && stencil.loadAction == MTLLoadActionClear) {
+    const BOOL clearsDepth = depth.texture && depth.loadAction == MTLLoadActionClear;
+    if (layers > 1 && stencil.texture && stencil.loadAction == MTLLoadActionClear && !clearsDepth) {
         clearEachLayer(commandBuffer, temporary, stencil.clearStencil);
         changed.stencilAttachment.loadAction = MTLLoadActionLoad;
     }
