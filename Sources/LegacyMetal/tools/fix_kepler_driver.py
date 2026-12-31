@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""fix_kepler_driver.py <GeForceMTLDriver>: seven changes to the Kepler driver's file, the guard bands (n20, n23), the depth clamp (n70), the pauses in
+"""fix_kepler_driver.py <GeForceMTLDriver>: eight changes to the Kepler driver's file, the guard bands (n20, n23), the depth clamp (n70), the pauses in
 its command programs (n66), the last layer of cube arrays (n94), buffers bound for stages that don't read them (n106), the base instance
-after a texture change (n107) and constants bound for all stages in copies (n112).
+after a texture change (n107), constants bound for all stages in copies (n112) and pixels of tessellated draws that start too early (n106).
 
 The driver sets SET_VIEWPORT_CLIP_CONTROL (method 0x193c) to 0x49d, or 0xc9d before a viewport is set. Bit 7 makes the viewport itself the
 guard band, so triangles across its edge are drawn as fans and edge pixels run the fragment function more than once; bit 10 culls wide
@@ -35,6 +35,10 @@ Now it does; a shorter end of its loop over the two stages makes the room.
 The driver's own draws for copies bind its table of constants for all five stages, too, though they have a vertex and a fragment function only:
 three of five bindings that no stage uses up. The function that binds it is called with its object in r15 by the ten copy routines and by nobody
 else; for those it now stops after two stages. The code for this is where the function that unbinds was.
+
+In tessellated draws, a pixel's first read of a constant now and then came from an older binding (19 of 64 million slow draws). When the
+program that binds the pixels' buffers (macro 0x4a) sends the last command, the binding itself, twice, none of 90 million does. Why, and why
+only with tessellation, isn't known.
 
 Done here rather than in memory: macOS may end a process that rewrites its code pages. Stops if not all places are there; sign the file
 afterwards.
@@ -91,6 +95,12 @@ BINDERS = (
     (70, "6d56efab9a934ca1", {62: [], 63: [], 64: ONE_STAGE, 65: [add(7, 7, 1, 4) | LAST], 66: [NOTHING], 67: []}),
     (78, "17bfd27ca44e3932", {19: [], 20: [], 21: [], 66: [], 72: ONE_STAGE, 73: [add(6, 6, 1, 4) | LAST], 74: [NOTHING], 75: []}))
 
+# macro 0x4a, for the pixels' constant buffers, in the version for GK104 and its like: its last command, "method 0x2490, a step", becomes the
+# method without a step, and its word is sent twice. One of the PIPE_NOPs' words makes the room. The version for GK110 and GK208 stays as it is:
+# nobody could try the change on one.
+PIXEL_BIND, NO_STEP = 0x064900A1, 0x02490021
+PIXEL_BINDER = (62, 58, "6f160541cee27b82", {10: [], 58: [NO_STEP], 59: [0x0012B840 | LAST, 0x0012B840]})
+
 
 def edited(words, edits):  # a program with these edits, as long as before; its jumps (operation 7) go where they went
     at, new = [], []
@@ -138,8 +148,14 @@ for length, digest, edits in BINDERS:
     if len(found) != 1:
         sys.exit(f"{path}: {len(found)} times macro 0x51 of {length} words, want 1: not a driver build this knows")
     words[found[0] : found[0] + length] = edited(words[found[0] : found[0] + length], edits)
+length, last, digest, edits = PIXEL_BINDER
+starts = [i - last for i in range(last, len(words)) if words[i] == PIXEL_BIND]
+found = [i for i in starts if hashlib.sha256(struct.pack(f"<{length}I", *words[i : i + length])).hexdigest()[:16] == digest]
+if len(found) != 1:
+    sys.exit(f"{path}: {len(found)} times macro 0x4a of {length} words, want 1: not a driver build this knows")
+words[found[0] : found[0] + length] = edited(words[found[0] : found[0] + length], edits)
 data = struct.pack(f"<{len(words)}I", *words) + data[len(words) * 4 :]
 
 open(path, "wb").write(data)
 print(f"{path}: viewport clip control changed at {EACH * len(CLIP)} places, PIPE_NOP taken out at {GROUPS}, layers of cube arrays corrected, "
-      f"buffers bound for one stage, base instance kept after textures at {EACH}, constants of copies bound for two stages")
+      f"buffers bound for one stage, base instance kept after textures at {EACH}, constants of copies bound for two stages, those of pixels twice")
