@@ -649,7 +649,7 @@ enum { kModuleFunctions = 0x18, kFunctionValueType = 0x18, kFunctionParent = 0x2
 enum { kTypeStruct = 13, kTypeArray = 14, kTypePointer = 15 };  // Type::TypeID @8
 enum { kValueArgument = 0, kValueFunction = 5, kValueGlobalVariable = 8, kValueInstruction = 24 };  // SubclassID; an instruction's is kValueInstruction + opcode
 enum { kOpcodeAlloca = 29, kOpcodeLoad = 30, kOpcodeStore = 31, kOpcodeGEP = 32, kOpcodeIntToPtr = 46, kOpcodeBitCast = 47, kOpcodePHI = 53, kOpcodeSelect = 55 };
-enum { kMaxHandleVariables = 32, kMaxPointerSteps = 8, kMaxHandleArrays = 8, kMaxHandleElements = 32, kMaxHandleLoads = 256, kMaxUsers = 64 };
+enum { kMaxHandleVariables = 32, kMaxPointerSteps = 8, kMaxHandleArrays = 8, kMaxHandleElements = 32, kMaxHandleLoads = 256, kMaxUsers = 64, kMaxOrigins = 32 };
 
 static void *nextNode(void *node) { return *(void **)((char *)node + 8); }
 static void *prevNode(void *node) { return *(void **)node; }  // ilist_node_base: Prev @0, Next @8
@@ -745,18 +745,29 @@ static void *onlyArgumentIn(void *variable) {  // or NULL if something else may 
     return argument;
 }
 
-// Whether a select picks between the address of a variable and one in an argument: each is known, but libAMDIL902 loads from both as if they were in an argument.
-enum { kInVariable = 1, kInArgument = 2 };
-static unsigned memoriesOf(void *pointer, int depth) {
-    for (int steps = 0; steps < 64; steps++) {
-        if (subclassID(pointer) == kValueArgument) return kInArgument;
-        if (isInstruction(pointer, kOpcodeAlloca)) return kInVariable;
-        const bool isStep = isInstruction(pointer, kOpcodeGEP) || isInstruction(pointer, kOpcodeBitCast), isSelect = isInstruction(pointer, kOpcodeSelect);
-        if ((!isStep && !isSelect) || hungOffUses(pointer) || numOperands(pointer) < 1) return 0;
-        if (isSelect) return depth < 4 && numOperands(pointer) == 3 ? memoriesOf(operand(pointer, 1), depth + 1) | memoriesOf(operand(pointer, 2), depth + 1) : 0;
-        pointer = operand(pointer, 0);
-    }
-    return 0;
+// Every variable and argument that a pointer can lead into, through all selects and phis on the way
+typedef struct { void *all[kMaxOrigins], *choices[kMaxOrigins]; unsigned count, numChoices; } Origins;
+static void *anyOperand(void *user, unsigned i);
+static bool findOrigins(void *pointer, Origins *origins) {  // false if one of them can't be named
+    while (isInstruction(pointer, kOpcodeGEP) || isInstruction(pointer, kOpcodeBitCast)) pointer = anyOperand(pointer, 0);
+    void **list = origins->all;
+    unsigned *count = &origins->count;
+    const bool isPhi = isInstruction(pointer, kOpcodePHI), isChoice = isPhi || isInstruction(pointer, kOpcodeSelect);
+    if (isChoice) list = origins->choices, count = &origins->numChoices;
+    else if (subclassID(pointer) != kValueArgument && !isInstruction(pointer, kOpcodeAlloca)) return false;
+    for (unsigned i = 0; i < *count; i++) if (list[i] == pointer) return true;
+    if (*count == kMaxOrigins) return false;
+    list[(*count)++] = pointer;
+    for (unsigned i = isPhi ? 0 : 1; isChoice && i < numOperands(pointer); i++) if (!findOrigins(anyOperand(pointer, i), origins)) return false;
+    return true;
+}
+// Between the address of a variable and one in an argument, libAMDIL902 can't tell which memory to load from.
+static bool isMixedChoice(void *pointer) {
+    Origins origins = {.count = 0};
+    bool hasVariable = false, hasArgument = false;
+    if (!findOrigins(pointer, &origins)) return false;
+    for (unsigned i = 0; i < origins.count; i++) *(subclassID(origins.all[i]) == kValueArgument ? &hasArgument : &hasVariable) = true;
+    return hasVariable && hasArgument;
 }
 
 // LLVM may load a handle as a number and turn that into the handle: what the function works with then is the inttoptr.
@@ -764,6 +775,24 @@ static void *handleFrom(void *load, void *i64) {
     if (typeOf(load) != i64) return load;
     void *use = firstUse(load), *user = use ? api.getUser(use) : NULL;
     return user && !nextUse(use) && isInstruction(user, kOpcodeIntToPtr) ? user : load;
+}
+
+// If the comparisons below go through everything that such a choice can lead to, the load through it isn't needed, and has to go: libAMDIL902 may load from a
+// memory that it never declares, which ends the compiler service. Returns the texture of one of the variables then, to compare the others against, or NULL.
+static void *variableIfAllAreKnown(void *pointer, void *handle, const HandleArray *arrays, unsigned numArrays, const HandleVariable *variables, unsigned numVariables) {
+    Origins origins = {.count = 0};
+    void *known = NULL;
+    if (!isMixedChoice(pointer) || !findOrigins(pointer, &origins)) return NULL;
+    for (unsigned i = 0; i < origins.count; i++) {
+        bool isListed = false;
+        for (unsigned a = 0; a < numArrays; a++) isListed |= origins.all[i] == arrays[a].argument && arrays[a].handleType == handle;
+        for (unsigned v = 0; v < numVariables; v++) {
+            if (origins.all[i] != variables[v].address || typeOf(variables[v].argument) != handle || typeOf(variables[v].address) != api.pointerTypeGet(handle, 0)) continue;
+            isListed = true, known = variables[v].argument;
+        }
+        if (!isListed) return NULL;
+    }
+    return known;
 }
 
 static unsigned fixFunctionHandleLoads(void *function, void *i64) {
@@ -803,7 +832,7 @@ static unsigned fixFunctionHandleLoads(void *function, void *i64) {
             bool matches = false;
             for (unsigned a = 0; a < numArrays; a++) matches |= typeOf(handleFrom(inst, i64)) == arrays[a].handleType;
             if (!matches || numLoads == kMaxHandleLoads) continue;
-            const bool isMixed = findsVariables && memoriesOf(operand(inst, 0), 0) == (kInVariable | kInArgument);
+            const bool isMixed = findsVariables && isMixedChoice(operand(inst, 0));
             if (isMixed || !knownBase(operand(inst, 0), 0)) loads[numLoads++] = inst;
         }
     }
@@ -825,6 +854,8 @@ static unsigned fixFunctionHandleLoads(void *function, void *i64) {
         }
         if (tooMany || !numUsers) continue;
         void *position = loaded, *value = loaded, *zero = api.constantIntGet(i64, 0, false);
+        void *knownVariable = findsVariables ? variableIfAllAreKnown(pointer, handle, arrays, numArrays, variables, numVariables) : NULL;
+        if (knownVariable) value = knownVariable;
         for (unsigned a = 0; a < numArrays; a++) {
             if (arrays[a].handleType != handle) continue;
             for (unsigned k = 0; k < arrays[a].length; k++) {
