@@ -67,14 +67,16 @@ static Copy prepare(id<MTLCommandBuffer> cb, MTLPixelFormat format, BOOL fromTex
         }
     return c;
 }
-static void copyDepth(id<MTLBlitCommandEncoder> blit, Copy *c) {
-    const MTLOrigin at = MTLOriginMake(c->region.x, c->region.y, 0);
+static void copyFromBuffer(id<MTLBlitCommandEncoder> blit, Copy *c) {
     const MTLSize size = MTLSizeMake(c->region.width, c->region.height, 1);
     [blit copyFromBuffer:c->from sourceOffset:0 sourceBytesPerRow:rowBytes(c) sourceBytesPerImage:rowBytes(c) * size.height sourceSize:size
-               toTexture:c->first destinationSlice:0 destinationLevel:0 destinationOrigin:at];
-    if (c->first != c->depth)
-        [blit copyFromTexture:c->first sourceSlice:0 sourceLevel:0 sourceOrigin:at sourceSize:size
-                    toTexture:c->depth destinationSlice:0 destinationLevel:0 destinationOrigin:at];
+               toTexture:c->first destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(c->region.x, c->region.y, 0)];
+}
+static void copyFromTexture(id<MTLBlitCommandEncoder> blit, Copy *c) {
+    const MTLOrigin at = MTLOriginMake(c->region.x, c->region.y, 0);
+    if (c->first == c->depth) return;
+    [blit copyFromTexture:c->first sourceSlice:0 sourceLevel:0 sourceOrigin:at sourceSize:MTLSizeMake(c->region.width, c->region.height, 1)
+                toTexture:c->depth destinationSlice:0 destinationLevel:0 destinationOrigin:at];
 }
 static void testDepth(id<MTLCommandBuffer> cb, id<MTLRenderPipelineState> pipeline, id<MTLDepthStencilState> isEqual, Copy *c) {
     id<MTLRenderCommandEncoder> check = passOn(cb, c->color, c->depth, NO);
@@ -92,7 +94,12 @@ static void testDepth(id<MTLCommandBuffer> cb, id<MTLRenderPipelineState> pipeli
     [out endEncoding];
 }
 
-// How many texels the depth test found wrong. inOneEncoder: a command buffer's copies follow each other directly.
+static int largerFirst(const void *a, const void *b) {
+    const Region first = regionFor(*(const int *)a), second = regionFor(*(const int *)b);
+    return (int)(second.width * second.height) - (int)(first.width * first.height);
+}
+// How many texels the depth test found wrong. inOneEncoder: a command buffer's copies follow each other directly, the largest first, those between
+// textures after all those from buffers.
 static long wrongTexels(id<MTLRenderPipelineState> pipeline, MTLPixelFormat format, BOOL fromTexture, BOOL inOneEncoder, int *firstWrong) {
     id<MTLDevice> dev = pipeline.device;
     id<MTLCommandQueue> queues[] = {[dev newCommandQueue], [dev newCommandQueue]};
@@ -105,18 +112,17 @@ static long wrongTexels(id<MTLRenderPipelineState> pipeline, MTLPixelFormat form
     for (int n = 0; n < commandBuffers; n++) @autoreleasepool {
         id<MTLCommandBuffer> cb = [queues[n & 1] commandBuffer];
         Copy all[kCommandBuffers];
-        for (int k = 0; k < copies; k++) all[k] = prepare(cb, format, fromTexture, n * copies + k);
-        id<MTLBlitCommandEncoder> blit = inOneEncoder ? [cb blitCommandEncoder] : nil;
-        for (int k = 0; k < copies; k++) {
-            if (!inOneEncoder) blit = [cb blitCommandEncoder];
-            copyDepth(blit, &all[k]);
-            if (inOneEncoder) continue;
+        int numbers[kCommandBuffers];
+        for (int k = 0; k < copies; k++) numbers[k] = n * copies + k;
+        if (inOneEncoder) qsort(numbers, copies, sizeof *numbers, largerFirst);
+        for (int k = 0; k < copies; k++) all[k] = prepare(cb, format, fromTexture, numbers[k]);
+        for (int k = 0; k < copies; k += inOneEncoder ? copies : 1) {
+            const int end = inOneEncoder ? copies : k + 1;
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            for (int i = k; i < end; i++) copyFromBuffer(blit, &all[i]);
+            for (int i = k; i < end; i++) copyFromTexture(blit, &all[i]);
             [blit endEncoding];
-            testDepth(cb, pipeline, isEqual, &all[k]);
-        }
-        if (inOneEncoder) {
-            [blit endEncoding];
-            for (int k = 0; k < copies; k++) testDepth(cb, pipeline, isEqual, &all[k]);
+            for (int i = k; i < end; i++) testDepth(cb, pipeline, isEqual, &all[i]);
         }
         for (int k = 0; k < copies; k++) [results addObject:all[k].result];
         [cb commit];
