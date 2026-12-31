@@ -1,6 +1,7 @@
-// n103-kepler-counts-without-color: after a pass that clears its color, visibility results of small draws that write no color (mask 0), in passes without
-// depth, were 0 on Kepler, or only the 16x16 tiles the draw covers were counted, with float, integer and A8Unorm targets. While it tests after the
-// fragment function, the GPU doesn't count such samples, and it left that mode only after 512 pixels of draws.
+// n103-kepler-counts-without-color: after a pass that clears its color, visibility results of small draws that write no color (mask 0, a fragment
+// function that returns nothing, or none), in passes without depth, were 0 on Kepler, or only the 16x16 tiles the draw covers were counted, with float,
+// integer and A8Unorm targets, and with others too when the pipeline has no color output. While it tests after the fragment function, the GPU doesn't
+// count such samples, and it left that mode only after 512 pixels of draws.
 // Runs passes that clear, load or don't care, one after another in one or in several command buffers, or as parts of parallel passes, with ordinary,
 // masked and discarding draws and rectangles or points of several sizes; every count must be the draw's samples.
 // Fix: LegacyMetalCompat, item 109, LEGACY_METAL_KEPLER_VISIBILITY_EARLY. Argument: GPU name (default: NVIDIA).
@@ -18,6 +19,7 @@ static NSString *const kSource = @
     "vertex Out dot(constant float &size [[buffer(0)]]) { return {float4(0, 0, 0.5, 1), size}; }\n"
     "fragment float4 floats() { return 1; }\n"
     "fragment uint4 uints() { return 1; }\n"
+    "fragment void nothing() {}\n"
     "fragment float4 floatsDiscarding(float4 at [[position]]) { if (at.x < 0) discard_fragment(); return 1; }\n"
     "fragment uint4 uintsDiscarding(float4 at [[position]]) { if (at.x < 0) discard_fragment(); return 1; }\n";
 
@@ -39,10 +41,11 @@ int main(int argc, char **argv) { @autoreleasepool {
     for (size_t f = 0; f < sizeof kFormats / sizeof *kFormats; f++) for (int points = 0; points < 2; points++) {
         const int samples = kFormats[f].samples;
         NSMutableArray<id<MTLRenderPipelineState>> *pipelines = [NSMutableArray array];
-        for (int k = 0; k < 3; k++) {  // 0 writes nothing (mask 0), 1 writes, 2 writes nothing and may discard
+        for (int k = 0; k < 5; k++) {  // 0 writes nothing (mask 0), 1 writes, 2 writes nothing and may discard, 3 returns nothing, 4 has no fragment function
             MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
             p.vertexFunction = [library newFunctionWithName:points ? @"dot" : @"rectangle"];
-            p.fragmentFunction = [library newFunctionWithName:[kFormats[f].uints ? @"uints" : @"floats" stringByAppendingString:k == 2 ? @"Discarding" : @""]];
+            if (k == 3) p.fragmentFunction = [library newFunctionWithName:@"nothing"];
+            else if (k < 3) p.fragmentFunction = [library newFunctionWithName:[kFormats[f].uints ? @"uints" : @"floats" stringByAppendingString:k == 2 ? @"Discarding" : @""]];
             p.colorAttachments[0].pixelFormat = kFormats[f].format, p.colorAttachments[0].writeMask = k == 1 ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
             p.rasterSampleCount = (NSUInteger)samples;
             id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:p error:&error];
@@ -68,7 +71,7 @@ int main(int argc, char **argv) { @autoreleasepool {
                 for (int j = 0; j < 2; j++) {  // the second draw always writes nothing
                     if (parallel) encoder = [parallel renderCommandEncoder];
                     [encoder setVertexBytes:&size length:sizeof size atIndex:0];
-                    [encoder setRenderPipelineState:pipelines[j ? 0 : (NSUInteger)(i * 7 % 4 % 3)]];
+                    [encoder setRenderPipelineState:pipelines[j ? (NSUInteger)(i % 3 ? 2 + i % 3 : 0) : (NSUInteger)(i * 7 % 4 % 3)]];
                     [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:(NSUInteger)(i * 2 + j) * 8];
                     if (points) [encoder drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:1];
                     else [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];

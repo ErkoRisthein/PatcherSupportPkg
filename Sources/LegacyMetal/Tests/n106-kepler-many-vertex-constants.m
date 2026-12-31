@@ -35,13 +35,16 @@ static int slowPixels(id<MTLDevice> dev, BOOL tessellating, double seconds, NSSt
         "    return {corner(0) * w.x + corner(1) * w.y + corner(2) * w.z, n, uint(0%@)};\n"
         "}\n"
         "fragment void look(V in [[stage_in]], texture2d_array<uint> t [[texture(0)]], device atomic_uint *count [[buffer(0)]],\n"
-        "                   constant uint4 &n [[buffer(1)]], device uint2 *notes [[buffer(2)]]) {\n"
+        "                   constant uint4 &n [[buffer(1)]], device uint *notes [[buffer(2)]]) {\n"
         "    float f = in.at.x;\n"
         "    for (int i = 0; i < 300; i++) f = sin(f * 1.7f + in.at.y);\n"
         "    const uint texel = t.read(uint2(in.at.xy), n.y, n.z).x;\n"
         "    if (n.x != in.serial || in.bad || f > 100 || texel != 11 + 12 * (in.serial %% 18)) {\n"
         "        const uint k = atomic_fetch_add_explicit(count, 1, memory_order_relaxed);\n"
-        "        if (k < 64) notes[k] = uint2(in.serial, n.x);\n"
+        "        if (k < 64) {\n"
+        "            device uint *note = notes + 6 * k;\n"
+        "            note[0] = in.serial, note[1] = n.x, note[2] = n.y, note[3] = n.z, note[4] = in.bad, note[5] = texel;\n"
+        "        }\n"
         "    }\n"
         "}\n", arguments(kConstants, @"uint"), check, arguments(kConstants, @"uint"), check];
     id<MTLLibrary> lib = [dev newLibraryWithSource:[reproUniqueComment() stringByAppendingString:src] options:nil error:&err];
@@ -86,7 +89,7 @@ static int slowPixels(id<MTLDevice> dev, BOOL tessellating, double seconds, NSSt
     for (int k = 0; k < 1024; k++) ((uint32_t *)sevens.contents)[k] = 7;
     for (int k = 0; k < kFlight; k++) {
         count[k] = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
-        notes[k] = [dev newBufferWithLength:kNotes * 8 options:MTLResourceStorageModeShared];
+        notes[k] = [dev newBufferWithLength:kNotes * 24 options:MTLResourceStorageModeShared];
         own[k] = [dev newBufferWithLength:kDraws * 256 options:MTLResourceStorageModeShared];
     }
     id<MTLBuffer> factors = [dev newBufferWithLength:sizeof(MTLTriangleTessellationFactorsHalf) options:MTLResourceStorageModeShared];
@@ -102,8 +105,10 @@ static int slowPixels(id<MTLDevice> dev, BOOL tessellating, double seconds, NSSt
             if (flying[f].error) { *what = [NSString stringWithFormat:@"draws %u and before: %@", serial, flying[f].error.localizedDescription]; return -1; }
             const uint32_t n = *(const uint32_t *)count[f].contents, *note = notes[f].contents;
             for (uint32_t k = 0; k < MIN(n, (uint32_t)kNotes); k++) {
-                if (!wrong.count) *what = [NSString stringWithFormat:@"a pixel of draw %u read %#x as its draw's number", note[2 * k], note[2 * k + 1]];
-                [wrong addObject:@(note[2 * k])];
+                const uint32_t *o = note + 6 * k, which = o[0] % 18;
+                if (!wrong.count) *what = [NSString stringWithFormat:@"a pixel of draw %u read the constants %u, %u, %u instead of %u, %u, %u and the texel %u instead of %u, %u vertex constants wrong",
+                                           o[0], o[1], o[2], o[3], o[0], which % 6, which / 6, o[5], 11 + 12 * which, o[4]];
+                [wrong addObject:@(o[0])];
             }
         }
         if (-start.timeIntervalSinceNow > seconds) { flying[f] = nil; left--; continue; }
