@@ -4,8 +4,9 @@
 // function: buffers at free indices counted down from 30 (vertex functions keep 0-16), textures from 30, samplers from 15, in order
 // of argument buffer index and id. Here each pipeline works the same indices out from its reflection, and each draw or dispatch binds
 // what the tokens in the argument buffers name (IvyBridgeArgumentEncoder.m) there and puts back what the app had bound.
-// Not covered: nested argument buffers, arrays of textures or samplers, tessellation. LEGACY_METAL_ARGUMENT_BUFFERS=0 turns it off.
+// Not covered: nested argument buffers, arrays of textures or samplers. LEGACY_METAL_ARGUMENT_BUFFERS=0 turns it off.
 #import "IvyBridgeArgumentBuffers.h"
+#import "IntelDrivers.h"
 #include <objc/message.h>
 #include <stdatomic.h>
 
@@ -74,13 +75,15 @@ static void abStageBindings(NSArray<MTLArgument *> *arguments, uint8_t stage, NS
     [out appendData:bindings];
 }
 
-static const void *kABBindingsKey = &kABBindingsKey;
+static const void *kABBindingsKey = &kABBindingsKey, *kABCubeSplitsKey = &kABCubeSplitsKey;
 static void abAttach(id pipeline, NSArray *vertex, NSArray *fragment, NSArray *compute) {
     if (!pipeline) return;
     NSMutableData *bindings = [NSMutableData data];
     abStageBindings(vertex, 0, bindings);
     abStageBindings(fragment, 1, bindings);
     abStageBindings(compute, 2, bindings);
+    if (compute && !objc_getAssociatedObject(pipeline, kABCubeSplitsKey))  // the driver makes some pipelines through another of these methods
+        objc_setAssociatedObject(pipeline, kABCubeSplitsKey, splitCubes(pipeline), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (!bindings.length) return;
     objc_setAssociatedObject(pipeline, kABBindingsKey, bindings, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     report("pipeline with %lu argument-buffer pointer(s)/handle(s) bound at hidden indices",
@@ -301,6 +304,7 @@ NAMED_FOR_DRIVER("IvyBridgeBoundResources")
     __strong id pipeline;
     __strong NSData *bindings;
     __strong NSData *vertexMoves;
+    __strong NSData *cubeSplits;  // of kernels: IvyBridgeCubeViews.m
 }
 @end
 @implementation IvyBridgeBoundResources
@@ -459,6 +463,7 @@ static void abSetRenderPipeline(Encoder self, SEL _cmd, id pipeline) {
     abOrigSetRenderPipeline(self, _cmd, pipeline);
 }
 static void abSetComputePipeline(Encoder self, SEL _cmd, id pipeline) {
+    abState(self)->cubeSplits = objc_getAssociatedObject(pipeline, kABCubeSplitsKey);
     abRecordPipeline(self, pipeline);
     abOrigSetComputePipeline(self, _cmd, pipeline);
 }
@@ -475,8 +480,21 @@ static void abBindMovedVertexBuffers(id encoder, IvyBridgeBoundResources *s, BOO
     }
 }
 
+// `referred`: the textures from argument buffers, by the hidden index they are at
+static void abBindFlatHalves(id encoder, Bound s, const id __unsafe_unretained *referred, BOOL restore) {
+    const CubeSplit *splits = s->cubeSplits.bytes;
+    for (NSUInteger k = 0; k < s->cubeSplits.length / sizeof(CubeSplit); k++) {
+        const NSUInteger cube = splits[k].cube, flat = splits[k].flat;
+        id texture = referred[cube] ?: s->textures[2][cube], half = flatHalf(texture), apps = s->textures[2][flat];
+        if (cube == flat && half == texture) continue;
+        if (!restore) abOrigSetTexture[2](encoder, abSetTextureSel[2], half, flat);
+        else if (apps) abOrigSetTexture[2](encoder, abSetTextureSel[2], apps, flat);
+    }
+}
+
 // Binds what the bound argument buffers point to (restore NO), or puts back what the app had bound there (YES).
 static void abBind(id encoder, Bound s, BOOL restore) {
+    id __unsafe_unretained referred[31] = {nil};
     if (s->vertexMoves) abBindMovedVertexBuffers(encoder, s, restore);
     const ABBinding *b = s->bindings.bytes;
     for (NSUInteger k = 0; k < s->bindings.length / sizeof(ABBinding); k++) {
@@ -515,10 +533,11 @@ static void abBind(id encoder, Bound s, BOOL restore) {
         memcpy(&token, p + base + b[k].offset, sizeof token);
         id target = abResourceForToken(token);
         if (!target) continue;
-        if (b[k].kind == kABTexture) abOrigSetTexture[st](encoder, abSetTextureSel[st], target, h);
+        if (b[k].kind == kABTexture) referred[h] = target, abOrigSetTexture[st](encoder, abSetTextureSel[st], target, h);
         else if (b[k].kind == kABSampler) abOrigSetSampler[st](encoder, abSetSamplerSel[st], target, h);
         else abOrigSetBuffer[st](encoder, abSetBufferSel[st], target, (uint32_t)token, h);
     }
+    if (s->cubeSplits) abBindFlatHalves(encoder, s, referred, restore);
 }
 
 #define AB_DRAW(name, params, args)                                                                                      \
@@ -526,7 +545,7 @@ static void abBind(id encoder, Bound s, BOOL restore) {
     static ABDraw##name##IMP abOrigDraw##name;                                                                           \
     static void abDraw##name params {                                                                                    \
         Bound bound = abState(self);                                                                                     \
-        if (!bound->bindings) return abOrigDraw##name args;                                                              \
+        if (!bound->bindings && !bound->cubeSplits) return abOrigDraw##name args;                                        \
         abBind(self, bound, NO);                                                                                         \
         abOrigDraw##name args;                                                                                           \
         abBind(self, bound, YES);                                                                                        \
@@ -540,6 +559,13 @@ AB_DRAW(XI, (Encoder self, SEL _cmd, NSUInteger t, NSUInteger c, NSUInteger it, 
 AB_DRAW(XIB, (Encoder self, SEL _cmd, NSUInteger t, NSUInteger c, NSUInteger it, id ib, NSUInteger io, NSUInteger i, NSInteger bv, NSUInteger bi),
         (self, _cmd, t, c, it, ib, io, i, bv, bi))
 AB_DRAW(XInd, (Encoder self, SEL _cmd, NSUInteger t, NSUInteger it, id ib, NSUInteger io, id indirect, NSUInteger o), (self, _cmd, t, it, ib, io, indirect, o))
+AB_DRAW(T, (Encoder self, SEL _cmd, NSUInteger cp, NSUInteger s, NSUInteger c, id pib, NSUInteger po, NSUInteger i, NSUInteger bi),
+        (self, _cmd, cp, s, c, pib, po, i, bi))
+AB_DRAW(TInd, (Encoder self, SEL _cmd, NSUInteger cp, id pib, NSUInteger po, id indirect, NSUInteger o), (self, _cmd, cp, pib, po, indirect, o))
+AB_DRAW(TX, (Encoder self, SEL _cmd, NSUInteger cp, NSUInteger s, NSUInteger c, id pib, NSUInteger po, id ib, NSUInteger io, NSUInteger i, NSUInteger bi),
+        (self, _cmd, cp, s, c, pib, po, ib, io, i, bi))
+AB_DRAW(TXInd, (Encoder self, SEL _cmd, NSUInteger cp, id pib, NSUInteger po, id ib, NSUInteger io, id indirect, NSUInteger o),
+        (self, _cmd, cp, pib, po, ib, io, indirect, o))
 AB_DRAW(DG, (Encoder self, SEL _cmd, MTLSize g, MTLSize t), (self, _cmd, g, t))
 AB_DRAW(DT, (Encoder self, SEL _cmd, MTLSize g, MTLSize t), (self, _cmd, g, t))
 AB_DRAW(DInd, (Encoder self, SEL _cmd, id indirect, NSUInteger o, MTLSize t), (self, _cmd, indirect, o, t))
@@ -582,6 +608,12 @@ static void hookEncoders(void) {
          (IMP)abDrawXIB, (IMP *)&abOrigDrawXIB},
         {kRender, "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:", (IMP)abDrawXInd,
          (IMP *)&abOrigDrawXInd},
+        {kRender, "drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:", (IMP)abDrawT, (IMP *)&abOrigDrawT},
+        {kRender, "drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:", (IMP)abDrawTInd, (IMP *)&abOrigDrawTInd},
+        {kRender, "drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:"
+                  "instanceCount:baseInstance:", (IMP)abDrawTX, (IMP *)&abOrigDrawTX},
+        {kRender, "drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:indirectBuffer:"
+                  "indirectBufferOffset:", (IMP)abDrawTXInd, (IMP *)&abOrigDrawTXInd},
         {kCompute, "dispatchThreadgroups:threadsPerThreadgroup:", (IMP)abDrawDG, (IMP *)&abOrigDrawDG},
         {kCompute, "dispatchThreads:threadsPerThreadgroup:", (IMP)abDrawDT, (IMP *)&abOrigDrawDT},
         {kCompute, "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:", (IMP)abDrawDInd, (IMP *)&abOrigDrawDInd},

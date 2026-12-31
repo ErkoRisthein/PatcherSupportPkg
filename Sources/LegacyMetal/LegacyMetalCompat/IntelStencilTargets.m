@@ -142,21 +142,52 @@ void renderStencilThroughTemporary(IntelPass *pass) {
 
 // On Ivy Bridge a fragment function that writes [[sample_mask]] (ANGLE's do whenever multisampled) writes no stencil in a pass without
 // depth. A combined depth and stencil texture is attached as depth too, with depth/stencil states that neither test nor write depth, as
-// passes without depth behave. A Stencil8 texture can't be attached as depth and stays as it was. (s67)
-BOOL attachDepthWithStencil(IntelPass *pass) {
-    MTLRenderPassStencilAttachmentDescriptor *stencil = currentPass(pass).stencilAttachment;
-    MTLPixelFormat format = stencil.texture.pixelFormat;
-    BOOL combined = format == MTLPixelFormatDepth32Float_Stencil8 || format == MTLPixelFormatDepth24Unorm_Stencil8;
-    if (!stencil.texture || !combined || currentPass(pass).depthAttachment.texture || !isIvyBridgeDriver()) return NO;
-    MTLRenderPassDepthAttachmentDescriptor *depth = changePass(pass).depthAttachment;
+// passes without depth behave. (s67)
+static void attachOwnDepth(MTLRenderPassDepthAttachmentDescriptor *depth, MTLRenderPassStencilAttachmentDescriptor *stencil) {
     depth.texture = stencil.texture;
     depth.level = stencil.level;
     depth.slice = stencil.slice;
     depth.depthPlane = stencil.depthPlane;
     depth.loadAction = MTLLoadActionLoad;
     depth.storeAction = MTLStoreActionStore;
-    report("stencil-only pass: depth attached as well");
-    return YES;
+}
+// Without depth the driver also takes the stencil for a texture of the color target's type, at its level and slice. A Stencil8 texture can't be
+// attached as depth, so where that matters it gets one that nothing reads or writes, for as long as it lives. (s134)
+static BOOL isMistakenForColor(IntelPass *pass) {
+    for EACH_COLOR(i, pass) {
+        MTLRenderPassColorAttachmentDescriptor *a = currentPass(pass).colorAttachments[i];
+        NSUInteger level = a.level, slice = a.slice;
+        const MTLTextureType type = viewedTexture(a.texture, &level, &slice).textureType;
+        if (level || (type != MTLTextureType2D && type != MTLTextureType2DMultisample)) return YES;
+    }
+    return NO;
+}
+static id<MTLTexture> scratchDepthFor(id<MTLTexture> stencil) {
+    static const void *kScratchDepthKey = &kScratchDepthKey;
+    @synchronized (stencil) {
+        id<MTLTexture> scratch = objc_getAssociatedObject(stencil, kScratchDepthKey);
+        if (scratch) return scratch;
+        scratch = temporaryTarget(stencil.device, MTLPixelFormatDepth32Float, stencil.width, stencil.height, stencil.sampleCount, stencil.arrayLength);
+        if (scratch) objc_setAssociatedObject(stencil, kScratchDepthKey, scratch, OBJC_ASSOCIATION_RETAIN);
+        return scratch;
+    }
+}
+static void attachScratchDepth(MTLRenderPassDepthAttachmentDescriptor *depth, MTLRenderPassStencilAttachmentDescriptor *stencil) {
+    depth.texture = scratchDepthFor(stencil.texture);
+    depth.loadAction = MTLLoadActionDontCare;
+    depth.storeAction = MTLStoreActionDontCare;
+}
+BOOL attachDepthWithStencil(IntelPass *pass) {
+    MTLRenderPassStencilAttachmentDescriptor *stencil = currentPass(pass).stencilAttachment;
+    if (!stencil.texture || currentPass(pass).depthAttachment.texture) return NO;
+    const MTLPixelFormat format = stencil.texture.pixelFormat;
+    const BOOL isCombined = format == MTLPixelFormatDepth32Float_Stencil8 || format == MTLPixelFormatDepth24Unorm_Stencil8;
+    if (!(isCombined && isIvyBridgeDriver()) && !isMistakenForColor(pass)) return NO;
+    MTLRenderPassDepthAttachmentDescriptor *depth = changePass(pass).depthAttachment;
+    if (isCombined) attachOwnDepth(depth, stencil);
+    else attachScratchDepth(depth, stencil);
+    report("stencil-only pass: %s depth attached as well", isCombined ? "its" : "a scratch");
+    return depth.texture != nil;
 }
 
 static const void *kIgnoresDepthKey = &kIgnoresDepthKey;    // on such a pass's encoder
@@ -194,7 +225,6 @@ static void setState(id self, SEL _cmd, id state) {
 }
 
 void installIntelStencilTargets(void) {
-    if (!isIvyBridgeDriver()) return;
     originalNewState = (void *)replaceMethod("MTLIGAccelDevice", "newDepthStencilStateWithDescriptor:", (IMP)newState);
     originalSetState = (void *)replaceMethod("MTLIGAccelRenderCommandEncoder", "setDepthStencilState:", (IMP)setState);
 }

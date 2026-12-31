@@ -49,6 +49,44 @@ void clearThroughTemporaries(IntelPass *pass) {
     }
 }
 
+// The drivers clear these formats in blocks of 8 or 16 bytes, in a rectangle as many times narrower. They set the rectangle for the first one
+// in a pass alone, and targets with the same clear color get its number of texels per block, too: others are cleared in part, or past their
+// end. So only the format with the most bytes stays in the pass, and the others are cleared before it. (s133)
+static NSUInteger bytesClearedInBlocks(MTLRenderPassColorAttachmentDescriptor *a) {
+    if (a.loadAction != MTLLoadActionClear) return 0;
+    switch (a.texture.pixelFormat) {
+        case MTLPixelFormatR8Unorm: return 1;
+        case MTLPixelFormatRG8Unorm: return 2;
+        case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB: return 4;
+        default: return 0;
+    }
+}
+void clearFormatsApart(IntelPass *pass) {
+    const NSUInteger layers = pass->asked.renderTargetArrayLength;
+    if (layers > 1 && isIvyBridgeDriver()) return;  // it doesn't clear layered passes in blocks, Haswell's does
+    NSUInteger sizes = 0;
+    for EACH_COLOR(i, pass) sizes |= bytesClearedInBlocks(currentPass(pass).colorAttachments[i]);
+    if (!(sizes & (sizes - 1))) return;  // one size at most, as in most passes
+    for EACH_COLOR(i, pass) {
+        MTLRenderPassColorAttachmentDescriptor *a = currentPass(pass).colorAttachments[i];
+        const NSUInteger bytes = bytesClearedInBlocks(a);
+        const BOOL isLargest = 2 * bytes > sizes;
+        if (!bytes || isLargest) continue;
+        MTLRenderPassDescriptor *clear = [MTLRenderPassDescriptor renderPassDescriptor];
+        clear.renderTargetArrayLength = layers;
+        clear.colorAttachments[0].texture = a.texture;
+        clear.colorAttachments[0].level = a.level;
+        clear.colorAttachments[0].slice = a.slice;
+        clear.colorAttachments[0].depthPlane = a.depthPlane;
+        clear.colorAttachments[0].loadAction = MTLLoadActionClear;
+        clear.colorAttachments[0].storeAction = MTLStoreActionStore;
+        clear.colorAttachments[0].clearColor = a.clearColor;
+        [driverEncoder(pass->commandBuffer, clear) endEncoding];
+        changePass(pass).colorAttachments[i].loadAction = MTLLoadActionLoad;
+        report("color target of a smaller format cleared before its pass");
+    }
+}
+
 // The driver always resolves into level 0, slice 0, and crashes when the level isn't 0: such resolves go into a temporary texture that
 // is copied to its place after the pass. With a store action that comes later, only if that one resolves. (s15a, n61)
 static BOOL resolves(MTLStoreAction action) {

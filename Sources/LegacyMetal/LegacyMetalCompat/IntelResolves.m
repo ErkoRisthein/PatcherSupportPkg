@@ -23,6 +23,8 @@ char *driverEncoderOf(id<MTLRenderCommandEncoder> encoder) {
     return offset < 0 ? NULL : *(char **)((char *)(__bridge void *)encoder + offset);
 }
 
+uint32_t samplesOfPass(const char *driverEncoder) { return *(const uint32_t *)(driverEncoder + kSamplesOfPass); }
+
 static BOOL setSamples(ResolveOptions *options, uint32_t samples) {
     const BOOL isFilled = options->resource && options->resource != UINT64_MAX && (options->place & kSamplesMask) >> kSamplesShift == 1;
     if (isFilled) options->place = (options->place & ~kSamplesMask) | (uint64_t)samples << kSamplesShift;
@@ -32,7 +34,7 @@ static BOOL isOn;
 void resolveAllSamples(id<MTLRenderCommandEncoder> encoder) {
     char *driverEncoder = isOn ? driverEncoderOf(encoder) : NULL;
     if (!driverEncoder) return;
-    const uint32_t samples = *(uint32_t *)(driverEncoder + kSamplesOfPass);
+    const uint32_t samples = samplesOfPass(driverEncoder);
     if ((samples != 4 && samples != 8) || !(*(uint32_t *)(driverEncoder + kState) & kHasResolveOptions)) return;
     const BOOL depth = setSamples((ResolveOptions *)(driverEncoder + kDepthOptions), samples), stencil = setSamples((ResolveOptions *)(driverEncoder + kStencilOptions), samples);
     if (depth || stencil) report("multisampled depth or stencil resolved with all samples");

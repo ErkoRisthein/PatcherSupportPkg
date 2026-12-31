@@ -244,6 +244,14 @@ static id newRangeView(id self, SEL _cmd, MTLPixelFormat format, MTLTextureType 
 // view's surface state is built again with start + count as the array length. (s16)
 enum { kRelativeLevel = 0xf8, kRelativeSlice = 0xfc };  // in m_Info; checked against the parent's before use
 static uint16_t infoField(const void *texture, ptrdiff_t field) { return *(const uint16_t *)((const char *)texture + infoOffset + field); }
+// The samples of a color texture lie one after the other in memory, each in the texture's height rounded up to 4 rows. Copies divide the rows
+// that the driver notes for the whole texture by the samples, but it rounds those up to 32, which moves the samples of 4x textures apart. (s128)
+void correctRowsOfSamples(id<MTLTexture> texture) {
+    enum { kRows = 0x6c, kBlock = 4 };  // kRows: in m_Info
+    const uint32_t rows = (uint32_t)(texture.sampleCount * ((texture.height + kBlock - 1) / kBlock * kBlock));
+    if (infoOffset && isIvyBridgeDriver() && *infoBits(texture, kRows) > rows) *infoBits(texture, kRows) = rows;
+}
+
 // Ivy Bridge's kernel driver finds what a pass has left to write out for shaders by the id of a texture from a heap. A view gets an id of
 // its own, by which there was nothing to find: it shares the texture's. (Ids are only counted up, so no other texture gets it.) (s112, s115)
 enum { kTopLevelResourceID = 0xf0, kResourceID = 0x108, kIsFromHeap = 1 << 20 };  // in m_Info

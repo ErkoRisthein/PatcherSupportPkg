@@ -66,6 +66,7 @@ static inline NSUInteger depthBytes(MTLPixelFormat format) { return format == MT
 
 // IntelTextures.m: whether the texture's depth has the driver's HiZ, which copies don't keep up to date.
 BOOL hasHiZ(id<MTLTexture> texture);
+void correctRowsOfSamples(id<MTLTexture> texture);  // of a multisampled color texture before a copy
 id<MTLTexture> stencilOf(id<MTLTexture> texture, NSUInteger level, NSUInteger slice);  // a view that kernels can also write
 BOOL losesHiZ(id<MTLTexture> texture, NSUInteger level);  // whether using the level takes the HiZ from the texture, which isn't a view
 void prepareDepthLevel(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level, MTLLoadAction loadAction);  // before each pass on it
@@ -88,6 +89,7 @@ void textureWrittenByBlit(id<MTLBlitCommandEncoder> blit, id<MTLTexture> texture
 void texturesWrittenByPass(IntelPass *pass);
 // IntelColorTargets.m
 void clearThroughTemporaries(IntelPass *pass);
+void clearFormatsApart(IntelPass *pass);
 void resolveThroughTemporaries(IntelPass *pass);
 void render3DLevelsThroughTemporaries(IntelPass *pass);
 // IntelStencilTargets.m
@@ -100,6 +102,11 @@ void clearDepthWithDraw(IntelPass *pass, id<MTLRenderCommandEncoder> encoder);
 void attachOwnersOfViews(IntelPass *pass);
 void drawFirstFaceBefore(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level, NSUInteger slice);
 void installIntelDepthTargets(void);
+// IvyBridgeCubeViews.m
+typedef struct { uint8_t cube, flat; } CubeSplit;                    // texture indices: the same if the kernel only reads or writes the texture
+NSData *splitCubes(id<MTLComputePipelineState> pipeline);            // CubeSplits: once for each new pipeline, whose arguments it changes
+id<MTLTexture> flatHalf(id<MTLTexture> texture);                     // what to bind at the flat index: the texture itself if it doesn't need a view
 // IntelResolves.m
 void resolveAllSamples(id<MTLRenderCommandEncoder> encoder);
+uint32_t samplesOfPass(const char *driverEncoder);
 char *driverEncoderOf(id<MTLRenderCommandEncoder> encoder);  // Ivy Bridge: the C++ encoder behind it, NULL if its layout isn't the known one
