@@ -152,24 +152,12 @@ void rewriteCopied(id<MTLBlitCommandEncoder> encoder, Place to, MTLSize size, MT
     });
 }
 
-// On Ivy Bridge the driver brings a cube's depth up to date for a copy only when its first face was drawn since the last time: a face drawn
-// alone is copied as it was before. An empty pass on the first face helps. (s104)
-BOOL copiesFaceTooEarly(Place from) {
-    id<MTLTexture> texture = from.texture;
-    return from.slice && isCube(texture) && isIvyBridgeDriver() && hasHiZ(texture) && texture.pixelFormat != MTLPixelFormatStencil8 &&
-           (texture.usage & MTLTextureUsageRenderTarget) && !texture.parentTexture;
-}
 void emptyPassOnFirstSlice(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture) {
     MTLRenderPassDescriptor *empty = [MTLRenderPassDescriptor renderPassDescriptor];
     empty.depthAttachment.texture = texture;
     empty.depthAttachment.loadAction = MTLLoadActionLoad;
     empty.depthAttachment.storeAction = MTLStoreActionStore;
     [[commandBuffer renderCommandEncoderWithDescriptor:empty] endEncoding];
-}
-void copyAfterEmptyPass(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> cube, void (^copy)(id<MTLBlitCommandEncoder> encoder)) {
-    emptyPassOnFirstSlice(commandBuffer, cube);
-    blit(commandBuffer, copy);
-    report("empty pass on a depth cube's first face before a copy of another");
 }
 
 // Before the next copy or compute read of a texture the kernel driver writes what passes left in the HiZ out, over all levels: a copy of
@@ -231,12 +219,13 @@ void copyDepthThroughBuffer(id<MTLCommandBuffer> commandBuffer, Place from, MTLS
     blit(commandBuffer, ^(id<MTLBlitCommandEncoder> encoder) { copyDepthRows(encoder, from, size, to); });
 }
 // On Ivy Bridge the driver's copy of depth between textures takes the columns in fours, and twice as many as asked for: it writes over what is
-// to the right of the region. (s118)
+// to the right of the region. Beyond the edge of level 1 that's the smaller levels, beyond the other levels' it's nothing. (s118)
 BOOL writesPastDepth(Place to, MTLSize size) {
     const MTLPixelFormat format = to.texture.pixelFormat;
     const BOOL hasDepth = format == MTLPixelFormatDepth16Unorm || format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth32Float_Stencil8;
     const BOOL reachesEdge = to.origin.x + size.width >= widthAt(to.texture, to.level);
-    return hasDepth && !reachesEdge && to.texture.sampleCount == 1 && isIvyBridgeDriver();
+    const BOOL isBesideLevels = to.level == 1 && to.texture.mipmapLevelCount > 2;
+    return hasDepth && (!reachesEdge || isBesideLevels) && to.texture.sampleCount == 1 && isIvyBridgeDriver();
 }
 void copyStencilBetween(id<MTLCommandBuffer> commandBuffer, Place from, MTLSize size, Place to) {
     if (!size.width || !size.height) return;

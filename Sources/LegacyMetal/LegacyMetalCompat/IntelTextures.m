@@ -49,7 +49,7 @@ static void dropHiZ(id<MTLTexture> texture) {
     *infoBits(texture, kFlags) &= ~(uint32_t)(kHasHiZ | kNeedsHiZInit);
     *infoBits(texture, kDepthState) &= ~(uint32_t)kEnablesHiZ;
     *infoBits(texture, kClearRequirements) &= ~(uint32_t)kClearsHiZ;
-    report("depth texture with several levels goes on without HiZ");
+    report("depth texture goes on without HiZ");
 }
 BOOL losesHiZ(id<MTLTexture> texture, NSUInteger level) {
     return hasHiZFlags && level && texture.mipmapLevelCount > 1 && isDepth(texture.pixelFormat) && hasHiZ(texture);
@@ -84,11 +84,56 @@ static void runNow(id<MTLTexture> texture, id<MTLCommandBuffer> before, void (^e
     commitCounted(commandBuffer, oursNotScheduled);
     report("HiZ of a depth texture prepared or written out ahead of the passes not committed yet");
 }
-void prepareDepthLevel(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level) {
+// With 16-bit depth Ivy Bridge GPUs write a HiZ block of 8x4 texels only when a draw covers more than its first two rows. A texture whose
+// height leaves one or two rows over had those tested against what the memory held before. So the HiZ of a new one is cleared through a view
+// that says it has whole blocks, for which there is room. (s126)
+enum { kBlockWidth = 8, kBlockHeight = 4, kDepthSize = 0x4c };  // the last in m_Info: from bit 4 on the width - 1, from bit 18 on the height - 1
+static BOOL endsInHalfBlock(id<MTLTexture> texture) {
+    const NSUInteger rowsLeft = texture.height % kBlockHeight;
+    return hasHiZFlags && rowsLeft && rowsLeft <= kBlockHeight / 2 && texture.pixelFormat == MTLPixelFormatDepth16Unorm && texture.sampleCount == 1 &&
+           hasHiZ(texture);
+}
+static NSUInteger *side(id<MTLTexture> texture, const char *name) {
+    return (NSUInteger *)((char *)(__bridge void *)texture + ivar_getOffset(class_getInstanceVariable(object_getClass(texture), name)));
+}
+static id<MTLTexture> viewOfWholeBlocks(id<MTLTexture> texture) {
+    const NSUInteger width = (texture.width + kBlockWidth - 1) / kBlockWidth * kBlockWidth, height = (texture.height + kBlockHeight - 1) / kBlockHeight * kBlockHeight;
+    id<MTLTexture> view = [texture newTextureViewWithPixelFormat:texture.pixelFormat];
+    *side(view, "_width") = width;
+    *side(view, "_height") = height;
+    *infoBits(view, kDepthSize) = (uint32_t)((height - 1) << 18 | (width - 1) << 4);
+    return view;
+}
+static void clearWholeBlocks(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture) {
+    MTLRenderPassDescriptor *clear = [MTLRenderPassDescriptor renderPassDescriptor];
+    clear.depthAttachment.texture = viewOfWholeBlocks(texture);
+    clear.depthAttachment.loadAction = MTLLoadActionClear;
+    clear.depthAttachment.storeAction = MTLStoreActionStore;
+    for (NSUInteger slice = 0; slice < texture.arrayLength * (isCube(texture) ? 6 : 1); slice++) {
+        clear.depthAttachment.slice = slice;
+        [driverEncoder(commandBuffer, clear) endEncoding];
+    }
+    report("HiZ of a 16-bit depth texture cleared in whole blocks");
+}
+static void clearNewTexture(id<MTLTexture> texture) {
+    if (endsInHalfBlock(texture)) runNow(texture, nil, ^(id<MTLCommandBuffer> now) { clearWholeBlocks(now, texture); });
+}
+// Another texture may still use the memory of a new one from a heap: that waits for its first pass, or goes without HiZ if that needs what is
+// already in the texture.
+static void clearTextureInHeap(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, MTLLoadAction loadAction) {
+    if (!texture.heap || !endsInHalfBlock(texture)) return;
+    const BOOL isUnused = loadAction != MTLLoadActionLoad && !hasMoreThanOnePlane(texture.textureType, texture.mipmapLevelCount, texture.arrayLength);
+    if (isUnused) clearWholeBlocks(commandBuffer, texture);
+    else dropHiZ(texture);
+}
+void prepareDepthLevel(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level, MTLLoadAction loadAction) {
     if (!hasHiZFlags || !isDepth(texture.pixelFormat)) return;
     NSUInteger slice = 0;
     id<MTLTexture> root = rootTexture(texture, &level, &slice);
-    if (*infoBits(root, kFlags) & kNeedsHiZInit) runNow(root, commandBuffer, ^(id<MTLCommandBuffer> now) { emptyPassOnFirstSlice(now, root); });
+    if (*infoBits(root, kFlags) & kNeedsHiZInit) {
+        clearTextureInHeap(commandBuffer, root, loadAction);
+        runNow(root, commandBuffer, ^(id<MTLCommandBuffer> now) { emptyPassOnFirstSlice(now, root); });
+    }
     if (losesHiZ(root, level)) {
         waitForAll(appsNotScheduled);
         runNow(root, commandBuffer, ^(id<MTLCommandBuffer> now) { settleDepth(now, root); });
@@ -166,8 +211,11 @@ static void showStencilToShaders(id<MTLTexture> texture) {
 static id newTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) NS_RETURNS_RETAINED;
 static id newTexture(id self, SEL _cmd, MTLTextureDescriptor *descriptor) {
     if (isDepth(descriptor.pixelFormat) && descriptor.mipmapLevelCount > 1) anyDepthLevels = YES;
-    if (descriptor.pixelFormat != MTLPixelFormatStencil8 || descriptor.sampleCount <= 1)
-        return makingWithoutHiZ(self, descriptor, ^{ return originalNewTexture(self, _cmd, descriptor); });
+    if (descriptor.pixelFormat != MTLPixelFormatStencil8 || descriptor.sampleCount <= 1) {
+        id<MTLTexture> texture = makingWithoutHiZ(self, descriptor, ^{ return originalNewTexture(self, _cmd, descriptor); });
+        clearNewTexture(texture);
+        return texture;
+    }
     MTLTextureDescriptor *changed = [descriptor copy];
     changed.pixelFormat = MTLPixelFormatDepth32Float_Stencil8;
     changed.usage |= MTLTextureUsagePixelFormatView;

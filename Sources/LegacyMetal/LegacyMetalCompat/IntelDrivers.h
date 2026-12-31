@@ -19,6 +19,7 @@ typedef struct {
 #define EACH_COLOR(i, pass) (uint32_t left = (pass)->colors, i; left && (i = (uint32_t)__builtin_ctz(left), YES); left &= left - 1)
 static inline MTLRenderPassDescriptor *currentPass(IntelPass *pass) { return pass->changed ?: pass->asked; }
 MTLRenderPassDescriptor *changePass(IntelPass *pass);
+id<MTLRenderCommandEncoder> driverEncoder(id<MTLCommandBuffer> commandBuffer, MTLRenderPassDescriptor *descriptor);  // without these changes
 void afterPass(IntelPass *pass, dispatch_block_t work);  // once its encoder has ended
 NSDictionary<NSNumber *, NSNumber *> *laterStoreActions(IntelPass *pass);  // complete once its encoder has ended
 
@@ -65,14 +66,12 @@ static inline NSUInteger depthBytes(MTLPixelFormat format) { return format == MT
 BOOL hasHiZ(id<MTLTexture> texture);
 id<MTLTexture> stencilOf(id<MTLTexture> texture, NSUInteger level, NSUInteger slice);  // a view that kernels can also write
 BOOL losesHiZ(id<MTLTexture> texture, NSUInteger level);  // whether using the level takes the HiZ from the texture, which isn't a view
-void prepareDepthLevel(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level);  // before each pass on it
+void prepareDepthLevel(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level, MTLLoadAction loadAction);  // before each pass on it
 // IntelBlitEnds.m: work after a blit encoder's end, in order. With `wait` the encoder's later commands run after it too.
 void afterBlit(id<MTLBlitCommandEncoder> blit, BOOL wait, void (^work)(id<MTLCommandBuffer> commandBuffer));
 void installIntelBlitEnds(void);
 // IntelDepthCopies.m
 void rewriteCopied(id<MTLBlitCommandEncoder> blit, Place to, MTLSize size, MTLBlitOption options);
-BOOL copiesFaceTooEarly(Place from);
-void copyAfterEmptyPass(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> cube, void (^copy)(id<MTLBlitCommandEncoder> encoder));
 void emptyPassOnFirstSlice(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture);
 void settleDepth(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture);
 BOOL hasSeveralParts(id<MTLTexture> texture);  // levels, slices or faces
@@ -97,6 +96,8 @@ void installIntelStencilTargets(void);
 // IntelDepthTargets.m
 void clearDepthWithDraw(IntelPass *pass, id<MTLRenderCommandEncoder> encoder);
 void attachOwnersOfViews(IntelPass *pass);
+void drawFirstFaceBefore(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level, NSUInteger slice);
+void installIntelDepthTargets(void);
 // IntelResolves.m
 void resolveAllSamples(id<MTLRenderCommandEncoder> encoder);
 char *driverEncoderOf(id<MTLRenderCommandEncoder> encoder);  // Ivy Bridge: the C++ encoder behind it, NULL if its layout isn't the known one

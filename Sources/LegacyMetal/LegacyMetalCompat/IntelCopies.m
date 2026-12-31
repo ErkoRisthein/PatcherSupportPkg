@@ -79,7 +79,7 @@ static Place placeInTexture(id<MTLTexture> texture, NSUInteger slice, NSUInteger
 // on wait for the encoder's end.
 static BOOL waitsForHiZ(id self, Place place) {
     if (!losesHiZ(place.texture, place.level)) return NO;
-    afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) { prepareDepthLevel(commandBuffer, place.texture, place.level); });
+    afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) { prepareDepthLevel(commandBuffer, place.texture, place.level, MTLLoadActionLoad); });
     return YES;
 }
 
@@ -140,10 +140,6 @@ static void toBuffer(id self, SEL _cmd, id texture, NSUInteger slice, NSUInteger
         copyBetween(self, from, size, startOf(temporary));
         return copyToBuffer(self, startOf(temporary), size, to, options);
     }
-    if (copiesFaceTooEarly(from))
-        return afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) {
-            copyAfterEmptyPass(commandBuffer, from.texture, ^(id<MTLBlitCommandEncoder> encoder) { toBufferByRow(encoder, from, size, to, options); });
-        });
     toBufferByRow(self, from, size, to, options);
 }
 
@@ -216,17 +212,13 @@ static void between(id self, SEL _cmd, id source, NSUInteger sourceSlice, NSUInt
     if (waitsForHiZ(self, from) || waitsForHiZ(self, to))
         return afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) { copyInNextEncoder(commandBuffer, options); });
     const BOOL onlyStencil = options & MTLBlitOptionStencilFromDepthStencil, isCombined = to.texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
-    void (^copy)(id<MTLBlitCommandEncoder>) = ^(id<MTLBlitCommandEncoder> encoder) {
-        const BOOL depthInRows = !onlyStencil && writesPastDepth(to, size);
-        if (depthInRows) copyDepthRows(encoder, from, size, to);
-        if (depthInRows && (onlyDepth || !isCombined)) return;
-        const MTLBlitOption planes = depthInRows ? MTLBlitOptionStencilFromDepthStencil : options;
-        driverBetween(encoder, from, size, to, planes);
-        rewriteCopied(encoder, to, size, planes);
-        textureWrittenByBlit(encoder, to.texture);
-    };
-    if (!copiesFaceTooEarly(from)) return copy(self);
-    afterBlit(self, YES, ^(id<MTLCommandBuffer> commandBuffer) { copyAfterEmptyPass(commandBuffer, from.texture, copy); });
+    const BOOL depthInRows = !onlyStencil && writesPastDepth(to, size);
+    if (depthInRows) copyDepthRows(self, from, size, to);
+    if (depthInRows && (onlyDepth || !isCombined)) return;
+    const MTLBlitOption planes = depthInRows ? MTLBlitOptionStencilFromDepthStencil : options;
+    driverBetween(self, from, size, to, planes);
+    rewriteCopied(self, to, size, planes);
+    textureWrittenByBlit(self, to.texture);
 }
 
 // The methods without options do in the driver what those with options do for MTLBlitOptionNone, so they go there.
