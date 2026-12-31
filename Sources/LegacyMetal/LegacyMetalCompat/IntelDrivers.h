@@ -102,6 +102,10 @@ void clearDepthWithDraw(IntelPass *pass, id<MTLRenderCommandEncoder> encoder);
 void attachOwnersOfViews(IntelPass *pass);
 void drawFirstFaceBefore(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level, NSUInteger slice);
 void installIntelDepthTargets(void);
+// IvyBridgeCubeViews.m
+typedef struct { uint8_t cube, flat; } CubeSplit;                    // texture indices: the same if the kernel only reads or writes the texture
+NSData *splitCubes(id<MTLComputePipelineState> pipeline);            // CubeSplits: once for each new pipeline, whose arguments it changes
+id<MTLTexture> flatHalf(id<MTLTexture> texture);                     // what to bind at the flat index: the texture itself if it doesn't need a view
 // IntelResolves.m
 void resolveAllSamples(id<MTLRenderCommandEncoder> encoder);
 uint32_t samplesOfPass(const char *driverEncoder);
