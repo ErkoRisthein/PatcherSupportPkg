@@ -1,34 +1,41 @@
 // Intel's compiler gives up on a vertex function that reads two buffer textures of an array at the same place if the array's index names them: `t[pick].read(at)` and
-// `t[pick + 1].read(at)` ("Compilation failed"). Fixed elements get such an index too where a variable picks another one; the plugin then used to join their two loads,
+// `t[pick + 1].read(at)`, or one of them a texture of its own ("Compilation failed"). Fixed elements get such an index too where a variable picks another one; the plugin then used to join their two loads,
 // which compiled and read 0 (i135). At two different places, in kernels and in fragment functions it always worked.
 #import "repro.h"
 
-enum { kElements = 3, kWidth = 64, kVertices = 64, kPick = 1, kValue = 1000 };
+enum { kFew = 3, kMost = 4, kSingle = 1, kWidth = 64, kVertices = 64, kPick = 1, kValue = 1000 };
 typedef uint32_t (*Expected)(uint32_t i);
-typedef struct { const char *name, *body; Expected expected; } Way;
-static uint32_t texel(uint32_t element, uint32_t x) { return kValue * (element % kElements + 1) + x; }
-static uint32_t constants(uint32_t i) { return texel(kPick, i) * 7 + texel(kPick + 1, i); }
-static uint32_t threeConstants(uint32_t i) { return (texel(kPick, i) * 7 + texel(kPick + 1, i)) * 7 + texel(kPick + 2, i); }
-static uint32_t fixedAfterPicked(uint32_t i) { return (texel(i, i) * 7 + texel(0, i)) * 7 + texel(1, i); }
-static uint32_t fixedBeforePicked(uint32_t i) { return (texel(0, i) * 7 + texel(1, i)) * 7 + texel(i, i); }
-static uint32_t loop(uint32_t i) { return ((texel(i, i) * 7 + texel(0, i)) * 7 + texel(1, i)) * 7 + texel(2, i); }
-static uint32_t twoPlaces(uint32_t i) { return (texel(i, i) * 7 + texel(0, i)) * 7 + texel(1, i ^ 1); }
+typedef struct { const char *name; uint32_t elements; const char *body; Expected expected; } Way;
+static uint32_t texel(uint32_t element, uint32_t x) { return kValue * (element + 1) + x % kWidth; }
+static uint32_t few(uint32_t element, uint32_t x) { return texel(element % kFew, x); }
+static uint32_t most(uint32_t element, uint32_t x) { return texel(element % kMost, x); }
+static uint32_t constants(uint32_t i) { return few(kPick, i) * 7 + few(kPick + 1, i); }
+static uint32_t threeConstants(uint32_t i) { return (few(kPick, i) * 7 + few(kPick + 1, i)) * 7 + few(kPick + 2, i); }
+static uint32_t fixedAfterPicked(uint32_t i) { return (few(i, i) * 7 + few(0, i)) * 7 + few(1, i); }
+static uint32_t fixedBeforePicked(uint32_t i) { return (few(0, i) * 7 + few(1, i)) * 7 + few(i, i); }
+static uint32_t loop(uint32_t i) { return ((few(i, i) * 7 + few(0, i)) * 7 + few(1, i)) * 7 + few(2, i); }
+static uint32_t fixedAndSingle(uint32_t i) { return (most(2, i + 3) * 7 + texel(kSingle, i + 3)) * 7 + most(i >> 1, i + 9); }
+static uint32_t singleAndFixed(uint32_t i) { return (texel(kSingle, i + 3) * 7 + most(2, i + 3)) * 7 + most(i >> 1, i + 9); }
+static uint32_t sizeOfPicked(uint32_t i) { return (most(2, i) * 7 + texel(kSingle, i)) * 7 + kWidth; }
+static uint32_t twoPlaces(uint32_t i) { return (few(i, i) * 7 + few(0, i)) * 7 + few(1, i ^ 1); }
 static const Way kWays[] = {
-    {"two that a constant picks", "return READ(pick, i) * 7 + READ(pick + 1, i);", constants},
-    {"three that a constant picks", "return (READ(pick, i) * 7 + READ(pick + 1, i)) * 7 + READ(pick + 2, i);", threeConstants},
-    {"two fixed ones after a picked one", "return (READ(i, i) * 7 + READ(0, i)) * 7 + READ(1, i);", fixedAfterPicked},
-    {"two fixed ones before a picked one", "return (READ(0, i) * 7 + READ(1, i)) * 7 + READ(i, i);", fixedBeforePicked},
-    {"fixed ones in a loop", "uint r = READ(i, i); for (uint n = 0; n < 3; n++) r = r * 7 + READ(n, i); return r;", loop},
-    {"two places", "return (READ(i, i) * 7 + READ(0, i)) * 7 + READ(1, i ^ 1);", twoPlaces},
+    {"two that a constant picks", kFew, "r = READ(pick, i) * 7 + READ(pick + 1, i);", constants},
+    {"three that a constant picks", kFew, "r = (READ(pick, i) * 7 + READ(pick + 1, i)) * 7 + READ(pick + 2, i);", threeConstants},
+    {"two fixed ones after a picked one", kFew, "r = (READ(i, i) * 7 + READ(0, i)) * 7 + READ(1, i);", fixedAfterPicked},
+    {"two fixed ones before a picked one", kFew, "r = (READ(0, i) * 7 + READ(1, i)) * 7 + READ(i, i);", fixedBeforePicked},
+    {"fixed ones in a loop", kFew, "r = READ(i, i); for (uint n = 0; n < 3; n++) r = r * 7 + READ(n, i);", loop},
+    {"a fixed one and a single one", kMost, "r = (READ(2, i + 3) * 7 + ALONE(i + 3)) * 7 + READ(i >> 1, i + 9);", fixedAndSingle},
+    {"a single one and a fixed one", kMost, "r = (ALONE(i + 3) * 7 + READ(2, i + 3)) * 7 + READ(i >> 1, i + 9);", singleAndFixed},
+    {"both, and the size of a picked one", kMost, "r = (READ(2, i) * 7 + ALONE(i)) * 7 + t[(i >> 1) % 4].get_width();", sizeOfPicked},
+    {"two places", kFew, "r = (READ(i, i) * 7 + READ(0, i)) * 7 + READ(1, i ^ 1);", twoPlaces},
 };
 static const char *const kTypes[] = {"uint", "float"};
-static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace metal;\n#define READ(E, X) uint(t[(E) %% 3].read(uint(X)).x)\n"
+static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace metal;\n"
+    "#define READ(E, X) uint(t[(E) %% %u].read(uint((X) %% 64)).x)\n#define ALONE(X) uint(u.read(uint((X) %% 64)).x)\n"
+    "#define ARGUMENTS texture_buffer<%s> u [[texture(9)]], array<texture_buffer<%s>, %u> t [[texture(4)]], constant uint &pick [[buffer(1)]]\n"
     "struct Out { float4 p [[position]]; float size [[point_size]]; };\nstruct Corner { float4 p [[attribute(0)]]; };\nstruct Patch { patch_control_point<Corner> corners; };\n"
-    "static uint picked(array<texture_buffer<%s>, 3> t, uint i, uint pick) { %s }\n"
-    "vertex Out run(uint i [[vertex_id]], array<texture_buffer<%s>, 3> t [[texture(4)]], device uint *out [[buffer(0)]], constant uint &pick [[buffer(1)]]) {\n"
-    "    out[i] = picked(t, i, pick); return {float4(0, 0, 0, 1), 1}; }\n"
-    "[[patch(triangle, 3)]] vertex float4 tessellated(Patch patch [[stage_in]], uint i [[patch_id]], array<texture_buffer<%s>, 3> t [[texture(4)]], constant uint &pick [[buffer(1)]]) {\n"
-    "    return patch.corners[0].p * picked(t, i, pick); }\n"
+    "vertex Out run(uint i [[vertex_id]], ARGUMENTS, device uint *out [[buffer(0)]]) { uint r; %s out[i] = r; return {float4(0, 0, 0, 1), 1}; }\n"
+    "[[patch(triangle, 3)]] vertex float4 tessellated(Patch patch [[stage_in]], uint i [[patch_id]], ARGUMENTS) { uint r; %s return patch.corners[0].p * r; }\n"
     "fragment float4 white() { return 1; }\n";
 
 static id<MTLTexture> bufferTexture(id<MTLDevice> device, uint32_t element, BOOL isFloat) {
@@ -60,7 +67,8 @@ static void draw(id<MTLCommandQueue> queue, id<MTLRenderPipelineState> pipeline,
     id<MTLCommandBuffer> commands = [queue commandBuffer];
     id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
     [e setRenderPipelineState:pipeline];
-    for (uint32_t k = 0; k < kElements; k++) [e setVertexTexture:bufferTexture(queue.device, k, isFloat) atIndex:4 + k];
+    for (uint32_t k = 0; k < kMost; k++) [e setVertexTexture:bufferTexture(queue.device, k, isFloat) atIndex:4 + k];
+    [e setVertexTexture:bufferTexture(queue.device, kSingle, isFloat) atIndex:9];
     const uint32_t pick = kPick;
     [e setVertexBuffer:out offset:0 atIndex:0], [e setVertexBytes:&pick length:sizeof pick atIndex:1];
     [e drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:kVertices];
@@ -69,7 +77,7 @@ static void draw(id<MTLCommandQueue> queue, id<MTLRenderPipelineState> pipeline,
 }
 static NSString *faultOf(id<MTLCommandQueue> queue, Way way, const char *type) {
     NSError *error = nil;
-    NSString *source = [reproUniqueComment() stringByAppendingFormat:kSource, type, way.body, type, type];
+    NSString *source = [reproUniqueComment() stringByAppendingFormat:kSource, way.elements, type, type, way.elements, way.body, way.body];
     id<MTLLibrary> library = [queue.device newLibraryWithSource:source options:nil error:&error];
     if (!library) return error.localizedDescription;
     id<MTLRenderPipelineState> pipeline = pipelineOf(library, @"run", &error);
