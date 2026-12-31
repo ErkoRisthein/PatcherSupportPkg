@@ -23,9 +23,11 @@ id<MTLRenderCommandEncoder> driverEncoder(id<MTLCommandBuffer> commandBuffer, MT
 void afterPass(IntelPass *pass, dispatch_block_t work);  // once its encoder has ended
 NSDictionary<NSNumber *, NSNumber *> *laterStoreActions(IntelPass *pass);  // complete once its encoder has ended
 
-// A private 2D render target, and copies of its whole area out of and into one plane of another texture.
-id<MTLTexture> temporaryTarget(id<MTLDevice> device, MTLPixelFormat format, NSUInteger width, NSUInteger height, NSUInteger samples);
 typedef struct { NSUInteger level, slice, plane; } Subresource;
+// How many slices or planes the pass can draw into, from the given one on: a layered pass has several.
+NSUInteger layersFrom(IntelPass *pass, id<MTLTexture> texture, Subresource first);
+// A private 2D render target with that many layers, and copies of its whole area out of and into as many slices or planes of another texture.
+id<MTLTexture> temporaryTarget(id<MTLDevice> device, MTLPixelFormat format, NSUInteger width, NSUInteger height, NSUInteger samples, NSUInteger layers);
 void copyIntoTemporary(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> source, Subresource from, id<MTLTexture> temporary);
 void copyOutOfTemporary(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> temporary, id<MTLTexture> target, Subresource to);
 

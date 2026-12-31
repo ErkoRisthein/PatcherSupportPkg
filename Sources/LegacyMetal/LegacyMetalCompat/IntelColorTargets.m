@@ -31,16 +31,19 @@ void clearThroughTemporaries(IntelPass *pass) {
         if (!level && target.width > 2) continue;  // most targets
         BOOL narrow = isNarrow(target, level) && isFastClear(a.clearColor);
         if (!narrow && !missesFormatAtLevel(target, level)) continue;
+        const Subresource place = {level, slice, a.depthPlane};
+        const NSUInteger layers = layersFrom(pass, target, place);
         id<MTLTexture> temporary =
-            temporaryTarget(pass->commandBuffer.device, target.pixelFormat, narrow ? 4 : widthAt(target, level), heightAt(target, level), 1);
+            temporaryTarget(pass->commandBuffer.device, target.pixelFormat, narrow ? 4 : widthAt(target, level), heightAt(target, level), 1, layers);
         if (!temporary) continue;
         MTLRenderPassDescriptor *clear = [MTLRenderPassDescriptor renderPassDescriptor];
+        if (layers > 1) clear.renderTargetArrayLength = layers;
         clear.colorAttachments[0].texture = temporary;
         clear.colorAttachments[0].loadAction = MTLLoadActionClear;
         clear.colorAttachments[0].storeAction = MTLStoreActionStore;
         clear.colorAttachments[0].clearColor = a.clearColor;
         [[pass->commandBuffer renderCommandEncoderWithDescriptor:clear] endEncoding];
-        copyOutOfTemporary(pass->commandBuffer, temporary, target, (Subresource){level, slice, a.depthPlane});
+        copyOutOfTemporary(pass->commandBuffer, temporary, target, place);
         changePass(pass).colorAttachments[i].loadAction = MTLLoadActionLoad;
         report("color target cleared through a temporary texture");
     }
@@ -83,7 +86,7 @@ void resolveThroughTemporaries(IntelPass *pass) {
     }
 }
 
-// Drawing into a plane of a 3D texture's level 1+ writes other planes: it goes through a temporary 2D texture. (s23)
+// Drawing into a plane of a 3D texture's level 1+ writes other planes: it goes through a temporary 2D texture, a layered pass through an array. (s23, s129)
 void render3DLevelsThroughTemporaries(IntelPass *pass) {
     for EACH_COLOR(i, pass) {
         MTLRenderPassColorAttachmentDescriptor *a = currentPass(pass).colorAttachments[i];
@@ -91,9 +94,10 @@ void render3DLevelsThroughTemporaries(IntelPass *pass) {
         id<MTLTexture> target = rootTexture(a.texture, &level, &slice);
         if (target.textureType != MTLTextureType3D || !level) continue;
         id<MTLCommandBuffer> commandBuffer = pass->commandBuffer;
-        id<MTLTexture> temporary = temporaryTarget(commandBuffer.device, target.pixelFormat, widthAt(target, level), heightAt(target, level), 1);
+        const Subresource place = {level, 0, plane};
+        id<MTLTexture> temporary =
+            temporaryTarget(commandBuffer.device, target.pixelFormat, widthAt(target, level), heightAt(target, level), 1, layersFrom(pass, target, place));
         if (!temporary) continue;
-        Subresource place = {level, 0, plane};
         if (a.loadAction == MTLLoadActionLoad) copyIntoTemporary(commandBuffer, target, place, temporary);
         if (a.storeAction != MTLStoreActionDontCare) afterPass(pass, ^{ copyOutOfTemporary(commandBuffer, temporary, target, place); });
         MTLRenderPassColorAttachmentDescriptor *changed = changePass(pass).colorAttachments[i];
