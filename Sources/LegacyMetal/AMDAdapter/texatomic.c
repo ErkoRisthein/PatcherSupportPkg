@@ -730,6 +730,7 @@ static unsigned fixFunctionHandleLoads(void *function, void *i64) {
         if (subclassID(arg) != kValueArgument || typeID(type) != kTypePointer) continue;
         void *array = elementType(type);
         if (typeID(array) != kTypeArray || !isHandleType(elementType(array)) || !api.hasByValAttr(arg)) continue;
+        if (!firstUse(arg)) continue;  // no pointer leads into an unused array, and libAMDIL902 can't compile loads from one (a49)
         uint64_t length = arrayLength(array);
         if (length < 1 || length > kMaxHandleElements) continue;
         arrays[numArrays++] = (HandleArray){arg, array, elementType(array), (unsigned)length};
