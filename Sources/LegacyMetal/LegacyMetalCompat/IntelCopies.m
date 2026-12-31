@@ -86,7 +86,7 @@ static void driverToBuffer(id blit, Place from, MTLSize size, Rows to, MTLBlitOp
 }
 static void driverBetween(id blit, Place from, MTLSize size, Place to, MTLBlitOption options) {
     ONE_AT_A_TIME;
-    if (overtakesDrawing(ownerOfMemory(to.texture), mostBytes(size))) driverBetween(blit, from, oneBlock(size), to, options);
+    if (overtakesDrawing(ownerOfMemory(to.texture), mostBytes(size) * to.texture.sampleCount)) driverBetween(blit, from, oneBlock(size), to, options);
     originalBetween(blit, sel_registerName(TEXTURE_TO_TEXTURE "options:"), from.texture, from.slice, from.level, from.origin, size, to.texture,
                     to.slice, to.level, to.origin, options);
 }
