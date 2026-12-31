@@ -130,7 +130,10 @@ weak() {  # <stock file> <dylib beside it>
     codesign --remove-signature "$B/$1.unsigned"
     case $1 in
         GeForceMTLDriver-*) python3 -I "$HERE/tools/fix_kepler_driver.py" "$B/$1.unsigned" ;;
-        AppleIntelHD5000GraphicsMTLDriver-*) python3 -I "$HERE/tools/fix_haswell_scratch.py" "$B/$1.unsigned" ;;
+        AppleIntelHD5000GraphicsMTLDriver-*)
+            python3 -I "$HERE/tools/fix_haswell_scratch.py" "$B/$1.unsigned"
+            python3 -I "$HERE/tools/fix_intel_buffer_rows.py" "$B/$1.unsigned" ;;
+        AppleIntelHD4000GraphicsMTLDriver-*) python3 -I "$HERE/tools/fix_intel_buffer_rows.py" "$B/$1.unsigned" ;;
     esac
     python3 -I "$HERE/tools/add_weak_dylib.py" "$B/$1.unsigned" "$B/$1" "@loader_path/$2"
 }
