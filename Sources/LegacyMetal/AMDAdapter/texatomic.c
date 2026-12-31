@@ -720,7 +720,7 @@ static bool knownBase(void *pointer, int depth) {
 typedef struct { void *argument, *arrayType, *handleType; unsigned length; } HandleArray;
 
 // Where a shader picks between an array's element and a texture that is an argument of its own (`c ? t[i] : u`), the front end puts u into a variable and
-// picks between the addresses. libAMDIL902 can't load it from there: what was written to u got lost (i145).
+// picks between the addresses. libAMDIL902 can't load it from there: what was written to u got lost (i146).
 typedef struct { void *address, *argument; } HandleVariable;
 static bool isStoredThrough(void *pointer, int steps) {
     for (void *use = firstUse(pointer); use; use = nextUse(use)) {

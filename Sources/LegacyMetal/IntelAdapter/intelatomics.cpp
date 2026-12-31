@@ -8528,7 +8528,7 @@ static unsigned inlineHandleArrayCallees(LLVMModuleRef module) {
 }
 // A choice between a texture of an array and one that is an argument of its own (`c ? t[i] : u`), or between those of two arrays, ended the compiler service. The
 // front end picks between loaded handles, or between their addresses, with u in a variable of its own. What is done with the chosen one is done for each place
-// it can come from: arrays, and arguments of their own (i145).
+// it can come from: arrays, and arguments of their own (i146).
 static LLVMValueRef onlyArgumentIn(LLVMValueRef variable) {  // if nothing else is ever put there
     LLVMValueRef argument = nullptr;
     std::vector<LLVMValueRef> open = {variable};
