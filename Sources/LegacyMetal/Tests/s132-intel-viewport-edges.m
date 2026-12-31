@@ -16,6 +16,9 @@ static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace meta
     "vertex V large(uint i [[vertex_id]], uint n [[instance_id]]) { return {float4(i == 1 ? 60 : -30, i == 2 ? 60 : -30, 0.5, 1), n}; }\n"
     "fragment float4 white() { return 1; }\n";
 
+// Beyond or across two edges at once, reported for a FirePro D300: the first never came back from endEncoding there while its rectangle was empty at 0,0
+static const MTLViewport kCorners[] = {{-8, 2, 4, 4, 0, 1}, {2, -8, 4, 4, 0, 1}, {-8, -8, 4, 4, 0, 1}, {-2, -3, 6, 5, 0, 1}, {-4, 2, 4, 4, 0, 1}, {kWidth, 2, 4, 4, 0, 1},
+    {kWidth - 2, kHeight - 3, 6, 5, 0, 1}, {-8, 2, 8.25, 4, 0, 1}, {3, 3, 0, 0, 0, 1}};
 static id<MTLRenderPipelineState> pipelines[2];  // 1 sample, 4 samples
 static id<MTLTexture> target(id<MTLDevice> dev, NSUInteger samples) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:kWidth height:kHeight mipmapped:NO];
@@ -87,6 +90,14 @@ static void checkOneViewport(id<MTLCommandQueue> queue, NSUInteger samples) {
         check([NSString stringWithFormat:@"viewport from %s %g with %g pixels, %lu sample(s)", vertical ? "y" : "x", start, size, samples], whatIsWrong(pixels, &viewport, &kScissors[0], 1, samples));
     }
 }
+static void checkCorners(id<MTLCommandQueue> queue, NSUInteger samples) {
+    for (int i = 0; i < COUNT(kCorners); i++) @autoreleasepool {
+        const MTLViewport viewport = kCorners[i];
+        NSData *pixels = drawn(queue, samples, 1, ^(id<MTLRenderCommandEncoder> encoder) { [encoder setViewport:viewport]; });
+        check([NSString stringWithFormat:@"viewport from %g,%g with %gx%g pixels, %lu sample(s)", viewport.originX, viewport.originY, viewport.width, viewport.height, samples],
+              whatIsWrong(pixels, &viewport, &kScissors[0], 1, samples));
+    }
+}
 static void checkScissors(id<MTLCommandQueue> queue) {
     static const MTLViewport kInside = {2, 1, 30.5, 20.5, 0, 1};
     for (int i = 0; i < COUNT(kScissors); i++) for (int scissorFirst = 0; scissorFirst < 2; scissorFirst++) @autoreleasepool {
@@ -130,6 +141,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLCommandQueue> queue = [dev newCommandQueue];
     checkOneViewport(queue, 1);
     checkOneViewport(queue, 4);
+    checkCorners(queue, 1);
+    checkCorners(queue, 4);
     checkScissors(queue);
     checkSeveralViewports(queue);
     if (failures) return FAIL(bug, "%s: %d of %d viewports and scissors wrong, first %s", name, failures, checks, firstFailure.UTF8String);
