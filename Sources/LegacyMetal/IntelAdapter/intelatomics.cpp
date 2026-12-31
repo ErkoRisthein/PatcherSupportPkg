@@ -8403,14 +8403,27 @@ static void dropHandleCopies(LLVMBuilderRef b, LLVMValueRef f) {
     }
 }
 struct ArrayCopy { LLVMValueRef variable, array = nullptr; std::set<unsigned long long> places; std::vector<LLVMValueRef> loads, writes; };  // writes: and lifetime marks
-static bool followArrayCopy(choices::Offsets &offsets, LLVMValueRef pointer, ArrayCopy &copy) {  // false if anything but elements of one array, each at its own place, is put there
+static bool isOnlyLoadedFrom(LLVMValueRef pointer, std::set<LLVMValueRef> &seen) {  // also through choices and steps
+    if (!seen.insert(pointer).second) return true;
+    for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
+        LLVMValueRef user = LLVMGetUser(u);
+        if (LLVMIsALoadInst(user) || isLifetimeMark(user)) continue;
+        if (!(choices::isChoice(user) || choices::isStep(user)) || !isOnlyLoadedFrom(user, seen)) return false;
+    }
+    return true;
+}
+enum class Choices { kEndTheSearch, kMayLoadToo };
+// false if anything but elements of one array, each at its own place, is put there
+static bool followArrayCopy(choices::Offsets &offsets, LLVMValueRef pointer, ArrayCopy &copy, Choices picked = Choices::kEndTheSearch) {
     constexpr unsigned kHandleSize = 8;
     for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
         LLVMValueRef user = LLVMGetUser(u);
         if (loadsHandle(user)) copy.loads.push_back(user);
         else if (isLifetimeMark(user)) copy.writes.push_back(user);
         else if (choices::isStep(user)) {
-            if (!followArrayCopy(offsets, user, copy)) return false;
+            if (!followArrayCopy(offsets, user, copy, picked)) return false;
+        } else if (std::set<LLVMValueRef> seen; picked == Choices::kMayLoadToo && choices::isChoice(user)) {
+            if (!isOnlyLoadedFrom(user, seen)) return false;
         } else {
             LLVMValueRef element = LLVMIsAStoreInst(user) && LLVMGetOperand(user, 1) == pointer ? elementOfHandleArray(LLVMGetOperand(user, 0)) : nullptr;
             LLVMValueRef array = element ? LLVMGetOperand(element, 0) : nullptr;
@@ -8421,6 +8434,9 @@ static bool followArrayCopy(choices::Offsets &offsets, LLVMValueRef pointer, Arr
         }
     }
     return true;
+}
+static bool isWhole(const ArrayCopy &copy) {
+    return copy.array && copy.places.size() == LLVMGetArrayLength(LLVMGetElementType(LLVMTypeOf(copy.array)));
 }
 static void eraseWithSteps(LLVMValueRef pointer) {
     while (LLVMUseRef use = LLVMGetFirstUse(pointer)) eraseWithSteps(LLVMGetUser(use));
@@ -8473,7 +8489,7 @@ static unsigned dropArrayCopies(LLVMBuilderRef b, LLVMTargetDataRef layout, LLVM
     for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
         for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
             ArrayCopy copy = {inst};
-            if (LLVMIsAAllocaInst(inst) && followArrayCopy(offsets, inst, copy) && copy.array && copy.places.size() == LLVMGetArrayLength(LLVMGetElementType(LLVMTypeOf(copy.array))))
+            if (LLVMIsAAllocaInst(inst) && followArrayCopy(offsets, inst, copy) && isWhole(copy))
                 copies.push_back(copy);
         }
     for (const ArrayCopy &copy : copies) {
@@ -8520,8 +8536,8 @@ static unsigned inlineHandleArrayCallees(LLVMModuleRef module) {
 // A choice between a texture of an array and one that is an argument of its own (`c ? t[i] : u`), or between those of two arrays, ended the compiler service. The
 // front end picks between loaded handles, or between their addresses, with u in a variable of its own. What is done with the chosen one is done for each place
 // it can come from: arrays, and arguments of their own (i146).
-static LLVMValueRef onlyArgumentIn(LLVMValueRef variable) {  // if nothing else is ever put there
-    LLVMValueRef argument = nullptr;
+static LLVMValueRef onlyHandleIn(LLVMValueRef variable) {  // an argument or a fixed element of an array, if nothing else is ever put there
+    LLVMValueRef handle = nullptr;
     std::vector<LLVMValueRef> open = {variable};
     std::set<LLVMValueRef> seen;
     while (!open.empty()) {
@@ -8535,32 +8551,46 @@ static LLVMValueRef onlyArgumentIn(LLVMValueRef variable) {  // if nothing else 
                 open.push_back(user);
                 continue;
             }
-            const bool isFirstStore = LLVMIsAStoreInst(user) && LLVMGetOperand(user, 1) == variable && !argument;
-            if (!isFirstStore || !LLVMIsAArgument(LLVMGetOperand(user, 0))) return nullptr;
-            argument = LLVMGetOperand(user, 0);
+            const bool isFirstStore = LLVMIsAStoreInst(user) && LLVMGetOperand(user, 1) == variable && !handle;
+            LLVMValueRef stored = isFirstStore ? LLVMGetOperand(user, 0) : nullptr;
+            if (!stored || !(LLVMIsAArgument(stored) || elementOfHandleArray(stored))) return nullptr;
+            handle = stored;
         }
     }
-    return argument;
+    return handle;
 }
 static bool isHandleStep(LLVMValueRef v) {  // the same handle as its operand's, or the one at that address
     return choices::isStep(v) || LLVMIsALoadInst(v) || LLVMIsAIntToPtrInst(v) || LLVMIsAPtrToIntInst(v);
 }
-struct HandlePlaces { std::vector<LLVMValueRef> all; bool isMixed = false; };  // isMixed: several, and at least one is an array
-static HandlePlaces placesOf(LLVMValueRef handle) {  // none if one of them isn't known
+static LLVMValueRef arrayCopiedTo(choices::Offsets &offsets, LLVMValueRef variable) {  // if it holds all of one array's elements, as in a function that gets the array by value
+    ArrayCopy copy = {variable};
+    return followArrayCopy(offsets, variable, copy, Choices::kMayLoadToo) && isWhole(copy) ? copy.array : nullptr;
+}
+struct HandlePlaces {
+    std::vector<LLVMValueRef> all;
+    std::map<LLVMValueRef, LLVMValueRef> source;  // of each: an array that is an argument, the load of a fixed element, or a handle that is an argument
+    bool isMixed = false;  // several, and an array is among them
+};
+static HandlePlaces placesOf(choices::Offsets &offsets, LLVMValueRef handle) {  // none if one of them isn't known
     HandlePlaces places;
     std::vector<LLVMValueRef> open = {handle};
     std::set<LLVMValueRef> seen;
-    bool hasArray = false;
     while (!open.empty()) {
         LLVMValueRef v = open.back();
         open.pop_back();
         if (!seen.insert(v).second || choices::pointsNowhere(v)) continue;
+        if (choices::isChoice(v) || isHandleStep(v)) {
+            choices::eachSource(v, [&](LLVMValueRef source) { open.push_back(source); });
+            continue;
+        }
         const bool isHandle = isHandleType(LLVMTypeOf(v)) && (LLVMIsAArgument(v) || LLVMIsAConstant(v));
-        if (choices::isChoice(v) || isHandleStep(v)) choices::eachSource(v, [&](LLVMValueRef source) { open.push_back(source); });
-        else if (isHandle || isHandleArray(v) || (LLVMIsAAllocaInst(v) && onlyArgumentIn(v))) places.all.push_back(v), hasArray |= isHandleArray(v);
-        else return {};
+        LLVMValueRef source = isHandle || isHandleArray(v) ? v : LLVMIsAAllocaInst(v) ? onlyHandleIn(v) : nullptr;
+        if (!source && LLVMIsAAllocaInst(v)) source = arrayCopiedTo(offsets, v);
+        if (!source) return {};
+        places.all.push_back(v), places.source[v] = source;
+        places.isMixed |= isHandleArray(source) || LLVMIsALoadInst(source);
     }
-    places.isMixed = hasArray && places.all.size() > 1;
+    places.isMixed &= places.all.size() > 1;
     return places;
 }
 // A number beside each phi and select that a handle comes through
@@ -8594,24 +8624,24 @@ private:
     std::map<LLVMValueRef, LLVMValueRef> made;
 };
 static unsigned splitMixedChoices(LLVMBuilderRef b, LLVMTargetDataRef layout, LLVMValueRef f) {
-    struct MixedAccess { LLVMValueRef call; unsigned operand; std::vector<LLVMValueRef> places; };
+    struct MixedAccess { LLVMValueRef call; unsigned operand; HandlePlaces places; };
     enum { kHandleShift = 3 };  // a handle has 8 bytes
-    auto nextAccess = [f](MixedAccess &access) {
-        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
-            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst))
-                for (unsigned k = 0; LLVMIsACallInst(inst) && k + 1 < (unsigned)LLVMGetNumOperands(inst); k++) {
-                    if (!isHandleType(LLVMTypeOf(LLVMGetOperand(inst, k)))) continue;
-                    HandlePlaces places = placesOf(LLVMGetOperand(inst, k));
-                    if (!places.isMixed) continue;
-                    access = {inst, k, places.all};
-                    return true;
-                }
-        return false;
-    };
     LLVMContextRef context = LLVMGetTypeContext(LLVMTypeOf(f));
     LLVMTypeRef i32 = LLVMInt32TypeInContext(context), i64 = LLVMInt64TypeInContext(context);
     choices::Function function(b, f);
     choices::Offsets offsets(b, layout, context);
+    auto nextAccess = [&](MixedAccess &access) {
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst))
+                for (unsigned k = 0; LLVMIsACallInst(inst) && k + 1 < (unsigned)LLVMGetNumOperands(inst); k++) {
+                    if (!isHandleType(LLVMTypeOf(LLVMGetOperand(inst, k)))) continue;
+                    HandlePlaces places = placesOf(offsets, LLVMGetOperand(inst, k));
+                    if (!places.isMixed) continue;
+                    access = {inst, k, places};
+                    return true;
+                }
+        return false;
+    };
     Beside which(b, i32, [&](LLVMValueRef v) { return isHandleStep(v) ? which.of(LLVMGetOperand(v, 0)) : function.number(v); });
     Beside bytes(b, i32, [&](LLVMValueRef v) {
         if (LLVMIsALoadInst(v)) return offsets.bytesInto(LLVMGetOperand(v, 0));
@@ -8620,10 +8650,16 @@ static unsigned splitMixedChoices(LLVMBuilderRef b, LLVMTargetDataRef layout, LL
     unsigned split = 0;
     for (MixedAccess access; nextAccess(access); split++) {
         LLVMValueRef handle = LLVMGetOperand(access.call, access.operand), place = which.of(handle), at = bytes.of(handle);
-        function.splitAmong(access.call, access.operand, place, access.places, [&](LLVMValueRef from) {
-            if (LLVMIsAAllocaInst(from)) return onlyArgumentIn(from);
-            if (!isHandleArray(from)) return from;
+        function.splitAmong(access.call, access.operand, place, access.places.all, [&](LLVMValueRef chosen) {
+            LLVMValueRef from = access.places.source.at(chosen);
             LLVMPositionBuilderBefore(b, access.call);
+            if (LLVMIsALoadInst(from)) {
+                LLVMValueRef address = LLVMInstructionClone(LLVMGetOperand(from, 0)), load = LLVMInstructionClone(from);
+                LLVMInsertIntoBuilder(b, address), LLVMInsertIntoBuilder(b, load);
+                LLVMSetOperand(load, 0, address);
+                return load;
+            }
+            if (!isHandleArray(from)) return from;
             LLVMValueRef indices[2] = {LLVMConstInt(i64, 0, false), LLVMBuildZExt(b, LLVMBuildLShr(b, at, LLVMConstInt(i32, kHandleShift, false), ""), i64, "")};
             return LLVMBuildLoad(b, LLVMBuildInBoundsGEP(b, from, indices, 2, ""), "");
         });
