@@ -4,6 +4,9 @@
 
 enum { kColorAttachments = 8 };
 
+// PassAttachments.m: the attachments of a pass, colors first, not retained. NULL: not made yet, so it has no texture
+enum { kPassDepth = kColorAttachments, kPassStencil, kPassAttachments };
+void passAttachments(const void *pass, const void *attachments[kPassAttachments]);
 // WithoutAttachments.m
 MTLRenderPipelineDescriptor *pipelineWithAttachment(id<MTLDevice> device, MTLRenderPipelineDescriptor *descriptor);
 MTLRenderPassDescriptor *passWithAttachment(id<MTLCommandBuffer> commandBuffer, MTLRenderPassDescriptor *descriptor);
