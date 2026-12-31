@@ -121,6 +121,10 @@ typedef struct {
     NSUInteger viewportCount, scissorCount;  // 0: not set by the app
     BOOL clampsDepth;                        // MTLDepthClipModeClamp (item 95)
 } NVClipState;
+typedef struct {
+    uint64_t at[4];  // two addresses, the size, the offset
+    uint32_t more;
+} NVConstants;  // a constant buffer as the driver binds it (item 118)
 @class KeplerBindingState, KeplerVisibilityState;
 static _Atomic uint64_t nvEncodersGone;
 NAMED_FOR_DRIVER("KeplerEncoderState")
@@ -131,6 +135,9 @@ NAMED_FOR_DRIVER("KeplerEncoderState")
     const void *pipeline;             // the one set last, not kept (item 103)
     KeplerVisibilityState *visibility;
     BOOL tessellates;                 // the pipeline set last (item 114)
+    uint32_t slots, kinds;            // of its vertex function (item 118)
+    uint32_t constantsKnown[2];       // which of these the GPU has:
+    NVConstants constants[2][32];     // by the GPU's slot, without and with tessellation, which is for another stage
 }
 @end
 @implementation KeplerEncoderState
@@ -2261,23 +2268,76 @@ static const unsigned char *driverCode(const struct mach_header_64 *driver, cons
 // unbound them for the tessellation stages, so one that does had no constants after it. With item 113 (tools/fix_kepler_driver.py) buffers are
 // bound for one stage only, another one with tessellation. When that changes, the slots the driver remembers are changed, too, and it binds them
 // all. No off switch: item 113 needs it. Test: n106.
+// 118. For other slots the driver binds all of the pipeline's constant buffers again, changed or not. It had to while pipelines unbound the
+// others, which item 113 ended. With very many bindings, pixels that start late read constants of other draws. So this remembers what each of the
+// GPU's slots has (the setters bind at once, and a pipeline says which GPU slot a buffer's slot is), has the driver find its own notes the same
+// as the pipeline's, and binds what differs. When the notes aren't what this left there, a pipeline of the driver's own was set in between, and
+// everything is bound again. LEGACY_METAL_KEPLER_KEEP_CONSTANTS=0: off. Tests: n106, n111.
 static ABSetPipelineIMP nvOrigTessellationPipeline;
 static ptrdiff_t nvTessellationRenderer, nvTessellationPipeline;
+static BOOL nvKeepConstants;
+enum { kNVBuffers = 31, kNVBufferSize = 0x30, kNVBuffersAt = 0x1080, kNVKindsNoted = 0x1650, kNVSlotsNoted = 0x165c };  // in the renderer
+static NVConstants nvConstantsIn(const char *renderer, int slot, uint8_t *gpuSlot) {
+    const char *buffer = renderer + kNVBuffersAt + slot * kNVBufferSize;
+    NVConstants c = {0};
+    memcpy(c.at, buffer + 8, sizeof c.at);
+    memcpy(&c.more, buffer + 0x28, sizeof c.more);
+    *gpuSlot = c.at[3] >> 56;  // 0xff: none
+    c.at[3] &= ~0ull >> 8;
+    return c;
+}
+static BOOL nvSameConstants(const NVConstants *a, const NVConstants *b) {
+    return a->at[0] == b->at[0] && a->at[1] == b->at[1] && a->at[2] == b->at[2] && a->at[3] == b->at[3] && a->more == b->more;
+}
+// Notes what the GPU has, makes the driver's notes those of the next pipeline's vertex function, and returns the slots to bind after it is set
+static uint32_t nvChangedConstants(NVEncoderState state, char *renderer, const char *function, BOOL tessellates) {
+    enum { kKinds = 0x8c8, kSlots = 0x8d8, kGPUSlots = 0x8e0 };  // in a stage's function
+    const uint32_t slots = *(const uint32_t *)(function + kSlots), kinds = *(const uint32_t *)(function + kKinds);
+    uint32_t *slotsNoted = (uint32_t *)(renderer + kNVSlotsNoted), changed = 0;
+    uint64_t *kindsNoted = (uint64_t *)(renderer + kNVKindsNoted);
+    const BOOL ours = *slotsNoted == state->slots && *kindsNoted == state->kinds;
+    uint8_t to;
+    if (ours && slots == state->slots && kinds == state->kinds && tessellates == state->tessellates) return 0;  // the same GPU slots, and the setters bound
+    if (!ours) state->constantsKnown[0] = state->constantsKnown[1] = 0;
+    else
+        for (uint32_t left = state->slots; left; left &= left - 1) {
+            const NVConstants c = nvConstantsIn(renderer, __builtin_ctz(left), &to);
+            if (to > 31) continue;
+            state->constants[state->tessellates][to] = c;
+            state->constantsKnown[state->tessellates] |= 1u << to;
+        }
+    for (int i = 0; i < kNVBuffers; i++) renderer[kNVBuffersAt + i * kNVBufferSize + 0x27] = function[kGPUSlots + i];
+    for (uint32_t left = slots; left; left &= left - 1) {
+        const NVConstants c = nvConstantsIn(renderer, __builtin_ctz(left), &to);
+        if (to > 31 || !(state->constantsKnown[tessellates] >> to & 1) || !nvSameConstants(&c, &state->constants[tessellates][to])) changed |= left & -left;
+    }
+    *slotsNoted = state->slots = slots;
+    *kindsNoted = state->kinds = kinds;
+    return changed;
+}
 static void nvTessellationSetPipeline(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id pipeline) {
-    enum { kStages = 0x38, kEvaluation = 4, kBoundSlots = 0x165c, kSlots = 0x8d8 };  // in the pipeline; in the renderer; in a stage's function
+    enum { kStages = 0x38, kEvaluation = 4, kSlots = 0x8d8 };  // in the pipeline; in a stage's function
+    char *renderer = *(char *const *)((const char *)(__bridge const void *)self + nvTessellationRenderer);
+    uint32_t changed = 0;
     if (pipeline) {
         const char *const *stages = (const char *const *)(*(const char *const *)((const char *)(__bridge const void *)pipeline + nvTessellationPipeline) + kStages);
         const BOOL tessellates = stages[kEvaluation] != NULL;
         NVEncoderState state = nvState(self);
-        if (tessellates != state->tessellates && stages[0])
-            *(uint32_t *)(*(char *const *)((const char *)(__bridge const void *)self + nvTessellationRenderer) + kBoundSlots) = ~*(const uint32_t *)(stages[0] + kSlots);
+        if (stages[0] && nvKeepConstants) changed = nvChangedConstants(state, renderer, stages[0], tessellates);
+        else if (stages[0] && tessellates != state->tessellates) *(uint32_t *)(renderer + kNVSlotsNoted) = ~*(const uint32_t *)(stages[0] + kSlots);
         state->tessellates = tessellates;
     }
     NVO(nvOrigTessellationPipeline)(self, _cmd, pipeline);
+    for (uint8_t to; changed; changed &= changed - 1) {  // after the pipeline's own commands, which say for which stage
+        const int slot = __builtin_ctz(changed);
+        NVO(ktaOrigSetOffset[0])(self, @selector(setVertexBufferOffset:atIndex:), nvConstantsIn(renderer, slot, &to).at[3], slot);
+    }
 }
 static void keplerTessellationBindings(void) {
     static const char *const kRender = "NVMTLRenderCommandEncoder_KEPLER_A", *const kSet = "setRenderPipelineState:";
     static const char kSame[] = "\x47\x3b\x94\x3d\x5c\x16\x00\x00\x75";  // cmpl 0x165c(%r13,%r15), %r10d; jne: other slots than the last pipeline's
+    // addq $0x10a0, %rax; movq $-0x1f, %rcx; movb 0x8ff(%r12,%rcx), %bl: the pipeline's 31 GPU slots go into the renderer's records of buffers
+    static const char kRecords[] = "\x48\x05\xa0\x10\x00\x00\x48\xc7\xc1\xe1\xff\xff\xff\x41\x8a\x9c\x0c\xff\x08\x00\x00";
     static BOOL done;
     Dl_info info;
     Ivar renderer = class_getInstanceVariable(objc_getClass(kRender), "m_renderer");
@@ -2288,8 +2348,10 @@ static void keplerTessellationBindings(void) {
     done = YES;
     nvTessellationRenderer = ivar_getOffset(renderer);
     nvTessellationPipeline = ivar_getOffset(pipeline);
+    nvKeepConstants = ktaOrigSetOffset[0] && !switchedOff("LEGACY_METAL_KEPLER_KEEP_CONSTANTS") &&
+        driverCode((const struct mach_header_64 *)info.dli_fbase, kRecords, sizeof kRecords - 1);
     nvOrigTessellationPipeline = (ABSetPipelineIMP)keplerSwizzle(kRender, kSet, (IMP)nvTessellationSetPipeline);
-    report("Kepler tessellation: buffers are bound again when it starts and ends");
+    report(nvKeepConstants ? "Kepler: a new pipeline binds only the constant buffers that changed" : "Kepler tessellation: buffers are bound again when it starts and ends");
 }
 // The driver's function that makes room for more commands
 static void (*nvRoomFunction(const struct mach_header_64 *driver))(void *) {
