@@ -1,8 +1,9 @@
 // n90-kepler-compile-errors: a shader the GPU's compiler can't build has to fail at once and say why.
 // 1. When the compiler refuses a shader, its reason comes through the last of its twelve arguments. Our hook around it (n71) passed
 //    eleven: the reason was lost ("Compilation failed") and written to whatever address was on the stack.
-// 2. A texture function its library has no code for (atomics on 3D, 1D and array textures) crashes it, and with it the compiler
-//    service, which macOS starts again only after 10 seconds: each such shader kept the app waiting for 20.
+// 2. A texture function its library has no code for (atomics on texture buffers; before n105 also on 3D, 1D and array textures)
+//    crashes it, and with it the compiler service, which macOS starts again only after 10 seconds: each such shader kept the app
+//    waiting for 20.
 // 3. A call through a function table crashes Intel's in the same way.
 // Fix: GeForceAIRCompat passes all twelve, and NVAIR_REFUSE_MISSING; IntelTextureAtomics, INTEL_REFUSE_TABLES_FIX. Checks: both kinds
 // fail within seconds with the function's or argument's name, or build; the same call in code that is never reached is fine, and the
@@ -36,7 +37,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     else return SKIP(bug, "texture atomics need macOS 14");
     static const struct { const char *type, *at, *reason; } kKinds[] = {
         {NULL, NULL, "visible_function_table"}, {"texture3d", "uint3(i & 7)", "texture_3d"}, {NULL, NULL, "visible_function_table"},
-        {"texture2d_array", "uint2(i & 7), i & 1", "texture_2d_array"}, {"texture1d", "i & 7", "texture_1d"}, {NULL, NULL, "visible_function_table"},
+        {"texture2d_array", "uint2(i & 7), i & 1", "texture_2d_array"}, {"texture1d", "i & 7", "texture_1d"}, {"texture_buffer", "i & 7", "texture_buffer_1d"}, {NULL, NULL, "visible_function_table"},
     };
     enum { kCount = sizeof kKinds / sizeof *kKinds, kMostSeconds = 8 };
     int refused = 0;
