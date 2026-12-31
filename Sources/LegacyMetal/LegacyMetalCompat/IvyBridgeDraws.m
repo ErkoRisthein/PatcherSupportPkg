@@ -2,8 +2,9 @@
 #import "IntelDrivers.h"
 #include <os/lock.h>
 
-// After an indirect draw the encoder's direct draws keep its base instance, and its base vertex for functions that read [[vertex_id]].
-// Indirect draws are right: from the first one on, the encoder gets a subclass of its class that makes the direct ones indirect too. (i13)
+// After an indirect draw the encoder's direct draws keep its base instance, and its base vertex for functions that read [[vertex_id]], or its
+// first patch. Indirect draws are right: from the first one on, the encoder gets a subclass of its class that makes the direct ones indirect
+// too. (i13, s136)
 static const char kEncoder[] = "MTLIGAccelRenderCommandEncoder";
 static const void *kArgumentsKey = &kArgumentsKey, *kUsedKey = &kUsedKey;
 typedef struct { id<MTLBuffer> buffer; NSUInteger offset; } Arguments;
@@ -44,6 +45,20 @@ static void drawIndexedInstances(id self, SEL _cmd, MTLPrimitiveType type, NSUIn
 static void drawIndexedOnce(id self, SEL _cmd, MTLPrimitiveType type, NSUInteger count, MTLIndexType indexType, id indexes, NSUInteger offset) {
     drawIndexed(self, _cmd, type, count, indexType, indexes, offset, 1, 0, 0);
 }
+static void drawPatches(id self, SEL _cmd, NSUInteger controlPoints, NSUInteger start, NSUInteger count, id patchIndexes, NSUInteger patchIndexOffset,
+                        NSUInteger instances, NSUInteger baseInstance) {
+    const MTLDrawPatchIndirectArguments values = {(uint32_t)count, (uint32_t)instances, (uint32_t)start, (uint32_t)baseInstance};
+    Arguments arguments = argumentsFor(self, &values, sizeof values);
+    [self drawPatches:controlPoints patchIndexBuffer:patchIndexes patchIndexBufferOffset:patchIndexOffset
+         indirectBuffer:arguments.buffer indirectBufferOffset:arguments.offset];
+}
+static void drawIndexedPatches(id self, SEL _cmd, NSUInteger controlPoints, NSUInteger start, NSUInteger count, id patchIndexes, NSUInteger patchIndexOffset,
+                               id indexes, NSUInteger indexOffset, NSUInteger instances, NSUInteger baseInstance) {
+    const MTLDrawPatchIndirectArguments values = {(uint32_t)count, (uint32_t)instances, (uint32_t)start, (uint32_t)baseInstance};
+    Arguments arguments = argumentsFor(self, &values, sizeof values);
+    [self drawIndexedPatches:controlPoints patchIndexBuffer:patchIndexes patchIndexBufferOffset:patchIndexOffset controlPointIndexBuffer:indexes
+        controlPointIndexBufferOffset:indexOffset indirectBuffer:arguments.buffer indirectBufferOffset:arguments.offset];
+}
 static Class indirectOnlyClass(void) {
     static Class made;
     static dispatch_once_t once;
@@ -55,6 +70,9 @@ static Class indirectOnlyClass(void) {
             {"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:", (IMP)drawIndexedOnce},
             {"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:", (IMP)drawIndexedInstances},
             {"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:", (IMP)drawIndexed},
+            {"drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:", (IMP)drawPatches},
+            {"drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:"
+             "controlPointIndexBufferOffset:instanceCount:baseInstance:", (IMP)drawIndexedPatches},
         };
         Class driver = objc_getClass(kEncoder);
         made = objc_allocateClassPair(driver, "LegacyMetalIndirectRenderCommandEncoder", 0);
@@ -77,6 +95,17 @@ static void (*originalIndexedIndirect)(id, SEL, MTLPrimitiveType, MTLIndexType, 
 static void drawIndexedIndirect(id self, SEL _cmd, MTLPrimitiveType type, MTLIndexType indexType, id indexes, NSUInteger indexOffset, id arguments,
                                 NSUInteger offset) {
     originalIndexedIndirect(self, _cmd, type, indexType, indexes, indexOffset, arguments, offset);
+    object_setClass(self, indirectOnlyClass());
+}
+static void (*originalPatchesIndirect)(id, SEL, NSUInteger, id, NSUInteger, id, NSUInteger);
+static void drawPatchesIndirect(id self, SEL _cmd, NSUInteger controlPoints, id patchIndexes, NSUInteger patchIndexOffset, id arguments, NSUInteger offset) {
+    originalPatchesIndirect(self, _cmd, controlPoints, patchIndexes, patchIndexOffset, arguments, offset);
+    object_setClass(self, indirectOnlyClass());
+}
+static void (*originalIndexedPatchesIndirect)(id, SEL, NSUInteger, id, NSUInteger, id, NSUInteger, id, NSUInteger);
+static void drawIndexedPatchesIndirect(id self, SEL _cmd, NSUInteger controlPoints, id patchIndexes, NSUInteger patchIndexOffset, id indexes,
+                                       NSUInteger indexOffset, id arguments, NSUInteger offset) {
+    originalIndexedPatchesIndirect(self, _cmd, controlPoints, patchIndexes, patchIndexOffset, indexes, indexOffset, arguments, offset);
     object_setClass(self, indirectOnlyClass());
 }
 
@@ -116,6 +145,11 @@ void installIvyBridgeDraws(void) {
     originalIndirect = (void *)replaceMethod(kEncoder, "drawPrimitives:indirectBuffer:indirectBufferOffset:", (IMP)drawIndirect);
     originalIndexedIndirect = (void *)replaceMethod(
         kEncoder, "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:", (IMP)drawIndexedIndirect);
+    originalPatchesIndirect = (void *)replaceMethod(
+        kEncoder, "drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:", (IMP)drawPatchesIndirect);
+    originalIndexedPatchesIndirect = (void *)replaceMethod(
+        kEncoder, "drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:indirectBuffer:"
+                  "indirectBufferOffset:", (IMP)drawIndexedPatchesIndirect);
     Ivar vertexStage = class_getInstanceVariable(objc_getClass("MTLIGRenderPipelineState"), "mVS");
     if (!vertexStage) return;
     vertexStageOffset = ivar_getOffset(vertexStage);
