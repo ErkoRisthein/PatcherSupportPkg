@@ -13,6 +13,7 @@
 //   INTELTEX_DUMP_KERNELS=<dir>    each pixel shader's SIMD8 and SIMD16 kernels
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
 #include <mach-o/loader.h>
 #include <mach/mach.h>
 #include <pthread.h>
@@ -997,6 +998,86 @@ static void prepareInputs(void *state, const void *request) {
     for (size_t input = 0; input < attributeOfInput.size(); input++)
         if (attributeOfInput[input] < VertexFormats::kCount) ordered.formats.values[input] = asked.values[attributeOfInput[input]];
     originalPrepareInputs(state, &ordered);
+}
+
+// ---- the samplers that go with each texture ------------------------------------------------------------------------------
+// The description of a texture lists its samplers. If a shader uses several of its own with a texture, the plugin names only the first, and the
+// driver sets up the others without looking at the texture: a second sampler lost the last texel of each face of an integer cube (i143).
+static const std::string kTextureDeclaration = "\tDCL_RESOURCE t", kSamplerList = "SAMPLER_NUM, [";
+static std::set<unsigned long> numbersIn(const std::string &list) {  // "0, 1", or "4294967295" for none
+    std::set<unsigned long> numbers;
+    for (size_t at = 0; (at = list.find_first_of("0123456789", at)) != std::string::npos; at = list.find(',', at)) numbers.insert(strtoul(&list[at], nullptr, 10));
+    numbers.erase(UINT32_MAX);
+    return numbers;
+}
+static unsigned completeSamplerLists(std::string &s) {
+    if (disabled("INTEL_SAMPLER_LIST_FIX")) return 0;
+    std::map<unsigned long, std::set<unsigned long>> used;  // by texture
+    for (size_t at = 0; (at = s.find(", t", at)) != std::string::npos; at++) {
+        char *end;
+        const unsigned long texture = strtoul(&s[at + 3], &end, 10);
+        if (end != &s[at + 3] && !strncmp(end, ", s", 3) && isdigit((unsigned char)end[3])) used[texture].insert(strtoul(end + 3, nullptr, 10));
+    }
+    unsigned completed = 0;
+    for (const auto &[texture, samplers] : used) {
+        const size_t declaration = s.find(kTextureDeclaration + std::to_string(texture) + ",");
+        const size_t list = s.find(kSamplerList, declaration), start = list + kSamplerList.size(), end = s.find(']', start);
+        if (declaration == std::string::npos || list == std::string::npos || list > s.find('}', declaration)) continue;
+        std::set<unsigned long> all = numbersIn(s.substr(start, end - start));
+        const size_t before = all.size();
+        all.insert(samplers.begin(), samplers.end());
+        if (all.size() == before) continue;
+        std::string numbers;
+        for (const unsigned long number : all) numbers += (numbers.empty() ? "" : ", ") + std::to_string(number);
+        s.replace(start, end - start, numbers);
+        completed++;
+    }
+    return completed;
+}
+
+// ---- samplers of integer cubes in kernels --------------------------------------------------------------------------------
+// The hardware looks up 2x2 texels even for a nearest sample. At a cube's corner one is missing, and an integer format then gives 0, unless the
+// sampler has a color key. iCBE gives one to a sampler written in a kernel, and the driver to one of the app's, if it goes with an integer cube.
+// But iCBE takes a sampler's number for that of its texture, so it asks about another texture or none: the last texel of each face was 0 (i143).
+// The kernel's text has the answer for both.
+struct SampledTextures {
+    uint32_t slots;  // the app's, a bit for each
+    bool hasIntegerCube;
+};
+static thread_local std::map<unsigned long, SampledTextures> texturesOfSampler;  // by its number in the kernel iCBE compiles next on this thread
+static std::map<unsigned long, SampledTextures> texturesBySampler(const std::string &s) {
+    static const std::string kPlace = "LOCATION_INDEX, ";
+    std::map<unsigned long, SampledTextures> samplers;
+    for (size_t at = 0; (at = s.find(kTextureDeclaration, at)) != std::string::npos; at++) {
+        const std::string declaration = s.substr(at, s.find('}', at) - at), title = lineAt(declaration, 0);
+        const size_t place = declaration.find(kPlace), list = declaration.find(kSamplerList);
+        if (list == std::string::npos) continue;
+        const bool isCube = title.find(", CUBE") != std::string::npos, isInteger = title.find(", UINT") != std::string::npos || title.find(", SINT") != std::string::npos;
+        const bool isExtra = declaration.find("EMULATION_ARGUMENT, FALSE") == std::string::npos;  // in a list of its own
+        unsigned index, element;
+        const bool hasSlot = !isExtra && place != std::string::npos && sscanf(&declaration[place + kPlace.size()], "%u, %u", &index, &element) == 2 && index + element < 32;
+        for (const unsigned long sampler : numbersIn(declaration.substr(list + kSamplerList.size()))) {
+            samplers[sampler].slots |= hasSlot ? 1u << (index + element) : 0;
+            samplers[sampler].hasIntegerCube |= isCube && isInteger;
+        }
+    }
+    return samplers;
+}
+typedef unsigned (*NoteTextures)(const void *processor, const void *textures, const void *declarations, uint32_t *mask, unsigned sampler);
+typedef unsigned (*CheckForCube)(const void *processor, const void *annotations, const void *kernel, unsigned sampler, uint32_t *needsKey);
+static NoteTextures originalNoteTextures;
+static CheckForCube originalCheckForCube;
+static unsigned noteTextures(const void *processor, const void *textures, const void *declarations, uint32_t *mask, unsigned sampler) {
+    const unsigned result = originalNoteTextures(processor, textures, declarations, mask, sampler);
+    if (const auto known = texturesOfSampler.find(sampler); known != texturesOfSampler.end()) *mask = known->second.slots;  // for the driver
+    return result;
+}
+static unsigned checkForCube(const void *processor, const void *annotations, const void *kernel, unsigned sampler, uint32_t *needsKey) {
+    enum { kSuccess = 1 };
+    const auto known = texturesOfSampler.find(sampler);
+    if (known == texturesOfSampler.end()) return originalCheckForCube(processor, annotations, kernel, sampler, needsKey);
+    *needsKey = known->second.hasIntegerCube;
+    return kSuccess;
 }
 
 // ---- immediates assembled into vectors with per-pixel values ---------------------------------------------------------
@@ -2067,6 +2148,7 @@ static const IGILTextFix kIGILTextFixes[] = {
     {writesToArraysOfCubes, "%u cube(s) of an array that a kernel writes declared as 2D arrays"},
     {markFlatCubesOfArgumentBuffers, "%u cube(s) of an argument buffer that a kernel reads marked as such"},
     {vertexBufferWrites, "%u buffer texture(s) written in a vertex function declared as 1D"},
+    {completeSamplerLists, "%u texture(s) given all samplers they are used with"},
     {storedConstantVectors, "%u vector(s) of constants that a vertex function stores given a lane that isn't one"},
     {highHalvesOfSmallProducts, "%u product(s) with a small constant given their high half"},
     {privateMemoryByAddress, "%u access(es) to private memory done by byte address"},
@@ -2129,6 +2211,7 @@ extern "C" void intelatomicsFixIGIL(std::string *text) {
     if (eightPixelsAtATime && logging()) fprintf(stderr, "[inteltex] pixel shader with an integer divide in a branch or group instructions: SIMD8 only\n");
     asksForActiveLanes = s.find("\tACTIVECHANNELMASK ") != std::string::npos;
     attributeOfInput = attributesByInput(s);
+    texturesOfSampler = texturesBySampler(s);
     dumpText("INTELTEX_DUMP", "igil-after", false, ".txt", s);
     bindImageAtomics(s);
     bindWritableElements(s);  // after the atomics, which find a texture by its index and element
@@ -9141,6 +9224,31 @@ static void hookPickedNumbers(void *iCBE) {
     if (destination) originalLoadPickedDestination = (LoadPickedDestination)hookFunction(destination, (void *)loadPickedDestination);
     if (logging()) fprintf(stderr, "[inteltex] iCBE LoadSourceVar and LoadDestinationVar %s\n", originalLoadPickedSource && originalLoadPickedDestination ? "hooked" : "NOT hooked");
 }
+// The two functions have no name to look up: each is found by code that only it has, and starts at the prologue before that.
+template <size_t kLength> static unsigned char *functionWith(void *iCBE, const unsigned char (&code)[kLength]) {
+    Dl_info info;
+    const void *known = dlsym(iCBE, "CompilePixelShaderOpenGL");
+    if (!known || !dladdr(known, &info)) return nullptr;
+    unsigned long size = 0;
+    unsigned char *text = getsectiondata((const mach_header_64 *)info.dli_fbase, "__TEXT", "__text", &size), *end = text + size;
+    unsigned char *found = text ? std::search(text, end, code, code + kLength) : end;
+    if (!text || found == end || std::search(found + 1, end, code, code + kLength) != end) return nullptr;
+    enum { kFarthest = 0x100 };
+    for (unsigned char *start = found; start > text && start > found - kFarthest; start--)
+        if (!memcmp(start, kPrologue, sizeof kPrologue)) return start;
+    return nullptr;
+}
+static void hookCubeSamplers(void *iCBE) {
+    if (disabled("INTEL_KERNEL_CUBE_SAMPLER_FIX")) return;
+    static const unsigned char kBitOfSampler[] = {0xba, 1, 0, 0, 0, 0x45, 0x85, 0xff, 0x74, 0x09, 0x44, 0x89, 0xfe, 0x01, 0xd2, 0xff, 0xce, 0x75, 0xfa};
+    static const unsigned char kIsInteger[] = {0x83, 0xe0, 0xfe, 0x83, 0xf8, 0x04, 0x75, 0x0a, 0x48, 0x8b, 0x45, 0xd0, 0xc7, 0x00, 1, 0, 0, 0};
+    unsigned char *note = functionWith(iCBE, kBitOfSampler), *check = functionWith(iCBE, kIsInteger);
+    if (note && check) {
+        originalCheckForCube = (CheckForCube)hookFunction(check, (void *)checkForCube);
+        if (originalCheckForCube) originalNoteTextures = (NoteTextures)hookFunction(note, (void *)noteTextures);
+    }
+    if (logging()) fprintf(stderr, "[inteltex] iCBE SetSamplerTextureMask %s\n", originalNoteTextures ? "hooked" : "NOT hooked");
+}
 static void installICBEHook() {
     static bool done;
     if (done) return;
@@ -9150,7 +9258,7 @@ static void installICBEHook() {
         void *h = dlopen(path, RTLD_NOLOAD | RTLD_LAZY);
         if (!h) h = dlopen(path, RTLD_LAZY);
         unsigned char *entry = h ? (unsigned char *)dlsym(h, "CompilePixelShaderOpenGL") : nullptr;
-        if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h), hookPickedNumbers(h);
+        if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h), hookPickedNumbers(h), hookCubeSamplers(h);
         if (entry) originalCompilePixelShaderIVB = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShaderIVB);
         if (logging()) fprintf(stderr, "[inteltex] Ivy Bridge iCBE CompilePixelShaderOpenGL %s\n", originalCompilePixelShaderIVB ? "hooked" : "NOT hooked");
         return;
@@ -9160,7 +9268,7 @@ static void installICBEHook() {
     for (const char *path : kICBEPaths) if ((h = dlopen(path, RTLD_NOLOAD | RTLD_LAZY))) break;
     for (const char *path : kICBEPaths) if (!h && (h = dlopen(path, RTLD_LAZY))) break;  // the plugin loads it on demand
     unsigned char *entry = h ? (unsigned char *)dlsym(h, "CompilePixelShaderOpenGL") : nullptr;
-    if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h), hookPickedNumbers(h);
+    if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h), hookPickedNumbers(h), hookCubeSamplers(h);
     if (entry) originalCompilePixelShader = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShader);
     if (logging()) fprintf(stderr, "[inteltex] iCBE CompilePixelShaderOpenGL %s\n", originalCompilePixelShader ? "hooked" : "NOT hooked");
 }

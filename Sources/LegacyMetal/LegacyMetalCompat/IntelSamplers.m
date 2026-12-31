@@ -43,28 +43,66 @@ static BOOL fixInlineSamplers(void) {
     return YES;
 }
 
-// Ivy Bridge's driver sets up each sampler of a draw for the texture it goes with, also those written in the shader. So only the samplers of
-// integer cubes change there, and they clamp: any other addressing would take the texels along a face's edge from its other side or
-// the border. Its two functions for that are called through pointers. (s122)
-typedef uint32_t *(*SetUpSampler)(char *stage, uint8_t texture, uint8_t sampler, uintptr_t, const bool *isEmulated, const bool *);
-static SetUpSampler originalSetUpArgument, originalSetUpConstant;
-static id (*currentTexture)(void *encoder, uint32_t stage, uint8_t texture, bool isEmulated);
+// Ivy Bridge's driver sets up each sampler of a draw for a texture it goes with, also those written in the shader. A color key, with which nothing
+// matches, makes the hardware get the corners of integer cubes right, too, and changes nothing for other textures. The driver itself uses it in
+// kernels. Its two functions that set up samplers are called through pointers. (s122)
+// The texture is only the first that the shader uses with the sampler. The pipeline has a table with all of them, by their numbers in the shader.
+// Its records have room to spare, where the app's slots go. (i143)
+typedef struct { uint8_t count, textures[64], slots[63], sampler; } SamplerRecord;  // the last two are ours; the driver has room for 128 textures
+typedef struct { int32_t slot, element; char unknown[19]; bool isExtra; } Binding;    // of a texture or a sampler, in the driver's data of a shader
+_Static_assert(sizeof(SamplerRecord) == 129 && sizeof(Binding) == 28, "as the driver has them");
+enum { kSamplers = 16, kExtra = 0x80, kWrittenInShader = 0x40 };  // the flags beside a slot; a sampler of the shader has its own numbers
+static uint8_t slotOf(const Binding *binding) { return (uint8_t)(binding->slot + binding->element) | (binding->isExtra ? kExtra : 0); }
 
-static uint32_t *withinFace(uint32_t *state, char *stage, uint8_t index, const bool *isEmulated) {
-    if (!isNearest(state)) return state;
+static BOOL (*originalMapSamplers)(id, SEL, const char *shader, SamplerRecord *table);
+static BOOL mapSamplers(id self, SEL _cmd, const char *shader, SamplerRecord *table) {
+    BOOL result = originalMapSamplers(self, _cmd, shader, table);
+    enum { kUsedSamplers = 0x6a, kTextureBindings = 0x112, kSamplerBindings = 0xf12, kConstants = 0x3b1a, kUnused = 0xff };
+    uint32_t used;
+    memcpy(&used, shader + kUsedSamplers, sizeof used);
+    for (int number = 0; number < kSamplers; number++) {
+        SamplerRecord *record = &table[number];
+        if (!(used >> number & 1) || record->count == kUnused || record->count > sizeof record->slots) continue;
+        for (int k = 0; k < record->count; k++) record->slots[k] = slotOf((const Binding *)(shader + kTextureBindings) + record->textures[k]);
+        uint64_t constant;
+        memcpy(&constant, shader + kConstants + number * sizeof constant, sizeof constant);
+        record->sampler = slotOf((const Binding *)(shader + kSamplerBindings) + number) | (constant ? kWrittenInShader : 0);
+    }
+    return result;
+}
+
+typedef uint32_t *(*SetUpSampler)(char *stage, uint8_t texture, uint8_t sampler, uintptr_t, const bool *isExtraTexture, const bool *isExtraSampler);
+static SetUpSampler originalSetUpArgument, originalSetUpConstant;
+static id (*currentTexture)(void *encoder, uint32_t stage, uint8_t texture, bool isExtra);
+static BOOL isIntegerCube(id<MTLTexture> texture) { return texture && isCube(texture) && holdsIntegers(texture.pixelFormat); }
+static void addColorKey(uint32_t *state) { state[3] |= 1u << 25; }  // ChromaKeyEnable
+
+static BOOL drawsIntegerCube(char *stage, uint8_t slot) {
     enum { kEncoder = 0x278, kStage = 0x240 };  // in the driver's SamplerStage, as in kTextureLookup
-    id<MTLTexture> texture = currentTexture(*(void **)(stage + kEncoder), *(uint32_t *)(stage + kStage), index, *isEmulated);
-    if (!texture || !isCube(texture) || !holdsIntegers(texture.pixelFormat)) return state;
-    const uint32_t kClamp = 2, kAddressModes = 0x1ff;
-    stayOnFace(state);
-    state[3] = (state[3] & ~kAddressModes) | kClamp << 6 | kClamp << 3 | kClamp;
+    return isIntegerCube(currentTexture(*(void **)(stage + kEncoder), *(uint32_t *)(stage + kStage), slot & ~kExtra, slot & kExtra));
+}
+static BOOL goesWithIntegerCube(char *stage, uint8_t texture, uint8_t sampler) {
+    enum { kTable = 0x248 };
+    const SamplerRecord *table = *(const SamplerRecord **)(stage + kTable);
+    for (int number = 0; number < kSamplers; number++) {
+        if (table[number].sampler != sampler) continue;
+        for (int k = 0; k < table[number].count; k++)
+            if (drawsIntegerCube(stage, table[number].slots[k])) return YES;
+    }
+    return drawsIntegerCube(stage, texture);
+}
+static uint32_t *withKeyForCubes(uint32_t *state, char *stage, uint8_t texture, uint8_t sampler) {
+    if (isNearest(state) && goesWithIntegerCube(stage, texture, sampler)) addColorKey(state);
     return state;
 }
-static uint32_t *setUpArgument(char *stage, uint8_t texture, uint8_t sampler, uintptr_t depth, const bool *isEmulated, const bool *isExtra) {
-    return withinFace(originalSetUpArgument(stage, texture, sampler, depth, isEmulated, isExtra), stage, texture, isEmulated);
+static uint8_t withFlag(uint8_t slot, const bool *isExtra) { return slot | (*isExtra ? kExtra : 0); }
+static uint32_t *setUpArgument(char *stage, uint8_t texture, uint8_t sampler, uintptr_t isInteger, const bool *isExtraTexture, const bool *isExtraSampler) {
+    uint32_t *state = originalSetUpArgument(stage, texture, sampler, isInteger, isExtraTexture, isExtraSampler);
+    return withKeyForCubes(state, stage, withFlag(texture, isExtraTexture), withFlag(sampler, isExtraSampler));
 }
-static uint32_t *setUpConstant(char *stage, uint8_t texture, uint8_t sampler, uintptr_t constant, const bool *isEmulated, const bool *isExtra) {
-    return withinFace(originalSetUpConstant(stage, texture, sampler, constant, isEmulated, isExtra), stage, texture, isEmulated);
+static uint32_t *setUpConstant(char *stage, uint8_t texture, uint8_t sampler, uintptr_t constant, const bool *isExtraTexture, const bool *isExtraSampler) {
+    uint32_t *state = originalSetUpConstant(stage, texture, sampler, constant, isExtraTexture, isExtraSampler);
+    return withKeyForCubes(state, stage, withFlag(texture, isExtraTexture), withFlag(sampler, isExtraSampler) | kWrittenInShader);
 }
 
 static BOOL fixIntegerCubes(void) {
@@ -80,6 +118,8 @@ static BOOL fixIntegerCubes(void) {
     currentTexture = (void *)(distance + sizeof(int32_t) + *(int32_t *)distance);
     originalSetUpArgument = (SetUpSampler)argument;
     originalSetUpConstant = (SetUpSampler)constant;
+    if (definesMethod("MTLIGRenderPipelineState", "generateSamplerToTextureMap:table:"))
+        originalMapSamplers = (void *)replaceMethod("MTLIGRenderPipelineState", "generateSamplerToTextureMap:table:", (IMP)mapSamplers);
     __atomic_store_n(argumentPointer, (void *)setUpArgument, __ATOMIC_RELEASE);
     __atomic_store_n(constantPointer, (void *)setUpConstant, __ATOMIC_RELEASE);
     return YES;
@@ -103,7 +143,6 @@ static void limitLodArrays(const char *encoder, const char *selector) {
     typedef const id __unsafe_unretained *Samplers;
     void (*original)(id, SEL, Samplers, const float *, const float *, NSRange) = (void *)method_getImplementation(method);
     method_setImplementation(method, imp_implementationWithBlock(^(id self, Samplers samplers, const float *mins, const float *maxs, NSRange range) {
-        enum { kSamplers = 16 };
         float limitedMins[kSamplers], limitedMaxs[kSamplers];
         if (!mins || !maxs || range.length > kSamplers) return original(self, _cmd, samplers, mins, maxs, range);
         for (NSUInteger i = 0; i < range.length; i++) limitedMins[i] = limitedLod(mins[i]), limitedMaxs[i] = limitedLod(maxs[i]);
@@ -125,6 +164,8 @@ static void limitEncoderLods(void) {
 // it. ../tools/redirect_calls.py makes the driver call it through a pointer. (s50, s51)
 // For a kernel's integer cube it makes the sampler clamp and sets its color key, but in the sampler object itself, so all later passes got that,
 // too. It only reads the object's memory otherwise, so it gets a copy. (i140)
+// It sets the key only if the kernel's first texture is that cube: of the textures that go with the sampler it looks at as many as there are, not
+// at those. So the copy has the key already. IntelTextureAtomics makes the kernel say which ones they are. (i143)
 typedef struct {
     ptrdiff_t heapOffset;  // of the state heap in tagCHALCommandPacket
     size_t length;
@@ -142,10 +183,19 @@ typedef void (*PatchSampler)(void *, const void *, const SamplerArgument *, void
 static PatchSampler originalPatchSampler;
 enum { kSamplerObjectSize = 72 };
 
+static BOOL samplesIntegerCube(const void *patchInfo, const void *const *textures) {
+    enum { kTexturesOfSampler = 0x30 };  // in tagArgumentPatchInfo, a bit for each
+    for (uint32_t left = *(const uint32_t *)((const char *)patchInfo + kTexturesOfSampler); left; left &= left - 1) {
+        if (isIntegerCube((__bridge id<MTLTexture>)textures[__builtin_ctz(left)])) return YES;
+    }
+    return NO;
+}
+
 static void patchSampler(void *context, const void *patchInfo, const SamplerArgument *argument, void *packet, const void *textures) {
     void *sampler = argument ? argument->sampler : NULL;
     _Alignas(16) char object[kSamplerObjectSize];
     if (sampler) memcpy(object, sampler, sizeof object);
+    if (sampler && textures && samplesIntegerCube(patchInfo, textures)) addColorKey(samplerState(object));
     const SamplerArgument copy = sampler ? (SamplerArgument){object, argument->minLod, argument->maxLod} : (SamplerArgument){0};
     originalPatchSampler(context, patchInfo, &copy, packet, textures);
     char *heap = packet ? *(char **)((char *)packet + known->heapOffset) : NULL;
