@@ -969,6 +969,41 @@ static unsigned vertexBufferWrites(std::string &s) {
     return changed;
 }
 
+// ---- buffer textures of an array read at one place in vertex functions ---------------------------------------------------
+// iCBE fails where a vertex function reads two buffer textures that an array's index names (`LOAD r, r48, t[r59.x], 1D`) at the same place:
+// `t[pick].read(at)` and `t[pick + 1].read(at)`, and since i135's fix `t[0]` and `t[1]` next to a picked one (i145). Each further read gets a copy of the
+// place that iCBE doesn't see through: bits flipped and flipped back, others for each copy, since it would join equal ones.
+static unsigned separateBufferPlaces(std::string &s) {
+    static const std::string kPicked = " t[";
+    enum { kFlippedBits = 0x55550000 };
+    const bool isVertex = s.find("\tVERTEXSHADER ") != std::string::npos || s.find("\tDOMAINSHADER ") != std::string::npos;
+    if (disabled("INTEL_BUFFER_PLACE_FIX") || !isVertex || s.find(", BUFFER,") == std::string::npos) return 0;
+    unsigned long last = 0;
+    if (sscanf(s.c_str() + std::min(s.find("DCL_TEMPS r0..r"), s.size()), "DCL_TEMPS r0..r%lu", &last) != 1) return 0;
+    std::vector<std::string> out;
+    std::set<std::string> places;
+    unsigned separated = 0;
+    for (std::string &line : splitLines(s)) {
+        std::string opcode;
+        const std::vector<std::string> ops = instructionOperands(line, &opcode);
+        const bool isPickedRead = opcode == "LOAD" && ops.size() == 4 && !ops[2].compare(0, kPicked.size(), kPicked) && ops[3] == " 1D";
+        const std::string place = isPickedRead ? operandRegister(ops[1]) : "";
+        if (!place.empty() && ops[1] == " " + place && !places.insert(place).second) {
+            const std::string flipped = "r" + std::to_string(++last) + ".x", copy = "r" + std::to_string(++last), bits = std::to_string(kFlippedBits + separated);
+            out.push_back("\tXOR " + flipped + ", " + place + ".x, " + bits + ";");
+            out.push_back("\tXOR " + copy + ".x, " + flipped + ", " + bits + ";");
+            out.push_back("\tMOV " + copy + ".w, " + place + ".w;");
+            line = "\tLOAD " + ops[0].substr(ops[0].find_first_not_of(' ')) + ", " + copy + "," + ops[2] + "," + ops[3] + ";";
+            separated++;
+        }
+        out.push_back(line);
+    }
+    if (!separated) return 0;
+    s = joinLines(out);
+    declareTemporariesUpTo(s, last);
+    return separated;
+}
+
 // ---- vertex attributes with 10 + 10 + 10 + 2 bits ------------------------------------------------------------------------
 // The GPU can't fetch these signed: iCBE's code extends the signs, of the inputs that the plugin names. The plugin takes attribute n for
 // input n, but the inputs are the attributes that the shader uses, in the order it declares them: another input got the signs (i128).
@@ -2177,6 +2212,7 @@ static const IGILTextFix kIGILTextFixes[] = {
     {writesToArraysOfCubes, "%u cube(s) of an array that a kernel writes declared as 2D arrays"},
     {markFlatCubesOfArgumentBuffers, "%u cube(s) of an argument buffer that a kernel reads marked as such"},
     {vertexBufferWrites, "%u buffer texture(s) written in a vertex function declared as 1D"},
+    {separateBufferPlaces, "%u read(s) of a buffer texture of an array given a place of their own"},
     {storedConstantVectors, "%u vector(s) of constants that a vertex function stores given a lane that isn't one"},
     {highHalvesOfSmallProducts, "%u product(s) with a small constant given their high half"},
     {privateMemoryByAddress, "%u access(es) to private memory done by byte address"},
