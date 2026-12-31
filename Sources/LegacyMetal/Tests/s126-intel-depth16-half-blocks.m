@@ -3,12 +3,13 @@
 // HiZ holds the byte 0xfe. In a texture whose height leaves one or two rows over, those were tested against what the memory held before. Fix:
 // LegacyMetalCompat/IntelTextures.m and IntelDepthCopies.m. Checks: textures of 13 to 16 rows, cleared or filled by a copy, then one draw that
 // passes or fails everywhere; in memory of a heap filled with a byte before the first pass, or after it, one slice or the last of three, and
-// textures without a heap. Only for Intel GPUs, and several slices only on Ivy Bridge: a Haswell GPU hung on such leftovers. Argument: GPU name.
+// textures without a heap. Only for Intel GPUs. Textures that had a pass before, Depth32Float_Stencil8 and the byte 0xfe are only
+// for Ivy Bridge: a Haswell GPU hung soon after the first of these. Argument: GPU name.
 #import "repro.h"
 
 enum { kBytesPerRow = 256, kMostRows = 16, kUntilReused = 600 };
 static const float kBefore = 0.75f;
-static const uint8_t kFillings[] = {0x05, 0x46, 0x7d, 0xfe, 0xff};  // HiZ that says nearer, two kinds of it, one that 32-bit draws leave, and one that says nothing
+static const uint8_t kFillings[] = {0x05, 0x46, 0x7d, 0xff, 0xfe};  // HiZ that says nearer, two kinds of it, one that says nothing, and one that 32-bit draws leave
 static NSString *const kSource =
     @"#include <metal_stdlib>\nusing namespace metal;\n"
     "vertex float4 full(uint i [[vertex_id]], constant float &z [[buffer(0)]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, z, 1); }\n";
@@ -109,7 +110,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (!dev) return SKIP(bug, "no such GPU");
     const char *name = dev.name.UTF8String;
     if (![dev.name containsString:@"Intel"]) return SKIP(bug, "%s: leftovers in the coarse depth can hang a GPU, this is only for Intel ones", name);
-    const NSUInteger mostSlices = [dev.name containsString:@"HD Graphics 4000"] ? 3 : 1;
+    const BOOL isIvyBridge = [dev.name containsString:@"HD Graphics 4000"];
     NSError *error = nil;
     id<MTLLibrary> library = [dev newLibraryWithSource:kSource options:nil error:&error];
     if (!library) return FAIL(bug, "%s: %s", name, error.localizedDescription.UTF8String);
@@ -122,9 +123,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     Format formats[] = {{MTLPixelFormatDepth16Unorm, "Depth16Unorm", 2, nil}, {MTLPixelFormatDepth32Float, "Depth32Float", 4, nil},
                         {MTLPixelFormatDepth32Float_Stencil8, "Depth32Float_Stencil8", 4, nil}};
-    enum { kFormats = sizeof formats / sizeof *formats };
+    const int formatCount = isIvyBridge ? 3 : 2;
     int inHeaps = 0;
-    for (int f = 0; f < kFormats; f++) {
+    for (int f = 0; f < formatCount; f++) {
         Format *format = &formats[f];
         MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
         p.vertexFunction = [library newFunctionWithName:@"full"], p.depthAttachmentPixelFormat = format->format;
@@ -132,9 +133,9 @@ int main(int argc, char **argv) { @autoreleasepool {
         format->pipeline = [dev newRenderPipelineStateWithDescriptor:p error:&error];
         if (!format->pipeline) return FAIL(bug, "%s: %s", name, error.localizedDescription.UTF8String);
         id<MTLBuffer> before = filledTexels(dev, format, kBefore);
-        for (NSUInteger height = 13; height <= kMostRows; height++) for (NSUInteger width = 24; width <= 27; width += 3) for (NSUInteger slices = 1; slices <= mostSlices; slices += 2)
-        for (int isCopied = 0; isCopied < 2; isCopied++) for (int i = 0; i < kDrawCount; i++) for (size_t b = 0; b < sizeof kFillings; b++)
-        for (int isUsed = 0; isUsed <= (slices == 1); isUsed++) @autoreleasepool {
+        for (NSUInteger height = 13; height <= kMostRows; height++) for (NSUInteger width = 24; width <= 27; width += 3) for (NSUInteger slices = 1; slices <= 3; slices += 2)
+        for (int isCopied = 0; isCopied < 2; isCopied++) for (int i = 0; i < kDrawCount; i++) for (size_t b = 0; b < sizeof kFillings - !isIvyBridge; b++)
+        for (int isUsed = 0; isUsed <= (isIvyBridge && slices == 1); isUsed++) @autoreleasepool {
             const Case c = {width, height, slices, isCopied, &kDraws[i]};
             id<MTLHeap> heap;
             id<MTLTexture> texture = textureInFilledMemory(queue, descriptorOf(format, &c), kFillings[b], isUsed, &heap);
@@ -151,5 +152,5 @@ int main(int argc, char **argv) { @autoreleasepool {
                                    c.isCopied ? "filled by a copy" : "cleared", wrong.UTF8String);
         }
     }
-    return PASS(bug, "%s: %d depth textures in heaps and %d others are tested against their depth in all rows", name, inHeaps, kFormats * kUntilReused);
+    return PASS(bug, "%s: %d depth textures in heaps and %d others are tested against their depth in all rows", name, inHeaps, formatCount * kUntilReused);
 }}
