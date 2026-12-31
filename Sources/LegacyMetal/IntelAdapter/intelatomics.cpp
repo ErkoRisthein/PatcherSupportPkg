@@ -3562,6 +3562,67 @@ static bool pointsNowhere(LLVMValueRef v);
 template <typename Visit>
 static void eachSource(LLVMValueRef v, Visit visit);
 }  // namespace choices
+// After a branch a variable may pick from what was chosen in it, as in `s = &g.a; if (c) s = &g.b; s->list[i]`, and a loop may choose anew each time. The variable's number
+// isn't known in the branch, so all are loaded after it, and the one that the branch has numbered is taken. That takes starts and steps that are known there.
+class NumberedWays {
+public:
+    enum { kMost = 16 };
+    struct Way { LLVMValueRef start; std::vector<LLVMValueRef> steps; };  // the last step first
+    std::vector<Way> ways;
+
+    bool find(LLVMValueRef address, const std::vector<LLVMValueRef> &steps) { return findFrom(address, steps, false); }
+    LLVMValueRef numberOf(LLVMBuilderRef b, LLVMValueRef address) { return numberFrom(b, address, stepsAt.at(address)); }  // of the way that `address` took
+    static bool isConstantStep(LLVMValueRef step) {
+        for (int i = 1, n = LLVMIsAGetElementPtrInst(step) ? LLVMGetNumOperands(step) : 0; i < n; i++)
+            if (!LLVMIsAConstant(LLVMGetOperand(step, i))) return false;
+        return true;
+    }
+
+private:
+    std::map<LLVMValueRef, std::vector<LLVMValueRef>> stepsAt;  // after each choice
+    std::map<LLVMValueRef, LLVMValueRef> numbers;  // of choices
+
+    static LLVMValueRef walk(LLVMValueRef address, std::vector<LLVMValueRef> &steps) {
+        for (; choices::isStep(address); address = LLVMGetOperand(address, 0)) steps.push_back(address);
+        return address;
+    }
+    size_t indexOf(LLVMValueRef start, const std::vector<LLVMValueRef> &steps) const {
+        return std::find_if(ways.begin(), ways.end(), [&](const Way &way) { return way.start == start && way.steps == steps; }) - ways.begin();
+    }
+    bool findFrom(LLVMValueRef address, std::vector<LLVMValueRef> steps, bool isBeforeBranch) {
+        const size_t known = steps.size();
+        address = walk(address, steps);
+        if (isBeforeBranch && !std::all_of(steps.begin() + known, steps.end(), isConstantStep)) return false;
+        if (!choices::isChoice(address)) {
+            if (indexOf(address, steps) == ways.size()) ways.push_back({address, steps});
+            return LLVMIsAArgument(address) && ways.size() <= kMost;
+        }
+        const auto [seen, isNew] = stepsAt.emplace(address, steps);
+        if (!isNew) return seen->second == steps;  // a loop that takes further steps has no end of ways
+        bool isFound = true;
+        choices::eachSource(address, [&](LLVMValueRef source) { isFound = isFound && findFrom(source, steps, isBeforeBranch || LLVMIsAPHINode(address)); });
+        return isFound;
+    }
+    LLVMValueRef numberFrom(LLVMBuilderRef b, LLVMValueRef address, std::vector<LLVMValueRef> steps) {
+        LLVMTypeRef i32 = LLVMInt32TypeInContext(LLVMGetTypeContext(LLVMTypeOf(address)));
+        address = walk(address, steps);
+        if (!choices::isChoice(address)) return LLVMConstInt(i32, indexOf(address, steps), 0);
+        if (const auto known = numbers.find(address); known != numbers.end()) return known->second;
+        if (LLVMIsASelectInst(address)) {
+            LLVMValueRef first = numberFrom(b, LLVMGetOperand(address, 1), steps), second = numberFrom(b, LLVMGetOperand(address, 2), steps);
+            LLVMPositionBuilderBefore(b, address);
+            return numbers[address] = LLVMBuildSelect(b, LLVMGetOperand(address, 0), first, second, "");
+        }
+        LLVMPositionBuilderBefore(b, address);
+        LLVMValueRef phi = numbers[address] = LLVMBuildPhi(b, i32, "");  // known before its sources: a loop comes back to it
+        for (unsigned i = 0, n = LLVMCountIncoming(address); i < n; i++) {
+            LLVMBasicBlockRef from = LLVMGetIncomingBlock(address, i);
+            LLVMValueRef number = numberFrom(b, LLVMGetIncomingValue(address, i), steps);
+            LLVMAddIncoming(phi, &number, &from, 1);
+        }
+        return phi;
+    }
+};
 class ChosenMember {
 public:
     ChosenMember(LLVMBuilderRef builder, LLVMValueRef load) : b(builder), load(load) {}
@@ -3575,27 +3636,37 @@ public:
     }
 
 private:
-    enum { kMostMembers = 16, kDeepest = 32, kIntEQ = 32 };
-    struct Way { LLVMValueRef start; std::vector<LLVMValueRef> steps; };  // the last step first
+    enum { kMostMembers = NumberedWays::kMost, kDeepest = 32, kIntEQ = 32 };
     LLVMBuilderRef b;
     LLVMValueRef load;
 
-    static bool isConstantStep(LLVMValueRef step) {
-        for (int i = 1, n = LLVMIsAGetElementPtrInst(step) ? LLVMGetNumOperands(step) : 0; i < n; i++)
-            if (!LLVMIsAConstant(LLVMGetOperand(step, i))) return false;
-        return true;
+    static bool isInLoop(LLVMValueRef phi) {
+        std::vector<LLVMValueRef> open = {phi};
+        std::set<LLVMValueRef> seen;
+        while (!open.empty()) {
+            LLVMValueRef v = open.back();
+            open.pop_back();
+            if (!choices::isChoice(v) && !choices::isStep(v)) continue;
+            bool isBack = false;
+            choices::eachSource(v, [&](LLVMValueRef source) {
+                isBack |= source == phi;
+                if (seen.insert(source).second) open.push_back(source);
+            });
+            if (isBack) return true;
+        }
+        return false;
     }
     static bool isKnownAt(LLVMValueRef address, bool isFixed, unsigned depth, unsigned &found) {  // isFixed: a block before it can take the same steps
         if (depth > kDeepest) return false;  // a loop's
         if (choices::isStep(address)) {
             const bool isLast = !leadsToChoice(address);
-            return isLast ? ++found <= kMostMembers : isKnownAt(LLVMGetOperand(address, 0), isFixed && isConstantStep(address), depth + 1, found);
+            return isLast ? ++found <= kMostMembers : isKnownAt(LLVMGetOperand(address, 0), isFixed && NumberedWays::isConstantStep(address), depth + 1, found);
         }
         if (LLVMIsASelectInst(address)) return isKnownAt(LLVMGetOperand(address, 1), isFixed, depth + 1, found) && isKnownAt(LLVMGetOperand(address, 2), isFixed, depth + 1, found);
         if (!LLVMIsAPHINode(address)) return ++found <= kMostMembers;
-        if (!isFixed) {  // unless it can be numbered, it is loaded there as it is, for the round after its argument buffers got hidden
-            std::vector<Way> ways;
-            found += findWays(address, {}, false, ways) ? (unsigned)ways.size() : 1;
+        if (!isFixed || isInLoop(address)) {  // unless it can be numbered, it is loaded there as it is, for the round after its argument buffers got hidden
+            NumberedWays numbered;
+            found += numbered.find(address, {}) ? (unsigned)numbered.ways.size() : 1;
             return found <= kMostMembers;
         }
         for (unsigned i = 0, n = LLVMCountIncoming(address); i < n; i++)
@@ -3614,9 +3685,9 @@ private:
             LLVMPositionBuilderBefore(b, before);
             return LLVMBuildSelect(b, LLVMGetOperand(address, 0), first, second, "");
         }
-        if (LLVMIsAPHINode(address) && !std::all_of(steps.begin(), steps.end(), isConstantStep)) {
-            std::vector<Way> ways;
-            return findWays(address, steps, false, ways) ? valueByNumber(address, ways, before) : loadAfter(steps, address, before);
+        if (LLVMIsAPHINode(address) && (!std::all_of(steps.begin(), steps.end(), NumberedWays::isConstantStep) || isInLoop(address))) {
+            NumberedWays numbered;
+            return numbered.find(address, steps) ? valueByNumber(address, numbered, before) : loadAfter(steps, address, before);
         }
         if (LLVMIsAPHINode(address)) {
             LLVMPositionBuilderBefore(b, address);
@@ -3631,45 +3702,10 @@ private:
         }
         return choices::pointsNowhere(address) ? LLVMGetUndef(LLVMTypeOf(load)) : loadAfter(steps, address, before);
     }
-    // After a branch a variable may pick from what was chosen in it, as in `s = &g.a; if (c) s = &g.b; s->list[i]`. Its number isn't known in the branch, so all are loaded
-    // after it, and the one that the branch has numbered is taken. That takes starts and steps that are known there.
-    static bool findWays(LLVMValueRef address, std::vector<LLVMValueRef> steps, bool isBeforeBranch, std::vector<Way> &ways, unsigned depth = 0) {
-        for (; choices::isStep(address); address = LLVMGetOperand(address, 0)) {
-            if (isBeforeBranch && !isConstantStep(address)) return false;
-            steps.push_back(address);
-        }
-        if (!choices::isChoice(address)) {
-            ways.push_back({address, steps});
-            return LLVMIsAArgument(address) && ways.size() <= kMostMembers;
-        }
-        bool isFound = depth < kDeepest;
-        choices::eachSource(address, [&](LLVMValueRef source) { isFound = isFound && findWays(source, steps, isBeforeBranch || LLVMIsAPHINode(address), ways, depth + 1); });
-        return isFound;
-    }
-    LLVMValueRef numberOf(LLVMValueRef address, unsigned &next) {  // among the ways, in the same order
-        LLVMTypeRef i32 = LLVMInt32TypeInContext(LLVMGetTypeContext(LLVMTypeOf(load)));
-        while (choices::isStep(address)) address = LLVMGetOperand(address, 0);
-        if (!choices::isChoice(address)) return LLVMConstInt(i32, next++, 0);
-        if (LLVMIsASelectInst(address)) {
-            LLVMValueRef first = numberOf(LLVMGetOperand(address, 1), next), second = numberOf(LLVMGetOperand(address, 2), next);
-            LLVMPositionBuilderBefore(b, address);
-            return LLVMBuildSelect(b, LLVMGetOperand(address, 0), first, second, "");
-        }
-        LLVMPositionBuilderBefore(b, address);
-        LLVMValueRef phi = LLVMBuildPhi(b, i32, "");
-        std::map<LLVMBasicBlockRef, LLVMValueRef> numberFrom;
-        for (unsigned i = 0, n = LLVMCountIncoming(address); i < n; i++) {
-            LLVMBasicBlockRef from = LLVMGetIncomingBlock(address, i);
-            LLVMValueRef number = numberOf(LLVMGetIncomingValue(address, i), next);
-            LLVMAddIncoming(phi, &numberFrom.emplace(from, number).first->second, &from, 1);
-        }
-        return phi;
-    }
-    LLVMValueRef valueByNumber(LLVMValueRef address, const std::vector<Way> &ways, LLVMValueRef before) {
-        unsigned next = 0;
-        LLVMValueRef number = numberOf(address, next), value = nullptr;
-        for (unsigned k = 0; k < ways.size(); k++) {
-            LLVMValueRef one = loadAfter(ways[k].steps, ways[k].start, before);
+    LLVMValueRef valueByNumber(LLVMValueRef address, NumberedWays &numbered, LLVMValueRef before) {
+        LLVMValueRef number = numbered.numberOf(b, address), value = nullptr;
+        for (unsigned k = 0; k < numbered.ways.size(); k++) {
+            LLVMValueRef one = loadAfter(numbered.ways[k].steps, numbered.ways[k].start, before);
             value = value ? LLVMBuildSelect(b, LLVMBuildICmp(b, kIntEQ, number, LLVMConstInt(LLVMTypeOf(number), k, 0), ""), one, value, "") : one;
         }
         return value;
