@@ -125,6 +125,7 @@ int main(int argc, char **argv) { @autoreleasepool {
                 const MTLSizeAndAlign need = [dev heapTextureSizeAndAlignWithDescriptor:d];
                 MTLHeapDescriptor *h = [MTLHeapDescriptor new];
                 h.size = need.size * 2 + 4 * need.align, h.storageMode = c->storage;
+                h.hazardTrackingMode = MTLHazardTrackingModeTracked;  // the passes below follow each other
                 heap = [dev newHeapWithDescriptor:h];
                 (void)[heap newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
             }
