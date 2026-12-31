@@ -1,9 +1,10 @@
 // Intel's compiler builds the message that reads a sample of a multisampled texture in a vertex function with the wrong header: the texel's sample table instead of the
 // thread's own. In a branch only one of the two vertices of a thread may have fetched a table; the other's register holds what the thread before left there, which the sampler
-// takes for texel offsets and a channel mask. From the second draw on, vertices got 0 or garbage. The same shaders without a branch are right.
+// takes for texel offsets and a channel mask. From the second draw on, vertices got 0 or garbage. Without a branch the same happens, more rarely: a fetched table fills only a
+// part of the register. What the threads before leave there is luck, so another draw goes first here that leaves the bits of a channel mask in nearly all registers.
 #import "repro.h"
 
-enum { kElements = 3, kWidth = 8, kHeight = 8, kSamples = 4, kVertices = 64, kDraws = 40, kValue = 1000 };
+enum { kElements = 3, kWidth = 8, kHeight = 8, kSamples = 4, kVertices = 64, kDraws = 40, kValue = 1000, kFillers = 4096, kRegisters = 48, kChannelMask = 0xf000 };
 typedef struct { const char *name, *body; } Way;
 #define PARAMETERS "array<texture2d_ms<uint>, 3> t, uint2 at, uint s, uint e"
 static const Way kWays[] = {
@@ -38,6 +39,36 @@ static id<MTLRenderPipelineState> pipelineOf(id<MTLDevice> device, Way way, NSEr
     d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     return library ? [device newRenderPipelineStateWithDescriptor:d error:error] : nil;
 }
+typedef struct { id<MTLRenderPipelineState> pipeline; id<MTLBuffer> values, out; } Filler;
+// A vertex function with nearly all registers in use at once: the store between the loads and their use keeps the loads together.
+static NSString *fillerSource(void) {
+    NSMutableString *loads = [NSMutableString string], *uses = [NSMutableString string];
+    for (int r = 0; r < kRegisters; r++) {
+        [loads appendFormat:@"uint4 r%d = values[%d + (i & 1)]; ", r, r];
+        [uses appendFormat:@"sum = (sum ^ r%d) * 3 + (sum >> 5); ", r * 7 % kRegisters];
+    }
+    return [NSString stringWithFormat:@"%@#include <metal_stdlib>\nusing namespace metal;\nstruct Out { float4 p [[position]]; float size [[point_size]]; };\n"
+        "vertex Out fill(uint i [[vertex_id]], device uint4 *values [[buffer(0)]], device uint4 *out [[buffer(1)]]) {\n"
+        "    %@\n    out[i & 63] = i; uint4 sum = 0;\n    %@\n    return {float4(0, 0, all(sum == 12345) ? 0.5 : 0, 1), 1}; }\n"
+        "fragment float4 white() { return 1; }\n", reproUniqueComment(), loads, uses];
+}
+static Filler fillerOf(id<MTLDevice> device, NSError **error) {
+    id<MTLLibrary> library = [device newLibraryWithSource:fillerSource() options:nil error:error];
+    if (!library) return (Filler){0};
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [library newFunctionWithName:@"fill"], d.fragmentFunction = [library newFunctionWithName:@"white"];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    Filler filler = {[device newRenderPipelineStateWithDescriptor:d error:error], [device newBufferWithLength:(kRegisters + 1) * 16 options:MTLResourceStorageModeShared],
+        [device newBufferWithLength:64 * 16 options:MTLResourceStorageModeShared]};
+    uint32_t *values = filler.values.contents;
+    for (int r = 0; r <= kRegisters; r++) values[r * 4 + 2] = kChannelMask;
+    return filler;
+}
+static void drawFiller(id<MTLRenderCommandEncoder> e, Filler filler) {
+    [e setRenderPipelineState:filler.pipeline];
+    [e setVertexBuffer:filler.values offset:0 atIndex:0], [e setVertexBuffer:filler.out offset:0 atIndex:1];
+    [e drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:kFillers];
+}
 static unsigned wrongVertices(const uint32_t *values, NSString **first) {
     unsigned wrong = 0;
     for (uint32_t i = 0; i < kVertices; i++) {
@@ -46,7 +77,7 @@ static unsigned wrongVertices(const uint32_t *values, NSString **first) {
     }
     return wrong;
 }
-static NSString *faultOf(id<MTLCommandQueue> queue, NSArray<id<MTLTexture>> *textures, Way way) {
+static NSString *faultOf(id<MTLCommandQueue> queue, NSArray<id<MTLTexture>> *textures, Filler filler, Way way) {
     id<MTLDevice> device = queue.device;
     NSError *error = nil;
     id<MTLRenderPipelineState> pipeline = pipelineOf(device, way, &error);
@@ -61,6 +92,7 @@ static NSString *faultOf(id<MTLCommandQueue> queue, NSArray<id<MTLTexture>> *tex
         id<MTLBuffer> out = [device newBufferWithLength:kVertices * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLCommandBuffer> commands = [queue commandBuffer];
         id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
+        drawFiller(e, filler);
         [e setRenderPipelineState:pipeline];
         for (NSUInteger k = 0; k < textures.count; k++) [e setVertexTexture:textures[k] atIndex:k];
         [e setVertexBuffer:out offset:0 atIndex:0];
@@ -88,10 +120,13 @@ int main(int argc, char **argv) {
         for (NSUInteger k = 0; k < kElements; k++) [textures addObject:clearedTexture(commands, k)];
         [commands commit];
         [commands waitUntilCompleted];
+        NSError *error = nil;
+        Filler filler = fillerOf(device, &error);
+        if (!filler.pipeline) return FAIL(bug, "%s: the first draw's shader doesn't build: %s", device.name.UTF8String, error.localizedDescription.UTF8String);
         const unsigned count = sizeof kWays / sizeof *kWays;
         NSMutableArray<NSString *> *faults = [NSMutableArray array];
         for (unsigned k = 0; k < count; k++) {
-            NSString *fault = faultOf(queue, textures, kWays[k]);
+            NSString *fault = faultOf(queue, textures, filler, kWays[k]);
             if (fault) [faults addObject:fault];
             if (fault && getenv("SHOW")) printf("%s\n", fault.UTF8String);
         }
