@@ -2,8 +2,9 @@
 // don't know the format, stayed for elements of arrays of textures (array<texture2d<float, access::write>, 3>) and for textures that a condition picks.
 // Fix: GeForceAIRCompat NVAIR_TEXTURE_LEVELS and LegacyMetalCompat, item 116.
 // Checks in kernels and a fragment function: every texel of every level of 2D, 2D array, 3D and cube textures in arrays, at a place that is known and at
-// one that differs per thread, of textures picked by conditions, and of elements with different numbers of levels, where a level that an element
-// doesn't have isn't written; and read_write arrays whose elements have different formats. Argument: GPU name (default: NVIDIA).
+// one that differs per thread, of arrays passed by value or copied, of textures picked by conditions, and of elements with different numbers of levels, where a level that an element
+// doesn't have isn't written; and read_write arrays whose elements have different formats; all with the textures at three places, up to the last index, 127.
+// Argument: GPU name (default: NVIDIA).
 #import "repro.h"
 
 static const char *const kBug = "n108-kepler-levels-of-array-elements";
@@ -33,6 +34,16 @@ static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace meta
     "vertex float4 whole(uint v [[vertex_id]]) { return float4(float2((v << 1) & 2, v & 2) * 2 - 1, 0, 1); }\n"
     "fragment void flatDrawn(array<texture2d<float, access::write>, 3> t [[texture(2)]], constant uint &two [[buffer(3)]], float4 at [[position]]) {\n"
     "    const uint3 p = uint3(at.x, uint(at.y) % 16, uint(at.y) / 16); const uint e = p.z / two * 2 + p.z % two; EACH_LEVEL t[e].write(value(e, l, uint3(p.xy, 0)), p.xy, l); }\n"
+    // by value, or copied into a variable
+    "typedef array<texture2d<float, access::write>, 3> Flat;\n"
+    "typedef array<texture2d<float, access::read_write>, 3> Turned;\n"
+    "static void writeAll(Flat t, uint e, uint3 p) { EACH_LEVEL t[e].write(value(e, l, uint3(p.xy, 0)), p.xy, l); }\n"
+    "static void turnAll(Turned t, uint e, uint3 p) { for (uint l = 0; l < t[e].get_num_mip_levels(); l++) if (all(p.xy < (16u >> l))) t[e].write(1 - t[e].read(p.xy, l), p.xy, l); }\n"
+    "KERNEL(flatByValue, Flat t [[texture(2)]]) { writeAll(t, p.z / two * 2 + p.z % two, p); }\n"
+    "KERNEL(flatCopied, Flat u [[texture(2)]]) { const Flat t = u; const uint e = p.z / two * 2 + p.z % two; EACH_LEVEL t[e].write(value(e, l, uint3(p.xy, 0)), p.xy, l); }\n"
+    "KERNEL(turnByValue, Turned t [[texture(2)]]) { turnAll(t, p.z / two * 2 + p.z % two, p); }\n"
+    "fragment void flatByValueDrawn(Flat t [[texture(2)]], constant uint &two [[buffer(3)]], float4 at [[position]]) {\n"
+    "    const uint3 p = uint3(at.x, uint(at.y) % 16, uint(at.y) / 16); writeAll(t, p.z / two * 2 + p.z % two, p); }\n"
     // 1 - what's there, at each level
     "KERNEL(turnPicked, array<texture2d<float, access::read_write>, 3> t [[texture(2)]]) {\n"
     "    const uint e = p.z / two * 2 + p.z % two; for (uint l = 0; l < t[e].get_num_mip_levels(); l++) if (all(p.xy < (16u >> l))) t[e].write(1 - t[e].read(p.xy, l), p.xy, l); }\n"
@@ -58,10 +69,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (!dev) return SKIP(kBug, "no such GPU");
     const char *gpu = dev.name.UTF8String;
     NSError *err = nil;
-    id<MTLLibrary> lib = [dev newLibraryWithSource:kSource options:nil error:&err];
-    if (!lib) return FAIL(kBug, "%s: %s", gpu, err.localizedDescription.UTF8String);
     id<MTLCommandQueue> queue = [dev newCommandQueue];
     const Case cases[] = {
+        {@"flatByValue", MTLTextureType2D, 1}, {@"flatCopied", MTLTextureType2D, 1}, {@"turnByValue", MTLTextureType2D, 1}, {@"flatByValueDrawn", MTLTextureType2D, 1},
         {@"flatPicked", MTLTextureType2D, 1}, {@"flatFixed", MTLTextureType2D, 1}, {@"flatChosen", MTLTextureType2D, 1}, {@"flatEither", MTLTextureType2D, 1},
         {@"flatRotated", MTLTextureType2D, 1}, {@"flatNonuniform", MTLTextureType2D, 1}, {@"turnChosen", MTLTextureType2D, 1}, {@"turnMixed", MTLTextureType2D, 1}, {@"flatLoop", MTLTextureType2D, 1}, {@"flatDrawn", MTLTextureType2D, 1},
         {@"layersPicked", MTLTextureType2DArray, 3}, {@"cubesPicked", MTLTextureTypeCube, 6}, {@"deepPicked", MTLTextureType3D, kSide}, {@"turnPicked", MTLTextureType2D, 1}, {@"turnFirst", MTLTextureType2D, 1}, {@"turnFixed", MTLTextureType2D, 1},
@@ -71,8 +81,19 @@ int main(int argc, char **argv) { @autoreleasepool {
     const NSUInteger levelsOf[kElements] = {kMostLevels, 3, kMostLevels};
     NSMutableString *failures = [NSMutableString string];
     unsigned checked = 0;
-    for (size_t k = 0; k < sizeof cases / sizeof *cases; k++) {
-        const Case c = cases[k];
+    static const NSUInteger kFirsts[] = {2, 62, 125};  // where the textures are bound: Metal has 128 places, and the fix's table first had 64
+    const size_t caseCount = sizeof cases / sizeof *cases;
+    id<MTLLibrary> lib = nil;
+    for (size_t k = 0; k < caseCount * (sizeof kFirsts / sizeof *kFirsts); k++) {
+        const Case c = cases[k % caseCount];
+        const NSUInteger firstIndex = kFirsts[k / caseCount];
+        if (k % caseCount == 0) {
+            NSString *source = kSource;
+            for (NSUInteger e = kElements; e-- > 0;)
+                source = [source stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"[[texture(%lu)]]", 2 + e] withString:[NSString stringWithFormat:@"[[texture(%lu)]]", firstIndex + e]];
+            lib = [dev newLibraryWithSource:source options:nil error:&err];
+            if (!lib) return FAIL(kBug, "%s: %s", gpu, err.localizedDescription.UTF8String);
+        }
         const BOOL isTurned = [c.name hasPrefix:@"turn"], isDrawn = [c.name hasSuffix:@"Drawn"];
         id<MTLTexture> textures[kElements];
         id<MTLBuffer> before[kElements], after[kElements];
@@ -107,7 +128,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             pass.colorAttachments[0].texture = [dev newTextureWithDescriptor:d], pass.colorAttachments[0].loadAction = MTLLoadActionClear;
             id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass];
             [re setRenderPipelineState:pipeline];
-            [re setFragmentTextures:textures withRange:NSMakeRange(2, kElements)];
+            [re setFragmentTextures:textures withRange:NSMakeRange(firstIndex, kElements)];
             [re setFragmentBytes:&two length:4 atIndex:3];
             [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [re endEncoding];
@@ -116,7 +137,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             if (!pipeline) return FAIL(kBug, "%s: %s: %s", gpu, c.name.UTF8String, err.localizedDescription.UTF8String);
             id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
             [ce setComputePipelineState:pipeline];
-            for (NSUInteger e = 0; e < kElements; e++) [ce setTexture:textures[e] atIndex:2 + e];
+            for (NSUInteger e = 0; e < kElements; e++) [ce setTexture:textures[e] atIndex:firstIndex + e];
             [ce setBytes:&two length:4 atIndex:3];
             [ce dispatchThreads:MTLSizeMake(kSide, kSide, kElements * c.layers) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
             [ce endEncoding];
@@ -145,7 +166,7 @@ int main(int argc, char **argv) { @autoreleasepool {
                             checked++;
                             if (!right && !wrong++) first = [NSString stringWithFormat:@"element %lu, level %lu at %lu, %lu, %lu: 0x%08x", e, l, x, y, z, *(const uint32_t *)is];
                         }
-        if (wrong) [failures appendFormat:@"%@%@: %u texels, first %@", failures.length ? @"; " : @"", c.name, wrong, first];
+        if (wrong) [failures appendFormat:@"%@%@ at index %lu: %u texels, first %@", failures.length ? @"; " : @"", c.name, firstIndex, wrong, first];
     }
     if (failures.length) return FAIL(kBug, "%s: wrong in %s", gpu, failures.UTF8String);
     return PASS(kBug, "%s: all %u texels of the levels of array elements and picked textures right", gpu, checked);
