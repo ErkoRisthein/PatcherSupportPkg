@@ -519,6 +519,7 @@ The rest of `LegacyMetalCompat/`: one file per subject, weak-loaded by the GPU's
 | s34, s52, s122 | both | Integer cube textures with 1x1 or 2x2 faces sample as 0, and so does the last texel of larger faces. | Haswell: nearest samplers get clamped addressing, but not those with `clamp_to_zero` or `clamp_to_border_color`: the border would show along the faces' edges. Ivy Bridge: each nearest sampler that a draw uses with an integer cube gets it, also one written in the shader, and clamps; the driver's two functions that set samplers up are called through pointers (`tools/redirect_calls.py`, in `build.sh`). |
 | s35 | both | The encoders' LOD clamps wrap at 16. | They are limited. |
 | s50, s51 | both | Compute kernels ignore a sampler argument's compare function and minimum LOD. | Copied after the driver's own function, whose one call goes through a pointer (`tools/redirect_calls.py`, in the driver file). |
+| i140 | both | After a kernel used a sampler with a cube of integers, that sampler clamps to the edge for good, also where it should clamp to zero or have a border. | The driver, which changes the app's sampler for the cube, gets a copy of it (`IntelSamplers.m`). |
 
 **Argument buffers, draws and frameworks**
 
