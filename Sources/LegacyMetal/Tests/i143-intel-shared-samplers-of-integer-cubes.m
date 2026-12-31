@@ -20,10 +20,12 @@ static const Way kWays[] = {
     {"a sampler shared with a 2D texture", "cube.sample(s[0], " AT ", level(0)).x + uint(flat.sample(s[0], float2(0.5), level(0)).x)", TEXEL " + 5"},
     {"the second cube of an array", "cubes[1].sample(s[2], " AT ", level(0)).x", TEXEL},
     {"a picked cube", "cubes[one].sample(edge, " AT ", level(0)).x", TEXEL},
+    {"a picked cube with two samplers of the shader", "cubes[one].sample(edge, " AT ", level(0)).x * 2 - cubes[one].sample(around, " AT ").x", TEXEL},
+    {"a picked cube beside another one", "cubes[one].sample(around, " AT ").x * 3 - cubes[(one + 1) % 2].sample(edge, " AT ").x - cube.sample(outside, " AT ").x", TEXEL},
     {"picked samplers with a border", "cube.sample(s[0], " AT ", level(0)).x + uint(line.sample(s[one], float(i & 7) / 8 + 2).x)", TEXEL},
     {"a sampler that repeats", "cube.sample(s[2], " AT ", level(0)).x + uint(line.sample(s[2], (float(i & 7) + 0.5) / 8 + 2).x)", TEXEL " + 1 + (i & 7)"},
 };
-static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace metal;\nconstexpr sampler edge(mip_filter::nearest), around(address::repeat);\n"
+static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace metal;\nconstexpr sampler edge(mip_filter::nearest), around(address::repeat), outside(address::clamp_to_zero);\n"
     "static float3 towards(uint face, float2 at) {\n    const float u = at.x * 2 - 1, v = at.y * 2 - 1;\n"
     "    return face == 0 ? float3(1, -v, -u) : face == 1 ? float3(-1, -v, u) : face == 2 ? float3(u, 1, v) : float3(u, -1, -v);\n}\n"
     "struct Out { float4 p [[position]]; float size [[point_size]]; };\n"
