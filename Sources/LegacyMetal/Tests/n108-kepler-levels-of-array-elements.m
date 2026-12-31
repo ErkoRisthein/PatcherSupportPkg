@@ -2,7 +2,7 @@
 // don't know the format, stayed for elements of arrays of textures (array<texture2d<float, access::write>, 3>) and for textures that a condition picks.
 // Fix: GeForceAIRCompat NVAIR_TEXTURE_LEVELS and LegacyMetalCompat, item 116.
 // Checks in kernels and a fragment function: every texel of every level of 2D, 2D array, 3D and cube textures in arrays, at a place that is known and at
-// one that differs per thread, of textures picked by conditions, and of elements with different numbers of levels, where a level that an element
+// one that differs per thread, of arrays passed by value or copied, of textures picked by conditions, and of elements with different numbers of levels, where a level that an element
 // doesn't have isn't written; and read_write arrays whose elements have different formats; all with the textures at three places, up to the last index, 127.
 // Argument: GPU name (default: NVIDIA).
 #import "repro.h"
@@ -34,6 +34,16 @@ static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace meta
     "vertex float4 whole(uint v [[vertex_id]]) { return float4(float2((v << 1) & 2, v & 2) * 2 - 1, 0, 1); }\n"
     "fragment void flatDrawn(array<texture2d<float, access::write>, 3> t [[texture(2)]], constant uint &two [[buffer(3)]], float4 at [[position]]) {\n"
     "    const uint3 p = uint3(at.x, uint(at.y) % 16, uint(at.y) / 16); const uint e = p.z / two * 2 + p.z % two; EACH_LEVEL t[e].write(value(e, l, uint3(p.xy, 0)), p.xy, l); }\n"
+    // by value, or copied into a variable
+    "typedef array<texture2d<float, access::write>, 3> Flat;\n"
+    "typedef array<texture2d<float, access::read_write>, 3> Turned;\n"
+    "static void writeAll(Flat t, uint e, uint3 p) { EACH_LEVEL t[e].write(value(e, l, uint3(p.xy, 0)), p.xy, l); }\n"
+    "static void turnAll(Turned t, uint e, uint3 p) { for (uint l = 0; l < t[e].get_num_mip_levels(); l++) if (all(p.xy < (16u >> l))) t[e].write(1 - t[e].read(p.xy, l), p.xy, l); }\n"
+    "KERNEL(flatByValue, Flat t [[texture(2)]]) { writeAll(t, p.z / two * 2 + p.z % two, p); }\n"
+    "KERNEL(flatCopied, Flat u [[texture(2)]]) { const Flat t = u; const uint e = p.z / two * 2 + p.z % two; EACH_LEVEL t[e].write(value(e, l, uint3(p.xy, 0)), p.xy, l); }\n"
+    "KERNEL(turnByValue, Turned t [[texture(2)]]) { turnAll(t, p.z / two * 2 + p.z % two, p); }\n"
+    "fragment void flatByValueDrawn(Flat t [[texture(2)]], constant uint &two [[buffer(3)]], float4 at [[position]]) {\n"
+    "    const uint3 p = uint3(at.x, uint(at.y) % 16, uint(at.y) / 16); writeAll(t, p.z / two * 2 + p.z % two, p); }\n"
     // 1 - what's there, at each level
     "KERNEL(turnPicked, array<texture2d<float, access::read_write>, 3> t [[texture(2)]]) {\n"
     "    const uint e = p.z / two * 2 + p.z % two; for (uint l = 0; l < t[e].get_num_mip_levels(); l++) if (all(p.xy < (16u >> l))) t[e].write(1 - t[e].read(p.xy, l), p.xy, l); }\n"
@@ -61,6 +71,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     NSError *err = nil;
     id<MTLCommandQueue> queue = [dev newCommandQueue];
     const Case cases[] = {
+        {@"flatByValue", MTLTextureType2D, 1}, {@"flatCopied", MTLTextureType2D, 1}, {@"turnByValue", MTLTextureType2D, 1}, {@"flatByValueDrawn", MTLTextureType2D, 1},
         {@"flatPicked", MTLTextureType2D, 1}, {@"flatFixed", MTLTextureType2D, 1}, {@"flatChosen", MTLTextureType2D, 1}, {@"flatEither", MTLTextureType2D, 1},
         {@"flatRotated", MTLTextureType2D, 1}, {@"flatNonuniform", MTLTextureType2D, 1}, {@"turnChosen", MTLTextureType2D, 1}, {@"turnMixed", MTLTextureType2D, 1}, {@"flatLoop", MTLTextureType2D, 1}, {@"flatDrawn", MTLTextureType2D, 1},
         {@"layersPicked", MTLTextureType2DArray, 3}, {@"cubesPicked", MTLTextureTypeCube, 6}, {@"deepPicked", MTLTextureType3D, kSide}, {@"turnPicked", MTLTextureType2D, 1}, {@"turnFirst", MTLTextureType2D, 1}, {@"turnFixed", MTLTextureType2D, 1},
