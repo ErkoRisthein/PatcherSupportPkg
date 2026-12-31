@@ -4,9 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 . ../Common/cxx-headers.sh
 mkdir -p build
-for src in [a-z][0-9]*.m; do
-    name=${src%.m}
-    extra=
+buildTest() {
+    local src=$1 name=${1%.m} extra= id
     grep -q '<CoreImage/CoreImage.h>' "$src" && extra="-framework CoreImage -framework CoreGraphics"  # the Core Image tests only: the others stay without it
     grep -q '<MetalPerformanceShaders/' "$src" && extra="-framework MetalPerformanceShaders"  # n97
     grep -q '<MetalPerformanceShadersGraph/' "$src" && extra="-framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph"  # s57
@@ -21,7 +20,9 @@ for src in [a-z][0-9]*.m; do
     fi
     clang -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -O1 -Wall -Wno-unguarded-availability-new \
         -framework Foundation -framework Metal $extra -o "build/$name" "$src"
-done
+}
+export -f buildTest
+printf '%s\n' [a-z][0-9]*.m | xargs -n 1 -P "$(sysctl -n hw.ncpu)" bash -euc 'buildTest "$0"'
 [ tools/localcc.dylib -nt tools/localcc.cpp ] || clang++ -std=c++17 -fblocks -dynamiclib tools/localcc.cpp -o tools/localcc.dylib  # c04 and verify.sh
 [ -f tools/angle-caller/libANGLE-shared.dylib ] || clang -fobjc-arc -dynamiclib -framework Foundation -framework Metal \
     tools/angle-caller/anglecaller.m -o tools/angle-caller/libANGLE-shared.dylib  # s63 with S63_METALLIB
