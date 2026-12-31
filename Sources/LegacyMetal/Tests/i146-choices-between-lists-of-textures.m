@@ -4,7 +4,7 @@
 // that change places in a loop, reads, samples and size queries. Argument: GPU name (default: Intel).
 #import "repro.h"
 
-enum { kThreads = 96, kListA = 2, kListB = 3, kTextures = kListA + kListB + 1, kSingle = kTextures - 1 };
+enum { kThreads = 96, kListA = 2, kListB = 3, kSingle = kListA + kListB, kSingles = 3, kTextures = kSingle + kSingles };
 // Thread or vertex or pixel n picks: c is the condition, i and j the elements
 static BOOL conditionOf(unsigned n) { return n >> 2 & 1; }
 static float valueOf(unsigned texture) { return 100 * (texture + 1); }
@@ -13,13 +13,13 @@ typedef float (^Expected)(BOOL c, unsigned a, unsigned b);  // a, b: the numbers
 typedef struct { const char *name, *body; Expected expected; } Way;
 
 static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace metal;\nconstexpr sampler nearest(coord::normalized, filter::nearest);\n"
-    "static float picked(array<texture2d<float>, 2> t, array<texture2d<float>, 3> s, texture2d<float> u, uint n, constant uint &one) {\n"
+    "static float picked(array<texture2d<float>, 2> t, array<texture2d<float>, 3> s, texture2d<float> u, texture2d<float> v, texture2d<float> w, uint n, constant uint &one) {\n"
     "    const bool c = n >> 2 & 1; const uint i = n * one %% 2, j = n * one %% 3; const uint2 at = uint2(n %% 4, n %% 3);\n    %s }\n"
-    "#define ARGUMENTS array<texture2d<float>, 2> t [[texture(0)]], array<texture2d<float>, 3> s [[texture(2)]], texture2d<float> u [[texture(5)]], constant uint &one [[buffer(1)]]\n"
-    "kernel void inKernel(ARGUMENTS, device float *out [[buffer(0)]], uint n [[thread_position_in_grid]]) { out[n] = picked(t, s, u, n, one); }\n"
-    "vertex void inVertex(ARGUMENTS, device float *out [[buffer(0)]], uint n [[vertex_id]]) { out[n] = picked(t, s, u, n, one); }\n"
+    "#define ARGUMENTS array<texture2d<float>, 2> t [[texture(0)]], array<texture2d<float>, 3> s [[texture(2)]], texture2d<float> u [[texture(5)]], texture2d<float> v [[texture(6)]], texture2d<float> w [[texture(7)]], constant uint &one [[buffer(1)]]\n"
+    "kernel void inKernel(ARGUMENTS, device float *out [[buffer(0)]], uint n [[thread_position_in_grid]]) { out[n] = picked(t, s, u, v, w, n, one); }\n"
+    "vertex void inVertex(ARGUMENTS, device float *out [[buffer(0)]], uint n [[vertex_id]]) { out[n] = picked(t, s, u, v, w, n, one); }\n"
     "vertex float4 whole(uint v [[vertex_id]]) { return float4(float2((v << 1) & 2, v & 2) * 2 - 1, 0, 1); }\n"
-    "fragment void inFragment(ARGUMENTS, device float *out [[buffer(0)]], float4 at [[position]]) { const uint n = uint(at.x); out[n] = picked(t, s, u, n, one); }\n";
+    "fragment void inFragment(ARGUMENTS, device float *out [[buffer(0)]], float4 at [[position]]) { const uint n = uint(at.x); out[n] = picked(t, s, u, v, w, n, one); }\n";
 
 static id<MTLTexture> filledTexture(id<MTLCommandBuffer> commands, unsigned number) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:(NSUInteger)widthOf(number) height:4 mipmapped:NO];
@@ -98,6 +98,14 @@ int main(int argc, char **argv) {
             {"a size", "return (c ? t[i] : u).get_width();", ^(BOOL c, unsigned a, unsigned b) { return widthOf(c ? a : kSingle); }},
             {"textures that change places in a loop", "texture2d<float> x = u; float r = 0; for (uint k = 0; k < 3 * one; k++) { r = r * 8 + x.read(at).x; x = k & 1 ? u : t[i]; } return r;",
                 ^(BOOL c, unsigned a, unsigned b) { return (valueOf(kSingle) * 8 + valueOf(a)) * 8 + valueOf(kSingle); }},
+            {"elements of one array that rotate in a loop", "texture2d<float> x = s[0], y = s[1], z = s[one + 1]; float r = 0; for (uint k = 0; k < 4 * one; k++) { r = r * 8 + x.read(at).x; const texture2d<float> first = x; x = y; y = z; z = first; } return r;",
+                ^(BOOL c, unsigned a, unsigned b) { return ((valueOf(kListA) * 8 + valueOf(kListA + 1)) * 8 + valueOf(kListA + 2)) * 8 + valueOf(kListA); }},
+            {"textures of their own that rotate in a loop", "texture2d<float> x = u, y = v, z = w; float r = 0; for (uint k = 0; k < 4 * one; k++) { r = r * 8 + x.read(at).x; const texture2d<float> first = x; x = y; y = z; z = first; } return r;",
+                ^(BOOL c, unsigned a, unsigned b) { return ((valueOf(kSingle) * 8 + valueOf(kSingle + 1)) * 8 + valueOf(kSingle + 2)) * 8 + valueOf(kSingle); }},
+            {"elements that rotate, read in a branch", "texture2d<float> x = s[0], y = s[1], z = s[one + 1]; float r = 0; for (uint k = 0; k < 5 * one; k++) { if (k % 3 == n % 3) r += x.read(at).x * (k + 1); const texture2d<float> first = x; x = y; y = z; z = first; } return r;",
+                ^(BOOL c, unsigned a, unsigned b) { const float turns[] = {1 + 4, 2 + 5, 3}; return valueOf(b) * turns[b - kListA]; }},
+            {"two elements that swap in a loop", "texture2d<float> x = t[0], y = t[1]; float r = 0; for (uint k = 0; k < 3 * one; k++) { r = r * 8 + x.read(at).x; const texture2d<float> first = x; x = y; y = first; } return r;",
+                ^(BOOL c, unsigned a, unsigned b) { return (valueOf(0) * 8 + valueOf(1)) * 8 + valueOf(0); }},
         };
         id<MTLCommandQueue> queue = [device newCommandQueue];
         id<MTLCommandBuffer> commands = [queue commandBuffer];
