@@ -1735,6 +1735,150 @@ static void bindImageAtomics(std::string &s) {
     if (logging() || failed) fprintf(stderr, "[inteltex] IGIL: %u image atomic operand(s) resolved, %u unresolved\n", fixed, failed);
 }
 
+// ---- high halves of products with a small constant, in the IGIL text -------------------------------------------------------
+// iCBE takes the high word of a 32 x 32-bit product for 0 where a factor is a constant below 65536 (i102). exact64BitMultiplies finds the constants the shader
+// has; the plugin makes more of them when it unrolls a loop, as in `sum += ulong(b) * k` (i126). There the high word is made of 16-bit halves.
+static bool isSmallConstant(const std::vector<std::string> &lines, size_t before, std::string reg) {
+    enum { kMostCopies = 4 };
+    for (int copies = 0; copies < kMostCopies && !reg.empty(); copies++) {
+        std::string opcode;
+        std::vector<std::string> operands;
+        const long at = definition(lines, before, reg, opcode, operands);
+        if (at < 0 || opcode != "MOV" || operands.size() != 2) return false;
+        const size_t digits = operands[1].find_first_not_of(' ');
+        if (digits != std::string::npos && isdigit((unsigned char)operands[1][digits])) {
+            const unsigned long value = strtoul(operands[1].c_str() + digits, nullptr, 0);
+            return operands[1].find('.') == std::string::npos && value > 1 && value < 0x10000;
+        }
+        reg = operandRegister(operands[1]), before = (size_t)at;
+    }
+    return false;
+}
+static unsigned highHalvesOfSmallProducts(std::string &s) {
+    size_t temporaries = s.find("\tDCL_TEMPS r0..r");
+    if (disabled("INTEL_SMALL_PRODUCT_FIX") || temporaries == std::string::npos) return 0;
+    unsigned last = (unsigned)strtoul(s.c_str() + temporaries + 16, nullptr, 10), fixed = 0;
+    std::vector<std::string> lines = splitLines(s);
+    for (size_t at = 0; at < lines.size(); at++) {
+        char opcode[8];
+        unsigned high, low, x, y;
+        int end = 0;
+        if (sscanf(lines[at].c_str(), "\t%7[A-Z] r%u.x, r%u.x, r%u.x, r%u.x;%n", opcode, &high, &low, &x, &y, &end) != 5 || end != (int)lines[at].size()) continue;
+        const bool isSigned = !strcmp(opcode, "IMUL");
+        if ((!isSigned && strcmp(opcode, "UMUL")) || s.find("r" + std::to_string(high) + ".") == s.rfind("r" + std::to_string(high) + ".")) continue;
+        const std::string first = "r" + std::to_string(x), second = "r" + std::to_string(y);
+        if (isSmallConstant(lines, at, first)) std::swap(x, y);
+        else if (!isSmallConstant(lines, at, second)) continue;
+        const unsigned t = last + 1;
+        char text[640];
+        snprintf(text, sizeof text,
+                 "\t%s r%u.x, r%u.x, r%u.x, r%u.x;\n\tSHR r%u.x, r%u.x, 16;\n\tIMUL r%u.x, r%u.x, r%u.x, r%u.x;\n\tAND r%u.x, r%u.x, 0xFFFF;\n"
+                 "\tIMUL r%u.x, r%u.x, r%u.x, r%u.x;\n\tSHR r%u.x, r%u.x, 16;\n\tIADD r%u.x, r%u.x, r%u.x;\n\tSHR r%u.x, r%u.x, 16;",
+                 opcode, t, low, x, y, t + 1, x, t + 2, t + 3, t + 1, y, t + 4, x, t + 5, t + 6, t + 4, y, t + 7, t + 6, t + 8, t + 3, t + 7,
+                 isSigned ? t + 9 : high, t + 8);
+        last = t + 8;
+        lines[at] = text;
+        if (isSigned) {  // minus the constant where the other factor is negative
+            snprintf(text, sizeof text, "\n\tSAR r%u.x, r%u.x, 31;\n\tAND r%u.x, r%u.x, r%u.x;\n\tXOR r%u.x, r%u.x, 0xFFFFFFFF;\n\tIADD r%u.x, r%u.x, 1;\n\tIADD r%u.x, r%u.x, r%u.x;",
+                     t + 10, x, t + 11, t + 10, y, t + 12, t + 11, t + 13, t + 12, high, t + 9, t + 13);
+            lines[at] += text, last = t + 13;
+        }
+        fixed++;
+    }
+    if (!fixed) return 0;
+    s = joinLines(lines);
+    declareTemporariesUpTo(s, last);
+    return fixed;
+}
+
+// ---- private memory addressed in several ways, in the IGIL text --------------------------------------------------------
+// In vertex and fragment functions the plugin writes an access to private memory as x0[i].x, where i counts words, by byte address (STORE_RAW_SCRATCH,
+// LD_RAW_SCRATCH) where the address is a multiple of 8, as in anything with a struct in it, or, where it made one access of several, as all lanes of x0[i].
+// Each of them has its own idea of where a word is. And as soon as x0[i] occurs, the variables' places are counted in words, but still used as bytes: the
+// second array of a function starts inside the first. Values land on top of each other or are read from places never written (i127). In a function with more
+// than one variable or form, all accesses go by byte address then.
+struct PrivateAccess { bool stores; unsigned memory, index, reg; std::string lanes; };  // of x<memory>[r<index>.x], for the lanes ("" for all four)
+static bool parsePrivateAccess(const std::string &line, PrivateAccess &access) {
+    char lanesInMemory[8] = "", lanesOfRegister[8] = "";
+    int end = 0;
+    const auto isWhole = [&] { return end && end == (int)line.size(); };
+    auto &[stores, memory, index, reg, lanes] = access;
+    for (const char *form : {"\tMOV x%u[r%u.x].%7[xyzw], r%u.%7[xyzw];%n", "\tMOV x%u[r%u.x].%7[xyzw], r%u;%n", "\tMOV x%u[r%u.x], r%u.%7[xyzw];%n", "\tMOV x%u[r%u.x], r%u;%n"}) {
+        const bool hasMemoryLanes = strstr(form, "].%"), hasRegisterLanes = strstr(form, "r%u.%7") != nullptr;
+        lanesInMemory[0] = lanesOfRegister[0] = 0, end = 0;
+        if (hasMemoryLanes && hasRegisterLanes) sscanf(line.c_str(), form, &memory, &index, lanesInMemory, &reg, lanesOfRegister, &end);
+        else if (hasMemoryLanes) sscanf(line.c_str(), form, &memory, &index, lanesInMemory, &reg, &end);
+        else if (hasRegisterLanes) sscanf(line.c_str(), form, &memory, &index, &reg, lanesOfRegister, &end);
+        else sscanf(line.c_str(), form, &memory, &index, &reg, &end);
+        // a register's lanes other than the first ones would need a move of their own: the plugin doesn't write such stores
+        if (isWhole() && strncmp("xyzw", lanesOfRegister, strlen(lanesOfRegister)) == 0) return stores = true, lanes = lanesInMemory, true;
+    }
+    end = 0;
+    if (sscanf(line.c_str(), "\tMOV r%u.%7[xyzw], x%u[r%u.x];%n", &reg, lanesOfRegister, &memory, &index, &end) == 4 && isWhole()) return stores = false, lanes = lanesOfRegister, true;
+    end = 0;
+    if (sscanf(line.c_str(), "\tMOV r%u, x%u[r%u.x];%n", &reg, &memory, &index, &end) == 3 && isWhole()) return stores = false, lanes = "", true;
+    return false;
+}
+// The lines at the start of the function that hold the variables' places: "MOV r4, 8;", for all lanes
+static std::vector<size_t> linesPlacingVariables(const std::vector<std::string> &lines, unsigned words) {
+    const auto declaresOrCopiesInput = [](const std::string &line) {
+        return line.empty() || line.compare(0, 5, "\tDCL_") == 0 || (line.compare(0, 6, "\tMOV r") == 0 && line.find(", i") != std::string::npos);
+    };
+    std::vector<size_t> found;
+    size_t at = 0;
+    while (at < lines.size() && lines[at].compare(0, 11, "\tDCL_TEMPS ") != 0) at++;
+    for (at++; at < lines.size(); at++) {
+        unsigned reg, place;
+        int end = 0;
+        if (sscanf(lines[at].c_str(), "\tMOV r%u, %u;%n", &reg, &place, &end) == 2 && end == (int)lines[at].size()) {
+            if (place && place < words) found.push_back(at);
+        } else if (!declaresOrCopiesInput(lines[at])) break;
+    }
+    return found;
+}
+static void placeVariablesInBytes(std::vector<std::string> &lines, const std::vector<size_t> &places, size_t declaration, unsigned memory, unsigned words) {
+    enum { kWordBytes = 4, kWordsPerElement = 4 };
+    for (size_t at : places) {
+        unsigned reg = 0, place = 0;
+        sscanf(lines[at].c_str(), "\tMOV r%u, %u;", &reg, &place);
+        lines[at] = "\tMOV r" + std::to_string(reg) + ", " + std::to_string(place * kWordBytes) + ";";
+    }
+    lines[declaration] = "\tDCL_INDEXABLETEMP x" + std::to_string(memory) + "[" + std::to_string((words + kWordsPerElement - 1) / kWordsPerElement) + "];";
+}
+static unsigned privateMemoryByAddress(std::string &s) {
+    size_t temporaries = s.find("\tDCL_TEMPS r0..r");
+    if (disabled("INTEL_PRIVATE_ADDRESS_FIX") || s.find("\tDCL_INDEXABLETEMP ") == std::string::npos || temporaries == std::string::npos) return 0;
+    std::vector<std::string> lines = splitLines(s);
+    std::map<size_t, PrivateAccess> accesses;
+    std::set<std::string> forms;
+    if (s.find("_RAW_SCRATCH ") != std::string::npos) forms.insert("by address");
+    for (size_t at = 0; at < lines.size(); at++)
+        if (PrivateAccess access; lines[at].compare(0, 5, "\tMOV ") == 0 && parsePrivateAccess(lines[at], access)) accesses[at] = access, forms.insert(access.lanes);
+    const size_t declaration = std::find_if(lines.begin(), lines.end(), [](const std::string &line) { return line.compare(0, 19, "\tDCL_INDEXABLETEMP ") == 0; }) - lines.begin();
+    unsigned memory = 0, words = 0;
+    if (accesses.empty() || declaration == lines.size() || sscanf(lines[declaration].c_str(), "\tDCL_INDEXABLETEMP x%u[%u];", &memory, &words) != 2) return 0;
+    const std::vector<size_t> places = linesPlacingVariables(lines, words);
+    if (places.empty() && forms.size() < 2) return 0;
+    placeVariablesInBytes(lines, places, declaration, memory, words);
+    unsigned last = (unsigned)strtoul(s.c_str() + temporaries + 16, nullptr, 10);
+    for (const auto &[at, access] : accesses) {
+        const unsigned address = last + 1, everyLane = last + 5;
+        last = everyLane;
+        const std::string mask = access.lanes.empty() ? "" : "." + access.lanes;
+        char text[400];
+        snprintf(text, sizeof text,
+                 "\tSHL r%u.x, r%u.x, 2;\n\tIADD r%u.x, r%u.x, 4;\n\tIADD r%u.x, r%u.x, 8;\n\tIADD r%u.x, r%u.x, 12;\n\tMOV_SWZ r%u, r%u.x, r%u.x, r%u.x, r%u.x;\n",
+                 address, access.index, address + 1, address, address + 2, address, address + 3, address, everyLane, address, address + 1, address + 2, address + 3);
+        lines[at] = text;
+        if (access.stores) snprintf(text, sizeof text, "\tSTORE_RAW_SCRATCH x%u[0]%s, r%u, r%u;", access.memory, mask.c_str(), everyLane, access.reg);
+        else snprintf(text, sizeof text, "\tLD_RAW_SCRATCH r%u%s, r%u, x%u[0];", access.reg, mask.c_str(), everyLane, access.memory);
+        lines[at] += text;
+    }
+    s = joinLines(lines);
+    declareTemporariesUpTo(s, last);
+    return (unsigned)accesses.size();
+}
+
 struct IGILTextFix {
     unsigned (*apply)(std::string &igil);
     const char *logFormat;  // with %u for the count
@@ -1757,6 +1901,8 @@ static const IGILTextFix kIGILTextFixes[] = {
     {keepPixelCoordinates, "%u sample(s) in a kernel given their pixel coordinates as they are"},
     {readsOfWritableTextures, "%u read(s) of read_write textures done at their level and in their format"},
     {vertexBufferWrites, "%u buffer texture(s) written in a vertex function declared as 1D"},
+    {highHalvesOfSmallProducts, "%u product(s) with a small constant given their high half"},
+    {privateMemoryByAddress, "%u access(es) to private memory done by byte address"},
 };
 
 extern "C" void intelatomicsFixIGIL(std::string *text) {
@@ -5588,11 +5734,15 @@ static unsigned selectPrivateArrayIndices(LLVMModuleRef module) {
         }
         return usable;
     };
-    std::set<LLVMValueRef> partial;  // allocas with a variable-index access that can't be rewritten
+    auto hasVariableIndex = [](LLVMValueRef gep) {
+        for (int i = 1; i < LLVMGetNumOperands(gep); i++)
+            if (!LLVMIsAConstantInt(LLVMGetOperand(gep, i))) return true;
+        return false;
+    };
+    std::set<LLVMValueRef> partial;  // allocas with a variable-index access that can't be rewritten, such as t[a].q[b] (i127)
     for (LLVMValueRef gep : geps) {
         int dynamic;
-        if (!arrayStep(gep, dynamic)) continue;
-        if (!rewritable(gep, nullptr)) partial.insert(allocaBase(LLVMGetOperand(gep, 0)));
+        if (hasVariableIndex(gep) && (!arrayStep(gep, dynamic) || !rewritable(gep, nullptr))) partial.insert(allocaBase(LLVMGetOperand(gep, 0)));
     }
     unsigned fixed = 0;
     for (LLVMValueRef gep : geps) {
@@ -7437,6 +7587,19 @@ public:
         LLVMValueRef indices[2] = {LLVMConstInt(i64, 0, false), LLVMBuildZExt(b, LLVMBuildLShr(b, chosen, constant(3), ""), i64, "")};
         return LLVMBuildLoad(b, LLVMBuildInBoundsGEP(b, array, indices, 2, ""), "");
     }
+    bool isAtFixedMultipleOf(LLVMValueRef pointer, unsigned bytes) {
+        LLVMValueRef fixed = offset(pointer);
+        return LLVMIsAConstantInt(fixed) && LLVMConstIntGetZExtValue(fixed) % bytes == 0;
+    }
+    struct Word { LLVMValueRef address, shift; };
+    // The 32-bit word of the private `variable` that the byte `further` after the pointer is in, and that byte's first bit
+    Word wordAround(LLVMValueRef access, LLVMValueRef pointer, LLVMValueRef variable, unsigned further) {
+        LLVMValueRef bytes = offset(pointer);
+        LLVMPositionBuilderBefore(b, access);
+        bytes = LLVMBuildAdd(b, bytes, constant(further), "");
+        LLVMValueRef words = LLVMBuildBitCast(b, variable, LLVMPointerType(i32, 0), ""), index = LLVMBuildLShr(b, bytes, constant(2), "");
+        return {LLVMBuildGEP(b, words, &index, 1, ""), LLVMBuildShl(b, LLVMBuildAnd(b, bytes, constant(3), ""), constant(3), "")};
+    }
 
 private:
     LLVMBuilderRef b;
@@ -7658,6 +7821,131 @@ static unsigned indexChosenHandles(LLVMModuleRef module) {
     return fixed;
 }
 
+// ---- reads of private memory after a store at a run-time index --------------------------------------------------------
+// After a copy between two private structs the plugin took what the copy had stored for what the variable holds, past a later store at a run-time index, so
+// that store was missing from every element read afterwards (i127: `S o = s; o.t[i] = a;`). In variables that are copied and also stored to at a run-time
+// index, reads are volatile.
+static bool isSeenAsAnotherType(LLVMValueRef pointer) {  // as copies do it: they go through a bitcast
+    for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
+        LLVMValueRef user = LLVMGetUser(u);
+        if (LLVMIsABitCastInst(user) || (LLVMIsAGetElementPtrInst(user) && isSeenAsAnotherType(user))) return true;
+    }
+    return false;
+}
+static bool isStoreAtVariableIndex(LLVMValueRef inst) {
+    if (!LLVMIsAStoreInst(inst)) return false;
+    for (LLVMValueRef pointer = LLVMGetOperand(inst, 1); LLVMIsAGetElementPtrInst(pointer) || LLVMIsABitCastInst(pointer); pointer = LLVMGetOperand(pointer, 0))
+        for (int i = 1; LLVMIsAGetElementPtrInst(pointer) && i < LLVMGetNumOperands(pointer); i++)
+            if (!LLVMIsAConstantInt(LLVMGetOperand(pointer, i))) return true;
+    return false;
+}
+static unsigned volatilePrivateReloads(LLVMModuleRef module) {
+    if (disabled("INTEL_PRIVATE_RELOAD_FIX")) return 0;
+    unsigned marked = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        std::set<LLVMValueRef> storedTo;
+        std::vector<LLVMValueRef> loads;
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                if (LLVMIsALoadInst(inst) && !LLVMGetVolatile(inst)) loads.push_back(inst);
+                else if (isStoreAtVariableIndex(inst)) storedTo.insert(allocaBase(LLVMGetOperand(inst, 1)));
+            }
+        for (LLVMValueRef load : loads) {
+            LLVMValueRef variable = allocaBase(LLVMGetOperand(load, 0));
+            if (variable && storedTo.count(variable) && isSeenAsAnotherType(variable)) LLVMSetVolatile(load, 1), marked++;
+        }
+    }
+    return marked;
+}
+
+// ---- bytes and halfwords in private memory ----------------------------------------------------------------------------
+// In vertex and fragment functions the back end has no instruction for a byte or halfword in private memory, or vectors of them: `ushort t[3][5]` or an array
+// of structs with a uchar, read at a run-time index, ended the compiler service, and an array of uchar3 kept it busy forever (i127). Such an access becomes one
+// of the 32-bit words around it (volatile: instruction selection narrows a plain one back). Runs after the rewrites that get rid of run-time indices.
+class PrivateWords {
+public:
+    PrivateWords(LLVMBuilderRef builder, LLVMTargetDataRef layout, LLVMContextRef context)
+        : b(builder), i16(LLVMIntTypeInContext(context, 16)), i32(LLVMInt32TypeInContext(context)), offsets(builder, layout, context) {}
+    static bool isNarrow(LLVMTypeRef type) { return subwordBits(type) || LLVMGetTypeKind(scalarOf(type)) == kTypeKindHalf; }
+    void replace(LLVMValueRef access, LLVMValueRef variable) {
+        const bool loads = LLVMIsALoadInst(access);
+        LLVMValueRef pointer = LLVMGetOperand(access, loads ? 0 : 1), value = loads ? nullptr : LLVMGetOperand(access, 0);
+        LLVMTypeRef type = LLVMTypeOf(loads ? access : value);
+        const unsigned count = lanes(type) ? lanes(type) : 1, size = subwordBits(type) == 8 ? 1 : 2, together = lanesPerWord(access, count, size);
+        LLVMValueRef loaded = LLVMGetUndef(type);
+        for (unsigned first = 0; first < count; first += together) {
+            const unsigned n = std::min(together, count - first);
+            const auto word = offsets.wordAround(access, pointer, variable, first * size);
+            LLVMValueRef old = LLVMBuildLoad(b, word.address, "");
+            LLVMSetVolatile(old, 1), LLVMSetAlignment(old, kWordSize);
+            if (loads) {
+                for (unsigned k = 0; k < n; k++) loaded = withLane(loaded, first + k, narrow(shiftedBy(old, word.shift, k * size), scalarOf(type)));
+                continue;
+            }
+            LLVMValueRef bits = constant(0), mask = constant(n * size == kWordSize ? ~0u : (1u << (8 * n * size)) - 1);
+            for (unsigned k = 0; k < n; k++) bits = LLVMBuildOr(b, bits, LLVMBuildShl(b, widened(lane(value, first + k)), constant(8 * k * size), ""), "");
+            LLVMValueRef kept = LLVMBuildAnd(b, old, LLVMBuildXor(b, LLVMBuildShl(b, mask, word.shift, ""), constant(~0u), ""), "");
+            LLVMValueRef put = LLVMBuildStore(b, LLVMBuildOr(b, kept, LLVMBuildShl(b, bits, word.shift, ""), ""), word.address);
+            LLVMSetVolatile(put, 1), LLVMSetAlignment(put, kWordSize);
+        }
+        if (loads) LLVMReplaceAllUsesWith(access, loaded);
+        LLVMInstructionEraseFromParent(access);
+    }
+
+private:
+    enum { kWordSize = 4 };
+    LLVMBuilderRef b;
+    LLVMTypeRef i16, i32;
+    choices::Offsets offsets;
+
+    LLVMValueRef constant(unsigned v) { return LLVMConstInt(i32, v, false); }
+    static unsigned lanesPerWord(LLVMValueRef access, unsigned count, unsigned size) {  // one, where a vector may start anywhere
+        const unsigned whole = (count == 3 ? 4 : count) * size, alignment = LLVMGetAlignment(access);
+        return alignment && alignment < std::min(whole, (unsigned)kWordSize) ? 1 : kWordSize / size;
+    }
+    LLVMValueRef lane(LLVMValueRef value, unsigned k) { return lanes(LLVMTypeOf(value)) ? LLVMBuildExtractElement(b, value, constant(k), "") : value; }
+    LLVMValueRef withLane(LLVMValueRef value, unsigned k, LLVMValueRef number) {
+        return lanes(LLVMTypeOf(value)) ? LLVMBuildInsertElement(b, value, number, constant(k), "") : number;
+    }
+    LLVMValueRef shiftedBy(LLVMValueRef word, LLVMValueRef shift, unsigned bytes) {
+        return LLVMBuildLShr(b, word, LLVMBuildAdd(b, shift, constant(8 * bytes), ""), "");
+    }
+    LLVMValueRef narrow(LLVMValueRef word, LLVMTypeRef number) {
+        return subwordBits(number) ? LLVMBuildTrunc(b, word, number, "") : LLVMBuildBitCast(b, LLVMBuildTrunc(b, word, i16, ""), number, "");
+    }
+    LLVMValueRef widened(LLVMValueRef number) {
+        return LLVMBuildZExt(b, subwordBits(LLVMTypeOf(number)) ? number : LLVMBuildBitCast(b, number, i16, ""), i32, "");
+    }
+};
+static unsigned narrowPrivateAccesses(LLVMModuleRef module) {
+    const char *dataLayout = LLVMGetDataLayoutStr(module);
+    if (disabled("INTEL_NARROW_PRIVATE_FIX") || !dataLayout) return 0;
+    enum { kWordAlignment = 4 };
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
+    unsigned fixed = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        if (!LLVMGetFirstBasicBlock(f) || kernelOnly(module, f)) continue;
+        std::vector<std::pair<LLVMValueRef, LLVMValueRef>> accesses;  // each with its variable
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                const bool loads = LLVMIsALoadInst(inst);
+                if ((!loads && !LLVMIsAStoreInst(inst)) || !PrivateWords::isNarrow(LLVMTypeOf(loads ? inst : LLVMGetOperand(inst, 0)))) continue;
+                LLVMValueRef variable = allocaBase(LLVMGetOperand(inst, loads ? 0 : 1));
+                if (variable && sharing::hasVariableIndex(variable)) accesses.push_back({inst, variable});  // the others end up in registers
+            }
+        PrivateWords words(b, layout, context);
+        for (const auto &[access, variable] : accesses) {
+            if (LLVMGetAlignment(variable) < kWordAlignment) LLVMSetAlignment(variable, kWordAlignment);
+            words.replace(access, variable), fixed++;
+        }
+    }
+    LLVMDisposeTargetData(layout);
+    LLVMDisposeBuilder(b);
+    return fixed;
+}
+
 // In vertex and fragment functions the plugin reads a buffer of only float4s or only half2s through a typed view, whose index it takes
 // from the last step to the element. Steps below it were lost if they are in elements of another type, as in
 // `((device const float4 *)(bytes + offset))[i]`, or in a loop: with `p++` there, every *p read the first element. Such a load gets the
@@ -7862,6 +8150,42 @@ static unsigned expandRenderInt64(LLVMModuleRef module) {
             result = op == kUDiv ? q : op == kURem ? r : op == kSDiv ? g.negatedWhere(q, g.bitXor(sx, sy)) : g.negatedWhere(r, sx);
         }
         LLVMReplaceAllUsesWith(inst, g.join(result, wide));
+        LLVMInstructionEraseFromParent(inst);
+    }
+    LLVMDisposeBuilder(g.b);
+    return (unsigned)found.size();
+}
+
+// ---- the sign of a number widened to 64 bits -----------------------------------------------------------------------------
+// In vertex and fragment functions the back end makes one load of `long(numbers[i])`, whose high word is 0 where the sign belongs, so long(-1) read
+// from a buffer was 4294967295 (i126). The high word is made from the low one's sign bit.
+static unsigned signsOfWidenedNumbers(LLVMModuleRef module) {
+    using namespace int64;
+    enum { kSExt = 32, kIsWide = 64, kIsBool = 1 };
+    if (disabled("INTEL_WIDE_SIGN_FIX")) return 0;
+    std::vector<LLVMValueRef> found;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        if (!LLVMGetFirstBasicBlock(f) || kernelOnly(module, f)) continue;
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                if (LLVMGetInstructionOpcode(inst) != kSExt || LLVMGetIntTypeWidth(scalarOf(LLVMTypeOf(inst))) != kIsWide) continue;
+                if (LLVMGetIntTypeWidth(scalarOf(LLVMTypeOf(LLVMGetOperand(inst, 0)))) == kIsBool) continue;
+                std::set<LLVMValueRef> seen;
+                if (usesHighWord(inst, seen)) found.push_back(inst);
+            }
+    }
+    if (found.empty()) return 0;
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    Builder g;
+    g.b = LLVMCreateBuilderInContext(context), g.context = context;
+    g.i32 = LLVMInt32TypeInContext(context), g.i64 = LLVMInt64TypeInContext(context);
+    for (LLVMValueRef inst : found) {
+        LLVMValueRef narrow = LLVMGetOperand(inst, 0);
+        LLVMTypeRef wide = LLVMTypeOf(inst);
+        g.n = lanes(wide), g.type = shaped(g.i32, g.n);
+        LLVMPositionBuilderBefore(g.b, inst);
+        LLVMValueRef word = LLVMTypeOf(narrow) == g.type ? narrow : LLVMBuildSExt(g.b, narrow, g.type, "");
+        LLVMReplaceAllUsesWith(inst, g.join({word, g.ashr(word, g.c(31))}, wide));
         LLVMInstructionEraseFromParent(inst);
     }
     LLVMDisposeBuilder(g.b);
@@ -8459,11 +8783,41 @@ static unsigned foldComputedOffsets(LLVMModuleRef module) {
 // of whole words up to 1 KiB becomes 32-bit loads and stores, volatile on the device and threadgroup side (the HD 4000
 // still reordered plain ones, i80; a volatile copy into private memory loses values, i16). Runs after
 // volatilizePunnedAccesses, which would otherwise take the new i32 views for punning.
+// In vertex and fragment functions, copies to or from private memory that aren't whole words are done too, in pieces: the back end's own ones ended the
+// compiler service (i127), and narrowPrivateAccesses can do those pieces.
+static bool isPrivatePointer(LLVMValueRef pointer) { return LLVMGetPointerAddressSpace(LLVMTypeOf(pointer)) == 0; }
+static unsigned knownAlignment(choices::Offsets &offsets, LLVMValueRef pointer, unsigned stated) {  // up to a word; raises that of a private variable to one
+    enum { kWord = 4 };
+    LLVMValueRef variable = isPrivatePointer(pointer) ? allocaBase(pointer) : nullptr;
+    if (!variable || !offsets.isAtFixedMultipleOf(pointer, kWord)) return std::min(std::max(stated, 1u), (unsigned)kWord);
+    if (LLVMGetAlignment(variable) < kWord) LLVMSetAlignment(variable, kWord);
+    return kWord;
+}
+static void copyInPieces(LLVMBuilderRef b, choices::Offsets &offsets, LLVMValueRef copy) {
+    enum { kByteBits = 8 };
+    LLVMValueRef to = LLVMGetOperand(copy, 0), from = LLVMGetOperand(copy, 1);
+    LLVMContextRef context = LLVMGetTypeContext(LLVMTypeOf(to));
+    const unsigned length = (unsigned)LLVMConstIntGetZExtValue(LLVMGetOperand(copy, 2)), stated = (unsigned)LLVMConstIntGetZExtValue(LLVMGetOperand(copy, 3));
+    const unsigned alignment = std::min(knownAlignment(offsets, to, stated), knownAlignment(offsets, from, stated));
+    LLVMPositionBuilderBefore(b, copy);
+    for (unsigned at = 0, size; at < length; at += size) {
+        for (size = alignment; size > length - at;) size /= 2;
+        LLVMTypeRef piece = LLVMIntTypeInContext(context, kByteBits * size);
+        const auto placed = [&](LLVMValueRef pointer) {
+            LLVMValueRef index = LLVMConstInt(LLVMInt32TypeInContext(context), at, false);
+            return LLVMBuildBitCast(b, LLVMBuildGEP(b, pointer, &index, 1, ""), LLVMPointerType(piece, LLVMGetPointerAddressSpace(LLVMTypeOf(pointer))), "");
+        };
+        LLVMValueRef value = LLVMBuildLoad(b, placed(from), ""), store = LLVMBuildStore(b, value, placed(to));
+        LLVMSetAlignment(value, size), LLVMSetAlignment(store, size);
+        LLVMSetVolatile(value, !isPrivatePointer(from)), LLVMSetVolatile(store, !isPrivatePointer(to));
+    }
+    LLVMInstructionEraseFromParent(copy);
+}
 static unsigned expandConstantCopies(LLVMModuleRef module) {
     if (disabled("INTEL_COPY_EXPAND_FIX")) return 0;
     LLVMContextRef context = LLVMGetModuleContext(module);
     LLVMTypeRef i32 = LLVMInt32TypeInContext(context);
-    std::vector<LLVMValueRef> copies;
+    std::vector<LLVMValueRef> copies, inPieces;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
         for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
             for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
@@ -8472,11 +8826,18 @@ static unsigned expandConstantCopies(LLVMModuleRef module) {
                 LLVMValueRef length = LLVMGetOperand(inst, 2), align = LLVMGetOperand(inst, 3), isVolatile = LLVMGetOperand(inst, 4);
                 if (!LLVMIsAConstantInt(length) || !LLVMIsAConstantInt(align) || !LLVMIsAConstantInt(isVolatile)) continue;
                 unsigned long long bytes = LLVMConstIntGetZExtValue(length);
-                if (bytes < 4 || bytes > 1024 || bytes % 4 || LLVMConstIntGetZExtValue(align) < 4 || LLVMConstIntGetZExtValue(isVolatile)) continue;
-                copies.push_back(inst);
+                if (bytes < 1 || bytes > 1024 || LLVMConstIntGetZExtValue(isVolatile)) continue;
+                if (bytes % 4 == 0 && LLVMConstIntGetZExtValue(align) >= 4) copies.push_back(inst);
+                else if (!kernelOnly(module, f) && (isPrivatePointer(LLVMGetOperand(inst, 0)) || isPrivatePointer(LLVMGetOperand(inst, 1)))) inPieces.push_back(inst);
             }
-    if (copies.empty()) return 0;
+    if (copies.empty() && inPieces.empty()) return 0;
     LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    if (const char *dataLayout = LLVMGetDataLayoutStr(module); dataLayout && !inPieces.empty()) {
+        LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
+        choices::Offsets offsets(b, layout, context);
+        for (LLVMValueRef copy : inPieces) copyInPieces(b, offsets, copy);
+        LLVMDisposeTargetData(layout);
+    }
     for (LLVMValueRef copy : copies) {
         LLVMPositionBuilderBefore(b, copy);
         LLVMValueRef dst = LLVMGetOperand(copy, 0), src = LLVMGetOperand(copy, 1);
@@ -8496,7 +8857,7 @@ static unsigned expandConstantCopies(LLVMModuleRef module) {
         LLVMInstructionEraseFromParent(copy);
     }
     LLVMDisposeBuilder(b);
-    return (unsigned)copies.size();
+    return (unsigned)(copies.size() + inPieces.size());
 }
 
 // Vectors of three halves or halfwords in private memory next to such a copy, as in `S s = d[0]; x = s.v[i];` with half3 v[3]: the optimizer puts
@@ -8556,12 +8917,13 @@ static unsigned widenPrivateThreeHalves(LLVMModuleRef module) {
 // Private arrays indexed with a variable whose size isn't a multiple of 16 bytes, as `int n[17] = {}`: where the array is cleared or copied whole,
 // the back end merges the stores into wider ones, takes the array to start at a multiple of their size from then on and makes addresses in it
 // with an or. But the copies of a SIMD group's threads lie one right after the other, so with 68 bytes the second thread's starts at 4, and its
-// n[1] was n[0] and its n[3] was n[2] (i95, in kernels; the stock compiler too). Such variables are padded to a multiple of 16 bytes. Runs after
-// selectPrivateArrayIndices, which wants to see the arrays as the front end declared them.
+// n[1] was n[0] and its n[3] was n[2] (i95, in kernels; the stock compiler too). Such variables are padded to a multiple of 16 bytes. Those of vertex and
+// fragment functions are only padded to whole words, for narrowPrivateAccesses. Runs after selectPrivateArrayIndices, which wants to see the arrays as the
+// front end declared them.
 static unsigned padUnevenArrays(LLVMModuleRef module) {
     const char *dataLayout = LLVMGetDataLayoutStr(module);
     if (disabled("INTEL_UNEVEN_ARRAY_FIX") || !dataLayout) return 0;
-    enum { kWidestStore = 16 };
+    enum { kWidestStore = 16, kWord = 4 };
     LLVMContextRef context = LLVMGetModuleContext(module);
     LLVMTypeRef i8 = LLVMInt8TypeInContext(context), i32 = LLVMInt32TypeInContext(context);
     LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
@@ -8569,12 +8931,13 @@ static unsigned padUnevenArrays(LLVMModuleRef module) {
     unsigned padded = 0;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
         LLVMBasicBlockRef entry = LLVMGetFirstBasicBlock(f);
+        const unsigned unit = kernelOnly(module, f) ? kWidestStore : kWord;
         for (LLVMValueRef inst = entry ? LLVMGetFirstInstruction(entry) : nullptr, next; inst; inst = next) {
             next = LLVMGetNextInstruction(inst);
             if (!LLVMIsAAllocaInst(inst) || !sharing::isConstantOne(LLVMGetOperand(inst, 0)) || !sharing::hasVariableIndex(inst)) continue;
-            const unsigned uneven = LLVMABISizeOfType(layout, LLVMGetAllocatedType(inst)) % kWidestStore;
+            const unsigned uneven = LLVMABISizeOfType(layout, LLVMGetAllocatedType(inst)) % unit;
             if (!uneven) continue;
-            LLVMTypeRef members[] = {LLVMGetAllocatedType(inst), LLVMArrayType(i8, kWidestStore - uneven)};
+            LLVMTypeRef members[] = {LLVMGetAllocatedType(inst), LLVMArrayType(i8, unit - uneven)};
             LLVMPositionBuilderBefore(b, inst);
             LLVMValueRef variable = LLVMBuildAlloca(b, LLVMStructTypeInContext(context, members, 2, false), "");
             LLVMSetAlignment(variable, LLVMGetAlignment(inst));
@@ -9228,7 +9591,7 @@ static const ModuleFix kModuleFixes[] = {
     {padUnevenArrays, "%u private array(s) padded to a multiple of 16 bytes"},
     {sharePrivateArrays, "%u private array(s) put in the memory of one that no path uses with them"},
     {volatilizePunnedAccesses, "%u access(es) to a buffer viewed as different types made volatile"},
-    {expandConstantCopies, "%u constant-length copie(s) done as 32-bit loads and stores"},  // after volatilizePunnedAccesses (see there)
+    {expandConstantCopies, "%u constant-length copie(s) done as loads and stores"},  // after volatilizePunnedAccesses (see there)
     {widenPrivateThreeHalves, "%u private vector(s) of 3 halves read or written as 4", kEveryPlugin, kOnlyIfPreviousChanged},
     {inlineBufferCallees, "%u function(s) that are passed different buffers inlined"},  // before the next, for the branches this brings together
     {flattenBranchChains, "%u short branch(es) folded into selects"},
@@ -9238,11 +9601,14 @@ static const ModuleFix kModuleFixes[] = {
     {indexChosenHandles, "%u texture/sampler load(s) from a chosen place in an array done at a chosen index"},
     {keepBufferSteps, "%u load(s) in a vertex/fragment function done at an offset in bytes from the buffer's start"},
     {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
+    {volatilePrivateReloads, "%u load(s) from private variables that are copied and stored to at a run-time index made volatile"},
     {structurizeNestedEscapes, "%u function(s) with nested early exits structurized"},  // after the rewrites that change the control flow
     {keepForkingLoopsRolled, "%u loop(s) whose rounds fork kept from unrolling"},
     {bitTestCompares, "%u compare(s) of a 0/1 value with 1 in a vertex/fragment module done as a compare with 0"},
+    {narrowPrivateAccesses, "%u byte / halfword access(es) to private memory in a vertex/fragment function done on the 32-bit word"},
     {splitRenderVectors, "%u vector load(s)/store(s) in a vertex/fragment function done lane by lane"},
     {expandRenderInt64, "%u 64-bit division(s) / variable shift(s) / conversion(s) in a vertex/fragment function done on 32-bit halves"},
+    {signsOfWidenedNumbers, "%u sign extension(s) to 64 bits in a vertex/fragment function done on 32-bit halves"},  // after the rewrite above, which has such numbers as factors
     {widenNarrowVectorCompares, "%u compare(s), select(s) and operation(s) on byte / halfword vectors in a vertex/fragment module done on 32-bit lanes"},
     {splitHalfwordBytes, "%u bitcast(s) of halfwords to bytes in a vertex/fragment module done lane by lane"},  // after the rewrites above, which see the module as before
     {packByteHalfwords, "%u bitcast(s) of bytes to halfwords put together lane by lane (Ivy Bridge)"},
