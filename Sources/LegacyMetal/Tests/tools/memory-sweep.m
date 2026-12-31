@@ -36,6 +36,7 @@ static NSString *source(Type t, int memory) {
     [s appendString:@"}\n"]; return s;
 }
 int main(int argc, char **argv) { @autoreleasepool {
+    setvbuf(stdout, NULL, _IOLBF, 0);  // what it found so far, also when it is stopped
     id<MTLDevice> dev = reproDevice(argc, argv, "NVIDIA"); if (!dev) return SKIP("memory-sweep", "no such GPU"); id<MTLCommandQueue> queue = [dev newCommandQueue]; int kernels = 0, wrong = 0; const char *only = getenv("ONLY");
     id<MTLBuffer> in = [dev newBufferWithLength:1024 options:0]; uint32_t *n = in.contents; for (uint32_t i = 0; i < 256; i++) n[i] = (i * 2246822519u) >> 9;
     for (size_t k = 0; k < sizeof kScalars / sizeof *kScalars; k++) for (int lanes = 1; lanes <= 4; lanes++) for (int packed = 0; packed < (lanes > 1 ? 2 : 1); packed++) for (int memory = 0; memory < 4; memory++) @autoreleasepool {
