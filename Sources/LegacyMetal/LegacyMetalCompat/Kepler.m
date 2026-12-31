@@ -257,15 +257,16 @@ static inline uint32_t nvPassHas(__unsafe_unretained MTLRenderPassDescriptor *pa
     return nvSeen.pass == (__bridge NVRaw)pass ? nvSeen.has : nvLookAtPass((__bridge NVRaw)pass);
 }
 static RenderEncoderIMP origNVSeenEncoder, origNVSeenParallelEncoder;
-static id nvSeenWith(RenderEncoderIMP make, __unsafe_unretained id self, SEL _cmd, __unsafe_unretained MTLRenderPassDescriptor *pass) {
-    nvSeen.has = nvLookAtPass((__bridge NVRaw)pass);
-    nvSeen.pass = (__bridge NVRaw)pass;
-    id encoder = make(self, _cmd, pass);
+typedef NVRaw (*NVRawEncoderIMP)(NVRaw, SEL, NVRaw);  // hands the autoreleased encoder on as it is
+static inline NVRaw nvSeenWith(RenderEncoderIMP make, NVRaw self, SEL _cmd, NVRaw pass) {
+    nvSeen.has = nvLookAtPass(pass);
+    nvSeen.pass = pass;
+    const NVRaw encoder = ((NVRawEncoderIMP)(void *)make)(self, _cmd, pass);
     nvSeen.pass = NULL;
     return encoder;
 }
-static id nvSeenEncoder(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained MTLRenderPassDescriptor *pass) { return nvSeenWith(origNVSeenEncoder, self, _cmd, pass); }
-static id nvSeenParallelEncoder(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained MTLRenderPassDescriptor *pass) { return nvSeenWith(origNVSeenParallelEncoder, self, _cmd, pass); }
+static NVRaw nvSeenEncoder(NVRaw self, SEL _cmd, NVRaw pass) { return nvSeenWith(origNVSeenEncoder, self, _cmd, pass); }
+static NVRaw nvSeenParallelEncoder(NVRaw self, SEL _cmd, NVRaw pass) { return nvSeenWith(origNVSeenParallelEncoder, self, _cmd, pass); }
 static void keplerSeenPasses(void) {  // after the hooks that ask, so that it's outside of them; without it each of them looks for itself
     static const char *const kBuffer = "NVMTLCommandBuffer", *const kOne = "renderCommandEncoderWithDescriptor:", *const kParallel = "parallelRenderCommandEncoderWithDescriptor:";
     if (origNVSeenEncoder || !definesMethod(kBuffer, kOne)) return;
@@ -392,11 +393,11 @@ static id nvEncoderWithTemporaries(id<MTLCommandBuffer> commandBuffer, MTLRender
     }
     return encoder;
 }
-static id nvRenderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+static id nvRenderEncoder(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained MTLRenderPassDescriptor *descriptor) {
     if (!(nvPassHas(descriptor) & (kPassHasRows | kPassHasLevelResolve))) return origNVRenderEncoder(self, _cmd, descriptor);
     return nvEncoderWithTemporaries(self, descriptor, ^id(MTLRenderPassDescriptor *d) { return origNVRenderEncoder(self, _cmd, d); });
 }
-static id nvParallelEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+static id nvParallelEncoder(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained MTLRenderPassDescriptor *descriptor) {
     if (!(nvPassHas(descriptor) & (kPassHasRows | kPassHasLevelResolve))) return origNVParallelEncoder(self, _cmd, descriptor);
     return nvEncoderWithTemporaries(self, descriptor, ^id(MTLRenderPassDescriptor *d) { return origNVParallelEncoder(self, _cmd, d); });
 }
@@ -414,7 +415,7 @@ static void nvParallelColorStore(id self, SEL _cmd, MTLStoreAction action, NSUIn
     NVO(origNVParallelColorStore)(self, _cmd, action, index);
     nvStoreActionSet(self, action, index);
 }
-static void nvCopyResolves(id encoder) {  // after its endEncoding
+static void nvCopyResolves(__unsafe_unretained id encoder) {  // after its endEncoding
     NSArray *pending = objc_getAssociatedObject(encoder, kPendingResolveCopies);
     if (!pending) return;
     objc_setAssociatedObject(encoder, kPendingResolveCopies, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -2386,7 +2387,7 @@ static KeplerVisibilityState *visNewState(id commandBuffer, id<MTLBuffer> app, K
     state->drawn = [NSMutableIndexSet indexSet];
     return state;
 }
-static id visRenderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+static id visRenderEncoder(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained MTLRenderPassDescriptor *descriptor) {
     if (!(nvPassHas(descriptor) & kPassHasCounts)) return visOrigEncoder(self, _cmd, descriptor);
     id<MTLBuffer> app = descriptor.visibilityResultBuffer;
     KeplerVisibilityBuffers *buffers = visTakeBuffers(((id<MTLCommandBuffer>)self).device, app);
@@ -2648,7 +2649,7 @@ static const void *const kVisParallelKey = &kVisParallelKey;
 static RenderEncoderIMP visOrigParallelEncoder;
 static EndEncodingIMP visOrigParallelEnd;
 static id (*visOrigPart)(id, SEL);
-static id visParallelEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+static id visParallelEncoder(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained MTLRenderPassDescriptor *descriptor) {
     id<MTLBuffer> app = descriptor.visibilityResultBuffer;
     if (!app) return visOrigParallelEncoder(self, _cmd, descriptor);
     KeplerVisibilityBuffers *buffers = visTakeBuffers(((id<MTLCommandBuffer>)self).device, app);
@@ -3146,12 +3147,12 @@ static void nvEmptyDepthRegion(id<MTLTexture> texture) {
     uint8_t *object = [texture isKindOfClass:objc_getClass("NVMTLTexture")] ? (uint8_t *)nvDriverObject(texture) : NULL;
     if (object && !(__atomic_load_n(object + 0x371, __ATOMIC_RELAXED) & 4)) __atomic_fetch_or(object + 0x371, 4, __ATOMIC_RELAXED);
 }
-static void nvEmptyDepthRegions(MTLRenderPassDescriptor *pass) {
+static void nvEmptyDepthRegions(__unsafe_unretained MTLRenderPassDescriptor *pass) {
     if (!(nvPassHas(pass) & kPassHasDepthLevels)) return;
     nvEmptyDepthRegion(pass.depthAttachment.texture);
     nvEmptyDepthRegion(pass.stencilAttachment.texture);
 }
-static id nvDepthEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *pass) {
+static id nvDepthEncoder(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained MTLRenderPassDescriptor *pass) {
     nvEmptyDepthRegions(pass);
     return origNVDepthEncoder(self, _cmd, pass);
 }
@@ -3183,7 +3184,7 @@ static void keplerDepthLevels(void) {
 static EndEncodingIMP origNVDepthPartEnd;
 static ptrdiff_t nvDepthRendererOffset = -1;
 static void (*nvDepthMakeRoom)(void *commands);
-static void nvDepthPartEnd(id self, SEL _cmd) {
+static void nvDepthPartEnd(__unsafe_unretained id self, SEL _cmd) {
     enum { kObject = 0x18, kCommands = 0x20, kDepth = 0xde0, kStencil = 0xe40, kIsPart = 0xa61, kRegion = 0x2d8, kStored = 4, kRoomEnd = 0x88 };
     const char *renderer = *(const char *const *)((const char *)(__bridge const void *)self + nvDepthRendererOffset);
     const char *object = renderer ? *(const char *const *)(renderer + kObject) : NULL;

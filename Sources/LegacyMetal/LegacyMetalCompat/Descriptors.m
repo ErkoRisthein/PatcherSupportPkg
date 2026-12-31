@@ -65,7 +65,8 @@ static void changePasses(const char *commandBuffer, const char *selector) {
     SEL _cmd = method_getName(method);
     id (*original)(id, SEL, id) = (void *)method_getImplementation(method);
     method_setImplementation(method, imp_implementationWithBlock(^id(__unsafe_unretained id<MTLCommandBuffer> self, __unsafe_unretained MTLRenderPassDescriptor *descriptor) {
-        return original(self, _cmd, isOrdinaryPass(descriptor) ? descriptor : changedPass(self, descriptor));
+        if (isOrdinaryPass(descriptor)) return original(self, _cmd, descriptor);
+        return original(self, _cmd, changedPass(self, descriptor));
     }));
 }
 static void changeHeapSizes(const char *device) {
