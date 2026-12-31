@@ -1,13 +1,14 @@
-// s126-intel-depth16-half-blocks: the last rows of a new Depth16Unorm texture must be depth-tested against its depth. Ivy Bridge GPUs write a
-// block of 8x4 texels of the coarse depth (HiZ) only when a draw covers more than its first two rows. In a texture whose height leaves one or
-// two rows over, those were tested against what the memory held before. Fix: LegacyMetalCompat/IntelTextures.m. Checks: textures of 13 to 16
-// rows, cleared or filled by a copy, then one draw that passes or fails everywhere; in memory of a heap filled with a byte before, one slice
-// or the last of three, and textures without a heap. Argument: GPU name.
+// s126-intel-depth16-half-blocks: the last rows of a depth texture must be depth-tested against its depth. Ivy Bridge GPUs write a block of 8x4
+// texels of the coarse depth (HiZ) only when a draw covers more than its first two rows: always with 16-bit depth, with 32-bit depth where the
+// HiZ holds the byte 0xfe. In a texture whose height leaves one or two rows over, those were tested against what the memory held before. Fix:
+// LegacyMetalCompat/IntelTextures.m and IntelDepthCopies.m. Checks: textures of 13 to 16 rows, cleared or filled by a copy, then one draw that
+// passes or fails everywhere; in memory of a heap filled with a byte before the first pass, or after it, one slice or the last of three, and
+// textures without a heap. Argument: GPU name.
 #import "repro.h"
 
 enum { kBytesPerRow = 256, kMostRows = 16, kUntilReused = 600 };
 static const float kBefore = 0.75f;
-static const uint8_t kFillings[] = {0x05, 0x46, 0x7d, 0xff};  // HiZ that says nearer, two kinds of it, and one that says nothing
+static const uint8_t kFillings[] = {0x05, 0x46, 0x7d, 0xfe, 0xff};  // HiZ that says nearer, two kinds of it, one that 32-bit draws leave, and one that says nothing
 static NSString *const kSource =
     @"#include <metal_stdlib>\nusing namespace metal;\n"
     "vertex float4 full(uint i [[vertex_id]], constant float &z [[buffer(0)]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, z, 1); }\n";
@@ -18,6 +19,8 @@ static const Draw kDraws[] = {
 enum { kDrawCount = sizeof kDraws / sizeof *kDraws };
 typedef struct { MTLPixelFormat format; const char *name; NSUInteger bytes; id<MTLRenderPipelineState> pipeline; } Format;
 typedef struct { NSUInteger width, height, slices; BOOL isCopied; const Draw *draw; } Case;
+static BOOL hasStencil(MTLPixelFormat format) { return format == MTLPixelFormatDepth32Float_Stencil8; }
+static MTLBlitOption depthOf(MTLPixelFormat format) { return hasStencil(format) ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone; }
 
 static float depthAt(const Format *format, id<MTLBuffer> texels, NSUInteger x, NSUInteger y) {
     const char *at = (const char *)texels.contents + y * kBytesPerRow + x * format->bytes;
@@ -35,11 +38,27 @@ static MTLTextureDescriptor *descriptorOf(const Format *format, const Case *c) {
     d.storageMode = MTLStorageModePrivate, d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     return d;
 }
-// The heap has to live as long as its texture is used: the caller keeps it.
-static id<MTLTexture> textureInFilledMemory(id<MTLCommandQueue> queue, MTLTextureDescriptor *descriptor, uint8_t filling, id<MTLHeap> *heap) {
+static MTLRenderPassDescriptor *passOn(id<MTLTexture> texture, NSUInteger slice, MTLLoadAction depthLoadAction) {
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.depthAttachment.texture = texture, pass.depthAttachment.slice = slice, pass.depthAttachment.clearDepth = kBefore;
+    pass.depthAttachment.loadAction = depthLoadAction, pass.depthAttachment.storeAction = MTLStoreActionStore;
+    if (!hasStencil(texture.pixelFormat)) return pass;
+    pass.stencilAttachment.texture = texture, pass.stencilAttachment.slice = slice;
+    pass.stencilAttachment.loadAction = MTLLoadActionClear, pass.stencilAttachment.storeAction = MTLStoreActionStore;
+    return pass;
+}
+// The heap has to live as long as its texture is used: the caller keeps it. A used one had a pass before the memory was filled.
+static id<MTLTexture> textureInFilledMemory(id<MTLCommandQueue> queue, MTLTextureDescriptor *descriptor, uint8_t filling, BOOL isUsed, id<MTLHeap> *heap) {
     MTLHeapDescriptor *d = [MTLHeapDescriptor new];
     d.size = [queue.device heapTextureSizeAndAlignWithDescriptor:descriptor].size, d.storageMode = MTLStorageModePrivate, d.hazardTrackingMode = MTLHazardTrackingModeTracked;
     *heap = [queue.device newHeapWithDescriptor:d];
+    id<MTLTexture> used = isUsed ? [*heap newTextureWithDescriptor:descriptor] : nil;
+    if (used) {
+        id<MTLCommandBuffer> before = [queue commandBuffer];
+        [[before renderCommandEncoderWithDescriptor:passOn(used, 0, MTLLoadActionClear)] endEncoding];
+        if (!reproRun(before)) return nil;
+        [used makeAliasable];
+    }
     id<MTLBuffer> memory = [*heap newBufferWithLength:d.size options:MTLResourceStorageModePrivate];
     if (!memory) return nil;
     id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -47,6 +66,7 @@ static id<MTLTexture> textureInFilledMemory(id<MTLCommandQueue> queue, MTLTextur
     [blit fillBuffer:memory range:NSMakeRange(0, memory.length) value:filling];
     [blit endEncoding];
     if (!reproRun(cb)) return nil;
+    if (used) return used;
     [memory makeAliasable];
     return [*heap newTextureWithDescriptor:descriptor];
 }
@@ -60,13 +80,10 @@ static NSString *whatIsWrong(id<MTLCommandQueue> queue, const Format *format, id
     if (c->isCopied) {
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         [blit copyFromBuffer:before sourceOffset:0 sourceBytesPerRow:kBytesPerRow sourceBytesPerImage:bytes sourceSize:size toTexture:texture
-            destinationSlice:slice destinationLevel:0 destinationOrigin:origin];
+            destinationSlice:slice destinationLevel:0 destinationOrigin:origin options:depthOf(format->format)];
         [blit endEncoding];
     }
-    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    pass.depthAttachment.texture = texture, pass.depthAttachment.slice = slice, pass.depthAttachment.clearDepth = kBefore;
-    pass.depthAttachment.loadAction = c->isCopied ? MTLLoadActionLoad : MTLLoadActionClear, pass.depthAttachment.storeAction = MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> encoder = [cb renderCommandEncoderWithDescriptor:pass];
+    id<MTLRenderCommandEncoder> encoder = [cb renderCommandEncoderWithDescriptor:passOn(texture, slice, c->isCopied ? MTLLoadActionLoad : MTLLoadActionClear)];
     [encoder setRenderPipelineState:format->pipeline];
     [encoder setDepthStencilState:test];
     [encoder setVertexBytes:&c->draw->depth length:sizeof(float) atIndex:0];
@@ -74,7 +91,7 @@ static NSString *whatIsWrong(id<MTLCommandQueue> queue, const Format *format, id
     [encoder endEncoding];
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
     [blit copyFromTexture:texture sourceSlice:slice sourceLevel:0 sourceOrigin:origin sourceSize:size toBuffer:out destinationOffset:0
-        destinationBytesPerRow:kBytesPerRow destinationBytesPerImage:bytes];
+        destinationBytesPerRow:kBytesPerRow destinationBytesPerImage:bytes options:depthOf(format->format)];
     [blit endEncoding];
     if (!reproRun(cb)) return cb.error.localizedDescription ?: @"the commands failed";
     for (NSUInteger y = 0; y < c->height; y++) for (NSUInteger x = 0; x < c->width; x++) {
@@ -101,24 +118,28 @@ int main(int argc, char **argv) { @autoreleasepool {
         d.depthCompareFunction = kDraws[i].test, d.depthWriteEnabled = YES;
         tests[i] = [dev newDepthStencilStateWithDescriptor:d];
     }
-    Format formats[] = {{MTLPixelFormatDepth16Unorm, "Depth16Unorm", 2, nil}, {MTLPixelFormatDepth32Float, "Depth32Float", 4, nil}};
+    Format formats[] = {{MTLPixelFormatDepth16Unorm, "Depth16Unorm", 2, nil}, {MTLPixelFormatDepth32Float, "Depth32Float", 4, nil},
+                        {MTLPixelFormatDepth32Float_Stencil8, "Depth32Float_Stencil8", 4, nil}};
+    enum { kFormats = sizeof formats / sizeof *formats };
     int inHeaps = 0;
-    for (int f = 0; f < 2; f++) {
+    for (int f = 0; f < kFormats; f++) {
         Format *format = &formats[f];
         MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
         p.vertexFunction = [library newFunctionWithName:@"full"], p.depthAttachmentPixelFormat = format->format;
+        if (hasStencil(format->format)) p.stencilAttachmentPixelFormat = format->format;
         format->pipeline = [dev newRenderPipelineStateWithDescriptor:p error:&error];
         if (!format->pipeline) return FAIL(bug, "%s: %s", name, error.localizedDescription.UTF8String);
         id<MTLBuffer> before = filledTexels(dev, format, kBefore);
         for (NSUInteger height = 13; height <= kMostRows; height++) for (NSUInteger width = 24; width <= 27; width += 3) for (NSUInteger slices = 1; slices <= 3; slices += 2)
-        for (int isCopied = 0; isCopied < 2; isCopied++) for (int i = 0; i < kDrawCount; i++) for (size_t b = 0; b < sizeof kFillings; b++) @autoreleasepool {
+        for (int isCopied = 0; isCopied < 2; isCopied++) for (int i = 0; i < kDrawCount; i++) for (size_t b = 0; b < sizeof kFillings; b++)
+        for (int isUsed = 0; isUsed <= (slices == 1); isUsed++) @autoreleasepool {
             const Case c = {width, height, slices, isCopied, &kDraws[i]};
             id<MTLHeap> heap;
-            id<MTLTexture> texture = textureInFilledMemory(queue, descriptorOf(format, &c), kFillings[b], &heap);
+            id<MTLTexture> texture = textureInFilledMemory(queue, descriptorOf(format, &c), kFillings[b], isUsed, &heap);
             if (!texture) continue;
             NSString *wrong = whatIsWrong(queue, format, texture, &c, before, tests[i]);
-            if (wrong) return FAIL(bug, "%s: %s %lux%lu, slice %lu, in a heap's memory that held 0x%02x, %s, %s", name, format->name, width, height, slices - 1,
-                                   kFillings[b], isCopied ? "filled by a copy" : "cleared", wrong.UTF8String);
+            if (wrong) return FAIL(bug, "%s: %s %lux%lu, slice %lu, in a heap's memory that held 0x%02x%s, %s, %s", name, format->name, width, height, slices - 1,
+                                   kFillings[b], isUsed ? " after its first pass" : "", isCopied ? "filled by a copy" : "cleared", wrong.UTF8String);
             inHeaps++;
         }
         for (int n = 0; n < kUntilReused; n++) @autoreleasepool {
@@ -128,5 +149,5 @@ int main(int argc, char **argv) { @autoreleasepool {
                                    c.isCopied ? "filled by a copy" : "cleared", wrong.UTF8String);
         }
     }
-    return PASS(bug, "%s: %d new depth textures in heaps and %d others are tested against their depth in all rows", name, inHeaps, 2 * kUntilReused);
+    return PASS(bug, "%s: %d depth textures in heaps and %d others are tested against their depth in all rows", name, inHeaps, kFormats * kUntilReused);
 }}
