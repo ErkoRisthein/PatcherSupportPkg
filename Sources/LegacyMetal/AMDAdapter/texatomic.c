@@ -648,7 +648,7 @@ enum { kModuleFunctions = 0x18, kFunctionValueType = 0x18, kFunctionParent = 0x2
        kBlockParent = 0x38, kInstructionNode = 0x18, kInstructionParent = 0x28 };
 enum { kTypeStruct = 13, kTypeArray = 14, kTypePointer = 15 };  // Type::TypeID @8
 enum { kValueArgument = 0, kValueFunction = 5, kValueGlobalVariable = 8, kValueInstruction = 24 };  // SubclassID; an instruction's is kValueInstruction + opcode
-enum { kOpcodeAlloca = 29, kOpcodeLoad = 30, kOpcodeStore = 31, kOpcodeGEP = 32, kOpcodeBitCast = 47, kOpcodePHI = 53, kOpcodeSelect = 55 };
+enum { kOpcodeAlloca = 29, kOpcodeLoad = 30, kOpcodeStore = 31, kOpcodeGEP = 32, kOpcodeIntToPtr = 46, kOpcodeBitCast = 47, kOpcodePHI = 53, kOpcodeSelect = 55 };
 enum { kMaxHandleVariables = 32, kMaxPointerSteps = 8, kMaxHandleArrays = 8, kMaxHandleElements = 32, kMaxHandleLoads = 256, kMaxUsers = 64 };
 
 static void *nextNode(void *node) { return *(void **)((char *)node + 8); }
@@ -745,6 +745,27 @@ static void *onlyArgumentIn(void *variable) {  // or NULL if something else may 
     return argument;
 }
 
+// Whether a select picks between the address of a variable and one in an argument: each is known, but libAMDIL902 loads from both as if they were in an argument.
+enum { kInVariable = 1, kInArgument = 2 };
+static unsigned memoriesOf(void *pointer, int depth) {
+    for (int steps = 0; steps < 64; steps++) {
+        if (subclassID(pointer) == kValueArgument) return kInArgument;
+        if (isInstruction(pointer, kOpcodeAlloca)) return kInVariable;
+        const bool isStep = isInstruction(pointer, kOpcodeGEP) || isInstruction(pointer, kOpcodeBitCast), isSelect = isInstruction(pointer, kOpcodeSelect);
+        if ((!isStep && !isSelect) || hungOffUses(pointer) || numOperands(pointer) < 1) return 0;
+        if (isSelect) return depth < 4 && numOperands(pointer) == 3 ? memoriesOf(operand(pointer, 1), depth + 1) | memoriesOf(operand(pointer, 2), depth + 1) : 0;
+        pointer = operand(pointer, 0);
+    }
+    return 0;
+}
+
+// LLVM may load a handle as a number and turn that into the handle: what the function works with then is the inttoptr.
+static void *handleFrom(void *load, void *i64) {
+    if (typeOf(load) != i64) return load;
+    void *use = firstUse(load), *user = use ? api.getUser(use) : NULL;
+    return user && !nextUse(use) && isInstruction(user, kOpcodeIntToPtr) ? user : load;
+}
+
 static unsigned fixFunctionHandleLoads(void *function, void *i64) {
     if (hasLazyArguments(function)) api.buildLazyArguments(function);
     char *args = *(char **)((char *)function + kFunctionArgs);
@@ -780,19 +801,22 @@ static unsigned fixFunctionHandleLoads(void *function, void *i64) {
             }
             if (!isInstruction(inst, kOpcodeLoad) || hungOffUses(inst) || numOperands(inst) != 1) continue;
             bool matches = false;
-            for (unsigned a = 0; a < numArrays; a++) matches |= typeOf(inst) == arrays[a].handleType;
-            if (matches && !knownBase(operand(inst, 0), 0) && numLoads < kMaxHandleLoads) loads[numLoads++] = inst;
+            for (unsigned a = 0; a < numArrays; a++) matches |= typeOf(handleFrom(inst, i64)) == arrays[a].handleType;
+            if (!matches || numLoads == kMaxHandleLoads) continue;
+            const bool isMixed = findsVariables && memoriesOf(operand(inst, 0), 0) == (kInVariable | kInArgument);
+            if (isMixed || !knownBase(operand(inst, 0), 0)) loads[numLoads++] = inst;
         }
     }
     unsigned fixed = 0;
     for (unsigned l = 0; l < numLoads; l++) {
-        void *load = loads[l], *pointer = operand(load, 0), *handle = typeOf(load);
+        void *load = loads[l], *loaded = handleFrom(load, i64), *pointer = operand(load, 0), *handle = typeOf(loaded);
         void *pointerType = api.pointerTypeGet(handle, 0);
+        if (loaded != load && findsVariables && typeOf(pointer) == api.pointerTypeGet(i64, 0)) pointer = api.castCreate(kOpcodeBitCast, pointer, pointerType, &kNoName, load);
         if (typeOf(pointer) != pointerType) continue;  // only private (address space 0) pointers to the handle
         void *users[kMaxUsers];
         unsigned numUsers = 0;
         bool tooMany = false;
-        for (void *use = firstUse(load); use; use = nextUse(use)) {
+        for (void *use = firstUse(loaded); use; use = nextUse(use)) {
             if (numUsers == kMaxUsers) { tooMany = true; break; }
             void *user = api.getUser(use);
             bool seen = false;
@@ -800,7 +824,7 @@ static unsigned fixFunctionHandleLoads(void *function, void *i64) {
             if (!seen) users[numUsers++] = user;
         }
         if (tooMany || !numUsers) continue;
-        void *position = load, *value = load, *zero = api.constantIntGet(i64, 0, false);
+        void *position = loaded, *value = loaded, *zero = api.constantIntGet(i64, 0, false);
         for (unsigned a = 0; a < numArrays; a++) {
             if (arrays[a].handleType != handle) continue;
             for (unsigned k = 0; k < arrays[a].length; k++) {
@@ -827,7 +851,7 @@ static unsigned fixFunctionHandleLoads(void *function, void *i64) {
             value = position = createInstruction(handle, kOpcodeSelect, selectOperands, 3, 96);
             api.insertAfter(value, same);
         }
-        for (unsigned u = 0; u < numUsers; u++) api.replaceUsesOfWith(users[u], load, value);
+        for (unsigned u = 0; u < numUsers; u++) api.replaceUsesOfWith(users[u], loaded, value);
         fixed++;
     }
     return fixed;
@@ -1714,7 +1738,6 @@ static void *storedArrayElement(void *pointer, void *i64, void **index, int *con
 // of a `ulong t[20]`, each with the 20 accesses below, kept it busy forever (a46). Numbers in pairs of words it leaves alone.
 typedef struct { void *type, *slotType; } SlotAccess;  // slotType: NULL if the elements are read and written as what they are
 static bool makesPointersOfNumbers(char *function) {
-    enum { kOpcodeIntToPtr = 46 };
     char *blocks = function + kFunctionBlocks;
     for (char *bn = nextNode(blocks); bn != blocks; bn = nextNode(bn)) {
         char *insts = bn - kBlockNode + kBlockInstructions;
