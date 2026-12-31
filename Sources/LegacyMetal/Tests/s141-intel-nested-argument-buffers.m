@@ -140,6 +140,7 @@ int main(int argc, char **argv) {
             if (!isKernel) d.vertexFunction = isVertex ? function : [library newFunctionWithName:@"whole"], d.fragmentFunction = isVertex ? [library newFunctionWithName:@"white"] : function;
             id pipeline = isKernel ? (id)[device newComputePipelineStateWithFunction:function error:&error] : [device newRenderPipelineStateWithDescriptor:d error:&error];
             if (!pipeline) { [faults addObject:[name stringByAppendingString:@" (not built)"]]; continue; }
+            if (getenv("BUILD")) continue;
             used = [NSMutableArray array];
             out = [device newBufferWithLength:kThreads * 4 options:MTLResourceStorageModeShared];
             id<MTLBuffer> arguments = makeArguments(function);

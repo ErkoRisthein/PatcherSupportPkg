@@ -193,6 +193,7 @@ int main(int argc, char **argv) {
             ways++;
             id pipeline = isKernel ? (id)[device newComputePipelineStateWithFunction:function error:&error] : renderPipeline(function, &error);
             if (!pipeline) { [faults addObject:[name stringByAppendingString:@" (not built)"]]; continue; }
+            if (getenv("BUILD")) continue;
             for (uint32_t e = 0; e < kElements; e++) elements[e] = textureOf(e, isRead);
             memset(out.contents, 0, out.length), memset(ownOut.contents, 0, ownOut.length);
             id<MTLBuffer> arguments = argumentsFor(function, isRead);
