@@ -604,13 +604,19 @@ static NSString *wrongColors(const uint8_t *found, NSUInteger bytes, const Range
     return wrong ? [NSString stringWithFormat:@"%u of %u wrong, first %@", wrong, width * height * samples, first] : nil;
 }
 // Kepler's average of 8 samples, as measured: samples 2 and 6 count a little less, and samples 3 and 7 of the neighbors in the row a little instead. At the
-// left and right edges the pixel's own samples 0 and 5 take their places.
+// left and right edges the pixel's own samples 0 and 5 take their places. An infinite sample reaches a neighbor's average, too: samples 0 to 3 that of the
+// pixel on the left, samples 4 to 7 that of the one on the right.
 static void includeKeplerAverage(double *lo, double *hi, const Range *want, uint32_t pixel, int c) {
     enum { kSamples = 8 };
     const uint32_t x = pixel % width;
     const Range *own = &want[pixel * kSamples], *right = x + 1 < width ? own + kSamples + 3 : own + 5, *left = x ? own - kSamples + 7 : own;
     const double least = *lo + (right->lo[c] + left->lo[c] - own[2].hi[c] - own[6].hi[c]) / 512, most = *hi + (right->hi[c] + left->hi[c] - own[2].lo[c] - own[6].lo[c]) / 512;
     *lo = fmin(*lo, least), *hi = fmax(*hi, most);
+    for (int k = 0; k < kSamples; k++) {
+        if (k < 4 ? x + 1 == width : !x) continue;
+        const Range *beside = k < 4 ? own + kSamples + k : own - kSamples + k;
+        if (!isfinite(beside->hi[c])) *hi = INFINITY;  // or unknown
+    }
 }
 static NSString *wrongAverages(const uint8_t *found, NSUInteger bytes, const Range *want) {  // of resolved colors: of the stored or of the linear values
     uint32_t wrong = 0;
