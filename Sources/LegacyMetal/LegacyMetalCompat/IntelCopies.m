@@ -37,9 +37,10 @@ static void leaveDriver(BOOL *entered) {
 static void (*originalToTexture)(id, SEL, id, NSUInteger, NSUInteger, NSUInteger, MTLSize, id, NSUInteger, NSUInteger, MTLOrigin, MTLBlitOption);
 static void (*originalToBuffer)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigin, MTLSize, id, NSUInteger, NSUInteger, NSUInteger, MTLBlitOption);
 static void (*originalBetween)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigin, MTLSize, id, NSUInteger, NSUInteger, MTLOrigin, MTLBlitOption);
+static SEL bufferToTexture, textureToBuffer, textureToTexture;  // with options
 static void driverToTexture(id blit, Rows from, MTLSize size, Place to, MTLBlitOption options) {
     ONE_AT_A_TIME;
-    originalToTexture(blit, sel_registerName(BUFFER_TO_TEXTURE "options:"), from.buffer, from.offset, from.bytesPerRow, from.bytesPerImage, size,
+    originalToTexture(blit, bufferToTexture, from.buffer, from.offset, from.bytesPerRow, from.bytesPerImage, size,
                       to.texture, to.slice, to.level, to.origin, options);
 }
 // On Ivy Bridge a copy of 16-bit depth from an odd column gets other texels if it is at least 8 wide but holds no whole block of 8 columns. It
@@ -59,13 +60,18 @@ static void driverToBuffer(id blit, Place from, MTLSize size, Rows to, MTLBlitOp
         to.offset += columns * sizeof(uint16_t);
     }
     ONE_AT_A_TIME;
-    originalToBuffer(blit, sel_registerName(TEXTURE_TO_BUFFER "options:"), from.texture, from.slice, from.level, from.origin, size, to.buffer,
+    originalToBuffer(blit, textureToBuffer, from.texture, from.slice, from.level, from.origin, size, to.buffer,
                      to.offset, to.bytesPerRow, to.bytesPerImage, options);
 }
 static void driverBetween(id blit, Place from, MTLSize size, Place to, MTLBlitOption options) {
     ONE_AT_A_TIME;
-    originalBetween(blit, sel_registerName(TEXTURE_TO_TEXTURE "options:"), from.texture, from.slice, from.level, from.origin, size, to.texture,
+    originalBetween(blit, textureToTexture, from.texture, from.slice, from.level, from.origin, size, to.texture,
                     to.slice, to.level, to.origin, options);
+}
+
+// Most copies are of color, of whole textures and not of views, with one sample a pixel. None of what follows is for them.
+static BOOL isOrdinary(__unsafe_unretained id<MTLTexture> texture) {
+    return !holdsDepthOrStencil(texture.pixelFormat) && !texture.parentTexture && texture.sampleCount == 1;
 }
 
 // On Ivy Bridge a copy from or into a view ignores where the view starts in its texture. (s65) On both, what a copy of depth or stencil needs
@@ -98,8 +104,16 @@ static id<MTLTexture> stencilTemporary(Place place, MTLSize size, Rows rows, MTL
 }
 static Place startOf(id<MTLTexture> texture) { return (Place){texture, 0, 0, MTLOriginMake(0, 0, 0)}; }
 
-static void toTexture(id self, SEL _cmd, id buffer, NSUInteger offset, NSUInteger bytesPerRow, NSUInteger bytesPerImage, MTLSize size, id texture,
+typedef __unsafe_unretained id Given;  // the caller keeps it
+static void toTexture(Given self, SEL _cmd, Given buffer, NSUInteger offset, NSUInteger bytesPerRow, NSUInteger bytesPerImage, MTLSize size, Given texture,
                       NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLBlitOption options) {
+    if (isOrdinary(texture)) {
+        {
+            ONE_AT_A_TIME;
+            originalToTexture(self, bufferToTexture, buffer, offset, bytesPerRow, bytesPerImage, size, texture, slice, level, origin, options);
+        }
+        return textureWrittenByBlit(self, texture);
+    }
     Rows from = {buffer, offset, bytesPerRow, bytesPerImage};
     Place to = placeInTexture(texture, slice, level, origin);
     if (!holdsDepthOrStencil(to.texture.pixelFormat)) {
@@ -128,8 +142,12 @@ static void toBufferByRow(id self, Place from, MTLSize size, Rows to, MTLBlitOpt
         from.origin.y++;
     }
 }
-static void toBuffer(id self, SEL _cmd, id texture, NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLSize size, id buffer,
+static void toBuffer(Given self, SEL _cmd, Given texture, NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLSize size, Given buffer,
                      NSUInteger offset, NSUInteger bytesPerRow, NSUInteger bytesPerImage, MTLBlitOption options) {
+    if (isOrdinary(texture)) {
+        ONE_AT_A_TIME;
+        return originalToBuffer(self, textureToBuffer, texture, slice, level, origin, size, buffer, offset, bytesPerRow, bytesPerImage, options);
+    }
     Place from = placeInTexture(texture, slice, level, origin);
     Rows to = {buffer, offset, bytesPerRow, bytesPerImage};
     if (!holdsDepthOrStencil(from.texture.pixelFormat)) return driverToBuffer(self, from, size, to, options);
@@ -187,8 +205,15 @@ static BOOL copyBetweenVariants(id self, Place from, MTLSize size, Place to) {
     return YES;
 }
 
-static void between(id self, SEL _cmd, id source, NSUInteger sourceSlice, NSUInteger sourceLevel, MTLOrigin sourceOrigin, MTLSize size, id target,
+static void between(Given self, SEL _cmd, Given source, NSUInteger sourceSlice, NSUInteger sourceLevel, MTLOrigin sourceOrigin, MTLSize size, Given target,
                     NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLBlitOption options) {
+    if ([source pixelFormat] == [target pixelFormat] && isOrdinary(source) && isOrdinary(target)) {
+        {
+            ONE_AT_A_TIME;
+            originalBetween(self, textureToTexture, source, sourceSlice, sourceLevel, sourceOrigin, size, target, slice, level, origin, options);
+        }
+        return textureWrittenByBlit(self, target);
+    }
     Place from = placeInTexture(source, sourceSlice, sourceLevel, sourceOrigin), to = placeInTexture(target, slice, level, origin);
     if (copyBetweenVariants(self, from, size, to)) return;  // through toTexture
     if (!holdsDepthOrStencil(from.texture.pixelFormat) && !holdsDepthOrStencil(to.texture.pixelFormat)) {
@@ -223,16 +248,16 @@ static void between(id self, SEL _cmd, id source, NSUInteger sourceSlice, NSUInt
 }
 
 // The methods without options do in the driver what those with options do for MTLBlitOptionNone, so they go there.
-static void plainToTexture(id self, SEL _cmd, id buffer, NSUInteger offset, NSUInteger bytesPerRow, NSUInteger bytesPerImage, MTLSize size,
-                           id texture, NSUInteger slice, NSUInteger level, MTLOrigin origin) {
+static void plainToTexture(Given self, SEL _cmd, Given buffer, NSUInteger offset, NSUInteger bytesPerRow, NSUInteger bytesPerImage, MTLSize size,
+                           Given texture, NSUInteger slice, NSUInteger level, MTLOrigin origin) {
     toTexture(self, _cmd, buffer, offset, bytesPerRow, bytesPerImage, size, texture, slice, level, origin, MTLBlitOptionNone);
 }
-static void plainToBuffer(id self, SEL _cmd, id texture, NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLSize size, id buffer,
+static void plainToBuffer(Given self, SEL _cmd, Given texture, NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLSize size, Given buffer,
                           NSUInteger offset, NSUInteger bytesPerRow, NSUInteger bytesPerImage) {
     toBuffer(self, _cmd, texture, slice, level, origin, size, buffer, offset, bytesPerRow, bytesPerImage, MTLBlitOptionNone);
 }
-static void plainBetween(id self, SEL _cmd, id source, NSUInteger sourceSlice, NSUInteger sourceLevel, MTLOrigin sourceOrigin, MTLSize size,
-                         id target, NSUInteger slice, NSUInteger level, MTLOrigin origin) {
+static void plainBetween(Given self, SEL _cmd, Given source, NSUInteger sourceSlice, NSUInteger sourceLevel, MTLOrigin sourceOrigin, MTLSize size,
+                         Given target, NSUInteger slice, NSUInteger level, MTLOrigin origin) {
     between(self, _cmd, source, sourceSlice, sourceLevel, sourceOrigin, size, target, slice, level, origin, MTLBlitOptionNone);
 }
 
@@ -268,6 +293,9 @@ void installIntelCopies(void) {
         pthread_mutexattr_destroy(&recursive);
         driverSharesState = YES;
     }
+    bufferToTexture = sel_registerName(BUFFER_TO_TEXTURE "options:");
+    textureToBuffer = sel_registerName(TEXTURE_TO_BUFFER "options:");
+    textureToTexture = sel_registerName(TEXTURE_TO_TEXTURE "options:");
     originalFill = (void *)replaceMethod(kEncoder, "fillBuffer:range:value:", (IMP)fill);
     originalBufferCopy = (void *)replaceMethod(kEncoder, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:", (IMP)bufferCopy);
     originalMipmaps = (void *)replaceMethod(kEncoder, "generateMipmapsForTexture:", (IMP)mipmaps);
