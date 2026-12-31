@@ -9,35 +9,38 @@
 static const char *const bug = "n81-kepler-quad-groups";
 enum { kSide = 64, kThreads = kSide * kSide, kWho = 32 };
 enum { Lane, QuadLane, Active, QuadActive, Ballot, Votes, Sum, Product, MinInt, MaxInt, And, Or, Xor, SumBefore, SumUpTo, ProductBefore, ProductUpTo,
-       First, Broadcast, Shuffle, Up, Down, RotateUp, RotateDown, FillUp, FillDown, FloatSum, ShuffleXor, Helpers, QuadIndex, MinUint, FloatMax, Fields = 64 };
+       First, Broadcast, Shuffle, Up, Down, RotateUp, RotateDown, FillUp, FillDown, FloatSum, ShuffleXor, Helpers, QuadIndex, MinUint, FloatMax, Lanes = 64, Fields = kWho + Lanes };
 static const char *const kNames[] = {"lane", "thread_index_in_quadgroup (or the pixel of a lane)", "active threads", "quad_active_threads_mask", "quad_ballot", "votes", "sum",
     "product", "min (int)", "max (int)", "and", "or", "xor", "exclusive prefix sum", "inclusive prefix sum", "exclusive prefix product",
     "inclusive prefix product", "broadcast_first", "broadcast", "shuffle", "shuffle_up", "shuffle_down", "rotate_up", "rotate_down", "fill_up",
     "fill_down (modulo 2)", "sum (float3)", "shuffle_xor", "quad_is_helper_thread", "quadgroup_index_in_threadgroup", "min (uint)", "max (float)"};
 
+static bool hasFills = true;  // Apple offers them from its Apple8 family on, and AMD's compiler doesn't know them
+
 static NSString *source(int flow, bool fragment) {
     NSString *head = fragment
-        ? @"fragment float4 f(float4 p [[position]], uint lane [[thread_index_in_simdgroup]], uint ql [[thread_index_in_quadgroup]], device const uint *values [[buffer(0)]], device uint *out [[buffer(1)]]) {\n"
+        ? @"fragment float4 f(float4 p [[position]], uint lane [[thread_index_in_simdgroup]], uint size [[threads_per_simdgroup]], uint ql [[thread_index_in_quadgroup]], device const uint *values [[buffer(0)]], device uint *out [[buffer(1)]]) {\n"
            "    uint i = uint(p.x) + uint(p.y) * 64, qg = 0;\n"
-        : @"kernel void k(uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint ql [[thread_index_in_quadgroup]], uint qg [[quadgroup_index_in_threadgroup]],\n"
+        : @"kernel void k(uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint size [[threads_per_simdgroup]], uint ql [[thread_index_in_quadgroup]], uint qg [[quadgroup_index_in_threadgroup]],\n"
            "              device const uint *values [[buffer(0)]], device uint *out [[buffer(1)]]) {\n";
     return [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
         "static uint bits(quad_vote v) { return uint(quad_vote::vote_t(v)); }\n"
         "vertex float4 v(uint i [[vertex_id]]) { return float4(i == 1 ? 0.9 : -0.97, i == 2 ? 0.95 : i ? -0.3 : -0.9, 0, 1); }\n%@"
-        "    uint x = values[i]; int s = int(x) - 500; bool c = (x & 2) != 0; uint r[64] = {lane, ql};\n"
+        "    uint x = values[i]; int s = int(x) - 500; bool c = (x & 2) != 0; uint r[96] = {lane, ql};\n"
         "    %@\n"
-        "        for (uint n = 0; n < 32; n++) r[32 + n] = simd_shuffle(i, ushort(n));\n"
-        "        r[2] = uint(ulong(simd_vote::vote_t(simd_active_threads_mask()))); r[3] = bits(quad_active_threads_mask()); r[4] = bits(quad_ballot(c));\n"
+        "        for (uint n = 0; n < 64; n++) r[32 + n] = simd_shuffle(i, ushort(min(n, size - 1)));\n"
+        "        r[2] = uint(ulong(simd_vote::vote_t(simd_active_threads_mask())) >> (lane & ~3u)) & 15; r[3] = bits(quad_active_threads_mask()); r[4] = bits(quad_ballot(c));\n"
         "        r[5] = uint(quad_all(c)) | uint(quad_any(c)) << 1 | uint(quad_is_first()) << 2 | uint(quad_ballot(c).any()) << 3 | uint(quad_ballot(x < 1000).all()) << 4;\n"
         "        r[6] = quad_sum(x); r[7] = quad_product(x | 1); r[8] = uint(quad_min(s)); r[9] = uint(quad_max(s));\n"
         "        r[10] = quad_and(x); r[11] = quad_or(x); r[12] = quad_xor(x); r[13] = quad_prefix_exclusive_sum(x); r[14] = quad_prefix_inclusive_sum(x);\n"
         "        r[15] = quad_prefix_exclusive_product(x | 1); r[16] = quad_prefix_inclusive_product(x | 1); r[17] = quad_broadcast_first(x);\n"
         "        r[18] = quad_broadcast(x, ushort(2)); r[19] = quad_shuffle(x, ushort(3 - (lane & 3))); r[20] = quad_shuffle_up(x, ushort(1)); r[21] = quad_shuffle_down(x, ushort(1));\n"
-        "        r[22] = quad_shuffle_rotate_up(x, ushort(1)); r[23] = quad_shuffle_rotate_down(x, ushort(1)); r[24] = quad_shuffle_and_fill_up(x, x + 7, ushort(1));\n"
-        "        r[25] = quad_shuffle_and_fill_down(x, x + 7, ushort(1), ushort(2)); r[26] = uint(quad_sum(float3(0, 1, x)).z); r[27] = quad_shuffle_xor(x, ushort(1));\n"
+        "        r[22] = quad_shuffle_rotate_up(x, ushort(1)); r[23] = quad_shuffle_rotate_down(x, ushort(1));\n"
+        "        %@ r[26] = uint(quad_sum(float3(0, 1, x)).z); r[27] = quad_shuffle_xor(x, ushort(1));\n"
         "        r[30] = quad_min(x); r[31] = uint(int(quad_max(float(s)))); %@\n"
         "    }\n"
-        "    for (uint n = 0; n < 64; n++) out[i * 64 + n] = r[n];\n%@}\n", head, flow ? @"if (x & 1) {" : @"{",
+        "    for (uint n = 0; n < 96; n++) out[i * 96 + n] = r[n];\n%@}\n", head, flow ? @"if (x & 1) {" : @"{",
+        hasFills ? @"r[24] = quad_shuffle_and_fill_up(x, x + 7, ushort(1)); r[25] = quad_shuffle_and_fill_down(x, x + 7, ushort(1), ushort(2));" : @"",
         fragment ? @"r[28] = bits(quad_ballot(quad_is_helper_thread()));" : @"r[29] = qg;", fragment ? @"    return 1;\n" : @""];
 }
 
@@ -50,8 +53,8 @@ static int wrongThreads(const uint32_t *r, const uint32_t *x, int flow, int perG
         const uint32_t *mine = r + i * Fields, *who = mine + kWho;
         uint32_t lane = mine[Lane], e[Fields] = {0}, known = ~0u;  // known: the fields that are defined
         if ((fragment && lane == 0xeeeeeeee) || !takesPart(flow, x[i])) continue;  // not drawn, or not in the if
-        uint32_t base = lane & ~3u, place = lane & 3, active = mine[Active] >> base & 15, helpers = 0, v[4] = {0};
-        int bad = lane >= 32 || who[lane] != (uint32_t)i ? Lane : !(active >> place & 1) ? Active : -1;
+        uint32_t base = lane & ~3u, place = lane & 3, active = mine[Active], helpers = 0, v[4] = {0};
+        int bad = lane >= Lanes || who[lane] != (uint32_t)i ? Lane : !(active >> place & 1) ? Active : -1;
         for (uint32_t l = 0; bad < 0 && l < 4; l++) {
             if (!(active >> l & 1)) continue;
             uint32_t other = who[base + l];
@@ -85,6 +88,7 @@ static int wrongThreads(const uint32_t *r, const uint32_t *x, int flow, int perG
             if (place >= 1) FROM(FillUp, place - 1, v[place - 1]); else FROM(FillUp, 3, v[3] + 7);
             if (!(place & 1)) FROM(FillDown, place + 1, v[place + 1]); else FROM(FillDown, place - 1, v[place - 1] + 7);
             if (fragment) e[Helpers] = helpers, known &= ~(1u << QuadIndex); else e[QuadIndex] = (i % perGroup) / 4, known &= ~(1u << Helpers);
+            if (!hasFills) known &= ~(1u << FillUp | 1u << FillDown);
             for (int n = QuadLane; bad < 0 && n < 32; n++) if ((known >> n & 1) && mine[n] != e[n]) bad = n;
             if (active != 15) ++*partial;
         }
@@ -101,6 +105,7 @@ int main(int argc, char **argv) {
         id<MTLDevice> dev = reproDevice(argc, argv, "NVIDIA");
         if (!dev) return SKIP(bug, "no such GPU");
         const char *name = dev.name.UTF8String;
+        hasFills = !strstr(name, "AMD");
         id<MTLCommandQueue> queue = [dev newCommandQueue];
         id<MTLBuffer> values = [dev newBufferWithLength:kThreads * 4 options:0], out = [dev newBufferWithLength:kThreads * Fields * 4 options:0];
         uint32_t *x = values.contents;

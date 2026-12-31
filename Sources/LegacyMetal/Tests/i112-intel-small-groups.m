@@ -7,13 +7,13 @@
 #import "repro.h"
 
 static const char *const bug = "i112-intel-small-groups";
-enum { kSide = 16, kThreads = kSide * kSide, kLanes = 32, kLane = kLanes, kSize, kResult, kFields };
+enum { kSide = 16, kThreads = kSide * kSide, kLanes = 64, kLane = kLanes, kSize, kResult, kResultHigh, kFields };
 typedef enum { SameSide, AllWithBit, StillLooping, SameValue } Partners;  // which threads of the group a shape's mask or sum has
 typedef struct { const char *body; Partners partners; bool sums; } Shape;
 static const Shape kShapes[] = {
     {"if (c) r = mask(); else r = mask();", SameSide, false},
     {"r = bits(simd_ballot(c));", AllWithBit, false},
-    {"uint a = mask(), b = mask(); if (c) r = mask(); else r = b ^ mask(); r ^= a ^ b;", AllWithBit, false},
+    {"ulong a = mask(), b = mask(); if (c) r = mask(); else r = b ^ mask(); r ^= a ^ b;", AllWithBit, false},
     {"for (uint turn = 0; turn < v; turn++) r = mask();", StillLooping, false},
     {"for (uint turn = 0; turn < 64; turn++) if (simd_broadcast_first(v) == v) { r = mask(); break; }", SameValue, false},
     {"for (uint turn = 0; turn < 64; turn++) if (simd_broadcast_first(v) == v) { r = simd_sum(x); break; }", SameValue, true},
@@ -23,16 +23,16 @@ static uint32_t dataOf(uint32_t thread) { return (thread * 2654435761u >> 9) % 1
 
 static NSString *source(const char *body) {
     return [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
-        "static uint bits(simd_vote v) { return uint(ulong(simd_vote::vote_t(v))); }\nstatic uint mask() { return bits(simd_active_threads_mask()); }\n"
-        "static uint shape(uint x) { uint r = 0, v = x %% 5; bool c = (x & 2) != 0; %s return r; }\n"
-        "static void tell(device uint *out, uint i, uint lane, uint size, uint r) {\n"
-        "    out += i * %d; out[%d] = lane; out[%d] = size; out[%d] = r; for (uint n = 0; n < size; n++) out[n] = simd_shuffle(i, ushort(n)); }\n"
+        "static ulong bits(simd_vote v) { return ulong(simd_vote::vote_t(v)); }\nstatic ulong mask() { return bits(simd_active_threads_mask()); }\n"
+        "static ulong shape(uint x) { ulong r = 0; uint v = x %% 5; bool c = (x & 2) != 0; %s return r; }\n"
+        "static void tell(device uint *out, uint i, uint lane, uint size, ulong r) {\n"
+        "    out += i * %d; out[%d] = lane; out[%d] = size; out[%d] = uint(r); out[%d] = uint(r >> 32); for (uint n = 0; n < size; n++) out[n] = simd_shuffle(i, ushort(n)); }\n"
         "kernel void k(uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint size [[threads_per_simdgroup]], device const uint *x [[buffer(0)]],\n"
         "              device uint *out [[buffer(1)]]) { tell(out, i, lane, size, shape(x[i])); }\n"
         "vertex float4 v(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }\n"
         "fragment float4 f(float4 p [[position]], uint lane [[thread_index_in_simdgroup]], uint size [[threads_per_simdgroup]], device const uint *x [[buffer(0)]],\n"
         "                  device uint *out [[buffer(1)]]) { uint i = uint(p.x) + uint(p.y) * %d; tell(out, i, lane, size, shape(x[i])); return 1; }\n",
-        body, kFields, kLane, kSize, kResult, kSide];
+        body, kFields, kLane, kSize, kResult, kResultHigh, kSide];
 }
 
 static bool arePartners(Partners partners, uint32_t me, uint32_t other) {
@@ -48,13 +48,14 @@ static NSString *fault(const uint32_t *out, const Shape *shape, const char *stag
     for (uint32_t i = 0; i < kThreads; i++) {
         const uint32_t *mine = out + i * kFields, lane = mine[kLane], size = mine[kSize];
         if (size > kLanes || lane >= size || mine[lane] != i) return [NSString stringWithFormat:@"%s: thread %u isn't in its lane %u of %u", stage, i, lane, size];
-        uint32_t want = 0;
+        uint64_t want = 0;
+        const uint64_t got = (uint64_t)mine[kResultHigh] << 32 | mine[kResult];
         for (uint32_t l = 0; l < size; l++) {
             const uint32_t other = mine[l];
             const bool ran = other < kThreads && out[other * kFields + kLane] == l && out[other * kFields + lane] == i;
-            if (ran && arePartners(shape->partners, dataOf(i), dataOf(other))) want = shape->sums ? want + dataOf(other) : want | 1u << l;
+            if (ran && arePartners(shape->partners, dataOf(i), dataOf(other))) want = shape->sums ? want + dataOf(other) : want | 1ull << l;
         }
-        if (mine[kResult] != want) return [NSString stringWithFormat:@"%s, groups of %u: thread %u in lane %u got 0x%x, want 0x%x", stage, size, i, lane, mine[kResult], want];
+        if (got != want) return [NSString stringWithFormat:@"%s, groups of %u: thread %u in lane %u got 0x%llx, want 0x%llx", stage, size, i, lane, got, want];
     }
     return nil;
 }
