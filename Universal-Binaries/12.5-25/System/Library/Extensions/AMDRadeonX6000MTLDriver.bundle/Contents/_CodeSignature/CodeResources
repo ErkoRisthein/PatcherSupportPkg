@@ -35,10 +35,10 @@
 		<dict>
 			<key>cdhash</key>
 			<data>
-			Ej7j461iQyAeLZ734otTrW5jTAU=
+			t/R9f2ok2/MBxQQbKBxNmM4XMV4=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"123ee3e3ad6243201e2d9ef7e28b53ad6e634c05"</string>
+			<string>cdhash H"b7f47d7f6a24dbf301c5041b281c4d98ce17315e"</string>
 		</dict>
 		<key>MacOS/impostor.dylib</key>
 		<dict>

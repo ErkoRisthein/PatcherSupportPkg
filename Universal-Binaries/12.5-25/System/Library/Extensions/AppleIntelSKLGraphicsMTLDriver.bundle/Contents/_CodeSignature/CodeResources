@@ -227,10 +227,10 @@
 		<dict>
 			<key>cdhash</key>
 			<data>
-			FMN05CNS4vAvgS3HzkT5tADxIvc=
+			h6/ahsrrbIqdf8wIDEfuuoDDnI0=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"14c374e42352e2f02f812dc7ce44f9b400f122f7"</string>
+			<string>cdhash H"87afda86caeb6c8a9d7fcc080c47eeba80c39c8d"</string>
 		</dict>
 		<key>MacOS/impostor.dylib</key>
 		<dict>
