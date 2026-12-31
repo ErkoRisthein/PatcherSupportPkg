@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""fix_kepler_driver.py <GeForceMTLDriver>: five changes to the Kepler driver's file, the guard bands (n20, n23), the depth clamp (n70), the pauses in
-its command programs (n66), the last layer of cube arrays (n94) and buffers bound for stages that don't read them (n106).
+"""fix_kepler_driver.py <GeForceMTLDriver>: six changes to the Kepler driver's file, the guard bands (n20, n23), the depth clamp (n70), the pauses in
+its command programs (n66), the last layer of cube arrays (n94), buffers bound for stages that don't read them (n106) and the base instance
+after a texture change (n107).
 
 The driver sets SET_VIEWPORT_CLIP_CONTROL (method 0x193c) to 0x49d, or 0xc9d before a viewport is set. Bit 7 makes the viewport itself the
 guard band, so triangles across its edge are drawn as fans and edge pixels run the fragment function more than once; bit 10 culls wide
@@ -26,6 +27,11 @@ uses, how far the methods of the stage that reads them are from the vertex stage
 that tessellates. The program that binds (macro 0x51, one version for some chips and one for the others) adds that and binds for this stage
 only. LegacyMetalCompat/Kepler.m has the buffers bound again when the stage changes.
 
+A draw's base vertex and instance are written into the constant buffer selected at the time, which has to be the vertex function's. A byte of
+the renderer (0x942) says that another one was selected since, if the pipeline uses these numbers (bytes 0x6e68 and 0x6e69). The function that
+sends changed textures selects the fragment function's, and clears the byte after it (0x943, "textures changed"), but doesn't set this one.
+Now it does; a shorter end of its loop over the two stages makes the room.
+
 Done here rather than in memory: macOS may end a process that rewrites its code pages. Stops if not all places are there; sign the file
 afterwards.
 """
@@ -34,7 +40,11 @@ import struct
 import sys
 
 # movl $0x49d, %eax; orl (after: xorl) 0xad0(%rdi), %eax  /  movl $0xc9d, %eax; movq 0x20(%rdi), %r8
-PLACES = ((bytes.fromhex("b89d0400000b87"), bytes.fromhex("b81d0000003387")), (bytes.fromhex("b89d0c00004c8b"), bytes.fromhex("b81d0800004c8b")))
+CLIP = ((bytes.fromhex("b89d0400000b87"), bytes.fromhex("b81d0000003387")), (bytes.fromhex("b89d0c00004c8b"), bytes.fromhex("b81d0800004c8b")))
+# movl $1, %r12d; testb $1, %r10b; movb $1, %r10b; je to the loop's start; movb $0, 0x943(%r15); movq $0, 0x948(%r15)  (after: xorl $1, %r12d;
+# jne to the loop's start; movq %r12, 0x948(%r15); cmpw %r12w, 0x6e68(%r15); setne %r12b; movw %r12w, 0x942(%r15); nop)
+TEXTURES = (bytes.fromhex("41bc0100000041f6c20141b2010f8413ffffff41c687430900000049c7874809000000000000"),
+            bytes.fromhex("4183f4010f851cffffff4d89a748090000664539a7686e0000410f95c4664589a74209000090"))
 EACH = 10
 
 # cmpq $2, %rax (the type - 5; after: $1); leal (%rsi,%rsi,2), %eax; cmovael %edx, %eax; decl %eax
@@ -77,7 +87,7 @@ def edited(words, edits):  # a program with these edits, as long as before; its 
 
 path = sys.argv[1]
 data = open(path, "rb").read()
-for old, new in PLACES:
+for old, new in (*CLIP, TEXTURES):
     if data.count(old) != EACH or data.count(new):
         sys.exit(f"{path}: {data.count(old)} places with {old.hex()}, want {EACH}: not a driver build this knows")
     data = data.replace(old, new)
@@ -102,4 +112,5 @@ for length, digest, edits in BINDERS:
 data = struct.pack(f"<{len(words)}I", *words) + data[len(words) * 4 :]
 
 open(path, "wb").write(data)
-print(f"{path}: viewport clip control changed at {EACH * len(PLACES)} places, PIPE_NOP taken out at {GROUPS}, layers of cube arrays corrected, buffers bound for one stage")
+print(f"{path}: viewport clip control changed at {EACH * len(CLIP)} places, PIPE_NOP taken out at {GROUPS}, layers of cube arrays corrected, "
+      f"buffers bound for one stage, base instance kept after textures at {EACH}")
