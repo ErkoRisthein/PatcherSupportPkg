@@ -16,7 +16,8 @@ typedef struct {
     uint8_t colors;  // a bit for each
     BOOL hasDepth, hasStencil;
 } IntelPass;
-#define EACH_COLOR(i, pass) (uint32_t left = (pass)->colors, i; left && (i = (uint32_t)__builtin_ctz(left), YES); left &= left - 1)
+#define EACH_BIT(i, bits) (uint32_t left = (bits), i; left && (i = (uint32_t)__builtin_ctz(left), YES); left &= left - 1)
+#define EACH_COLOR(i, pass) EACH_BIT(i, (pass)->colors)
 static inline MTLRenderPassDescriptor *currentPass(IntelPass *pass) { return pass->changed ?: pass->asked; }
 MTLRenderPassDescriptor *changePass(IntelPass *pass);
 id<MTLRenderCommandEncoder> driverEncoder(id<MTLCommandBuffer> commandBuffer, MTLRenderPassDescriptor *descriptor);  // without these changes
