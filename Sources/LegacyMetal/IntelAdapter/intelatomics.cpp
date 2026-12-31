@@ -7823,12 +7823,21 @@ static unsigned indexChosenHandles(LLVMModuleRef module) {
 
 // ---- reads of private memory after a store at a run-time index --------------------------------------------------------
 // After a copy between two private structs the plugin took what the copy had stored for what the variable holds, past a later store at a run-time index, so
-// that store was missing from every element read afterwards (i127: `S o = s; o.t[i] = a;`). In variables that are copied and also stored to at a run-time
-// index, reads are volatile.
-static bool isSeenAsAnotherType(LLVMValueRef pointer) {  // as copies do it: they go through a bitcast
+// that store was missing from every element read afterwards (i127: `S o = s; o.t[i] = a;`). So it did in padded structs, whose fields are reached through a
+// bitcast like a copy's words. In such variables, if they are also stored to at a run-time index, reads are volatile. Not in those that are only cleared:
+// they come out right, and volatile reads made a long kernel wrong (n72).
+static bool isAccessed(LLVMValueRef pointer) {
     for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
         LLVMValueRef user = LLVMGetUser(u);
-        if (LLVMIsABitCastInst(user) || (LLVMIsAGetElementPtrInst(user) && isSeenAsAnotherType(user))) return true;
+        if (LLVMIsALoadInst(user) || LLVMIsAStoreInst(user)) return true;
+        if ((LLVMIsABitCastInst(user) || LLVMIsAGetElementPtrInst(user)) && isAccessed(user)) return true;
+    }
+    return false;
+}
+static bool isSeenAsAnotherType(LLVMValueRef pointer) {
+    for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
+        LLVMValueRef user = LLVMGetUser(u);
+        if (LLVMIsABitCastInst(user) ? isAccessed(user) : LLVMIsAGetElementPtrInst(user) && isSeenAsAnotherType(user)) return true;
     }
     return false;
 }
@@ -7917,13 +7926,14 @@ private:
         return LLVMBuildZExt(b, subwordBits(LLVMTypeOf(number)) ? number : LLVMBuildBitCast(b, number, i16, ""), i32, "");
     }
 };
-// Instruction selection makes a narrow load of a word that is only used in part, as in `t[i] & 255`, too, unless it is volatile
+// Instruction selection makes a narrow load of a word that is only used in part, as in `t[i] & 255` or `char(t[i])` (a shift up and down), too, unless it
+// is volatile
 static bool isUsedInPart(LLVMValueRef load) {
-    enum { kOpcodeLShr = 21, kOpcodeAShr = 22, kOpcodeAnd = 23, kOpcodeTrunc = 30 };
+    enum { kOpcodeShl = 20, kOpcodeLShr = 21, kOpcodeAShr = 22, kOpcodeAnd = 23, kOpcodeTrunc = 30 };
     if (LLVMGetTypeKind(LLVMTypeOf(load)) != kTypeKindInteger) return false;
     for (LLVMUseRef u = LLVMGetFirstUse(load); u; u = LLVMGetNextUse(u)) {
         const int operation = LLVMIsAInstruction(LLVMGetUser(u)) ? LLVMGetInstructionOpcode(LLVMGetUser(u)) : 0;
-        if (operation == kOpcodeTrunc || operation == kOpcodeAnd || operation == kOpcodeLShr || operation == kOpcodeAShr) return true;
+        if (operation == kOpcodeTrunc || operation == kOpcodeAnd || (operation >= kOpcodeShl && operation <= kOpcodeAShr)) return true;
     }
     return false;
 }

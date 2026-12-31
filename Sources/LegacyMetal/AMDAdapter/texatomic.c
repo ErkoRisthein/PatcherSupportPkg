@@ -921,7 +921,7 @@ static unsigned shiftIntegerGatherCoords(void *module) {
 // nearest samples at level 0 at the footprint's texel centres, found in face space with Metal's face selection: a
 // centre past an edge moves onto the neighbouring face's edge row. Corners, where gather is undefined, give one of the
 // three texels.
-enum { kOpcodeAdd = 11, kOpcodeSub = 13, kOpcodeMul2 = 15, kOpcodeShl = 23, kOpcodeLShr = 24, kOpcodeTrunc = 36, kValueConstantInt = 18 };  // binary operators, a cast and a value of LLVM 5
+enum { kOpcodeAdd = 11, kOpcodeSub = 13, kOpcodeMul2 = 15, kOpcodeShl = 23, kOpcodeLShr = 24, kOpcodeOr = 27, kOpcodeTrunc = 36, kValueConstantInt = 18 };  // binary operators, a cast and a value of LLVM 5
 enum { kOpcodeFAdd = 12, kCubeFMul = 16, kOpcodeAndBits = 26, kOpcodeOrBits = 27, kOpcodeXor = 28, kOpcodeFCmp = 52, kOpcodeExtractValue = 62,
        kPredicateOGT = 2, kPredicateOGE = 3, kPredicateOLT = 4 };
 
@@ -1669,6 +1669,38 @@ static void *storedArrayElement(void *pointer, void *i64, void **index, int *con
     return NULL;
 }
 
+// libAMDIL902 follows each 64-bit number to all its uses, since it could be an address, along every path again: 8 stores and 32 loads at variable indexes
+// of a `ulong t[20]`, each with the 20 accesses below, kept it busy forever (a46). Numbers in pairs of words it leaves alone.
+typedef struct { void *type, *slotType; } SlotAccess;  // slotType: NULL if the elements are read and written as what they are
+static bool makesPointersOfNumbers(char *function) {
+    enum { kOpcodeIntToPtr = 46 };
+    char *blocks = function + kFunctionBlocks;
+    for (char *bn = nextNode(blocks); bn != blocks; bn = nextNode(bn)) {
+        char *insts = bn - kBlockNode + kBlockInstructions;
+        for (char *in = nextNode(insts); in != insts; in = nextNode(in)) if (isInstruction(in - kInstructionNode, kOpcodeIntToPtr)) return true;
+    }
+    return false;
+}
+static SlotAccess slotAccessFor(void *element, void *context, bool keepsNumbersWhole) {
+    if (element != api.getInt64Ty(context) || keepsNumbersWhole || !api.vectorTypeGet || !api.castCreate) return (SlotAccess){element, NULL};
+    void *pair = api.vectorTypeGet(api.getInt32Ty(context), 2);
+    return (SlotAccess){pair, api.pointerTypeGet(pair, 0)};
+}
+static void *as(void *type, void *value, void *before) {
+    return type && typeOf(value) != type ? api.castCreate(kOpcodeBitCast, value, type, &kNoName, before) : value;
+}
+
+static void *wideLane(void *vector, void *index, void *before);
+static void *elementRead(void *value, void *element, void *before) {  // put together from its words: cast back whole, `& 255` of it crashed libAMDIL902
+    enum { kLow, kHigh, kWordBits = 32 };
+    if (typeOf(value) == element) return value;
+    void *i32 = api.getInt32Ty(api.getContext(before));
+    void *low = api.castCreate(kOpcodeZExt, wideLane(value, api.constantIntGet(i32, kLow, false), before), element, &kNoName, before);
+    void *high = api.castCreate(kOpcodeZExt, wideLane(value, api.constantIntGet(i32, kHigh, false), before), element, &kNoName, before);
+    void *raised = api.binaryCreate(kOpcodeShl, high, api.constantIntGet(element, kWordBits, false), &kNoName, before);
+    return api.binaryCreate(kOpcodeOr, raised, low, &kNoName, before);
+}
+
 static unsigned privateArrayIndexedStores(void *module) {
     if (disabled("AMD_PRIVATE_STORE_FIX") || !api.gepCreate || !api.selectInit) return 0;
     unsigned rewritten = 0;
@@ -1677,7 +1709,7 @@ static unsigned privateArrayIndexedStores(void *module) {
         char *function = fn - kFunctionNode, *blocks = function + kFunctionBlocks;
         if (*(void **)(function + kFunctionParent) != module) return rewritten;  // layout mismatch: leave the module alone
         if (nextNode(blocks) == blocks) continue;
-        void *i64 = api.getInt64Ty(api.getContext(function));
+        void *context = api.getContext(function), *i64 = api.getInt64Ty(context);
         IndexedAccess stores[kMaxIndexed], loads[kMaxIndexed];
         unsigned numStores = 0, numLoads = 0;
         for (char *bn = nextNode(blocks); bn != blocks; bn = nextNode(bn)) {
@@ -1697,6 +1729,7 @@ static unsigned privateArrayIndexedStores(void *module) {
                 if (load && numLoads < kMaxIndexed) loads[numLoads++] = (IndexedAccess){inst, array};
             }
         }
+        const bool keepsNumbersWhole = makesPointersOfNumbers(function);
         // The arrays written at a variable index: all their variable-index accesses become constant-index ones.
         void *arrays[kMaxIndexed];
         unsigned numArrays = 0;
@@ -1714,10 +1747,12 @@ static unsigned privateArrayIndexedStores(void *module) {
             storedArrayElement(operand(store, 1), i64, &index, &constant, store);  // builds the select of indexes if needed
             if (!index) continue;
             void *indexType = typeOf(index);
+            const SlotAccess access = slotAccessFor(element, context, keepsNumbersWhole);
+            value = as(access.type, value, store);
             for (unsigned k = 0; k < arrayLength(type); k++) {  // p[k] = i == k ? v : p[k]
-                void *slot = privateArraySlot(array, indexType, k, store);
+                void *slot = as(access.slotType, privateArraySlot(array, indexType, k, store), store);
                 char *old = api.userNew(96, 1);
-                api.loadInst(old, element, slot, &kNoName, false, store);
+                api.loadInst(old, access.type, slot, &kNoName, false, store);
                 void *hit = api.cmpCreate(kOpcodeICmp, kPredicateEQ, index, api.constantIntGet(indexType, k, false), &kNoName, store);
                 char *merged = api.userNew(96, 3);
                 api.selectInit(merged, hit, value, old, &kNoName, store);
@@ -1740,10 +1775,11 @@ static unsigned privateArrayIndexedStores(void *module) {
             storedArrayElement(operand(load, 0), i64, &index, &constant, load);
             if (!index) continue;
             void *indexType = typeOf(index), *value = NULL;
+            const SlotAccess access = slotAccessFor(element, context, keepsNumbersWhole);
             for (unsigned k = 0; k < arrayLength(type); k++) {  // v = p[0]; v = i == k ? p[k] : v
-                void *slot = privateArraySlot(array, indexType, k, load);
+                void *slot = as(access.slotType, privateArraySlot(array, indexType, k, load), load);
                 char *read = api.userNew(96, 1);
-                api.loadInst(read, element, slot, &kNoName, false, load);
+                api.loadInst(read, access.type, slot, &kNoName, false, load);
                 if (!value) {
                     value = read;
                     continue;
@@ -1753,7 +1789,7 @@ static unsigned privateArrayIndexedStores(void *module) {
                 api.selectInit(merged, hit, read, value, &kNoName, load);
                 value = merged;
             }
-            api.replaceAllUsesWith(load, value);
+            api.replaceAllUsesWith(load, elementRead(value, element, load));
             api.eraseFromParent(load);
             rewritten++;
         }
@@ -1911,7 +1947,6 @@ static unsigned halfTanhsInRange(void *module) {
 // (a14). air.rotate becomes (x << m) | (x >> ((width - m) & (width - 1))), m = n & (width - 1). Rotates that can't meet
 // the bug stay calls (of 0 or ~0, or by a constant that isn't a nonzero multiple of 8): as shifts folded to constants
 // they could leave an i64 setcc that no select pattern takes.
-enum { kOpcodeOr = 27 };
 static bool constantIntValue(void *v, uint64_t *value);
 static unsigned rotatesAsShifts(void *module) {
     if (disabled("AMD_ROTATE_FIX") || !api.binaryCreate || !api.splat) return 0;
