@@ -4943,6 +4943,98 @@ static int hookedBuildRequest(void *compiler, void *request, void *module, unsig
     }
     return error;
 }
+// ---- textures that a branch chooses -----------------------------------------------------------------------------------
+// The GPU looks up one texture for a quad. Where threads may have different ones, the back end makes a loop that takes them one
+// after the other, but it takes a phi of values that all threads share (a handle is a load from the constant bank) for shared
+// itself, also where each thread came through a branch of its own, as it does for atomics (n25). Without the loop the whole
+// quad reads zeros. Such a texture or sampler is mixed with the thread's lane number and back, which shows that it isn't
+// shared; no private slot, since helper threads can't rely on one (n73). Done in the last passes, whose functions have no
+// parameters left; not if all threads go the same way at each branch before the phi. NVAIR_TEXTURE_JOIN_FIX. (n110)
+static bool isConstantBankLoad(LLVMValueRef v) {
+    LLVMValueRef callee = LLVMIsACallInst(v) ? calledFunction(v) : nullptr;
+    return callee && startsWith(LLVMGetValueName(callee), "llvm.nvvm.load.cbank.");
+}
+static bool isPlainStep(LLVMValueRef v) {  // its result depends on its operands only
+    return LLVMIsABinaryOperator(v) || LLVMIsACastInst(v) || LLVMIsACmpInst(v) || LLVMIsASelectInst(v) || LLVMIsAGetElementPtrInst(v) ||
+           LLVMIsAExtractElementInst(v) || LLVMIsAInsertElementInst(v) || LLVMIsAExtractValueInst(v) || isConstantBankLoad(v);
+}
+static bool isSharedByAll(LLVMValueRef v, int depth = 12) {
+    enum { kConstantSpace = 2 };
+    if (LLVMIsAConstant(v)) return true;
+    if (!depth || !LLVMIsAInstruction(v)) return false;
+    if (LLVMIsALoadInst(v)) return LLVMGetPointerAddressSpace(LLVMTypeOf(LLVMGetOperand(v, 0))) == kConstantSpace && isSharedByAll(LLVMGetOperand(v, 0), depth - 1);
+    if (!isPlainStep(v)) return false;
+    for (unsigned i = 0, n = (unsigned)LLVMGetNumOperands(v); i < n; i++)
+        if (!isSharedByAll(LLVMGetOperand(v, i), depth - 1)) return false;
+    return true;
+}
+// The phis a value comes from; false if it comes from a lane number too, or from private memory, which the back end knows to differ
+static const char kLaneNumber[] = "llvm.nvvm.read.sreg.lane.id";
+static bool findJoins(LLVMValueRef v, std::set<LLVMValueRef> &joins, std::set<LLVMValueRef> &seen) {
+    if (!LLVMIsAInstruction(v) || !seen.insert(v).second) return true;
+    if (LLVMIsALoadInst(v) && !LLVMGetPointerAddressSpace(LLVMTypeOf(LLVMGetOperand(v, 0)))) return false;
+    if (LLVMIsACallInst(v)) {
+        LLVMValueRef callee = calledFunction(v);
+        if (callee && !strcmp(LLVMGetValueName(callee), kLaneNumber)) return false;
+    }
+    if (LLVMIsAPHINode(v)) joins.insert(v);
+    for (unsigned i = 0, n = (unsigned)LLVMGetNumOperands(v); i < n; i++)
+        if (!findJoins(LLVMGetOperand(v, i), joins, seen)) return false;
+    return true;
+}
+static unsigned fixTextureJoins(LLVMModuleRef module, Gen &g) {
+    std::map<LLVMValueRef, std::vector<std::pair<LLVMValueRef, unsigned>>> chosen;  // by function: the calls, and which operand
+    for (LLVMValueRef callee = LLVMGetFirstFunction(module); callee; callee = LLVMGetNextFunction(callee)) {
+        const char *name = LLVMGetValueName(callee);
+        if (!startsWith(name, "llvm.nvvm.sample.") && !startsWith(name, "llvm.nvvm.gather.") && !startsWith(name, "llvm.nvvm.txq.")) continue;
+        for (LLVMValueRef call : callsTo(callee)) {
+            LLVMValueRef f = LLVMGetBasicBlockParent(LLVMGetInstructionParent(call));
+            if (LLVMCountParams(f)) continue;  // an earlier pass, or the library's body
+            for (unsigned i = 0; i < 2 && i < LLVMGetNumArgOperands(call); i++)
+                if (LLVMGetTypeKind(LLVMTypeOf(LLVMGetOperand(call, i))) == LLVMPointerTypeKind) chosen[f].push_back({call, i});
+        }
+    }
+    unsigned fixed = 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    for (auto &entry : chosen) {
+        const Flow flow(entry.first);
+        std::vector<std::vector<unsigned>> previous(flow.next.size());
+        std::vector<bool> parts(flow.next.size());  // the blocks that end in a branch which threads may take different ways
+        for (unsigned i = 0; i < flow.next.size(); i++)
+            for (unsigned to : flow.next[i]) previous[to].push_back(i);
+        for (auto &block : flow.number) {
+            LLVMValueRef end = LLVMGetBasicBlockTerminator(block.first);
+            parts[block.second] = end && LLVMGetNumSuccessors(end) > 1 && !isSharedByAll(LLVMGetOperand(end, 0));
+        }
+        std::map<LLVMValueRef, bool> differs;
+        for (auto &use : entry.second) {
+            LLVMValueRef handle = LLVMGetOperand(use.first, use.second);
+            std::set<LLVMValueRef> joins, seen;
+            if (!findJoins(handle, joins, seen)) continue;
+            bool differ = false;
+            for (LLVMValueRef join : joins) {
+                if (!differs.count(join)) {
+                    const std::vector<bool> before = reached(previous, flow.of(join), std::vector<bool>(previous.size(), true));
+                    bool &d = differs[join];
+                    for (unsigned i = 0; i < before.size(); i++) d = d || (before[i] && parts[i]);
+                }
+                differ = differ || differs[join];
+            }
+            if (!differ) continue;
+            LLVMPositionBuilderBefore(b, use.first);
+            LLVMValueRef lane = LLVMBuildCall(b, g.intrinsic(kLaneNumber, g.i32, nullptr, 0), nullptr, 0, "");
+            LLVMValueRef whole = LLVMBuildPtrToInt(b, handle, g.i64, "");
+            LLVMValueRef mixed = g.opaqueMin(b, LLVMBuildXor(b, LLVMBuildTrunc(b, whole, g.i32, ""), lane, ""), g.c32(~0u));
+            LLVMValueRef low = LLVMBuildZExt(b, LLVMBuildXor(b, mixed, lane, ""), g.i64, "");
+            LLVMValueRef high = LLVMBuildAnd(b, whole, g.c64(~0ull << 32), "");
+            LLVMSetOperand(use.first, use.second, LLVMBuildIntToPtr(b, LLVMBuildOr(b, high, low, ""), LLVMTypeOf(handle), ""));
+            fixed++;
+        }
+    }
+    LLVMDisposeBuilder(b);
+    return fixed;
+}
+
 // OCLP's wrapper looks the plugin's entry points up by name
 static void *hookedSymbol(void *handle, const char *name) {
     void *symbol = dlsym(handle, name);
@@ -5012,6 +5104,7 @@ static const ModuleFix kModuleFixes[] = {
     {"NVAIR_COMPARE_AT_LEVEL", compareAtLevels, "[nvair] %u depth comparison(s) at a level given a sampler that compares there\n", false},  // before the next two, for the rest
     {"NVAIR_COMPARE_GRADIENT_FIX", fixGradientCompares, "[nvair] %u gradient comparison(s) made at level 0\n", false},
     {"NVAIR_COMPARE_LEVEL_FIX", fixDepthCompareLevels, "[nvair] %u depth comparison(s) moved to a level that compares\n", false},
+    {"NVAIR_TEXTURE_JOIN_FIX", fixTextureJoins, "[nvair] %u texture(s) and sampler(s) from a branch join marked as each thread's own\n", false},
 };
 
 static int hookedRun(void *self, LLVMModuleRef module) {
