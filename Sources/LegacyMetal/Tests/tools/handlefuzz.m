@@ -6,6 +6,7 @@
 // [OWN=1: samplers that are written in the shader, too; other shaders for the same seeds]
 // [TESSELLATED=1: the same shaders as vertex functions of tessellated patches, built without running]
 // [MIXED=1: also choices between textures of different arguments, `c ? t[i] : u`; other shaders for the same seeds]
+// [NESTED=1: also elements, or their numbers, that a variable gets in branches and loops inside of branches; other shaders for the same seeds]
 #import "../repro.h"
 
 enum { kSide = 8, kThreads = kSide * kSide, kPick = 1, kMaxPlaces = 31 };
@@ -286,12 +287,49 @@ static Term choiceBetween(Group *g, Group *partner) {  // each side a texture or
     const Value one = numbers[onOne], zero = numbers[!onOne];
     return accessTo(g.shape, [NSString stringWithFormat:@"(i >> %u & 1 ? %@ : %@)", bit, texts[onOne], texts[!onOne]], ^(uint32_t i) { return i >> bit & 1 ? one(i) : zero(i); });
 }
+// A variable that gets one of three values in branches with something else to do; NOTE() keeps the compiler from turning them into plain choices.
+static Value setInBranches(Shader *shader, NSString *type, NSString *name, const NSString *__strong texts[3], const Value values[3]) {
+    const uint32_t outer = randomBelow(4), inner = randomBelow(4), form = randomBelow(6);
+    const Value first = values[0], second = values[1], third = values[2];
+    NSString *isOuter = [NSString stringWithFormat:@"i >> %u & 1", outer], *isInner = [NSString stringWithFormat:@"i >> %u & 1", inner];
+    [shader->body appendFormat:@"    %@ %@ = %@;\n    ", type, name, texts[0]];
+    switch (form) {
+        case 0: [shader->body appendFormat:@"if (%@) { %@ = %@; if (%@) NOTE(1); else NOTE(2); }\n", isOuter, name, texts[1], isInner]; break;
+        case 1: [shader->body appendFormat:@"if (%@) { %@ = %@; for (uint k = 0; k < (i & 3); k++) NOTE(k); }\n", isOuter, name, texts[1]]; break;
+        case 2: [shader->body appendFormat:@"if (%@) { if (%@) %@ = %@; else %@ = %@; NOTE(1); }\n", isOuter, isInner, name, texts[2], name, texts[1]]; break;
+        case 3: [shader->body appendFormat:@"if (%@) { %@ = %@; if (%@) { %@ = %@; NOTE(1); } else NOTE(2); }\n", isOuter, name, texts[1], isInner, name, texts[2]]; break;
+        case 4: [shader->body appendFormat:@"if (%@) %@ = %@; else if (%@) { %@ = %@; NOTE(1); } else NOTE(2);\n", isOuter, name, texts[1], isInner, name, texts[2]]; break;
+        default: [shader->body appendFormat:@"switch (i >> %u & 3) { case 1: %@ = %@; NOTE(1); break; case 2: %@ = %@; break; case 3: NOTE(2); }\n", outer, name, texts[1], name, texts[2]];
+    }
+    return ^(uint32_t i) {
+        const BOOL isIn = i >> outer & 1, isThird = i >> inner & 1;
+        if (form < 2) return isIn ? second(i) : first(i);
+        if (form < 4) return !isIn ? first(i) : isThird ? third(i) : second(i);
+        if (form == 4) return isIn ? second(i) : isThird ? third(i) : first(i);
+        const uint32_t side = i >> outer & 3;
+        return side == 1 ? second(i) : side == 2 ? third(i) : first(i);
+    };
+}
+static Term nestedAccess(Shader *shader, Group *g) {
+    const uint32_t firstNumber = g.firstNumber;
+    const BOOL isNumber = isChance(50);
+    NSString *name = [NSString stringWithFormat:@"%c%u", isNumber ? 'q' : 'c', shader->helperCount++];
+    NSString *texts[3];
+    Value values[3];
+    for (int k = 0; k < 3; k++) {
+        const Place place = randomPlace(g.count, NO);
+        texts[k] = isNumber ? place.text : [NSString stringWithFormat:@"%@[%@]", g.name, place.text], values[k] = place.at;
+    }
+    const Value number = setInBranches(shader, isNumber ? @"uint" : @(g.shape->type), name, texts, values);
+    return accessTo(g.shape, isNumber ? [NSString stringWithFormat:@"%@[%@]", g.name, name] : name, ^(uint32_t i) { return firstNumber + number(i); });
+}
 static Term randomAccess(Shader *shader, NSArray<Group *> *groups, Value *loopNumber) {
     Group *g = groups[randomBelow((uint32_t)groups.count)];
     Group *partner = getenv("MIXED") ? partnerOf(g, groups) : nil;
     if (partner && isChance(60)) return choiceBetween(g, partner);
     const uint32_t first = g.firstNumber;
     if (!g.isArray) return accessTo(g.shape, g.name, ^(uint32_t i) { return first; });
+    if (getenv("NESTED") && isChance(70)) return nestedAccess(shader, g);
     const Place place = randomPlace(g.count, loopNumber != NULL);
     const uint32_t count = g.count;
     __block uint32_t turn = 0;
@@ -394,6 +432,7 @@ static int runSeed(uint32_t seed) {  // the number of wrong threads, or -1
                        : @"struct Out { float4 p [[position]]; float size [[point_size]]; };\nvertex Out run(uint i [[vertex_id]], %@) {\n    uint r = 0;\n%@    FINISH;\n    return {float4(0), 1};\n}\n";
     const BOOL isApart = getenv("APART") != NULL;
     NSString *store = isApart ? @"#define STEP(...) (out[r++ * 64 + i] = __VA_ARGS__)\n#define FINISH\n" : @"#define STEP(...) (r = r * 7 + __VA_ARGS__)\n#define FINISH out[i] = r\n";
+    if (getenv("NESTED")) store = [store stringByAppendingFormat:@"#define NOTE(x) (out[%u + i] = (x))\n", kThreads * (uint32_t)shader.steps.count];
     NSString *source = [NSString stringWithFormat:@"%@%@#include <metal_stdlib>\nusing namespace metal;\nconstexpr sampler isBelow(compare_func::less, mip_filter::nearest);\n%@static uint2 spot(uint i, uint side, uint rows) { return uint2(i %% side, i / side %% rows); }\n"
         "static float3 towards(uint face, float2 at) {\n    const float u = at.x * 2 - 1, v = at.y * 2 - 1;\n    return face < 2 ? (face ? float3(-1, -v, u) : float3(1, -v, -u)) : face < 4 ? (face == 3 ? float3(u, -1, -v) : float3(u, 1, v))\n"
         "        : (face == 5 ? float3(-u, -v, -1) : float3(u, -v, 1));\n}\n%@%@"
@@ -410,7 +449,7 @@ static int runSeed(uint32_t seed) {  // the number of wrong threads, or -1
     id pipeline = stage ? [device newRenderPipelineStateWithDescriptor:d error:&error] : (id)[device newComputePipelineStateWithFunction:function error:&error];
     if (!pipeline) return printf("%u: not built: %s\n", seed, error.localizedDescription.UTF8String), -1;
     if (getenv("BUILD") || stage == 3) return printf("%u: built\n", seed), 0;
-    id<MTLBuffer> out = [device newBufferWithLength:kThreads * 4 * shader.steps.count options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out = [device newBufferWithLength:kThreads * 4 * (shader.steps.count + 1) options:MTLResourceStorageModeShared];
     const uint32_t pick = kPick;
     id<MTLSamplerState> samplers[3];
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
