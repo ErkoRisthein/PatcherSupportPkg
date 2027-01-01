@@ -1,5 +1,6 @@
 // AMDTextureAtomics.dylib: fixes for the 12.5 and 12.7.6 AMD shader compilers (AMDShared + libAMDIL902 + ATIRadeonX4000SCLib) that
-// OCLP installs for GCN GPUs on macOS 13+. It works in three places:
+// OCLP installs for GCN GPUs on macOS 13+. It works in four places:
+//   - ILEntryFunc::initialize, before it reads the metadata of a function's inputs: the names of their types (a68);
 //   - ILPluginHelper::compileShader, on the LLVM 5 AIR module before libAMDIL902 lowers it: the module fixes
 //     (kModuleFixes), and texture atomics, which libAMDIL902 drops: each becomes a texture write whose lod operand
 //     carries a tag (0x7A7000xx) naming the operation;
@@ -37,6 +38,7 @@
 
 // ---- hooked functions -------------------------------------------------------------------------------------------
 // A static member: (Module&, std::string& il, char*&, uint64&, char*&, uint64&, std::string&).
+extern bool initializeEntry(void *entry, void *module, bool flag) asm("__ZN4llvm11ILEntryFunc10initializeEPNS_6ModuleEb");  // reads the metadata of the inputs
 extern bool compileShader(void *module, void *il, void *a, void *b, void *c, void *d, void *e)
     asm("__ZN4llvm12amdMtlPlugin14ILPluginHelper13compileShaderERNS_6ModuleERNSt3__112basic_stringIcNS4_11char_traitsIcEENS4_9allocatorIcEEEERPcRySD_SE_SB_");
 typedef void (*SCPrintFn)(void *userData, char *unused, char *format, va_list args);
@@ -3479,7 +3481,7 @@ static unsigned singleBitTests(void *module) {
 // ConstantAsMetadata (kind 1): Value * @0x80, after Metadata (8 bytes) and its ReplaceableMetadataImpl base (Context,
 // NextIndex, a SmallDenseMap with 4 inline buckets: 120 bytes). The global found there must name this module as its
 // parent. ConstantDataSequential: DataElements @24.
-enum { kMDNodeNumOperands = 8, kConstantAsMetadataKind = 1, kValueAsMetadataValue = 0x80, kConstantDataElements = 24 };
+enum { kMDNodeNumOperands = 8, kMDTupleKind = 4, kConstantAsMetadataKind = 1, kValueAsMetadataValue = 0x80, kConstantDataElements = 24 };
 static unsigned twoWordSamplerStates(void *module) {
     if (disabled("AMD_SAMPLER_STATE_FIX") || !api.getNamedMetadata || !api.namedMDNumOperands || !api.namedMDGetOperand ||
         !api.setInitializer)
@@ -3507,6 +3509,84 @@ static unsigned twoWordSamplerStates(void *module) {
         fixed++;
     }
     return fixed;
+}
+
+// A pixel function's input that it interpolates itself, `interpolant<float3, interpolation::perspective>` (Vulkan's interpolateAtOffset and the
+// like through MoltenVK), ends the compiler: ILAsmPrinter::EmitInputDeclarations looks the type's name up in a table that has float, float2, float4
+// and the same of half, but none of three numbers, and aborts (a68). Such an input is declared with four; the shader still takes three of them. The names
+// are copied out of the metadata in ILEntryFunc::initialize, which the driver calls before compileShader. The functions that interpolate have no form for
+// three either (the type legalizer jumps into nowhere), so they are asked for four, too.
+static void *metadataOperand(char *node, unsigned index) { return ((void **)node)[(int)index - (int)*(uint32_t *)(node + kMDNodeNumOperands)]; }
+static unsigned declaredWithFour(void *context, char *input) {
+    void *interpolated = api.mdStringGet(context, "air.interpolation_function", strlen("air.interpolation_function"));
+    void *three[] = {api.mdStringGet(context, "float3", 6), api.mdStringGet(context, "half3", 5)};
+    void *four[] = {api.mdStringGet(context, "float4", 6), api.mdStringGet(context, "half4", 5)};
+    const unsigned count = *(uint32_t *)(input + kMDNodeNumOperands);
+    unsigned typeIndex = count, kind = 0;
+    bool isInterpolated = false;
+    for (unsigned n = 0; n < count; n++) {
+        void *word = metadataOperand(input, n);
+        isInterpolated |= word == interpolated;
+        for (unsigned k = 0; k < 2; k++) if (word == three[k]) typeIndex = n, kind = k;
+    }
+    if (!isInterpolated || typeIndex == count) return 0;
+    api.mdReplaceOperandWith(input, typeIndex, four[kind]);
+    return 1;
+}
+static unsigned threeInterpolatedNumbers(void *module) {
+    if (disabled("AMD_INTERPOLATED_THREE_FIX") || !api.getNamedMetadata || !api.namedMDNumOperands || !api.namedMDGetOperand || !api.mdStringGet ||
+        !api.mdReplaceOperandWith)
+        return 0;
+    Twine name = {"air.fragment", NULL, kTwineCString, kTwineEmpty};
+    void *functions = api.getNamedMetadata(module, &name);
+    unsigned fixed = 0;
+    for (unsigned i = 0, n = functions ? api.namedMDNumOperands(functions) : 0; i < n; i++) {
+        char *node = api.namedMDGetOperand(functions, i);  // !{the function, !{its outputs}, !{its inputs}}
+        if (!node || *(uint32_t *)(node + kMDNodeNumOperands) < 3) continue;
+        char *function = metadataOperand(node, 0), *inputs = metadataOperand(node, 2);
+        if (!function || *(unsigned char *)function != kConstantAsMetadataKind || !inputs || *(unsigned char *)inputs != kMDTupleKind) continue;
+        void *context = api.getContext(*(void **)(function + kValueAsMetadataValue));
+        for (unsigned k = 0; k < *(uint32_t *)(inputs + kMDNodeNumOperands); k++) {
+            char *input = metadataOperand(inputs, k);
+            if (input && *(unsigned char *)input == kMDTupleKind) fixed += declaredWithFour(context, input);
+        }
+    }
+    return fixed;
+}
+
+static unsigned threeOfFourInterpolated(void *module) {
+    static const char kInterpolates[] = "air.interpolate_", *const kThree[] = {".v3f32", ".v3f16"}, *const kFour[] = {".v4f32", ".v4f16"};
+    if (disabled("AMD_INTERPOLATED_THREE_FIX") || !api.undefGet) return 0;
+    unsigned rewritten = 0;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *node = nextNode(functions); node != functions; node = nextNode(node)) {
+        void *function = node - kFunctionNode, *next;
+        const StringRef name = api.getName(function);
+        char fourName[64];
+        const size_t suffix = strlen(kThree[0]);
+        if (name.size < strlen(kInterpolates) + suffix || name.size >= sizeof fourName || strncmp(name.data, kInterpolates, strlen(kInterpolates))) continue;
+        const char *type = name.data + name.size - suffix;
+        const int kind = !strncmp(type, kThree[0], suffix) ? 0 : !strncmp(type, kThree[1], suffix) ? 1 : -1;
+        if (kind < 0) continue;
+        snprintf(fourName, sizeof fourName, "%.*s%s", (int)(name.size - suffix), name.data, kFour[kind]);
+        for (void *use = firstUse(function); use; use = next) {
+            next = nextUse(use);
+            void *call = api.getUser(use), *args[2];
+            const unsigned count = isInstruction(call, kOpcodeCall) && !hungOffUses(call) ? numOperands(call) - 1 : 0;  // the input, and an offset or a sample
+            if (!count || count > 2 || operand(call, count) != function) continue;
+            for (unsigned a = 0; a < count; a++) args[a] = operand(call, a);
+            void *context = api.getContext(function);
+            CubeEmit e = {call, api.getFloatTy(context), api.getInt32Ty(context), api.getInt1Ty(context)};
+            void *four = cgLibraryCall(&e, module, fourName, api.vectorTypeGet(elementType(typeOf(call)), 4), args, count);
+            if (!four) break;
+            void *three = api.undefGet(typeOf(call));
+            for (unsigned lane = 0; lane < 3; lane++) three = cgSet(&e, three, cgLane(&e, four, lane), lane);
+            api.replaceAllUsesWith(call, three);
+            api.eraseFromParent(call);
+            rewritten++;
+        }
+    }
+    return rewritten;
 }
 
 // The high half of a 64-bit product whose operand has an unsigned average (hadd / rhadd) in its low half came out too
@@ -4021,6 +4101,7 @@ static const ModuleFix kModuleFixes[] = {
     {privateArrayIndexedStores, "%u variable-index private array store(s) done per element"},
     {smallNumbersOneByOne, "%u cop(ies) or clear(s) of small numbers at odd places done one by one"},
     {byteWalksInMemory, "%u walk(s) by bytes that may leave their row kept in memory"},
+    {threeOfFourInterpolated, "%u interpolation(s) of three numbers taken from four"},
 };
 
 // One line per fix that changed something: "[texatomic] <format with the count>".
@@ -4113,6 +4194,11 @@ static void setString(LongString *string, const char *text) {
     string->capacityAndIsLong = capacity | 1;
 }
 
+static bool hookedInitializeEntry(void *entry, void *module, bool flag) {
+    const unsigned changes = module && resolveAPI() ? threeInterpolatedNumbers(module) : 0;
+    if (changes && logging()) logCount("%u interpolated input(s) of three numbers declared with four", changes);
+    return initializeEntry(entry, module, flag);
+}
 static bool hookedCompileShader(void *module, void *il, void *a, void *b, void *c, void *d, void *e) {
     static int dumpSerial;
     int serial = dumpSerial++;
@@ -5128,6 +5214,7 @@ static void hookConstantTables(void) {
 // AMDShared's data segments). In a test process, DYLD_INSERT_LIBRARIES + the __interpose table below do the same.
 static unsigned redirectImports(const struct mach_header_64 *header, intptr_t slide) {
     struct { void *original, *replacement; } targets[] = {
+        {(void *)initializeEntry, (void *)hookedInitializeEntry},
         {(void *)compileShader, (void *)hookedCompileShader},
         {(void *)SCCompileShader, (void *)hookedSCCompileShader},
         {(void *)SCGetInstructionSet, (void *)hookedSCGetInstructionSet},
@@ -5166,6 +5253,7 @@ __attribute__((constructor)) static void installIntoAMDShared(void) {
 
 #ifdef TEXATOMIC_INTERPOSE  // test build for DYLD_INSERT_LIBRARIES (see build.sh)
 __attribute__((used, section("__DATA,__interpose"))) static struct { void *replacement, *original; } interposers[] = {
+    {(void *)hookedInitializeEntry, (void *)initializeEntry},
     {(void *)hookedCompileShader, (void *)compileShader},
     {(void *)hookedSCCompileShader, (void *)SCCompileShader},
     {(void *)hookedSCGetInstructionSet, (void *)SCGetInstructionSet},
