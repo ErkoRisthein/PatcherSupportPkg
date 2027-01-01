@@ -68,13 +68,14 @@ static id<MTLTexture> textureOn(id<MTLBuffer> buffer, NSUInteger offset, const F
     return [buffer newTextureWithDescriptor:descriptor(f, buffer.storageMode) offset:offset bytesPerRow:rowOf(f)];
 }
 static id<MTLBuffer> bufferAt(id<MTLHeap> heap, NSUInteger offset, NSUInteger size) {
+    if (!heap) return [dev newBufferWithLength:size options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeTracked];
     return [heap newBufferWithLength:size options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeTracked offset:offset];
 }
 static void onBuffers(const Format *f, Call call) {
     const NSUInteger size = rowOf(f) * kHeight, aligned = (size + 0xfff) / 0x1000 * 0x1000;
     MTLHeapDescriptor *d = [MTLHeapDescriptor new];
     d.type = MTLHeapTypePlacement, d.size = kPlace + 4 * aligned + kGuardSize, d.storageMode = MTLStorageModePrivate, d.hazardTrackingMode = MTLHazardTrackingModeTracked;
-    id<MTLHeap> heap = [dev newHeapWithDescriptor:d];
+    id<MTLHeap> heap = [dev supportsFamily:MTLGPUFamilyMac2] ? [dev newHeapWithDescriptor:d] : nil;  // others have no placement heaps
     for (int backwards = 0; backwards < 2; backwards++) {
         id<MTLBuffer> both = bufferAt(heap, kPlace, 2 * aligned), guard = bufferAt(heap, kPlace + 2 * aligned, kGuardSize);
         id<MTLTexture> first = textureOn(both, 0, f), second = textureOn(both, aligned, f);
