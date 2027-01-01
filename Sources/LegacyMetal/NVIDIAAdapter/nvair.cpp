@@ -3475,8 +3475,14 @@ static unsigned fixTextureLevels(LLVMModuleRef module, Gen &g) {
 
 // ---- large copies as loops ------------------------------------------------------------------------------------------
 // The back end's time is about cubic in a constant-length memcpy's size (a WebGPU CTS kernel took 13 minutes): copies
-// of 64 bytes or more, whole words, become word loops with the trip count behind the opaque min. NVAIR_LARGE_COPY_LOOP.
-// (n12)
+// of 64 bytes or more, whole words, become word loops with a number of turns that the back end can't know. NVAIR_LARGE_COPY_LOOP.
+// (n12) Only those to or from a thread's own memory: fillAndCopyByWords does the others, whose loads and stores it can put one after the other.
+// A number of turns that the back end can't know: + bit 8 of the lane's number, which is 0. It sees through opaqueMin, and unrolls loops of up to about 150
+// instructions in all, at the same cost as without the loop. Not lane >> 8: that becomes a multiplication by a constant that the code loads from memory
+static LLVMValueRef hiddenCount(Gen &g, LLVMBuilderRef b, LLVMValueRef count) {
+    LLVMValueRef lane = LLVMBuildCall(b, g.intrinsic("llvm.nvvm.read.sreg.lane.id", g.i32, nullptr, 0), nullptr, 0, "");
+    return LLVMBuildAdd(b, count, LLVMBuildAnd(b, lane, g.c32(256), ""), "");
+}
 static LLVMValueRef copyHelper(Gen &g, unsigned dstSpace, unsigned srcSpace) {
     char name[64];
     snprintf(name, sizeof name, "nvair.copy.%u.%u", dstSpace, srcSpace);
@@ -3491,7 +3497,7 @@ static LLVMValueRef copyHelper(Gen &g, unsigned dstSpace, unsigned srcSpace) {
     LLVMPositionBuilderAtEnd(b, entry);
     LLVMValueRef dst = LLVMBuildBitCast(b, LLVMGetParam(f, 0), LLVMPointerType(g.i32, dstSpace), "");
     LLVMValueRef src = LLVMBuildBitCast(b, LLVMGetParam(f, 1), LLVMPointerType(g.i32, srcSpace), "");
-    LLVMValueRef count = g.opaqueMin(b, LLVMGetParam(f, 2), g.c32(~0u));
+    LLVMValueRef count = hiddenCount(g, b, LLVMGetParam(f, 2));
     LLVMBuildBr(b, loop);
     LLVMPositionBuilderAtEnd(b, loop);
     LLVMValueRef i = LLVMBuildPhi(b, g.i32, "");
@@ -3513,10 +3519,11 @@ static LLVMValueRef copyHelper(Gen &g, unsigned dstSpace, unsigned srcSpace) {
 // A fill (llvm.memset) is worse: the plugin makes it a loop that stores a byte a turn, which is slow to run, and inside another loop the
 // back end takes time that grows with the cube of its size: `for (k...) w[k] = T{}` with 128 bytes a T took 14 seconds, and WGSL's zeroed
 // workgroup memory is just that. So fills are done in words, short ones one after the other, longer ones in turns of eight, whose number the
-// back end can't know. Copies that loopLargeCopies leaves, short or badly aligned ones, go the same way: 48 bytes in a loop took 3.5 seconds,
-// 64 single bytes more than 8 (but not a thread's own variables, which mostly go into registers). Fills appear again when the plugin merges
+// back end can't know. Copies that loopLargeCopies leaves go the same way: 48 bytes in a loop took 3.5 seconds,
+// 64 single bytes more than 8. A thread's own variables mostly go into registers, so theirs wait for the last stages. Fills appear again when the plugin merges
 // stores of zeros, so this runs before each of its pass managers. NVAIR_FILL_WORDS. (n128)
-enum { kFillAtOnce = 32, kFillTurn = 8 };
+// How many values go one after the other: more take longer to build, and turns take a little longer to run. Bytes and half-words, and a thread's own memory, take longest to build
+enum { kWordsAtOnce = 64, kOwnWordsAtOnce = 32, kNarrowAtOnce = 32, kFillTurn = 8 };
 static void moveUnit(Gen &g, LLVMBuilderRef b, LLVMValueRef to, LLVMValueRef from, LLVMValueRef at, unsigned unit) {  // to[at] = from[at], or = from if it's a value
     LLVMValueRef value = from;
     if (LLVMGetTypeKind(LLVMTypeOf(from)) == LLVMPointerTypeKind) LLVMSetAlignment(value = LLVMBuildLoad(b, LLVMBuildGEP(b, from, &at, 1, ""), ""), unit);
@@ -3532,13 +3539,14 @@ static LLVMValueRef turnsHelper(Gen &g, unsigned space, unsigned unit, int from)
     LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
     LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(g.context, f, ""), loop = LLVMAppendBasicBlockInContext(g.context, f, ""), done = LLVMAppendBasicBlockInContext(g.context, f, "");
     LLVMPositionBuilderAtEnd(b, entry);
-    // plus the lane's number / 256, which is 0: the back end sees through opaqueMin, and would unroll 16 turns or more with the same cost as before
-    LLVMValueRef lane = LLVMBuildCall(b, g.intrinsic("llvm.nvvm.read.sreg.lane.id", g.i32, nullptr, 0), nullptr, 0, "");
-    LLVMValueRef turns = LLVMBuildAdd(b, LLVMGetParam(f, 2), LLVMBuildLShr(b, lane, g.c32(8), ""), ""), zero = g.c32(0);
+    LLVMValueRef turns = hiddenCount(g, b, LLVMGetParam(f, 2)), zero = g.c32(0);
     LLVMBuildBr(b, loop);
     LLVMPositionBuilderAtEnd(b, loop);
     LLVMValueRef turn = LLVMBuildPhi(b, g.i32, ""), first = LLVMBuildMul(b, turn, g.c32(kFillTurn), "");
-    for (unsigned i = 0; i < kFillTurn; i++) moveUnit(g, b, LLVMGetParam(f, 0), LLVMGetParam(f, 1), LLVMBuildAdd(b, first, g.c32(i), ""), unit);
+    // the pointers move once a turn: what is added to them is then part of the load or store
+    LLVMValueRef to = LLVMBuildGEP(b, LLVMGetParam(f, 0), &first, 1, ""), values = LLVMGetParam(f, 1);
+    if (from >= 0) values = LLVMBuildGEP(b, values, &first, 1, "");
+    for (unsigned i = 0; i < kFillTurn; i++) moveUnit(g, b, to, values, g.c32(i), unit);
     LLVMValueRef next = LLVMBuildAdd(b, turn, g.c32(1), "");
     LLVMAddIncoming(turn, &zero, &entry, 1);
     LLVMAddIncoming(turn, &next, &loop, 1);
@@ -3548,7 +3556,30 @@ static LLVMValueRef turnsHelper(Gen &g, unsigned space, unsigned unit, int from)
     LLVMDisposeBuilder(b);
     return f;
 }
+static bool isPrivate(LLVMValueRef call, unsigned i) { return !LLVMGetPointerAddressSpace(LLVMTypeOf(LLVMGetOperand(call, i))); }  // whether that argument points to a thread's own memory
+static bool holdsPointers(LLVMTypeRef type) {
+    const int kind = LLVMGetTypeKind(type);
+    if (kind == LLVMArrayTypeKind || kind == LLVMVectorTypeKind) return holdsPointers(LLVMGetElementType(type));
+    if (kind != LLVMStructTypeKind) return kind == LLVMPointerTypeKind;
+    std::vector<LLVMTypeRef> members(LLVMCountStructElementTypes(type));
+    if (!members.empty()) LLVMGetStructElementTypes(type, members.data());
+    for (LLVMTypeRef member : members)
+        if (holdsPointers(member)) return true;
+    return false;
+}
+// A thread's own variable with textures, samplers or pointers in it must stay in one piece: the plugin gives its copies an
+// alignment of 1, and with the textures of i148 copied as bytes the GPU was lost once, with a write to an address without memory. Every reference measured afterwards
+// was right, so why isn't known. A variable that isn't seen to be free of them counts as well
+static bool mayHoldPointers(LLVMValueRef p) {
+    while (!LLVMIsAAllocaInst(p)) {
+        const bool isStep = LLVMIsABitCastInst(p) || LLVMIsAGetElementPtrInst(p);
+        if (!isStep) return true;
+        p = LLVMGetOperand(p, 0);
+    }
+    return holdsPointers(LLVMGetAllocatedType(p));
+}
 static unsigned fillAndCopyByWords(LLVMModuleRef module, Gen &g) {
+    unsigned hidden = 0;
     std::vector<LLVMValueRef> calls;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
         const bool isFill = startsWith(LLVMGetValueName(f), "llvm.memset.");
@@ -3558,10 +3589,12 @@ static unsigned fillAndCopyByWords(LLVMModuleRef module, Gen &g) {
             if (!LLVMIsAConstantInt(length) || !LLVMIsAConstantInt(align) || !LLVMIsAConstantInt(isVolatile) || LLVMConstIntGetZExtValue(isVolatile)) continue;
             const unsigned long long bytes = LLVMConstIntGetZExtValue(length);
             if (!bytes || bytes >= 1u << 30 || (!isFill && bytes < 16)) continue;
-            auto isPrivate = [&](unsigned i) { return !LLVMGetPointerAddressSpace(LLVMTypeOf(LLVMGetOperand(call, i))); };
-            if (!isFill && (isPrivate(0) || isPrivate(1) || (bytes >= 64 && !(bytes % 4) && LLVMConstIntGetZExtValue(align) >= 4))) continue;  // the last: loopLargeCopies
-            // a thread's own variable may still go into registers, until the entry point has given up its arguments
-            if (isFill && isPrivate(0) && LLVMCountParams(LLVMGetBasicBlockParent(LLVMGetInstructionParent(call)))) continue;
+            if (isPrivate(call, 0) || (!isFill && isPrivate(call, 1))) {
+                if (!isFill && !disabled("NVAIR_LARGE_COPY_LOOP") && bytes >= 64 && !(bytes % 4) && LLVMConstIntGetZExtValue(align) >= 4) continue;  // loopLargeCopies
+                // a thread's own variable may still go into registers, until the entry point has given up its arguments
+                if (LLVMCountParams(LLVMGetBasicBlockParent(LLVMGetInstructionParent(call)))) continue;
+                if ((isPrivate(call, 0) && mayHoldPointers(LLVMGetOperand(call, 0))) || (!isFill && isPrivate(call, 1) && mayHoldPointers(LLVMGetOperand(call, 1)))) continue;
+            }
             calls.push_back(call);
         }
     }
@@ -3580,12 +3613,20 @@ static unsigned fillAndCopyByWords(LLVMModuleRef module, Gen &g) {
             LLVMTypeRef type = LLVMIntTypeInContext(g.context, size * 8);
             return LLVMBuildMul(b, LLVMBuildZExt(b, from, type, ""), LLVMConstInt(type, 0x01010101u >> (32 - size * 8), 0), "");
         };
+        // The back end can take two loads of a thread's variable at the same constant place for one value although it was written in between (n26): so the
+        // places get an index that is always 0, from the lane's number, another one for every copy
+        LLVMValueRef zero = nullptr;
+        if (!isFill && isPrivate(call, 1)) {
+            LLVMValueRef lane = LLVMBuildCall(b, g.intrinsic("llvm.nvvm.read.sreg.lane.id", g.i32, nullptr, 0), nullptr, 0, "");
+            zero = LLVMBuildAnd(b, LLVMBuildAdd(b, lane, g.c32(hidden++ * 32 % 0x3fffff00), ""), g.c32(1u << 30), "");
+        }
         auto move = [&](unsigned size, unsigned first, unsigned end) {  // the values number first..<end of that size
             LLVMValueRef t = pointer(to, size), f = source(size);
-            for (unsigned i = first; i < end; i++) moveUnit(g, b, t, f, g.c32(i), size);
+            for (unsigned i = first; i < end; i++) moveUnit(g, b, t, f, zero ? LLVMBuildAdd(b, zero, g.c32(i), "") : g.c32(i), size);
         };
         unsigned done = 0;
-        if (units > kFillAtOnce) {
+        const bool isOwn = isPrivate(call, 0) || (!isFill && isPrivate(call, 1));
+        if (units > (isOwn ? unit == 4 ? kOwnWordsAtOnce : kFillTurn : unit == 4 ? kWordsAtOnce : kNarrowAtOnce)) {
             LLVMValueRef args[3] = {pointer(to, unit), source(unit), g.c32(units / kFillTurn)};
             LLVMBuildCall(b, turnsHelper(g, LLVMGetPointerAddressSpace(LLVMTypeOf(to)), unit, isFill ? -1 : (int)LLVMGetPointerAddressSpace(LLVMTypeOf(from))), args, 3, "");
             done = units / kFillTurn * kFillTurn;
@@ -3612,6 +3653,8 @@ static unsigned loopLargeCopies(LLVMModuleRef module, Gen &g) {
                 unsigned long long bytes = LLVMConstIntGetZExtValue(length);
                 if (bytes < 64 || bytes % 4 || bytes / 4 > 0x7fffffffull || LLVMConstIntGetZExtValue(align) < 4 || LLVMConstIntGetZExtValue(isVolatile))
                     continue;
+                if (!isPrivate(inst, 0) && !isPrivate(inst, 1) && !disabled("NVAIR_FILL_WORDS")) continue;  // fillAndCopyByWords
+                if ((isPrivate(inst, 0) && mayHoldPointers(LLVMGetOperand(inst, 0))) || (isPrivate(inst, 1) && mayHoldPointers(LLVMGetOperand(inst, 1)))) continue;  // in one piece, see there
                 copies.push_back(inst);
             }
     }
