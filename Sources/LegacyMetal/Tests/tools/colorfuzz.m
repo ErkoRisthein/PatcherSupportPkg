@@ -3,23 +3,25 @@
 // wrong. Compare two builds with depthfuzz-compare.py, which lists what only the second gets wrong. Seeds always give the same steps.
 // An app has to synchronize a managed texture that the GPU has changed before the CPU writes a part of it: otherwise the drivers for AMD and Kepler
 // upload the CPU's old copy of the whole texture. UNSYNCED=1 leaves that out.
+// MULTISAMPLED=1 takes 2D textures and arrays only, most of them antialiased, and arrays of antialiased ones too, which the other seeds don't have.
 // SHOW=1 prints the steps, ONLY=<text> keeps to seeds whose textures' descriptions contain it. Covered: 45 formats; 2D, arrays, cubes, 3D and 4x and 8x
 // antialiased; memory of their own, of heaps, IOSurfaces and buffers; passes with two targets, with several layers, with only some channels
 // written, through views and with resolves; copies of parts, of several slices and levels; reads and sampling, directly and through views.
 #import "../repro.h"
 #import <IOSurface/IOSurface.h>
 
-typedef enum { k2D, kArray, kCube, k3D, kMultisampled, kShapes } Shape;
+typedef enum { k2D, kArray, kCube, k3D, kMultisampled, kShapes, kMultisampledArray = kShapes } Shape;  // the last one only with MULTISAMPLED=1
 typedef enum { kKernel, kKernelSampling, kFragment, kFragmentSampling, kCopyOut, kReaders } Reader;
 typedef enum { kNoView, kView, kRawView, kViews } View;  // a raw view has an integer format
 typedef enum { kNormalized, kSignedNormalized, kFloat, kUnsigned, kSigned } Kind;
 typedef enum { kOwnMemory, kInHeap, kOnSurface, kOnBuffer } Memory;
 typedef struct { uint32_t level, slice, x, y, w, h, slices; } Region;
-static const char *const kShapeNames[] = {"2D", "array", "cube", "3D", "antialiased"};
+static const char *const kShapeNames[] = {"2D", "array", "cube", "3D", "antialiased", "antialiased array"};
 static const char *const kReaderNames[] = {"kernel", "sampled in a kernel", "fragment", "sampled in a fragment", "copy to a buffer"};
 static const char *const kViewNames[] = {"", " through a view", " through an integer view"};
 static const char *const kMemoryNames[] = {"", " in a heap", " on an IOSurface", " on a buffer"};
-static const char *const kTextureTypes[] = {"texture2d", "texture2d_array", "texturecube", "texture3d", "texture2d_ms"};
+static const char *const kTextureTypes[] = {"texture2d", "texture2d_array", "texturecube", "texture3d", "texture2d_ms", "texture2d_ms_array"};
+static const MTLTextureType kTextureTypesInMetal[] = {MTLTextureType2D, MTLTextureType2DArray, MTLTextureTypeCube, MTLTextureType3D, MTLTextureType2DMultisample, MTLTextureType2DMultisampleArray};
 
 typedef struct { MTLPixelFormat format, raw; const char *name; Kind kind; uint8_t bits[4]; BOOL bgra, srgb; } Format;
 #define FORMAT(name, raw, kind, ...) {MTLPixelFormat##name, MTLPixelFormat##raw, #name, kind, __VA_ARGS__}
@@ -148,6 +150,7 @@ static NSString *readCall(Shape shape, BOOL samples) {  // p: level, slice, widt
         case k2D: return samples ? @"t.sample(nearest, place, level(p.x))" : @"t.read(at, p.x)";
         case k3D: return samples ? @"t.sample(nearest, float3(place, (p.y + 0.5) / t.get_depth(p.x)), level(p.x))" : @"t.read(uint3(at, p.y), p.x)";
         case kMultisampled: return @"t.read(at, sample)";
+        case kMultisampledArray: return @"t.read(at, p.y, sample)";
         default: return samples ? @"t.sample(nearest, place, p.y, level(p.x))" : @"t.read(at, p.y, p.x)";
     }
 }
@@ -190,6 +193,12 @@ static void commit(BOOL wait) {
     step(wait ? @"-- waited" : @"-- committed");
 }
 
+static BOOL hasSamples(Shape shape) { return shape == kMultisampled || shape == kMultisampledArray; }
+static BOOL onlyMultisampled;
+static Shape someShape(void) {
+    static const Shape kChoices[] = {kMultisampled, kMultisampledArray, kMultisampledArray, k2D, kArray};
+    return onlyMultisampled ? kChoices[below(sizeof kChoices / sizeof *kChoices)] : below(kShapes);
+}
 static BOOL isFlat(const Texture *t) { return t->shape != k3D && t->shape != kMultisampled; }
 static id<MTLTexture> textureInMemory(MTLTextureDescriptor *d, const Format *f, Memory memory) {
     if (memory == kInHeap) {
@@ -216,30 +225,30 @@ static id<MTLTexture> textureInMemory(MTLTextureDescriptor *d, const Format *f, 
 static Texture *newTexture(const Format *format, const Texture *like) {
     Texture *t = [Texture new];
     t->format = format;
-    t->shape = like && chance(50) ? like->shape : below(kShapes);
+    t->shape = like && chance(50) ? like->shape : someShape();
     const BOOL sameSize = like && chance(60);
     t->w = sameSize ? like->w : 1 + below(chance(30) ? 200 : 40);
     t->h = sameSize ? like->h : 1 + below(chance(30) ? 200 : 40);
     if (t->shape == kCube) t->h = t->w;
-    t->slices = t->shape == kArray || t->shape == k3D ? 2 + below(5) : t->shape == kCube ? 6 : 1;
-    t->samples = t->shape != kMultisampled ? 1 : chance(70) ? 4 : 8;
+    t->slices = t->shape == kArray || t->shape == k3D || t->shape == kMultisampledArray ? 2 + below(5) : t->shape == kCube ? 6 : 1;
+    t->samples = !hasSamples(t->shape) ? 1 : onlyMultisampled ? 2u << below(3) : chance(70) ? 4 : 8;
+    if (onlyMultisampled && like && hasSamples(t->shape) && hasSamples(like->shape) && chance(60)) t->samples = like->samples;
     t->memory = t->shape == k2D && chance(35) ? (chance(70) ? kOnSurface : kOnBuffer) : chance(25) ? kInHeap : kOwnMemory;
     const BOOL isLinear = t->memory == kOnSurface || t->memory == kOnBuffer;
-    const uint32_t most = t->shape == kMultisampled || isLinear ? 1 : 32 - __builtin_clz(MAX(t->w, t->h));
+    const uint32_t most = hasSamples(t->shape) || isLinear ? 1 : 32 - __builtin_clz(MAX(t->w, t->h));
     t->levels = chance(50) ? 1 : 1 + below(most);
-    t->writable = !format->srgb && t->shape != kMultisampled && chance(50);
+    t->writable = !format->srgb && !hasSamples(t->shape) && chance(50);
     t->viewable = chance(50);
-    t->managed = t->memory == kOnSurface || (t->shape != kMultisampled && t->memory != kInHeap && chance(15));
+    t->managed = t->memory == kOnSurface || (!hasSamples(t->shape) && t->memory != kInHeap && chance(15));
     t->model = [NSMutableDictionary dictionary];
-    static const MTLTextureType kTypes[] = {MTLTextureType2D, MTLTextureType2DArray, MTLTextureTypeCube, MTLTextureType3D, MTLTextureType2DMultisample};
     MTLTextureDescriptor *d = [MTLTextureDescriptor new];
-    d.textureType = kTypes[t->shape], d.pixelFormat = format->format, d.width = t->w, d.height = t->h, d.mipmapLevelCount = t->levels, d.sampleCount = t->samples;
-    if (t->shape == kArray) d.arrayLength = t->slices;
+    d.textureType = kTextureTypesInMetal[t->shape], d.pixelFormat = format->format, d.width = t->w, d.height = t->h, d.mipmapLevelCount = t->levels, d.sampleCount = t->samples;
+    if (t->shape == kArray || t->shape == kMultisampledArray) d.arrayLength = t->slices;
     if (t->shape == k3D) d.depth = t->slices;
     d.storageMode = t->managed ? MTLStorageModeManaged : MTLStorageModePrivate;
     d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | (t->writable ? MTLTextureUsageShaderWrite : 0) | (t->viewable ? MTLTextureUsagePixelFormatView : 0);
     t->texture = textureInMemory(d, format, t->memory);
-    t->name = [NSString stringWithFormat:@"%s %s%s %ux%u levels %u slices %u%s%s%s%s", format->name, kShapeNames[t->shape], t->samples == 8 ? " 8x" : "", t->w, t->h, t->levels, t->slices,
+    t->name = [NSString stringWithFormat:@"%s %s%s %ux%u levels %u slices %u%s%s%s%s", format->name, kShapeNames[t->shape], t->samples == 8 ? " 8x" : t->samples == 2 ? " 2x" : "", t->w, t->h, t->levels, t->slices,
                                          t->writable ? " writable" : "", t->viewable ? " viewable" : "", t->managed ? " managed" : "", kMemoryNames[t->memory]];
     return t;
 }
@@ -283,8 +292,9 @@ static Place placeOf(const Texture *t, View view, Region r) {  // a view may hol
     if (!isFlat(t)) return (Place){[t->texture newTextureViewWithPixelFormat:format textureType:t->texture.textureType levels:NSMakeRange(level, levels) slices:NSMakeRange(0, 1)],
                                    t->shape, r.level - level, r.slice};
     const uint32_t slice = someFirst(r.slice), slices = someCount(slice, r.slice, t->slices);
-    const Shape shape = slices > 1 || chance(30) ? kArray : k2D;
-    return (Place){[t->texture newTextureViewWithPixelFormat:format textureType:shape == kArray ? MTLTextureType2DArray : MTLTextureType2D levels:NSMakeRange(level, levels)
+    const BOOL isArray = slices > 1 || chance(30);
+    const Shape shape = hasSamples(t->shape) ? (isArray ? kMultisampledArray : kMultisampled) : isArray ? kArray : k2D;
+    return (Place){[t->texture newTextureViewWithPixelFormat:format textureType:kTextureTypesInMetal[shape] levels:NSMakeRange(level, levels)
                                                       slices:NSMakeRange(slice, slices)], shape, r.level - level, r.slice - slice};
 }
 static View someView(const Texture *t) { return t->viewable ? below(kViews) : kNoView; }
@@ -325,8 +335,8 @@ static id<MTLRenderPipelineState> drawer(const Target *targets, int count, BOOL 
     });
 }
 // The samples' colors where all of them agree.
-static void resolveModel(Texture *t, Texture *into, Region to) {
-    const Color *from = modelOf(t, 0, 0);
+static void resolveModel(Texture *t, uint32_t slice, Texture *into, Region to) {
+    const Color *from = modelOf(t, 0, slice);
     Color *model = modelOf(into, to.level, to.slice);
     for (uint32_t i = 0; i < t->w * t->h; i++) {
         const Color *s = from + i * t->samples;
@@ -341,16 +351,27 @@ static void resolveInto(MTLRenderPassColorAttachmentDescriptor *a, Texture *othe
     place.shape == k3D ? (a.resolveDepthPlane = place.slice) : (a.resolveSlice = place.slice);
     step(@"  resolved into %@%s", describe(other, to), keeps ? "" : ", samples not kept");
 }
+static uint32_t newSlices(Texture *t, Region r) {  // how many of a region's slices nothing was written to yet
+    uint32_t count = 0;
+    for (uint32_t slice = r.slice; slice < r.slice + r.slices; slice++) {
+        const Color *model = modelOf(t, r.level, slice);
+        uint32_t i = 0;
+        while (i < r.w * r.h * t->samples && model[i] == kUnknown) i++;
+        count += i == r.w * r.h * t->samples;
+    }
+    return count;
+}
 static void attach(MTLRenderPassColorAttachmentDescriptor *a, const Target *target) {
     Texture *t = target->t;
     const Place place = placeOf(t, target->view, target->r);
     a.texture = place.texture, a.level = place.level;
     place.shape == k3D ? (a.depthPlane = place.slice) : (a.slice = place.slice);
-    const BOOL clears = chance(50);
+    const uint32_t unwritten = hasSamples(t->shape) ? newSlices(t, target->r) : 0;  // loading them gives undefined samples
+    const BOOL cares = unwritten < target->r.slices, clears = chance(50) || (cares && unwritten);
     const Color clear = below(kColors);
-    a.loadAction = clears ? MTLLoadActionClear : MTLLoadActionLoad, a.storeAction = MTLStoreActionStore;
+    a.loadAction = clears ? MTLLoadActionClear : cares ? MTLLoadActionLoad : MTLLoadActionDontCare, a.storeAction = MTLStoreActionStore;
     a.clearColor = MTLClearColorMake(channelOf(t->format, clear, 0), channelOf(t->format, clear, 1), channelOf(t->format, clear, 2), channelOf(t->format, clear, 3));
-    step(@"pass on %@%s: %@, writes %lx", describe(t, target->r), kViewNames[target->view], clears ? [NSString stringWithFormat:@"color %02x", clear] : @"loaded", target->channels);
+    step(@"pass on %@%s: %@, writes %lx", describe(t, target->r), kViewNames[target->view], clears ? [NSString stringWithFormat:@"color %02x", clear] : cares ? @"loaded" : @"new", target->channels);
     if (clears) fillModel(t, target->r, clear);
 }
 static Target someTarget(Texture *t) {
@@ -372,7 +393,7 @@ static void pass(Texture *t, Texture *other) {
     for (int i = 0; i < count; i++) attach(d.colorAttachments[i], &targets[i]);
     Region to = {0};
     BOOL resolves = NO, keeps = YES;
-    if (t->samples > 1 && count == 1 && !holdsIntegers(t->format) && other->samples == 1 && other->format == t->format && chance(60)) {
+    if (t->samples > 1 && count == 1 && !layered && !holdsIntegers(t->format) && other->samples == 1 && other->format == t->format && chance(60)) {
         to = somePart(other, YES);
         resolves = to.w == t->w && to.h == t->h;
     }
@@ -397,7 +418,7 @@ static void pass(Texture *t, Texture *other) {
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:r->slices];
     }
     [encoder endEncoding];
-    if (resolves) resolveModel(t, other, to);
+    if (resolves) resolveModel(t, r->slice, other, to);
     if (!keeps) fillModel(t, *r, kUnknown);
 }
 
@@ -423,7 +444,7 @@ static void synchronizeWithCPU(id<MTLTexture> managed) {
     [blit endEncoding];
 }
 static void upload(Texture *t) {
-    if (t->shape == kMultisampled) return;
+    if (hasSamples(t->shape)) return;
     Region r = somePart(t, chance(40));
     if (t->shape == k3D) r.slices = 1 + below(slicesOf(t, r.level) - r.slice);
     const BOOL byCPU = t->managed && chance(50);
@@ -455,7 +476,7 @@ static void copyModel(Texture *from, Region a, Texture *to, Region b) {
 }
 static void copyBetween(Texture *from, Texture *to) {
     if (from->format != to->format || from->samples != to->samples) return;
-    const BOOL whole = from->shape == kMultisampled;
+    const BOOL whole = hasSamples(from->shape);
     if (whole && (from->w != to->w || from->h != to->h)) return;
     Region a = somePart(from, whole || chance(30)), b = somePart(to, whole);
     if (!whole) {
@@ -544,7 +565,7 @@ static void check(Texture *t) {
     const Region r = somePart(t, reader != kCopyOut || chance(50));
     const Place at = placeOf(t, view, r);
     const Shape shape = at.shape;
-    if (shape == kCube || shape == kMultisampled) reader = reader == kKernelSampling ? kKernel : reader == kFragmentSampling ? kFragment : reader;
+    if (shape == kCube || hasSamples(shape)) reader = reader == kKernelSampling ? kKernel : reader == kFragmentSampling ? kFragment : reader;
     const BOOL samples = reader == kKernelSampling || reader == kFragmentSampling;
     Check *c = [Check new];
     c->want = modelOfPart(t, r);
@@ -687,7 +708,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     device = reproDevice(argc - 2, argv + 2, "Intel");
     if (!device) return printf("no such GPU\n"), 77;
     setvbuf(stdout, NULL, _IOLBF, 0);
-    queue = [device newCommandQueue], made = [NSMutableDictionary dictionary], showsSteps = getenv("SHOW") != NULL, skipsSync = getenv("UNSYNCED") != NULL;
+    queue = [device newCommandQueue], made = [NSMutableDictionary dictionary], showsSteps = getenv("SHOW") != NULL, skipsSync = getenv("UNSYNCED") != NULL, onlyMultisampled = getenv("MULTISAMPLED") != NULL;
     for (uint32_t seed = strtoul(argv[1], NULL, 10); seed <= strtoul(argv[2], NULL, 10); seed++) @autoreleasepool { run(seed); }
     return 0;
 }}
