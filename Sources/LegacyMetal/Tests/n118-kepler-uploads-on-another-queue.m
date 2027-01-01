@@ -10,7 +10,7 @@ typedef enum { Texture, Buffer, kKinds } Kind;
 static const char *const kKindNames[] = {"texture", "buffer"};
 typedef enum { UploadInReadersQueue, UploadInOtherQueue, kWays } Way;
 static const char *const kWayNames[] = {"its own queue has the upload", "the other queue has the upload"};
-typedef struct { BOOL hasGPUError, waitedForOtherQueue; NSUInteger oldTexels; } Outcome;
+typedef struct { BOOL hasGPUError, waitedForOtherQueue, wasOtherQueueBlocked; NSUInteger oldTexels; } Outcome;
 enum { kSize = 256, kBytesPerTexel = 4, kRowLength = kSize * kBytesPerTexel, kBytes = kRowLength * kSize, kOld = 0x11, kNew = 0x77, kRounds = 8 };
 static const int64_t kReaderMayTake = 200 * NSEC_PER_MSEC;  // far below the time after which a GPU counts as hung
 
@@ -62,11 +62,11 @@ static BOOL isCompleted(id<MTLCommandBuffer> cb) {
     return cb.status == MTLCommandBufferStatusCompleted;
 }
 static Outcome readWhileOtherQueueWaits(Kind kind, Way way) {
-    Outcome outcome = {NO, NO, 0};
+    Outcome outcome = {0};
     id<MTLResource> resource = newResource(kind);
     id<MTLBuffer> found = [dev newBufferWithLength:kBytes options:MTLResourceStorageModeShared];
     writeFromCPU(kind, resource, kOld);
-    if (!reproRun(newReader(kind, resource, found))) return (Outcome){YES, NO, 0};
+    if (!reproRun(newReader(kind, resource, found))) return (Outcome){.hasGPUError = YES};
 
     id<MTLSharedEvent> event = [dev newSharedEvent];
     id<MTLCommandBuffer> blocked = commitWait(otherQueue, event, 1);
@@ -78,6 +78,7 @@ static Outcome readWhileOtherQueueWaits(Kind kind, Way way) {
     [reader addCompletedHandler:^(id<MTLCommandBuffer> cb) { dispatch_semaphore_signal(isRead); }];
     [reader commit];
     outcome.waitedForOtherQueue = dispatch_semaphore_wait(isRead, dispatch_time(DISPATCH_TIME_NOW, kReaderMayTake)) != 0;
+    outcome.wasOtherQueueBlocked = (carrier ?: blocked).status < MTLCommandBufferStatusCompleted;
     event.signaledValue = 1;
 
     const BOOL areAllCompleted = isCompleted(reader) & isCompleted(blocked) & (!carrier || isCompleted(carrier));
@@ -99,6 +100,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         for (int round = 0; round < kRounds; round++) {
             const Outcome outcome = readWhileOtherQueueWaits(kind, way);
             if (outcome.hasGPUError) return FAIL(bug, "%s: GPU error with a %s, %s", name, kKindNames[kind], kWayNames[way]);
+            if (!outcome.wasOtherQueueBlocked) return FAIL(bug, "%s: the other queue didn't wait for its event, so this test shows nothing", name);
             oldReads += outcome.oldTexels != 0, waits += outcome.waitedForOtherQueue;
         }
         wrongReads += oldReads;
