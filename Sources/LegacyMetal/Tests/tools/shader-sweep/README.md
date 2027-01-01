@@ -10,6 +10,7 @@ Only builds pipelines; nothing is drawn or run, so it can't hang a GPU. `GPU=iri
     bash sweep.sh compute list.txt out           # all their compute functions
     bash sweep.sh render list.txt out            # all their vertex and fragment functions, with a vertex function made to fit
     grep -hv '	ok' out/*.tsv
+    bash spirv-cross.sh ~/spirv-cross && build/many ~/spirv-cross/list.txt > out.txt; grep -v ': ok' out.txt    # what MoltenVK's translator writes for nearly every feature
 
 Expected failures, on any GPU of this age: visible functions that aren't linked, bfloat ("Invalid value"), tile and imageblock functions and `llvm.agx*` (Apple GPUs only), kernels with
 `stage_in` but no descriptor, fragment functions that read the color attachment.
