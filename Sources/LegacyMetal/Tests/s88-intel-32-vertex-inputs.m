@@ -11,7 +11,8 @@
 #include <sys/wait.h>
 extern char **environ;
 
-static BOOL isHaswellWithoutFix(void) {  // whether its driver's own code prepares the inputs
+static BOOL isHaswellWithoutFix(id<MTLDevice> dev) {  // whether its driver's own code prepares the inputs
+    if (![dev.name containsString:@"Intel"]) return NO;
     Method prepare = class_getInstanceMethod(objc_getClass("MTLIGRenderPipelineState"), sel_registerName("generate3DStateVF:"));
     Dl_info image;
     if (!prepare || !dladdr((const void *)method_getImplementation(prepare), &image)) return YES;
@@ -92,13 +93,13 @@ int main(int argc, char **argv) {
         id<MTLDevice> dev = reproDevice(argc, argv, "Intel");
         if (!dev) return SKIP(bug, "no such GPU");
         const char *name = dev.name.UTF8String;
-        if (getenv("S88_ASK")) return printf("%s\n", isHaswellWithoutFix() ? "would leave out the draws with 33 inputs" : "would draw with 33 inputs"), 0;
+        if (getenv("S88_ASK")) return printf("%s\n", isHaswellWithoutFix(dev) ? "would leave out the draws with 33 inputs" : "would draw with 33 inputs"), 0;
         if (getenv("S88_CHILD")) {
             char what[256];
             const char *wrong = draw(dev, 30, YES, NO, what, sizeof what);
             if (!wrong) wrong = draw(dev, 30, YES, YES, what, sizeof what);
             if (!wrong) wrong = draw(dev, 31, NO, NO, what, sizeof what);
-            const BOOL canTake33 = !isHaswellWithoutFix();
+            const BOOL canTake33 = !isHaswellWithoutFix(dev);
             if (!wrong && canTake33) wrong = draw(dev, 31, YES, NO, what, sizeof what);
             if (!wrong && canTake33) wrong = draw(dev, 31, YES, YES, what, sizeof what);
             printf("s88 child: %s\n", wrong ? wrong : canTake33 ? "right" : "a draw with 33 would hang this GPU");
