@@ -27,19 +27,19 @@
 		<dict>
 			<key>cdhash</key>
 			<data>
-			ONziSbMS1yOqgOyGY/4/vAJB71c=
+			JBmf3Wfd3ZbRQb5BGFVVRCfX4xg=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"38dce249b312d723aa80ec8663fe3fbc0241ef57"</string>
+			<string>cdhash H"24199fdd67dddd96d141be411855554427d7e318"</string>
 		</dict>
 		<key>MacOS/LegacyMetalCompat.dylib</key>
 		<dict>
 			<key>cdhash</key>
 			<data>
-			uRJ49vugs06NR1KlTl/Zu3NSrqE=
+			rwjj2H8qFmYIs0cBR8uZP5IfHPQ=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"b91278f6fba0b34e8d4752a54e5fd9bb7352aea1"</string>
+			<string>cdhash H"af08e3d87f2a166608b3470147cb993f921f1cf4"</string>
 		</dict>
 		<key>MacOS/libMTLIntelCompilerPlugin.dylib</key>
 		<dict>

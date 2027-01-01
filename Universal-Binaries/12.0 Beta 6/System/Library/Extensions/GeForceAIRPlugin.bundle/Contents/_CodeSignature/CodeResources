@@ -19,10 +19,10 @@
 		<dict>
 			<key>cdhash</key>
 			<data>
-			wHWEl4F1bpifSVZk60Im748LNZI=
+			Rv8aLE+3gn3MkJHTyaScHIseo8g=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"c075849781756e989f495664eb4226ef8f0b3592"</string>
+			<string>cdhash H"46ff1a2c4fb7827dcc9091d3c9a49c1c8b1ea3c8"</string>
 		</dict>
 		<key>Resources/metal_runtime.metallib</key>
 		<dict>
