@@ -77,6 +77,9 @@ for dir in "${dirs[@]}"; do
         out=$(mktemp -d); prof=$out/profile; marker=$out/started; touch "$marker"; "$T/tools/crashwatch.sh" start "$out/reports"
         # the app's Metal shader cache: a pipeline that failed before comes back as a cached failure, without a compile or a crash
         rm -rf "$(getconf DARWIN_USER_CACHE_DIR)$id/com.apple.metal" "$(getconf DARWIN_USER_CACHE_DIR)$id.helper/com.apple.metal"
+        # after a crash, macOS asks at the next start whether to reopen the app's windows, and the app draws nothing until someone answers
+        asks=; [[ $id == com.apple.* ]] || defaults read "$id" ApplePersistenceIgnoreState > /dev/null 2>&1 ||
+            { asks=1; defaults write "$id" ApplePersistenceIgnoreState -bool YES; }
         # MTLCompilerService instances keep the compiler libraries they started with: stop this user's
         ps -axo pid,user,command | grep '[M]TLCompilerService' | awk -v me="$(whoami)" '$2 == me {print $1}' | xargs kill -9 2>/dev/null
         # --use-mock-keychain: the app's "Safe Storage" key stays in memory. Otherwise each app reads it from the login keychain,
@@ -85,7 +88,7 @@ for dir in "${dirs[@]}"; do
         args=(--user-data-dir="$prof" --no-first-run --no-default-browser-check --use-mock-keychain ${inject[@]+--in-process-gpu}
               --enable-logging=stderr --v=0 --enable-features=LogJsConsoleMessages)
         [ -n "$browser" ] && args+=("file://$T/$PAGE")
-        extra=()
+        extra=(); draws=  # what the app logs once it draws, where it does
         case "$id" in
             org.godotengine.godot)  # the editor on an empty project; ._sc_ next to the binary: settings in editor_data/ there
                 touch "$app/Contents/MacOS/._sc_"; mkdir -p "$out/project"
@@ -100,7 +103,7 @@ for dir in "${dirs[@]}"; do
                 extra=(HOME="$prof"); args=(--windowed) ;;
             com.libretro.dist.RetroArch)  # the XMB menu with its shader ribbon, on the Vulkan driver
                 mkdir -p "$prof"; printf 'video_driver = "vulkan"\nmenu_driver = "xmb"\nmenu_shader_pipeline = "2"\nvideo_fullscreen = "false"\naudio_driver = "null"\n' > "$prof/retroarch.cfg"
-                extra=(HOME="$prof"); args=(--config "$prof/retroarch.cfg" --menu) ;;
+                extra=(HOME="$prof"); args=(--config "$prof/retroarch.cfg" --menu --verbose); draws='Got [0-9]+ swapchain images' ;;
             com.github.stenzek.duckstation)  # Big Picture on Vulkan; settings in the throwaway home, first-run wizard done
                 mkdir -p "$prof/Library/Application Support/DuckStation"
                 printf '[Main]\nSetupWizardIncomplete = false\nStartFullscreen = false\n\n[GPU]\nRenderer = Vulkan\n' > "$prof/Library/Application Support/DuckStation/settings.ini"
@@ -125,7 +128,7 @@ for dir in "${dirs[@]}"; do
         alive=1; kill -0 "$pid" 2>/dev/null || alive=
         kill "$pid" 2>/dev/null; pkill -f "$prof" 2>/dev/null; pkill -f "$out/project" 2>/dev/null; sleep 2
         pkill -9 -f "$prof" 2>/dev/null; pkill -9 -f "$out/project" 2>/dev/null; kill -9 "$pid" 2>/dev/null
-        wait "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null; [ -n "$asks" ] && defaults delete "$id" ApplePersistenceIgnoreState
         sleep 3; crashlist=$("$T/tools/crashwatch.sh" new "$out/reports" MTLCompilerService "$exe")
         crashes=$(printf '%s' "$crashlist" | grep -c .)
         resets=$(gpu_resets_since "$marker"); lost=$(lost_gpu_work "$out/log")
@@ -149,6 +152,8 @@ for dir in "${dirs[@]}"; do
             echo "SKIP $name: needs a Metal family-2 GPU (Blender 3.6 LTS still has OpenGL)"; skip=$((skip + 1))
         elif [ -n "$native" ] && [ -z "$alive" ] && [ "$page" != "apps.sh: done" ]; then  # a browser may relaunch itself once its page is done
             echo "FAIL $name: quit before ${secs}s: $(grep -v '^\s*$' "$out/log" | tail -2 | tr '\n' ' ' | cut -c1-200)"; fail=$((fail + 1))
+        elif [ -n "$draws" ] && ! grep -qE "$draws" "$out/log"; then
+            echo "FAIL $name: it drew nothing in ${secs}s (is macOS asking something?)"; fail=$((fail + 1))
         elif [ -n "$browser" ] && [ "$page" = "apps.sh: error: no WebGPU (navigator.gpu missing)" ]; then
             # the browser doesn't offer WebGPU at all (Firefox on Intel Macs): nothing of the GPU stack was asked
             echo "SKIP $name: this browser has no WebGPU"; skip=$((skip + 1))
