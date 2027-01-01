@@ -65,7 +65,7 @@ int main(int c, char **v) { @autoreleasepool {
     NSArray *names = [lib.functionNames sortedArrayUsingSelector:@selector(compare:)];
     for (NSUInteger i = c > 3 ? atoi(v[3]) : 0; i < names.count; i++) @autoreleasepool {
         id<MTLFunction> f = [lib newFunctionWithName:names[i]]; if (!f || (f.functionType != MTLFunctionTypeVertex && f.functionType != MTLFunctionTypeFragment)) continue;
-        startLimit(); printf("%lu\t%s\t%s\t", (unsigned long)i, [names[i] UTF8String], f.functionType == MTLFunctionTypeVertex ? "vertex" : "fragment");
+        startLimit(); printf("%lu\t%s\t%s\t", (unsigned long)i, [names[i] UTF8String], f.functionType == MTLFunctionTypeVertex ? "vertex" : "fragment"); fflush(stdout);
         NSString *r = build(names[i], plans[names[i]], 0);
         if (![r isEqual:@"ok"] && f.functionConstantsDictionary.count) { NSString *second = build(names[i], plans[names[i]], 1); r = [second isEqual:@"ok"] ? [@"ok with 1s; with 0s: " stringByAppendingString:r] : [NSString stringWithFormat:@"%@\t%@", r, second]; }
         printf("%s\n", r.UTF8String);

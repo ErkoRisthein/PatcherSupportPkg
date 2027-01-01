@@ -75,13 +75,14 @@ int main(int c, char **v) { @autoreleasepool {  // many <list of libraries> [fir
     setlinebuf(stdout); dev = chosenGPU(); NSArray<NSString *> *files = [[NSString stringWithContentsOfFile:@(v[1]) encoding:NSUTF8StringEncoding error:nil] componentsSeparatedByString:@"\n"];
     for (NSUInteger i = c > 2 ? atoi(v[2]) : 0; i < files.count; i++) @autoreleasepool {
         if (!files[i].length) continue; startLimit(); vertices = [NSMutableDictionary dictionary]; NSError *e = nil; NSString *const show = files[i].lastPathComponent.stringByDeletingPathExtension;
-        printf("%lu\t%s\t", (unsigned long)i, show.UTF8String);
+        printf("%lu\t%s\t", (unsigned long)i, show.UTF8String); fflush(stdout);
         lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:files[i]] error:&e]; if (!lib) { printf("NO LIBRARY %s\n", oneLine(e).UTF8String); continue; }
         NSMutableDictionary<NSString *, NSArray *> *plans = [NSMutableDictionary dictionary];
         for (NSString *l in [[NSString stringWithContentsOfFile:[files[i].stringByDeletingPathExtension stringByAppendingString:@".plan"] encoding:NSUTF8StringEncoding error:nil] componentsSeparatedByString:@"\n"]) { NSArray *w = [l componentsSeparatedByString:@"\t"]; if (w.count >= 3) plans[w[0]] = w; }
         NSMutableString *all = [NSMutableString string];
         for (NSString *name in lib.functionNames) { NSString *r = build(name, plans[name], 0); if (![r hasPrefix:@"ok"]) { NSString *second = build(name, plans[name], 1); if ([second hasPrefix:@"ok"]) r = @"ok with 1s"; } [all appendFormat:@"%@%@: %@", all.length ? @"; " : @"", name, r]; }
         printf("%s\n", all.UTF8String);
+        if ([all containsString:@"internal error"]) return 3;  // the compiler service is gone, and this process may not get another: many.sh goes on in a new one
     }
     printf("-1\tEND\n"); return 0;
 }}

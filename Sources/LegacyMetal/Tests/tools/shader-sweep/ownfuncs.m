@@ -31,7 +31,7 @@ int main(int c, char **v) { @autoreleasepool {
     for (NSUInteger i = c > 2 ? atoi(v[2]) : 0; i < names.count; i++) @autoreleasepool {
         id<MTLFunction> f = [lib newFunctionWithName:names[i]]; if (f && f.functionType != MTLFunctionTypeKernel) continue;
         NSArray *constants = f.functionConstantsDictionary.allValues;
-        startLimit(); printf("%lu\t%s\t%lu\t", (unsigned long)i, [names[i] UTF8String], (unsigned long)constants.count);  // what comes next may end the process
+        startLimit(); printf("%lu\t%s\t%lu\t", (unsigned long)i, [names[i] UTF8String], (unsigned long)constants.count); fflush(stdout);  // what comes next may end the process
         NSString *r = f ? build(dev, lib, names[i], constants, 0) : @"NO FUNCTION";
         if (!r) { printf("not a kernel\n"); continue; }
         if (![r isEqual:@"ok"] && constants.count) { NSString *second = build(dev, lib, names[i], constants, 1); r = [second isEqual:@"ok"] ? [@"ok with 1s; with 0s: " stringByAppendingString:r] : [NSString stringWithFormat:@"%@\t%@", r, second]; }

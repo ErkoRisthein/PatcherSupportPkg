@@ -1,6 +1,6 @@
 #!/bin/bash
 # spirv-cross.sh <folder>: fetches SPIRV-Cross's reference shaders in MSL (what MoltenVK's translator writes, 1,426 files; its own license, so not copied here), compiles them
-# with Xcode's metal (at low priority, a few minutes) and lists the libraries in <folder>/list.txt. Then: build/many <folder>/list.txt > out.txt; grep -v ': ok' out.txt
+# with Xcode's metal (at low priority, a few minutes) and lists the libraries in <folder>/list.txt. Then: bash many.sh <folder>/list.txt out.txt; grep -v ': ok' out.txt
 T=$(cd "$(dirname "$0")" && pwd)/build; mkdir -p "$1" && cd "$1" || exit 1; export T HERE=$PWD LLVM=${LLVM:-/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32023/Libraries/libLLVM.dylib}
 [ -d src ] || { git clone -q --depth 1 --filter=blob:none --sparse https://github.com/KhronosGroup/SPIRV-Cross.git src && git -C src sparse-checkout set reference; } || exit 1
 mkdir -p msl lib err; find src/reference -path '*msl*' -type f ! -name '*.ios*' | while IFS= read -r f; do n=$(echo "$f" | sed -E 's#^src/reference/##; s#shaders-msl#msl#; s#[/ ]#__#g'); cp "$f" "msl/$n.metal"; done
