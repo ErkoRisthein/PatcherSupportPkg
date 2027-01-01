@@ -25,3 +25,13 @@ There are no loops in them, so they don't hang a GPU either. Needs python3 with 
     cd values && tar -xf m3.tar.xz && python3 compare.py out m3     # prints what differs, K V F by default
 
 Expected differences: `fmod` of exact multiples with halves (fast math), and `select(0, x - y, x > y)` of ints where the subtraction overflows, on AMD.
+
+## shapes/
+
+How programs are put together, where `values/` has single expressions: structs by value, unions, bit fields, packed vectors, tables in the constant address space, pointers that
+move, switches, templates, functions that aren't inlined, early ways out of loops, threadgroup memory. 31 kernels, each run over the same 512 threads of edge values and random ones.
+
+    shapes/build.sh && shapes/build/shapes shapes/build/shapes24.metallib <GPU> > out.txt      # BUILD=1: only build the functions
+    diff reference.txt out.txt
+
+A float that is a NaN is written as 7fc00000. Arithmetic on `int` may overflow, which C++ leaves open: look at the kernel before calling a difference a fault.
