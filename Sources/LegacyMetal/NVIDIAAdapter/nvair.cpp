@@ -4691,58 +4691,82 @@ static unsigned moveLanes(LLVMModuleRef module, Gen &g) {
     return moved;
 }
 
-// ---- [[thread_index_in_quadgroup]] and [[quadgroup_index_in_threadgroup]] ---------------------------------------------
-// The plugin doesn't know them and crashed. The function works the values out: the lane & 3, and 8 quads for each SIMD
-// group before + the lane / 4. The argument becomes a SIMD-group attribute the plugin has and the function doesn't (two
-// of one crash it too): the group's number where that is needed. NVAIR_QUAD_ARGUMENTS. (n81)
-static unsigned renameQuadArguments(LLVMModuleRef module, Gen &g) {
-    static const char *const kKnown[] = {"air.simdgroup_index_in_threadgroup", "air.thread_index_in_simdgroup", "air.threads_per_simdgroup",
-                                         "air.simdgroups_per_threadgroup", "air.dispatch_simdgroups_per_threadgroup"};
-    unsigned renamed = 0;
+// ---- Quad-group attributes --------------------------------------------------------------------------------------------
+// The plugin doesn't know them: it crashed or refused the function. The function works the values out itself: the lane & 3, 8
+// quads for each SIMD group before + the lane / 4, and the threads of the threadgroup / 4, rounded up. It reads the group's size
+// where the plugin reads it for threads_per_threadgroup and, for the size of a group that isn't at the grid's edge,
+// dispatch_threads_per_threadgroup: in the driver's constants. The plugin skips an argument that is marked as unused. Only a
+// quad's number needs one, for the number of the SIMD group, unless the function has that already. NVAIR_QUAD_ARGUMENTS. (n81)
+static unsigned answerQuadArguments(LLVMModuleRef module, Gen &g) {
+    enum Value { kPlace, kNumber, kCount, kFullCount };
+    enum { kDriverConstants = 1, kGroupSize = 0x6f0, kFullGroupSize = 0x730 };  // the bank, and where x, y and z are in it
+    static const struct { const char *name; Value value; } kAttributes[] = {
+        {"air.thread_index_in_quadgroup", kPlace}, {"air.quadgroup_index_in_threadgroup", kNumber},
+        {"air.quadgroups_per_threadgroup", kCount}, {"air.dispatch_quadgroups_per_threadgroup", kFullCount}};
+    static const char kGroupNumber[] = "air.simdgroup_index_in_threadgroup";
+    auto string = [&](const char *t) { return LLVMMDStringInContext(g.context, t, (unsigned)strlen(t)); };
+    auto isNumber = [](LLVMValueRef param) { return isInt(LLVMTypeOf(param), 32) || isInt(LLVMTypeOf(param), 16); };
+    unsigned answered = 0;
     for (const char *list : {"air.kernel", "air.fragment"}) {
         std::vector<LLVMValueRef> entries(LLVMGetNamedMetadataNumOperands(module, list));
         if (entries.empty()) continue;
         LLVMGetNamedMetadataOperands(module, list, entries.data());
         for (LLVMValueRef entry : entries) {
             std::vector<LLVMValueRef> parts = metadataOperands(entry);
-            LLVMValueRef f = parts.empty() ? nullptr : parts[0], has[5] = {};  // the parameters with kKnown's attributes
-            if (!f || LLVMIsDeclaration(f) || !LLVMGetFirstBasicBlock(f) || parts.size() < 3) continue;
-            struct Quad { LLVMValueRef arg, param; bool place; };
+            LLVMValueRef f = parts.empty() ? nullptr : parts[0], group = nullptr;  // the parameter with the SIMD group's number
+            if (!f || LLVMIsDeclaration(f) || !LLVMGetFirstBasicBlock(f) || parts.size() < 3 || !metadataOf(parts[2])) continue;
+            struct Quad { unsigned index; LLVMValueRef param; Value value; std::vector<LLVMValueRef> fields; };
             std::vector<Quad> quads;
-            for (LLVMValueRef arg : metadataOperands(parts[2])) {
-                std::vector<LLVMValueRef> fields = metadataOperands(arg);
+            std::vector<LLVMValueRef> args = metadataOperands(parts[2]);
+            for (unsigned a = 0; a < args.size(); a++) {
+                std::vector<LLVMValueRef> fields = metadataOperands(args[a]);
                 if (fields.size() < 2 || !LLVMIsAConstantInt(fields[0]) || LLVMConstIntGetZExtValue(fields[0]) >= LLVMCountParams(f)) continue;
                 LLVMValueRef param = LLVMGetParam(f, (unsigned)LLVMConstIntGetZExtValue(fields[0]));
-                for (int k = 0; k < 5; k++) if (isString(fields[1], kKnown[k])) has[k] = param;
-                bool place = isString(fields[1], "air.thread_index_in_quadgroup"), ints = isInt(LLVMTypeOf(param), 32) || isInt(LLVMTypeOf(param), 16);
-                if ((place || isString(fields[1], "air.quadgroup_index_in_threadgroup")) && ints && metadataOf(arg)) quads.push_back({arg, param, place});
+                if (!isNumber(param)) continue;
+                if (isString(fields[1], kGroupNumber)) group = param;
+                for (const auto &known : kAttributes) if (isString(fields[1], known.name)) quads.push_back({a, param, known.value, fields});
             }
-            if (has[0] && !isInt(LLVMTypeOf(has[0]), 32) && !isInt(LLVMTypeOf(has[0]), 16)) continue;
-            for (const Quad &q : quads) {
-                int k = 0;  // the group's number only for a quad's number
-                while (k < 5 && (has[k] || (!k && (q.place || !strcmp(list, "air.fragment"))))) k++;
-                if (k == 5) break;
-                LLVMValueRef group = has[0] ? has[0] : q.param, first = nullptr;
-                mdNodeReplaceOperand(metadataOf(q.arg), 1, llvm38::wrappedMetadata(LLVMMDStringInContext(g.context, kKnown[k], (unsigned)strlen(kKnown[k]))));
-                has[k] = q.param;
-                LLVMTypeRef type = LLVMTypeOf(q.param);
-                LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
-                LLVMPositionBuilderBefore(b, LLVMGetFirstInstruction(LLVMGetEntryBasicBlock(f)));
-                LLVMValueRef lane = LLVMBuildCall(b, g.intrinsic("llvm.nvvm.read.sreg.lane.id", g.i32, nullptr, 0), nullptr, 0, "");
-                LLVMValueRef value = q.place ? LLVMBuildAnd(b, lane, g.c32(3), "") : LLVMBuildLShr(b, lane, g.c32(2), "");
-                if (!q.place) {
-                    first = LLVMBuildMul(b, isInt(LLVMTypeOf(group), 32) ? group : LLVMBuildZExt(b, group, g.i32, ""), g.c32(kGroupLanes / 4), "");
-                    value = LLVMBuildAdd(b, first, value, "");
-                    first = isInt(LLVMTypeOf(group), 32) ? first : LLVMGetOperand(first, 0);  // where the group's number goes in
+            if (quads.empty()) continue;
+            LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+            LLVMPositionBuilderBefore(b, LLVMGetFirstInstruction(LLVMGetEntryBasicBlock(f)));
+            for (Quad &q : quads) {
+                const bool is32 = isInt(LLVMTypeOf(q.param), 32);
+                LLVMValueRef value, first = nullptr;  // first: where this argument goes in as the SIMD group's number
+                if (q.value == kCount || q.value == kFullCount) {
+                    LLVMTypeRef types[] = {g.i32, g.i32};
+                    LLVMValueRef load = g.intrinsic("llvm.nvvm.load.cbank.i32", g.i32, types, 2), threads = nullptr;
+                    for (unsigned axis = 0; axis < 3; axis++) {
+                        LLVMValueRef place[] = {g.c32(kDriverConstants), g.c32((q.value == kCount ? kGroupSize : kFullGroupSize) + 4 * axis)};
+                        LLVMValueRef size = LLVMBuildCall(b, load, place, 2, "");
+                        threads = threads ? LLVMBuildMul(b, threads, size, "") : size;
+                    }
+                    value = LLVMBuildLShr(b, LLVMBuildAdd(b, threads, g.c32(3), ""), g.c32(2), "");
+                } else {
+                    LLVMValueRef lane = LLVMBuildCall(b, g.intrinsic("llvm.nvvm.read.sreg.lane.id", g.i32, nullptr, 0), nullptr, 0, "");
+                    value = q.value == kPlace ? LLVMBuildAnd(b, lane, g.c32(3), "") : LLVMBuildLShr(b, lane, g.c32(2), "");
                 }
-                LLVMReplaceAllUsesWith(q.param, isInt(type, 32) ? value : LLVMBuildTrunc(b, value, type, ""));
-                if (first && group == q.param) LLVMSetOperand(first, 0, group);  // which the line above replaced too
-                LLVMDisposeBuilder(b);
-                renamed++;
+                if (q.value == kNumber && !strcmp(list, "air.kernel")) {
+                    LLVMValueRef from = group ? group : q.param, wide = isInt(LLVMTypeOf(from), 32) ? from : LLVMBuildZExt(b, from, g.i32, "");
+                    LLVMValueRef before = LLVMBuildMul(b, wide, g.c32(kGroupLanes / 4), "");
+                    value = LLVMBuildAdd(b, before, value, "");
+                    if (!group) first = wide == from ? before : wide;
+                }
+                LLVMReplaceAllUsesWith(q.param, is32 ? value : LLVMBuildTrunc(b, value, LLVMTypeOf(q.param), ""));
+                if (first) {
+                    LLVMSetOperand(first, 0, q.param);  // which the line above replaced too
+                    group = q.param;
+                    q.fields[1] = string(kGroupNumber);
+                } else {
+                    q.fields.push_back(string("air.arg_unused"));
+                }
+                LLVMValueRef argument = LLVMMDNodeInContext(g.context, q.fields.data(), (unsigned)q.fields.size());
+                mdNodeReplaceOperand(metadataOf(parts[2]), q.index, metadataOf(argument));
+                answered++;
             }
+            LLVMDisposeBuilder(b);
         }
     }
-    return renamed;
+    return answered;
 }
 
 // ---- SIMD-group functions from the hardware's vote --------------------------------------------------------------------
@@ -5159,7 +5183,7 @@ struct ModuleFix {
     bool needsInlining;
 };
 static const ModuleFix kModuleFixes[] = {
-    {"NVAIR_QUAD_ARGUMENTS", renameQuadArguments, "[nvair] %u quad-group argument(s) made SIMD-group ones\n", false},
+    {"NVAIR_QUAD_ARGUMENTS", answerQuadArguments, "[nvair] %u quad-group argument(s) worked out\n", false},
     {"NVAIR_ROTATE_FIX", moveLanes, "[nvair] %u SIMD-group rotation(s) and fill(s) made of shuffles\n", false},
     {"NVAIR_SIMD_GROUPS", buildGroupFunctions, "[nvair] %u SIMD-group function(s) built from votes\n", true},
     {"NVAIR_CALL_CHAIN_LOOP", rollCallChains, "[nvair] %u chain(s) of calls to a large function made loops\n", true},
