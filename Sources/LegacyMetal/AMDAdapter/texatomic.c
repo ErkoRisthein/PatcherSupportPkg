@@ -3709,6 +3709,225 @@ static unsigned rolledForkingLoops(void *module) {
     return kept;
 }
 
+enum { kTypeHalf = 1, kTypeFloat = 2, kTypeDouble = 3 };
+static uint64_t allocatedSize(void *type) {  // or 0 if it isn't a type of a table
+    switch (typeID(type)) {
+        case kTypeHalf: return 2;
+        case kTypeFloat: return 4;
+        case kTypeDouble: return 8;
+        case kTypeInteger: return typeSubclassData(type) / 8;
+        case kTypeArray: return allocatedSize(elementType(type)) * arrayLength(type);
+        case kTypeStruct: return numContainedTypes(type) == 1 ? allocatedSize(elementType(type)) : 0;
+        case kTypeVector: {
+            const uint64_t used = allocatedSize(elementType(type)) * arrayLength(type);
+            uint64_t aligned = 1;
+            while (aligned < used) aligned *= 2;
+            return used ? aligned : 0;
+        }
+        default: return 0;
+    }
+}
+
+// Copies and clears of structs of bytes or half-words, as in `struct Normal { packed_half3 n; }; out[i] = in[i];`. libAMDIL902 does them number by number
+// and then joins neighbours into words that it takes for aligned, so that the words next to them were copied or cleared (a66). It leaves volatile ones
+// alone. Those at a multiple of four bytes stay as they are.
+typedef struct { uint64_t size, alignment; } TypeLayout;
+static uint64_t roundedUp(uint64_t bytes, uint64_t alignment) { return (bytes + alignment - 1) / alignment * alignment; }
+static TypeLayout layoutOf(void *type) {  // of a type of numbers; alignment 0: none of those
+    enum { kPackedStruct = 2 };
+    const TypeLayout none = {0, 0};
+    switch (typeID(type)) {
+        case kTypeStruct: {
+            TypeLayout whole = {0, 1};
+            for (unsigned k = 0; k < numContainedTypes(type); k++) {
+                TypeLayout member = layoutOf((*(void ***)((char *)type + 16))[k]);
+                if (!member.alignment) return none;
+                if (typeSubclassData(type) & kPackedStruct) member.alignment = 1;
+                whole.size = roundedUp(whole.size, member.alignment) + member.size;
+                if (member.alignment > whole.alignment) whole.alignment = member.alignment;
+            }
+            whole.size = roundedUp(whole.size, whole.alignment);
+            return whole;
+        }
+        case kTypeArray: {
+            const TypeLayout element = layoutOf(elementType(type));
+            return (TypeLayout){element.size * arrayLength(type), element.alignment};
+        }
+        default: {
+            const uint64_t size = allocatedSize(type);
+            return (TypeLayout){size, size};
+        }
+    }
+}
+static uint64_t memberPlace(void *structure, uint64_t member) {
+    uint64_t place = 0;
+    for (uint64_t k = 0; k <= member; k++) {
+        const TypeLayout layout = layoutOf((*(void ***)((char *)structure + 16))[k]);
+        if (!layout.alignment) return 1;  // not known
+        if (!(typeSubclassData(structure) & 2)) place = roundedUp(place, layout.alignment);
+        if (k < member) place += layout.size;
+    }
+    return place;
+}
+static bool isMultipleOfFour(void *pointer, int steps) {  // the distance from the start of the buffer
+    enum { kWord = 4 };
+    if (isInstruction(pointer, kOpcodeBitCast)) return steps && isMultipleOfFour(operand(pointer, 0), steps - 1);
+    if (!isInstruction(pointer, kOpcodeGEP) || hungOffUses(pointer)) return subclassID(pointer) == kValueArgument || isInstruction(pointer, kOpcodeLoad);
+    void *type = *(void **)((char *)pointer + kGEPSourceType);
+    uint64_t fixed = 0;
+    for (unsigned k = 1; k < numOperands(pointer); k++) {
+        uint64_t index;
+        const bool isFixed = subclassID(operand(pointer, k)) == kValueConstantInt && constantIntValue(operand(pointer, k), &index);
+        if (k > 1 && typeID(type) == kTypeStruct) {
+            if (!isFixed) return false;
+            fixed += memberPlace(type, index);
+            type = (*(void ***)((char *)type + 16))[index];
+            continue;
+        }
+        if (k > 1) type = elementType(type);
+        const TypeLayout layout = layoutOf(type);
+        if (!layout.alignment || (!isFixed && layout.size % kWord)) return false;
+        if (isFixed) fixed += index * layout.size;
+    }
+    return fixed % kWord == 0 && steps && isMultipleOfFour(operand(pointer, 0), steps - 1);
+}
+static bool isJoinedAtOddPlace(void *call) {
+    enum { kTo = 0, kFrom = 1, kAlignment = 3, kIsVolatile = 4, kArguments = 5, kWord = 4, kFarEnough = 8 };
+    if (!isInstruction(call, kOpcodeCall) || hungOffUses(call) || numOperands(call) != kArguments + 1) return false;
+    void *called = operand(call, kArguments);
+    const StringRef name = subclassID(called) == kValueFunction ? api.getName(called) : (StringRef){"", 0};
+    uint64_t alignment, isVolatile;
+    if (name.size < 9 || strncmp(name.data, "llvm.mem", 8) || !constantIntValue(operand(call, kAlignment), &alignment) || alignment >= kWord) return false;
+    if (!constantIntValue(operand(call, kIsVolatile), &isVolatile) || (isVolatile & 1)) return false;
+    for (unsigned k = kTo; k <= kFrom; k++) {
+        void *pointer = operand(call, k);
+        if (typeID(typeOf(pointer)) == kTypePointer && pointerAddressSpace(typeOf(pointer)) && !isMultipleOfFour(pointer, kFarEnough)) return true;
+    }
+    return false;
+}
+// Bytes or half-words copied one by one in a row, as in `to[0] = from[0]; to[1] = from[1]; ...`, are joined as well
+static bool isFixedStep(void *pointer) {
+    uint64_t index;
+    return isInstruction(pointer, kOpcodeGEP) && !hungOffUses(pointer) && numOperands(pointer) == 2 && subclassID(operand(pointer, 1)) == kValueConstantInt &&
+           constantIntValue(operand(pointer, 1), &index);
+}
+static bool isInRow(void *pointer) {
+    void *start = isFixedStep(pointer) ? operand(pointer, 0) : pointer;
+    unsigned steps = start != pointer;
+    for (void *use = firstUse(start); use && steps < 2; use = nextUse(use)) steps += api.getUser(use) != pointer && isFixedStep(api.getUser(use));
+    return steps >= 2 || (start == pointer && steps);
+}
+static bool isOddCopyInRow(void *store) {
+    enum { kWord = 4, kFarEnough = 8 };
+    if (!isInstruction(store, kOpcodeStore) || hungOffUses(store) || numOperands(store) != 2) return false;
+    void *load = operand(store, 0), *to = operand(store, 1);
+    if (!isInstruction(load, kOpcodeLoad) || hungOffUses(load) || numOperands(load) != 1) return false;
+    void *from = operand(load, 0);
+    if (!allocatedSize(typeOf(load)) || allocatedSize(typeOf(load)) >= kWord || !isInRow(to) || !isInRow(from)) return false;
+    void *ends[] = {to, from};
+    for (unsigned k = 0; k < 2; k++) {
+        void *start = isFixedStep(ends[k]) ? operand(ends[k], 0) : ends[k];
+        if (pointerAddressSpace(typeOf(start)) && !isMultipleOfFour(start, kFarEnough)) return true;
+    }
+    return false;
+}
+static void makeVolatile(void *access) { *(uint16_t *)((char *)access + 0x12) |= 1; }
+
+// The front end makes one wide access of a small copy, such as a 32-bit one of four bytes, and says how it's aligned; libAMDIL902 doesn't look. It's done
+// in volatile pieces of the size it's aligned to, each lane for itself.
+typedef struct { void *pieceType, *pieces, *number, *before; unsigned pieceBits, laneBits; } PieceWise;
+static unsigned statedAlignment(void *access) { return (1u << ((subclassData(access) >> 1) & 31)) >> 1; }  // 0: that of the type
+static void *accessedPointer(void *access) { return operand(access, isInstruction(access, kOpcodeLoad) ? 0 : 1); }
+static void *accessedType(void *access) { return isInstruction(access, kOpcodeLoad) ? typeOf(access) : typeOf(operand(access, 0)); }
+static bool isWiderThanAligned(void *access) {
+    enum { kWord = 4, kFarEnough = 8 };
+    const bool loads = isInstruction(access, kOpcodeLoad);
+    if ((!loads && !isInstruction(access, kOpcodeStore)) || hungOffUses(access) || numOperands(access) != (loads ? 1 : 2)) return false;
+    void *pointer = accessedPointer(access), *lane = laneOrSelf(accessedType(access));
+    const unsigned alignment = statedAlignment(access), space = pointerAddressSpace(typeOf(pointer));
+    if (!space || space > 3 || !alignment || alignment >= kWord || (typeID(lane) != kTypeInteger && typeID(lane) != kTypeHalf && typeID(lane) != kTypeFloat)) return false;
+    const unsigned lanes = typeID(accessedType(access)) == kTypeVector ? (unsigned)arrayLength(accessedType(access)) : 1;
+    return allocatedSize(lane) && allocatedSize(lane) * lanes > alignment && !isMultipleOfFour(pointer, kFarEnough);
+}
+static void *pieceAt(const PieceWise *w, unsigned k) {
+    void *index = api.constantIntGet(api.getInt32Ty(api.getContext(w->pieces)), k, false);
+    return api.gepCreate(w->pieceType, w->pieces, (ArrayRef){&index, 1}, &kNoName, w->before);
+}
+static void *loadLane(const PieceWise *w, unsigned first) {
+    void *lane = NULL;
+    for (unsigned k = 0; k * w->pieceBits < w->laneBits; k++) {
+        void *piece = api.userNew(96, 1);  // sizeof(LoadInst) is 56 in LLVM 5; extra room is harmless
+        api.loadInst(piece, w->pieceType, pieceAt(w, first + k), &kNoName, true, w->before);
+        if (w->laneBits > w->pieceBits) piece = api.castCreate(kOpcodeZExt, piece, w->number, &kNoName, w->before);
+        if (k) piece = api.binaryCreate(kOpcodeShl, piece, api.constantIntGet(w->number, k * w->pieceBits, false), &kNoName, w->before);
+        lane = lane ? api.binaryCreate(kOpcodeOrBits, lane, piece, &kNoName, w->before) : piece;
+    }
+    return lane;
+}
+static void storeLane(const PieceWise *w, unsigned first, void *lane) {
+    for (unsigned k = 0; k * w->pieceBits < w->laneBits; k++) {
+        void *piece = k ? api.binaryCreate(kOpcodeLShr, lane, api.constantIntGet(w->number, k * w->pieceBits, false), &kNoName, w->before) : lane;
+        if (w->laneBits > w->pieceBits) piece = api.castCreate(kOpcodeTrunc, piece, w->pieceType, &kNoName, w->before);
+        void *store = api.userNew(96, 2);
+        api.storeInst(store, piece, pieceAt(w, first + k), w->before);
+        makeVolatile(store);
+    }
+}
+static void accessInPieces(void *access) {
+    enum { kByteBits = 8 };
+    void *context = api.getContext(access), *pointer = accessedPointer(access), *type = accessedType(access), *lane = laneOrSelf(type);
+    void *i32 = api.getInt32Ty(context), *byte = api.getInt8Ty(context), *halfword = api.getInt16Ty(context);
+    const unsigned laneBytes = (unsigned)allocatedSize(lane), alignment = statedAlignment(access), pieceBytes = alignment < laneBytes ? alignment : laneBytes;
+    const bool isVector = typeID(type) == kTypeVector, loads = isInstruction(access, kOpcodeLoad), isNumber = typeID(lane) == kTypeInteger;
+    PieceWise w = {.pieceType = pieceBytes == 1 ? byte : halfword, .before = access, .pieceBits = pieceBytes * kByteBits, .laneBits = laneBytes * kByteBits};
+    w.number = isNumber ? lane : laneBytes == 2 ? halfword : i32;
+    w.pieces = api.castCreate(kOpcodeBitCast, pointer, api.pointerTypeGet(w.pieceType, pointerAddressSpace(typeOf(pointer))), &kNoName, access);
+    void *whole = loads ? isVector ? api.undefGet(type) : NULL : operand(access, 0);
+    for (unsigned k = 0; k < (isVector ? arrayLength(type) : 1); k++) {
+        void *index = api.constantIntGet(i32, k, false), *value = whole;
+        const unsigned first = k * laneBytes / pieceBytes;
+        if (loads) {
+            value = loadLane(&w, first);
+            if (!isNumber) value = api.castCreate(kOpcodeBitCast, value, lane, &kNoName, access);
+            if (!isVector) { whole = value; continue; }
+            void *insert = api.userNew(96, 3);
+            api.insertElement(insert, whole, value, index, &kNoName, access);
+            whole = insert;
+        } else {
+            if (isVector) value = api.userNew(96, 2), api.extractElement(value, whole, index, &kNoName, access);
+            if (!isNumber) value = api.castCreate(kOpcodeBitCast, value, w.number, &kNoName, access);
+            storeLane(&w, first, value);
+        }
+    }
+    if (loads) api.replaceAllUsesWith(access, whole);
+    api.eraseFromParent(access);
+}
+static unsigned smallNumbersOneByOne(void *module) {
+    if (disabled("AMD_UNALIGNED_COPY_FIX")) return 0;
+    enum { kMaxAccesses = 1024 };
+    void *accesses[kMaxAccesses];
+    unsigned changed = 0, found = 0;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *fn = nextNode(functions); fn != functions; fn = nextNode(fn)) {
+        char *function = fn - kFunctionNode, *blocks = function + kFunctionBlocks;
+        if (*(void **)(function + kFunctionParent) != module) return 0;  // layout mismatch: leave the module alone
+        for (char *bn = nextNode(blocks); bn != blocks; bn = nextNode(bn)) {
+            char *instructions = bn - kBlockNode + kBlockInstructions;
+            for (char *in = nextNode(instructions); in != instructions; in = nextNode(in)) {
+                char *inst = in - kInstructionNode;
+                if (found < kMaxAccesses && isWiderThanAligned(inst)) accesses[found++] = inst;
+                if (isOddCopyInRow(inst)) makeVolatile(inst), makeVolatile(operand(inst, 0)), changed++;
+                if (!isJoinedAtOddPlace(inst)) continue;
+                void *isVolatile = operand(inst, 4);
+                api.replaceUsesOfWith(inst, isVolatile, api.constantIntGet(typeOf(isVolatile), 1, false));
+                changed++;
+            }
+        }
+    }
+    for (unsigned k = 0; k < found; k++) accessInPieces(accesses[k]);
+    return changed + found;
+}
+
 static const ModuleFix kModuleFixes[] = {
     {fixEscapedHandleLoads, NULL},
     {keepCompareNaNs, "%u function(s) compiled with NaN-safe compares"},
@@ -3747,6 +3966,7 @@ static const ModuleFix kModuleFixes[] = {
     {rotatesAsShifts, "%u rotate call(s) done as shifts"},
     {halfTanhsInRange, "%u tanh call(s) on halves kept in range"},
     {privateArrayIndexedStores, "%u variable-index private array store(s) done per element"},
+    {smallNumbersOneByOne, "%u cop(ies) or clear(s) of small numbers at odd places done one by one"},
 };
 
 // One line per fix that changed something: "[texatomic] <format with the count>".
@@ -4740,26 +4960,9 @@ static void hookLoopStructurizer(void) {
 // later had its new value from the start. And its list has 48 places, but it didn't count the entries inside a struct, and wrote behind the list's end (a64).
 // And it mixed up rows, zeros in structs and structs of several members, or crashed on them. Here it only gets to see what it can do: up to 48 entries in
 // an array, in a struct with an array or in an array of those, each entry written by one instruction.
-enum { kMaxTableEntries = 48, kTypeHalf = 1, kTypeFloat = 2, kTypeDouble = 3, kLastConstantValue = 21 };
+enum { kMaxTableEntries = 48, kLastConstantValue = 21 };
 typedef struct { void *entryType; uint64_t entries, entrySize; bool mayBeCleared, isWritten[kMaxTableEntries]; } ConstantTable;
 
-static uint64_t allocatedSize(void *type) {  // or 0 if it isn't a type of a table
-    switch (typeID(type)) {
-        case kTypeHalf: return 2;
-        case kTypeFloat: return 4;
-        case kTypeDouble: return 8;
-        case kTypeInteger: return typeSubclassData(type) / 8;
-        case kTypeArray: return allocatedSize(elementType(type)) * arrayLength(type);
-        case kTypeStruct: return numContainedTypes(type) == 1 ? allocatedSize(elementType(type)) : 0;
-        case kTypeVector: {
-            const uint64_t used = allocatedSize(elementType(type)) * arrayLength(type);
-            uint64_t aligned = 1;
-            while (aligned < used) aligned *= 2;
-            return used ? aligned : 0;
-        }
-        default: return 0;
-    }
-}
 static bool isConstantValue(void *value) { return subclassID(value) >= kValueFunction && subclassID(value) <= kLastConstantValue; }
 static bool constantDistance(void *gep, uint64_t *bytes) {
     void *type = *(void **)((char *)gep + kGEPSourceType);

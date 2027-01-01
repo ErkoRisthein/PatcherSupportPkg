@@ -6837,6 +6837,118 @@ static unsigned widenNarrowPrivateArrays(LLVMModuleRef module) {
     return fixed;
 }
 
+// A variable index may leave its array and stay inside the variable: `thread float *flat = &m[0][0]; flat[i]` over a float m[3][4], or a struct walked
+// by bytes. The optimizer gives both the address of an array's element (i169).
+namespace flatwalks {
+enum { kArrayKind = 11, kStructKind = 10 };
+enum { kAdd = 8, kURem = 17, kSRem = 18, kLShr = 21, kAnd = 23, kTrunc = 30, kZExt = 31, kSExt = 32, kPHI = 44, kCall = 45, kSelect = 46 };  // LLVMOpcode
+static const unsigned long long kAnything = ~0ull;
+
+static unsigned long long largestOfWidth(LLVMValueRef v) {
+    unsigned width = LLVMGetIntTypeWidth(LLVMTypeOf(v));
+    return width < 64 ? (1ull << width) - 1 : kAnything;
+}
+static unsigned long long constantOperand(LLVMValueRef inst, unsigned operand) {
+    LLVMValueRef v = LLVMGetOperand(inst, operand);
+    return LLVMIsAConstantInt(v) ? LLVMConstIntGetZExtValue(v) : kAnything;
+}
+static unsigned long long lastTurn(LLVMValueRef phi) {  // of a loop that counts by one from a constant until it's equal to a constant
+    if (LLVMCountIncoming(phi) != 2) return kAnything;
+    for (unsigned i = 0; i < 2; i++) {
+        LLVMValueRef start = LLVMGetIncomingValue(phi, 1 - i), next = LLVMGetIncomingValue(phi, i);
+        LLVMValueRef branch = LLVMGetBasicBlockTerminator(LLVMGetIncomingBlock(phi, i));
+        if (!LLVMIsAConstantInt(start) || !LLVMIsAInstruction(next) || LLVMGetInstructionOpcode(next) != kAdd) continue;
+        if (LLVMGetOperand(next, 0) != phi || constantOperand(next, 1) != 1 || !LLVMIsABranchInst(branch) || !LLVMIsConditional(branch)) continue;
+        LLVMValueRef condition = LLVMGetCondition(branch);
+        if (!LLVMIsAICmpInst(condition) || LLVMGetICmpPredicate(condition) != kICmpEQ || LLVMGetOperand(condition, 0) != next) continue;
+        unsigned long long end = constantOperand(condition, 1);
+        if (end != kAnything && LLVMConstIntGetZExtValue(start) < end) return end - 1;
+    }
+    return kAnything;
+}
+static unsigned long long largest(LLVMValueRef v, int depth = 0) {  // that the integer v can be, if it isn't negative
+    if (LLVMIsAConstantInt(v)) return LLVMConstIntGetZExtValue(v);
+    const unsigned long long any = largestOfWidth(v);
+    if (depth > 6 || !LLVMIsAInstruction(v)) return any;
+    const auto operand = [&](unsigned k) { return largest(LLVMGetOperand(v, k), depth + 1); };
+    switch (LLVMGetInstructionOpcode(v)) {
+        case kZExt: case kSExt: case kTrunc: return std::min(any, operand(0));
+        case kAnd: return std::min(operand(0), operand(1));
+        case kURem: case kSRem: { const unsigned long long by = constantOperand(v, 1); return by && by != kAnything ? by - 1 : any; }
+        case kLShr: { const unsigned long long by = constantOperand(v, 1); return by < 64 ? operand(0) >> by : any; }
+        case kSelect: return std::max(operand(1), operand(2));
+        case kPHI: return lastTurn(v);
+        case kCall: {
+            const char *name = LLVMGetValueName(LLVMGetCalledValue(v));
+            return name && !strncmp(name, "air.min.", 8) ? std::min(operand(0), operand(1)) : any;
+        }
+        default: return any;
+    }
+}
+
+class Variable {  // a private one
+public:
+    Variable(LLVMBuilderRef builder, LLVMTargetDataRef dataLayout, LLVMValueRef variable)
+        : b(builder), layout(dataLayout), whole(variable), type(LLVMGetAllocatedType(variable)), context(LLVMGetTypeContext(type)) {}
+    // How many elements lie from the place on that `gep` gives with its variable index at 0 to the variable's end; 0 if that place isn't known
+    unsigned long long elementsFrom(LLVMValueRef gep, unsigned variableOperand, LLVMTypeRef array) {
+        const unsigned long long stride = LLVMABISizeOfType(layout, LLVMGetElementType(array)), size = LLVMABISizeOfType(layout, type);
+        const unsigned long long element = storedBytes(LLVMGetElementType(LLVMTypeOf(gep)));
+        if (!findStart(gep, variableOperand) || !stride || start + element > size) return 0;
+        return (size - start - element) / stride + 1;
+    }
+    LLVMValueRef element(unsigned long long k, LLVMTypeRef array, LLVMTypeRef value) {  // after elementsFrom
+        enum { kByteBits = 8 };
+        LLVMTypeRef i32 = LLVMInt32TypeInContext(context), t = type;
+        unsigned long long at = start + k * LLVMABISizeOfType(layout, LLVMGetElementType(array));
+        LLVMValueRef further = LLVMConstInt(i32, at, false);
+        std::vector<LLVMValueRef> path = {LLVMConstInt(i32, 0, false)};
+        while (t != value && (LLVMGetTypeKind(t) == kArrayKind || LLVMGetTypeKind(t) == kStructKind)) {
+            const unsigned step = LLVMGetTypeKind(t) == kStructKind ? memberAt(t, at) : (unsigned)(at / LLVMABISizeOfType(layout, LLVMGetElementType(t)));
+            at -= LLVMGetTypeKind(t) == kStructKind ? LLVMOffsetOfElement(layout, t, step) : step * LLVMABISizeOfType(layout, LLVMGetElementType(t));
+            t = LLVMGetTypeKind(t) == kStructKind ? LLVMStructGetTypeAtIndex(t, step) : LLVMGetElementType(t);
+            path.push_back(LLVMConstInt(i32, step, false));
+        }
+        if (t == value && !at) return LLVMBuildGEP(b, whole, path.data(), (unsigned)path.size(), "");
+        LLVMValueRef bytes = LLVMBuildBitCast(b, whole, LLVMPointerType(LLVMIntTypeInContext(context, kByteBits), 0), "");
+        return LLVMBuildBitCast(b, LLVMBuildGEP(b, bytes, &further, 1, ""), LLVMPointerType(value, 0), "");
+    }
+
+private:
+    LLVMBuilderRef b;
+    LLVMTargetDataRef layout;
+    LLVMValueRef whole;
+    LLVMTypeRef type;
+    LLVMContextRef context;
+    unsigned long long start = 0;
+
+    unsigned long long storedBytes(LLVMTypeRef t) { return lanes(t) ? lanes(t) * LLVMABISizeOfType(layout, LLVMGetElementType(t)) : LLVMABISizeOfType(layout, t); }
+    unsigned memberAt(LLVMTypeRef structure, unsigned long long at) {
+        unsigned member = 0;
+        for (unsigned k = 1; k < LLVMCountStructElementTypes(structure); k++)
+            if (LLVMOffsetOfElement(layout, structure, k) <= at) member = k;
+        return member;
+    }
+    bool findStart(LLVMValueRef pointer, unsigned variableOperand) {
+        start = 0;
+        for (; pointer != whole; pointer = LLVMGetOperand(pointer, 0), variableOperand = 0) {
+            if (LLVMIsABitCastInst(pointer)) continue;
+            if (!LLVMIsAGetElementPtrInst(pointer)) return false;
+            LLVMTypeRef t = LLVMTypeOf(LLVMGetOperand(pointer, 0));
+            for (unsigned k = 1; k < (unsigned)LLVMGetNumOperands(pointer); k++) {
+                LLVMValueRef index = LLVMGetOperand(pointer, k);
+                if (k != variableOperand && !LLVMIsAConstantInt(index)) return false;
+                const unsigned long long step = k == variableOperand ? 0 : LLVMConstIntGetZExtValue(index);
+                const bool member = LLVMGetTypeKind(t) == kStructKind;
+                start += member ? LLVMOffsetOfElement(layout, t, (unsigned)step) : step * LLVMABISizeOfType(layout, LLVMGetElementType(t));
+                t = member ? LLVMStructGetTypeAtIndex(t, (unsigned)step) : LLVMGetElementType(t);
+            }
+        }
+        return true;
+    }
+};
+}  // namespace flatwalks
+
 static unsigned selectPrivateArrayIndices(LLVMModuleRef module) {
     if (disabled("INTEL_PRIVATE_ARRAY_FIX")) return 0;
     std::map<LLVMValueRef, bool> direct;  // alloca -> onlyDirectAccesses
@@ -6932,10 +7044,20 @@ static unsigned selectPrivateArrayIndices(LLVMModuleRef module) {
             if (!LLVMIsAConstantInt(LLVMGetOperand(gep, i))) return true;
         return false;
     };
-    std::set<LLVMValueRef> partial;  // allocas with a variable-index access that can't be rewritten, such as t[a].q[b] (i127)
+    const char *dataLayout = LLVMGetDataLayoutStr(module);
+    LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout ? dataLayout : "");
+    if (!b) b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
+    // How many elements the variable index can reach: those of its array, or if it may leave that one, all to the variable's end
+    auto reach = [&](LLVMValueRef gep, int dynamic, LLVMTypeRef array) -> unsigned long long {
+        const unsigned long long length = LLVMGetArrayLength(array);
+        if (flatwalks::largest(LLVMGetOperand(gep, dynamic)) < length) return length;
+        return std::max(length, flatwalks::Variable(b, layout, allocaBase(gep)).elementsFrom(gep, dynamic, array));
+    };
+    std::set<LLVMValueRef> partial;  // allocas with a variable-index access that can't be rewritten, such as t[a].q[b] (i127), or one that reaches too far
     for (LLVMValueRef gep : geps) {
-        int dynamic;
-        if (hasVariableIndex(gep) && (!arrayStep(gep, dynamic) || !rewritable(gep, nullptr))) partial.insert(allocaBase(LLVMGetOperand(gep, 0)));
+        int dynamic = -1;
+        LLVMTypeRef array = hasVariableIndex(gep) ? arrayStep(gep, dynamic) : nullptr;
+        if (hasVariableIndex(gep) && (!array || !rewritable(gep, nullptr) || reach(gep, dynamic, array) > kMaxElements)) partial.insert(allocaBase(LLVMGetOperand(gep, 0)));
     }
     unsigned fixed = 0;
     for (LLVMValueRef gep : geps) {
@@ -6947,22 +7069,25 @@ static unsigned selectPrivateArrayIndices(LLVMModuleRef module) {
         auto known = direct.find(base);
         if (known == direct.end()) known = direct.emplace(base, onlyDirectAccesses(base)).first;
         if (!known->second) continue;  // stays in memory: left as the front end wrote it
-        unsigned length = LLVMGetArrayLength(t);
+        const unsigned length = (unsigned)reach(gep, dynamic, t), ownLength = LLVMGetArrayLength(t);
+        flatwalks::Variable variable(b, layout, base);
+        variable.elementsFrom(gep, dynamic, t);
         std::vector<LLVMValueRef> users;
         bool usable = rewritable(gep, &users);
         if (!usable || users.empty()) continue;
-        if (!b) b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
         LLVMValueRef index = LLVMGetOperand(gep, dynamic);
         LLVMTypeRef indexType = LLVMTypeOf(index);
         for (LLVMValueRef user : users) {
             LLVMPositionBuilderBefore(b, user);
+            const bool loads = LLVMIsALoadInst(user);
+            LLVMTypeRef valueType = LLVMTypeOf(loads ? user : LLVMGetOperand(user, 0));
             std::vector<LLVMValueRef> indices(n - 1), slots(length);
             for (int i = 1; i < n; i++) indices[i - 1] = LLVMGetOperand(gep, i);
             for (unsigned k = 0; k < length; k++) {
                 indices[dynamic - 1] = LLVMConstInt(indexType, k, false);
-                slots[k] = LLVMBuildGEP(b, LLVMGetOperand(gep, 0), indices.data(), n - 1, "");
+                slots[k] = k < ownLength ? LLVMBuildGEP(b, LLVMGetOperand(gep, 0), indices.data(), n - 1, "") : variable.element(k, t, valueType);
             }
-            if (LLVMIsALoadInst(user)) {
+            if (loads) {
                 LLVMValueRef value = LLVMBuildLoad(b, slots[length - 1], "");
                 for (int k = (int)length - 2; k >= 0; k--)
                     value = LLVMBuildSelect(b, LLVMBuildICmp(b, kIntEQ, index, LLVMConstInt(indexType, k, false), ""), LLVMBuildLoad(b, slots[k], ""), value, "");
@@ -6979,7 +7104,8 @@ static unsigned selectPrivateArrayIndices(LLVMModuleRef module) {
         }
         if (!LLVMGetFirstUse(gep)) LLVMInstructionEraseFromParent(gep);
     }
-    if (b) LLVMDisposeBuilder(b);
+    LLVMDisposeTargetData(layout);
+    LLVMDisposeBuilder(b);
     return fixed;
 }
 
@@ -10195,6 +10321,20 @@ static bool isUsedInPart(LLVMValueRef load) {
     }
     return false;
 }
+static LLVMValueRef onlyVariable(LLVMValueRef pointer) {  // the one private variable it points into, also if it's chosen between places there (i169)
+    std::vector<LLVMValueRef> open = {pointer};
+    std::set<LLVMValueRef> seen;
+    LLVMValueRef variable = nullptr;
+    while (!open.empty()) {
+        LLVMValueRef v = open.back();
+        open.pop_back();
+        if (!seen.insert(v).second) continue;
+        if (choices::isChoice(v) || choices::isStep(v)) choices::eachSource(v, [&](LLVMValueRef source) { open.push_back(source); });
+        else if (!LLVMIsAAllocaInst(v) || (variable && variable != v)) return nullptr;
+        else variable = v;
+    }
+    return variable;
+}
 static unsigned narrowPrivateAccesses(LLVMModuleRef module) {
     const char *dataLayout = LLVMGetDataLayoutStr(module);
     if (disabled("INTEL_NARROW_PRIVATE_FIX") || !dataLayout) return 0;
@@ -10212,7 +10352,7 @@ static unsigned narrowPrivateAccesses(LLVMModuleRef module) {
                 if (!loads && !LLVMIsAStoreInst(inst)) continue;
                 const bool isNarrow = PrivateWords::isNarrow(LLVMTypeOf(loads ? inst : LLVMGetOperand(inst, 0)));
                 if (!isNarrow && !(loads && isUsedInPart(inst))) continue;
-                LLVMValueRef variable = allocaBase(LLVMGetOperand(inst, loads ? 0 : 1));
+                LLVMValueRef variable = onlyVariable(LLVMGetOperand(inst, loads ? 0 : 1));
                 if (!variable || !sharing::hasVariableIndex(variable)) continue;  // ends up in registers
                 if (isNarrow) accesses.push_back({inst, variable});
                 else LLVMSetVolatile(inst, 1), fixed++;
@@ -11285,7 +11425,7 @@ static unsigned foldComputedOffsets(LLVMModuleRef module) {
 
 // Struct copies (llvm.memcpy of a constant length): the back end moves a copy's loads above an earlier store that may
 // alias its source, the stock compiler too, although the alias scopes say they may alias (n12). Each word-aligned copy
-// of whole words up to 1 KiB becomes 32-bit loads and stores, volatile on the device and threadgroup side (the HD 4000
+// of whole words up to 32 KiB becomes 32-bit loads and stores (in loops, the back end spent minutes on its own copies of more than 1 KiB, n128), volatile on the device and threadgroup side (the HD 4000
 // still reordered plain ones, i80; a volatile copy into private memory loses values, i16). Runs after
 // volatilizePunnedAccesses, which would otherwise take the new i32 views for punning.
 // In vertex and fragment functions, copies to or from private memory that aren't whole words are done too, in pieces: the back end's own ones ended the
@@ -11318,8 +11458,51 @@ static void copyInPieces(LLVMBuilderRef b, choices::Offsets &offsets, LLVMValueR
     }
     LLVMInstructionEraseFromParent(copy);
 }
+// The back end clears a struct of bytes or half-words in words, also where it doesn't begin at a multiple of four: some of them missed, and in a
+// function's own variable they ended the compiler service (i170)
+static unsigned clearInPieces(LLVMModuleRef module) {
+    if (disabled("INTEL_UNALIGNED_CLEAR_FIX")) return 0;
+    enum { kTo = 0, kValue = 1, kLength = 2, kAlignment = 3, kIsVolatile = 4, kArguments = 5, kWord = 4, kMostPieces = 1024, kByteBits = 8 };
+    const char *dataLayout = LLVMGetDataLayoutStr(module);
+    if (!dataLayout) return 0;
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
+    choices::Offsets offsets(b, layout, context);
+    std::vector<LLVMValueRef> clears;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+        eachInstruction(f, [&](LLVMValueRef inst) {
+            LLVMValueRef callee = LLVMIsACallInst(inst) ? LLVMGetCalledValue(inst) : nullptr;
+            if (!callee || strncmp(LLVMGetValueName(callee), "llvm.memset.", 12) || LLVMGetNumArgOperands(inst) != kArguments) return;
+            LLVMValueRef value = LLVMGetOperand(inst, kValue), length = LLVMGetOperand(inst, kLength), alignment = LLVMGetOperand(inst, kAlignment);
+            if (!LLVMIsAConstantInt(value) || !LLVMIsAConstantInt(length) || !LLVMIsAConstantInt(alignment)) return;
+            const unsigned long long size = std::max(1ull, LLVMConstIntGetZExtValue(alignment));
+            if (size < kWord && LLVMConstIntGetZExtValue(length) <= kMostPieces * size) clears.push_back(inst);
+        });
+    clears.erase(std::remove_if(clears.begin(), clears.end(), [&](LLVMValueRef clear) {
+        LLVMValueRef to = LLVMGetOperand(clear, kTo);
+        return isPrivatePointer(to) && offsets.isAtFixedMultipleOf(to, kWord);
+    }), clears.end());
+    for (LLVMValueRef clear : clears) {
+        LLVMPositionBuilderBefore(b, clear);
+        const unsigned size = std::max(1u, (unsigned)LLVMConstIntGetZExtValue(LLVMGetOperand(clear, kAlignment)));
+        const unsigned pieces = (unsigned)LLVMConstIntGetZExtValue(LLVMGetOperand(clear, kLength)) / size;
+        LLVMTypeRef piece = LLVMIntTypeInContext(context, kByteBits * size), i32 = LLVMInt32TypeInContext(context);
+        LLVMValueRef to = LLVMGetOperand(clear, kTo), value = LLVMConstInt(piece, 0x0101 * LLVMConstIntGetZExtValue(LLVMGetOperand(clear, kValue)), false);
+        to = LLVMBuildBitCast(b, to, LLVMPointerType(piece, LLVMGetPointerAddressSpace(LLVMTypeOf(to))), "");
+        for (unsigned k = 0; k < pieces; k++) {
+            LLVMValueRef index = LLVMConstInt(i32, k, false);
+            LLVMSetAlignment(LLVMBuildStore(b, value, LLVMBuildGEP(b, to, &index, 1, "")), size);
+        }
+        LLVMInstructionEraseFromParent(clear);
+    }
+    LLVMDisposeTargetData(layout);
+    LLVMDisposeBuilder(b);
+    return (unsigned)clears.size();
+}
 static unsigned expandConstantCopies(LLVMModuleRef module) {
     if (disabled("INTEL_COPY_EXPAND_FIX")) return 0;
+    enum { kLongestCopy = 32 * 1024 };
     LLVMContextRef context = LLVMGetModuleContext(module);
     LLVMTypeRef i32 = LLVMInt32TypeInContext(context);
     std::vector<LLVMValueRef> copies, inPieces;
@@ -11331,7 +11514,7 @@ static unsigned expandConstantCopies(LLVMModuleRef module) {
                 LLVMValueRef length = LLVMGetOperand(inst, 2), align = LLVMGetOperand(inst, 3), isVolatile = LLVMGetOperand(inst, 4);
                 if (!LLVMIsAConstantInt(length) || !LLVMIsAConstantInt(align) || !LLVMIsAConstantInt(isVolatile)) continue;
                 unsigned long long bytes = LLVMConstIntGetZExtValue(length);
-                if (bytes < 1 || bytes > 1024 || LLVMConstIntGetZExtValue(isVolatile)) continue;
+                if (bytes < 1 || bytes > kLongestCopy || LLVMConstIntGetZExtValue(isVolatile)) continue;
                 if (bytes % 4 == 0 && LLVMConstIntGetZExtValue(align) >= 4) copies.push_back(inst);
                 else if (!kernelOnly(module, f) && (isPrivatePointer(LLVMGetOperand(inst, 0)) || isPrivatePointer(LLVMGetOperand(inst, 1)))) inPieces.push_back(inst);
             }
@@ -12111,6 +12294,7 @@ static const ModuleFix kModuleFixes[] = {
     {padUnevenArrays, "%u private array(s) padded to a multiple of 16 bytes"},
     {sharePrivateArrays, "%u private array(s) put in the memory of one that no path uses with them"},
     {volatilizePunnedAccesses, "%u access(es) to a buffer viewed as different types made volatile"},
+    {clearInPieces, "%u clear(s) of small numbers done one by one"},
     {expandConstantCopies, "%u constant-length copie(s) done as loads and stores"},  // after volatilizePunnedAccesses (see there)
     {widenPrivateThreeHalves, "%u private vector(s) of 3 halves read or written as 4", kEveryPlugin, kOnlyIfPreviousChanged},
     {inlineBufferCallees, "%u function(s) that are passed different buffers inlined"},  // before the next, for the branches this brings together
