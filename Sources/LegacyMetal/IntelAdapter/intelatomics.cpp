@@ -11,6 +11,8 @@
 //   INTELTEX_DUMP_INPUT=<dir>      every module as it reaches the pass manager
 //   INTELTEX_DUMP_REWRITTEN=<dir>  every module after the rewrites
 //   INTELTEX_DUMP_KERNELS=<dir>    each pixel shader's SIMD8 and SIMD16 kernels
+#include <iterator>
+#include <sstream>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
@@ -2797,12 +2799,63 @@ static void hookRecoverEndifBlock(void *igil) {  // the function has no exported
     if (logging()) fprintf(stderr, "[inteltex] libIGIL-Metal: IGILEndifBlockRecovery %s\n", originalRecoverEndifBlock ? "hooked" : "NOT hooked");
 }
 
+enum { kTypeKindHalf = 1, kTypeKindFloat = 2, kTypeKindInteger = 8, kTypeKindVector = 13, kOpcodeSExt = 32,
+       kOpcodeSIToFP = 36, kRealOGT = 2, kRealOLT = 4 };
+enum { kTypeKindStruct = 10, kTypeKindArray = 11, kTypeKindPointer = 12, kByValAttribute = 1 << 7, kICmpEQ = 32, kICmpNE = 33 };
+
 // ---- IGILMergeLoads (libIGIL-Metal) ------------------------------------------------------------------------------------
 // This pass makes one read of two neighbouring ones, of textures and samplers too, after which the plugin knew neither: what was read from them was 0. Such
 // reads are left where a variable picks from an array of them, next to elements at fixed places, also those of a loop that was unrolled (i135). The pass leaves
 // reads that aren't aligned, so these aren't while it runs.
-static bool (*originalMergeLoads)(void *pass, LLVMValueRef f);
+//
+// It makes one read of numbers that lie within 16 bytes, where the first of them was read, unless a store between them may change what is read. That it asks LLVM,
+// but hands over the store and the load themselves instead of their addresses, and since those are no pointers, the answer was always no: in `a = p[4]; p[j] = b;
+// c = p[5];` c was what p[5] held before the store, in buffers, threadgroup memory and the function's own arrays (i172). It gets the answer for the addresses.
 static bool isHandleType(LLVMTypeRef type);
+struct MemoryLocation { const void *pointer; uint64_t size; const void *tags[3]; };
+extern "C" MemoryLocation locationOfLoad(LLVMValueRef load) asm("__ZN4llvm14MemoryLocation3getEPKNS_8LoadInstE");
+extern "C" MemoryLocation locationOfStore(LLVMValueRef store) asm("__ZN4llvm14MemoryLocation3getEPKNS_9StoreInstE");
+extern "C" int aliasResult(void *analyses, const MemoryLocation *a, const MemoryLocation *b) asm("__ZN4llvm9AAResults5aliasERKNS_14MemoryLocationES3_");
+extern "C" int scopedAliasResult(void *analysis, const MemoryLocation *a, const MemoryLocation *b) asm("__ZN4llvm21ScopedNoAliasAAResult5aliasERKNS_14MemoryLocationES3_");
+static bool mayChange(void *analyses, const MemoryLocation &written, const MemoryLocation &read) {
+    enum { kNoAlias = 0 };
+    auto addressSpace = [](const MemoryLocation &l) { return LLVMGetPointerAddressSpace(LLVMTypeOf((LLVMValueRef)l.pointer)); };
+    void *noState[8] = {};  // it has none; Metal's front end notes in the tags which buffers are different ones
+    return addressSpace(written) == addressSpace(read) && scopedAliasResult(noState, &written, &read) != kNoAlias && aliasResult(analyses, &written, &read) != kNoAlias;
+}
+static int aliasOfAccesses(void *analyses, const MemoryLocation *a, const MemoryLocation *b) {
+    LLVMValueRef writer = (LLVMValueRef)a->pointer, load = (LLVMValueRef)b->pointer;
+    if (writer == load || !LLVMIsALoadInst(load) || !LLVMIsAInstruction(writer) || LLVMIsALoadInst(writer)) return aliasResult(analyses, a, b);
+    const MemoryLocation read = locationOfLoad(load);
+    if (LLVMIsAStoreInst(writer)) return mayChange(analyses, locationOfStore(writer), read);
+    for (int i = 0; i < LLVMGetNumOperands(writer); i++) {  // atomics, copies and the like
+        LLVMValueRef operand = LLVMGetOperand(writer, i);
+        const bool leadsToNumbers = LLVMGetTypeKind(LLVMTypeOf(operand)) == kTypeKindPointer && !isHandleType(LLVMTypeOf(operand)) && !LLVMIsAFunction(operand);
+        if (leadsToNumbers && mayChange(analyses, {operand, UINT64_MAX, {}}, read)) return true;
+    }
+    return false;
+}
+// It states that what it reads at once lies at a word's address, which is true, but then the back end reads the words one by one, writes them to scratch memory and
+// reads them from there together. Haswell reads up to four words from any word's address: stated as aligned, they are read in one go, up to three times faster
+// than the stock compiler does it (16 numbers in a row, a kernel's uniforms). Vertex and fragment functions read constants in blocks at addresses that are
+// multiples of 16 bytes; there the statement would have to be true, and the back end joins such reads well by itself.
+static bool kernelOnly(LLVMModuleRef module, LLVMValueRef function);
+static unsigned readWordsAtOnce(LLVMValueRef f) {
+    enum { kWord = 4, kFourWords = 16, kConstant = 2 };
+    if (ivyBridgePlugin || disabled("INTEL_WIDE_READ_FIX")) return 0;
+    const bool readsConstantsByWords = kernelOnly(LLVMGetGlobalParent(f), f);
+    unsigned wide = 0;
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+            if (!LLVMIsALoadInst(inst) || LLVMGetVolatile(inst) || LLVMGetAlignment(inst) != kWord) continue;
+            LLVMTypeRef type = LLVMTypeOf(inst), lane = LLVMGetTypeKind(type) == kTypeKindVector ? LLVMGetElementType(type) : nullptr;
+            const bool ofWords = lane && (LLVMGetTypeKind(lane) == kTypeKindFloat || (LLVMGetTypeKind(lane) == kTypeKindInteger && LLVMGetIntTypeWidth(lane) == kWord * 8));
+            const bool ofConstants = LLVMGetPointerAddressSpace(LLVMTypeOf(LLVMGetOperand(inst, 0))) == kConstant;
+            if (ofWords && (readsConstantsByWords || !ofConstants)) LLVMSetAlignment(inst, kFourWords), wide++;
+        }
+    return wide;
+}
+static bool (*originalMergeLoads)(void *pass, LLVMValueRef f);
 static bool mergeLoads(void *pass, LLVMValueRef f) {
     std::vector<std::pair<LLVMValueRef, unsigned>> alignments;
     for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
@@ -2811,6 +2864,7 @@ static bool mergeLoads(void *pass, LLVMValueRef f) {
     const bool changed = originalMergeLoads(pass, f);
     for (const auto &[load, alignment] : alignments) LLVMSetAlignment(load, alignment);
     if (alignments.size() > 1 && logging()) fprintf(stderr, "[inteltex] %zu load(s) of textures or samplers kept from IGILMergeLoads\n", alignments.size());
+    if (const unsigned wide = readWordsAtOnce(f); wide && logging()) fprintf(stderr, "[inteltex] %u load(s) of several words done in one go\n", wide);
     return changed;
 }
 static void hookMergeLoads(void *igil) {
@@ -2820,7 +2874,13 @@ static void hookMergeLoads(void *igil) {
         originalMergeLoads = (decltype(originalMergeLoads))hookFunction((unsigned char *)functions[kRunOnFunction], (void *)mergeLoads);
         ((void (*)(void *))functions[kDeletePass])(pass);
     }
-    if (logging()) fprintf(stderr, "[inteltex] libIGIL-Metal: IGILMergeLoads %s\n", originalMergeLoads ? "hooked" : "NOT hooked");
+    Dl_info library;
+    unsigned questions = 0;
+    if (makePass && !disabled("INTEL_STALE_RELOAD_FIX") && dladdr((void *)makePass, &library))
+        for (uint32_t i = 0; i < _dyld_image_count(); i++)
+            if (library.dli_fbase == (const void *)_dyld_get_image_header(i))
+                questions = redirectImportedPointer((const mach_header_64 *)library.dli_fbase, _dyld_get_image_vmaddr_slide(i), (void *)aliasResult, (void *)aliasOfAccesses);
+    if (logging()) fprintf(stderr, "[inteltex] libIGIL-Metal: IGILMergeLoads %s, %u question(s) about stores answered\n", originalMergeLoads ? "hooked" : "NOT hooked", questions);
 }
 
 // ---- the samplers of each texture (libIGIL-Metal) ----------------------------------------------------------------------
@@ -4096,7 +4156,6 @@ static unsigned ivbArgumentBufferOffsets(LLVMModuleRef module) {
 // stores; a handle loaded through a pointer that was stored to memory and loaded back at a run-time index (ANGLE's
 // sampler arrays in loops) crashed the compiler service (a05). Such a load becomes `load &a[idx]`, idx a select over the
 // candidate addresses: only integers are selected, never a handle (the pass gives each value one binding).
-enum { kTypeKindStruct = 10, kTypeKindArray = 11, kTypeKindPointer = 12, kByValAttribute = 1 << 7, kICmpEQ = 32, kICmpNE = 33 };
 
 static bool isHandleType(LLVMTypeRef type) {
     if (LLVMGetTypeKind(type) != kTypeKindPointer) return false;
@@ -4182,8 +4241,6 @@ static unsigned fixEscapedHandleLoads(LLVMModuleRef module) {
 // first in its 16 bytes from the first word instead: char4(x).w, short2(x).y, unpack_snorm*(x).w / .y (i02). ANGLE's
 // vertex shaders unpack their Y flip that way, so every WebGL draw collapsed. Such extensions and unpacks become
 // shl + ashr on the packed word (the unpacks then convert, scale and clamp as MSL defines them).
-enum { kTypeKindHalf = 1, kTypeKindFloat = 2, kTypeKindInteger = 8, kTypeKindVector = 13, kOpcodeSExt = 32,
-       kOpcodeSIToFP = 36, kRealOGT = 2, kRealOLT = 4 };
 
 static unsigned lanes(LLVMTypeRef type) { return LLVMGetTypeKind(type) == kTypeKindVector ? LLVMGetVectorSize(type) : 0; }
 
@@ -6582,57 +6639,6 @@ static unsigned pinConstantThreadgroupAtomics(LLVMModuleRef module) {
     return (unsigned)pinned.size();
 }
 
-// ---- over-aligned byte accesses to private memory ------------------------------------------------------------------
-// A byte or halfword load from private memory aligned to 4 or more (the first small field of a 16-byte-aligned struct
-// in a dynamically indexed private array) has no instruction pattern in the back end and aborts MTLCompilerService
-// (c03). Lowering the alignment doesn't last, so such an access becomes a volatile one of its 32-bit word (instruction
-// selection narrows a plain one back).
-
-static unsigned wordPrivateSubwords(LLVMModuleRef module) {
-    if (disabled("INTEL_PRIVATE_ALIGN_FIX")) return 0;
-    enum { kIntegerKind = 8 };  // LLVMTypeKind
-    LLVMContextRef context = LLVMGetModuleContext(module);
-    LLVMTypeRef i32 = LLVMInt32TypeInContext(context), i32Pointer = LLVMPointerType(i32, 0);
-    std::vector<LLVMValueRef> accesses;
-    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
-        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
-            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
-                bool load = LLVMIsALoadInst(inst), store = !load && LLVMIsAStoreInst(inst);
-                if (!load && !store) continue;
-                LLVMValueRef pointer = LLVMGetOperand(inst, load ? 0 : 1);
-                LLVMTypeRef type = load ? LLVMTypeOf(inst) : LLVMTypeOf(LLVMGetOperand(inst, 0));
-                if (LLVMGetPointerAddressSpace(LLVMTypeOf(pointer)) != 0 || LLVMGetTypeKind(type) != kIntegerKind || !subwordBits(type) ||
-                    LLVMGetAlignment(inst) < 4)
-                    continue;
-                accesses.push_back(inst);
-            }
-    if (accesses.empty()) return 0;
-    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
-    for (LLVMValueRef inst : accesses) {
-        LLVMPositionBuilderBefore(b, inst);
-        bool load = LLVMIsALoadInst(inst);
-        LLVMValueRef pointer = LLVMGetOperand(inst, load ? 0 : 1);
-        LLVMTypeRef type = load ? LLVMTypeOf(inst) : LLVMTypeOf(LLVMGetOperand(inst, 0));
-        LLVMValueRef word = LLVMBuildBitCast(b, pointer, i32Pointer, "");
-        LLVMValueRef old = LLVMBuildLoad(b, word, "");
-        LLVMSetVolatile(old, 1);
-        LLVMSetAlignment(old, 4);
-        if (load) {
-            LLVMReplaceAllUsesWith(inst, LLVMBuildTrunc(b, old, type, ""));
-        } else {
-            unsigned long long mask = subwordBits(type) == 8 ? 0xffu : 0xffffu;
-            LLVMValueRef kept = LLVMBuildAnd(b, old, LLVMConstInt(i32, ~mask & 0xffffffffu, false), "");
-            LLVMValueRef merged = LLVMBuildOr(b, kept, LLVMBuildZExt(b, LLVMGetOperand(inst, 0), i32, ""), "");
-            LLVMValueRef put = LLVMBuildStore(b, merged, word);
-            LLVMSetVolatile(put, 1);
-            LLVMSetAlignment(put, 4);
-        }
-        LLVMInstructionEraseFromParent(inst);
-    }
-    LLVMDisposeBuilder(b);
-    return (unsigned)accesses.size();
-}
-
 // ---- float3 vertex and fragment inputs -------------------------------------------------------------------------------
 // The back end drops the move of a float3 vertex input into a register when a component is copied straight to an
 // output (`out.o = in.a.y` read 0 or garbage; i06), and in fragment functions a float3 input's z given straight to
@@ -7589,243 +7595,48 @@ static unsigned volatilizePunnedAccesses(LLVMModuleRef module) {
     return marked;
 }
 
-// ---- stale reloads -------------------------------------------------------------------------------------------------
-// The back end gives a load the value of an earlier access to the same address when a store through a pointer that may
-// alias it comes between them: "x = *p; *q = 7; return *p" returns x when q points at p, and so does
-// "(*p)++; (*q)++; return *p" (i87). A store to the address itself in between doesn't always stop it: a loop
-// swapping *p and *q, unrolled, gave its second pass the first pass's *p. Its own loop unrolling runs after these
-// rewrites, so the accesses are followed along every path, around loops too, and such a load is made volatile, which
-// the back end reads from memory.
-// Pointers into two different buffer arguments of an entry point don't alias (Metal's front end assumes so already).
-
-static LLVMValueRef withoutBitcasts(LLVMValueRef pointer) {
-    while (pointer && LLVMIsABitCastInst(pointer)) pointer = LLVMGetOperand(pointer, 0);
-    return pointer;
+// ---- tables after an odd number of bytes ------------------------------------------------------------------------------
+// A shader's constant tables follow each other in one block. The back end leaves room between them where the next one's alignment asks for it, but writes some
+// of them, `int t[3][4]` after 19 letters, right behind the one before: every number read from it was made of the bytes of two (i173). In the order of their
+// alignments no table needs any room before it, so that they get if the order they are in would.
+enum { kConstantSpace = 2 };
+static unsigned alignmentOf(LLVMTargetDataRef layout, LLVMValueRef table) {
+    const unsigned stated = LLVMGetAlignment(table);
+    return stated ? stated : LLVMABIAlignmentOfType(layout, LLVMGetElementType(LLVMTypeOf(table)));
 }
-static unsigned addressSpaceOf(LLVMValueRef pointer) { return LLVMGetPointerAddressSpace(LLVMTypeOf(pointer)); }
-
-static bool isEntryPoint(LLVMModuleRef module, LLVMValueRef function) {
-    return isEntry(module, "air.kernel", function) || isEntry(module, "air.vertex", function) || isEntry(module, "air.fragment", function);
+static bool needRoomBetween(LLVMTargetDataRef layout, const std::vector<LLVMValueRef> &tables) {
+    unsigned long long end = 0;
+    for (LLVMValueRef table : tables) {
+        if (end % alignmentOf(layout, table)) return true;
+        end += LLVMABISizeOfType(layout, LLVMGetElementType(LLVMTypeOf(table)));
+    }
+    return false;
 }
-static bool isEntryBufferArgument(LLVMValueRef root, bool inEntryPoint) {  // not a hidden argument-buffer member
-    static const char kArgumentBufferMemberPrefix[] = "__ivbab_";
-    return inEntryPoint && LLVMIsAArgument(root) &&
-           strncmp(LLVMGetValueName(root), kArgumentBufferMemberPrefix, sizeof kArgumentBufferMemberPrefix - 1);
+static void moveToTheEnd(LLVMModuleRef module, LLVMValueRef table) {
+    const std::string name = LLVMGetValueName(table);
+    LLVMSetValueName(table, "");
+    LLVMValueRef moved = LLVMAddGlobalInAddressSpace(module, LLVMGetElementType(LLVMTypeOf(table)), name.c_str(), kConstantSpace);
+    LLVMSetInitializer(moved, LLVMGetInitializer(table));
+    LLVMSetGlobalConstant(moved, LLVMIsGlobalConstant(table));
+    LLVMSetLinkage(moved, LLVMGetLinkage(table));
+    LLVMSetAlignment(moved, LLVMGetAlignment(table));
+    LLVMReplaceAllUsesWith(table, moved);
+    LLVMDeleteGlobal(table);
 }
-struct Memory {  // what a pointer leads to, as far as is known: addresses in the same memory may be the same one
-    unsigned addressSpace;
-    LLVMValueRef root;
-    bool operator<(const Memory &other) const { return std::tie(addressSpace, root) < std::tie(other.addressSpace, other.root); }
-};
-static bool mayAlias(const Memory &a, const Memory &b, bool inEntryPoint) {
-    if (a.addressSpace != b.addressSpace) return false;
-    if (a.root == b.root) return true;
-    bool distinctGlobals = LLVMIsAGlobalVariable(a.root) && LLVMIsAGlobalVariable(b.root);
-    bool distinctEntryBuffers = isEntryBufferArgument(a.root, inEntryPoint) && isEntryBufferArgument(b.root, inEntryPoint);
-    return !distinctGlobals && !distinctEntryBuffers;
-}
-
-class BitSet {
-public:
-    explicit BitSet(size_t bits = 0) : words((bits + 63) / 64) {}
-    bool has(unsigned bit) const { return words[bit / 64] >> bit % 64 & 1; }
-    void set(unsigned bit, bool value) {
-        const uint64_t mask = 1ull << bit % 64;
-        words[bit / 64] = value ? words[bit / 64] | mask : words[bit / 64] & ~mask;
+static unsigned orderTables(LLVMModuleRef module) {
+    if (disabled("INTEL_TABLE_ORDER_FIX")) return 0;
+    std::vector<LLVMValueRef> tables;
+    for (LLVMValueRef global = LLVMGetFirstGlobal(module); global; global = LLVMGetNextGlobal(global))
+        if (LLVMGetPointerAddressSpace(LLVMTypeOf(global)) == kConstantSpace && LLVMGetInitializer(global)) tables.push_back(global);
+    const char *dataLayout = LLVMGetDataLayoutStr(module);
+    LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout ? dataLayout : "");
+    const bool outOfOrder = needRoomBetween(layout, tables);
+    if (outOfOrder) {
+        std::stable_sort(tables.begin(), tables.end(), [&](LLVMValueRef a, LLVMValueRef b) { return alignmentOf(layout, a) > alignmentOf(layout, b); });
+        for (LLVMValueRef table : tables) moveToTheEnd(module, table);
     }
-    void addAll(const BitSet &other) {
-        for (size_t i = 0; i < words.size(); i++) words[i] |= other.words[i];
-    }
-    void addCommon(const BitSet &a, const BitSet &b) {
-        for (size_t i = 0; i < words.size(); i++) words[i] |= a.words[i] & b.words[i];
-    }
-    bool operator!=(const BitSet &other) const { return words != other.words; }
-
-private:
-    std::vector<uint64_t> words;
-};
-
-// Numbers for the addresses a function uses: one for each pointer, and the same one for equal GEPs of one pointer.
-class AddressNumbers {
-public:
-    unsigned of(LLVMValueRef pointer) {
-        pointer = withoutBitcasts(pointer);
-        if (auto known = numbers.find(pointer); known != numbers.end()) return known->second;
-        const unsigned number = LLVMIsAGetElementPtrInst(pointer) ? ofElement(pointer) : next++;
-        return numbers[pointer] = number;
-    }
-    size_t count() const { return next; }
-
-private:
-    unsigned ofElement(LLVMValueRef gep) {
-        std::vector<LLVMValueRef> indices;
-        for (int i = 1; i < LLVMGetNumOperands(gep); i++) indices.push_back(LLVMGetOperand(gep, i));
-        auto [element, isNew] = elements.insert({{of(LLVMGetOperand(gep, 0)), indices}, 0});
-        if (isNew) element->second = next++;
-        return element->second;
-    }
-    unsigned next = 0;
-    std::map<LLVMValueRef, unsigned> numbers;
-    std::map<std::pair<unsigned, std::vector<LLVMValueRef>>, unsigned> elements;  // by the pointer's number and the indices
-};
-// A call that can write memory counts as a store through every other pointer: atomics, barriers, copies and fills, and
-// functions with a body (the back end forwards loads across those too).
-static bool callMayWriteMemory(LLVMValueRef call) {
-    static const char *const kWritingPrefixes[] = {"air.atomic", "air.wg.barrier", "air.mem_barrier", "air.simdgroup.barrier",
-                                                   "llvm.memcpy", "llvm.memmove", "llvm.memset"};
-    LLVMValueRef callee = LLVMGetCalledValue(call);
-    if (!LLVMIsAFunction(callee) || !LLVMIsDeclaration(callee)) return true;
-    const char *name = LLVMGetValueName(callee);
-    return std::any_of(std::begin(kWritingPrefixes), std::end(kWritingPrefixes),
-                       [name](const char *prefix) { return !strncmp(name, prefix, strlen(prefix)); });
-}
-struct Access {
-    enum Kind { kLoad, kStore, kWritingCall } kind;
-    LLVMValueRef instruction;
-    unsigned address, memory;  // a load's or store's: the numbers of its address and of the memory that is in
-};
-struct AccessState {  // sets of addresses
-    BitSet accessed;
-    // Since the last load of each, on some path. A store to the address itself doesn't clear it: after "a = *p; *q = b;
-    // *p = c;" the back end can still give the next load of p the value a (a loop swapping *p and *q, unrolled).
-    BitSet storedThroughAnotherSinceLoad;
-    bool operator!=(const AccessState &other) const {
-        return accessed != other.accessed || storedThroughAnotherSinceLoad != other.storedThroughAnotherSinceLoad;
-    }
-    void merge(const AccessState &other) {
-        accessed.addAll(other.accessed);
-        storedThroughAnotherSinceLoad.addAll(other.storedThroughAnotherSinceLoad);
-    }
-};
-// Every block after those that lead to it, except back around a loop.
-static std::vector<LLVMBasicBlockRef> blocksInFlowOrder(LLVMValueRef f) {
-    std::vector<LLVMBasicBlockRef> lastFirst;
-    std::set<LLVMBasicBlockRef> seen;
-    auto addAllReachedFrom = [&](LLVMBasicBlockRef start) {
-        if (!seen.insert(start).second) return;
-        for (std::vector<std::pair<LLVMBasicBlockRef, unsigned>> path{{start, 0}}; !path.empty();) {
-            auto &[block, next] = path.back();
-            LLVMValueRef terminator = LLVMGetBasicBlockTerminator(block);
-            if (terminator && next < LLVMGetNumSuccessors(terminator)) {
-                LLVMBasicBlockRef successor = LLVMGetSuccessor(terminator, next++);
-                if (seen.insert(successor).second) path.push_back({successor, 0});
-            } else {
-                lastFirst.push_back(block);
-                path.pop_back();
-            }
-        }
-    };
-    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb)) addAllReachedFrom(bb);
-    return {lastFirst.rbegin(), lastFirst.rend()};
-}
-// A function's device / threadgroup accesses, block by block.
-class SharedAccesses {
-public:
-    SharedAccesses(LLVMModuleRef module, LLVMValueRef f) : function(f), inEntryPoint(isEntryPoint(module, f)) {
-        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
-            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) collect(inst, accesses[bb]);
-        findAliases();
-    }
-    unsigned makeStaleReloadsVolatile() {
-        if (writtenMemories.empty() || !hasLoads) return 0;
-        const BlockPredecessors predecessors = blockPredecessors(function);
-        const std::vector<LLVMBasicBlockRef> blocks = blocksInFlowOrder(function);  // in another order it takes many more passes
-        std::map<LLVMBasicBlockRef, AccessState> atExit;
-        const AccessState nothing = {BitSet(addresses.count()), BitSet(addresses.count())};
-        for (LLVMBasicBlockRef bb : blocks) atExit[bb] = nothing;
-        auto atEntry = [&](LLVMBasicBlockRef bb) {
-            AccessState state = nothing;
-            if (auto before = predecessors.find(bb); before != predecessors.end())
-                for (LLVMBasicBlockRef predecessor : before->second) state.merge(atExit[predecessor]);
-            return state;
-        };
-        for (bool changed = true; changed;) {  // the states only grow, so this ends
-            changed = false;
-            for (LLVMBasicBlockRef bb : blocks) {
-                AccessState state = atEntry(bb);
-                for (const Access &access : accesses[bb]) follow(access, state);
-                if (state != atExit[bb]) atExit[bb] = state, changed = true;
-            }
-        }
-        unsigned marked = 0;
-        for (LLVMBasicBlockRef bb : blocks) {
-            AccessState state = atEntry(bb);
-            for (const Access &access : accesses[bb]) {
-                if (access.kind == Access::kLoad && state.storedThroughAnotherSinceLoad.has(access.address) && !LLVMGetVolatile(access.instruction)) {
-                    LLVMSetVolatile(access.instruction, 1);
-                    marked++;
-                }
-                follow(access, state);
-            }
-        }
-        return marked;
-    }
-
-private:
-    void collect(LLVMValueRef inst, std::vector<Access> &ofBlock) {
-        if (LLVMIsAStoreInst(inst) && sharedPointer(LLVMGetOperand(inst, 1))) {
-            ofBlock.push_back(accessThrough(LLVMGetOperand(inst, 1), Access::kStore, inst));
-            writtenMemories.insert(ofBlock.back().memory);
-        } else if (LLVMIsACallInst(inst) && callMayWriteMemory(inst)) {
-            ofBlock.push_back({Access::kWritingCall, inst, 0, 0});
-            for (int i = 0, arguments = LLVMGetNumOperands(inst) - 1; i < arguments; i++)  // the last operand is the callee
-                if (sharedPointer(LLVMGetOperand(inst, i))) writtenMemories.insert(memoryOf(LLVMGetOperand(inst, i)));
-        } else if (LLVMIsALoadInst(inst) && sharedPointer(LLVMGetOperand(inst, 0))) {
-            ofBlock.push_back(accessThrough(LLVMGetOperand(inst, 0), Access::kLoad, inst));
-            hasLoads = true;
-        }
-    }
-    Access accessThrough(LLVMValueRef pointer, Access::Kind kind, LLVMValueRef inst) {
-        const Access access = {kind, inst, addresses.of(pointer), memoryOf(pointer)};
-        addressesIn[access.memory].insert(access.address);
-        return access;
-    }
-    unsigned memoryOf(LLVMValueRef pointer) {
-        const Memory memory = {addressSpaceOf(pointer), pointerRoot(pointer)};
-        auto [known, isNew] = memoryNumbers.insert({memory, (unsigned)memories.size()});
-        if (isNew) memories.push_back(memory);
-        return known->second;
-    }
-    void findAliases() {
-        mayBeChangedByCall = BitSet(addresses.count());
-        for (unsigned written : writtenMemories) {
-            BitSet &aliases = mayBeChangedThrough[written] = BitSet(addresses.count());
-            for (const auto &[memory, inMemory] : addressesIn)
-                if (mayAlias(memories[memory], memories[written], inEntryPoint))
-                    for (unsigned address : inMemory) aliases.set(address, true);
-            mayBeChangedByCall.addAll(aliases);  // only memory the function itself writes changes
-        }
-    }
-    void follow(const Access &access, AccessState &state) const {
-        BitSet &stored = state.storedThroughAnotherSinceLoad;
-        if (access.kind == Access::kWritingCall) return stored.addCommon(state.accessed, mayBeChangedByCall);
-        if (access.kind == Access::kStore) {
-            const bool itself = stored.has(access.address);
-            stored.addCommon(state.accessed, mayBeChangedThrough.at(access.memory));
-            stored.set(access.address, itself);
-        } else
-            stored.set(access.address, false);
-        state.accessed.set(access.address, true);
-    }
-
-    const LLVMValueRef function;
-    const bool inEntryPoint;
-    bool hasLoads = false;
-    AddressNumbers addresses;
-    std::map<LLVMBasicBlockRef, std::vector<Access>> accesses;
-    std::map<Memory, unsigned> memoryNumbers;
-    std::vector<Memory> memories;                           // by number
-    std::map<unsigned, std::set<unsigned>> addressesIn;     // by memory
-    std::set<unsigned> writtenMemories;                     // stored through, or passed to a writing call
-    std::map<unsigned, BitSet> mayBeChangedThrough;         // the addresses a store to each written memory may change
-    BitSet mayBeChangedByCall;
-};
-static unsigned volatileStaleReloads(LLVMModuleRef module) {
-    if (disabled("INTEL_STALE_RELOAD_FIX")) return 0;
-    unsigned marked = 0;
-    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
-        if (LLVMGetFirstBasicBlock(f)) marked += SharedAccesses(module, f).makeStaleReloadsVolatile();
-    return marked;
+    LLVMDisposeTargetData(layout);
+    return outOfOrder ? (unsigned)tables.size() : 0;
 }
 
 // ---- inserts at a run-time index into vectors of bools, bytes and halfwords ----------------------------------------
@@ -10251,6 +10062,26 @@ static unsigned volatilePrivateReloads(LLVMModuleRef module) {
     return marked;
 }
 
+static LLVMValueRef onlyVariable(LLVMValueRef pointer) {  // the one private variable it points into, also if it's chosen between places there (i169)
+    std::vector<LLVMValueRef> open = {pointer};
+    std::set<LLVMValueRef> seen;
+    LLVMValueRef variable = nullptr;
+    while (!open.empty()) {
+        LLVMValueRef v = open.back();
+        open.pop_back();
+        if (!seen.insert(v).second) continue;
+        if (choices::isChoice(v) || choices::isStep(v)) choices::eachSource(v, [&](LLVMValueRef source) { open.push_back(source); });
+        else if (!LLVMIsAAllocaInst(v) || (variable && variable != v)) return nullptr;
+        else variable = v;
+    }
+    return variable;
+}
+static bool isCopyOrLifetime(LLVMValueRef inst) {  // copies and clears are taken apart later
+    LLVMValueRef callee = LLVMIsACallInst(inst) ? LLVMGetCalledValue(inst) : nullptr;
+    const std::string name = callee ? LLVMGetValueName(callee) : "";
+    return !name.compare(0, 8, "llvm.mem") || !name.compare(0, 13, "llvm.lifetime");
+}
+
 // ---- bytes and halfwords in private memory ----------------------------------------------------------------------------
 // In vertex and fragment functions the back end has no instruction for a byte or halfword in private memory, or vectors of them: `ushort t[3][5]` or an array
 // of structs with a uchar, read at a run-time index, ended the compiler service, and an array of uchar3 kept it busy forever (i127). Such an access becomes one
@@ -10321,20 +10152,6 @@ static bool isUsedInPart(LLVMValueRef load) {
     }
     return false;
 }
-static LLVMValueRef onlyVariable(LLVMValueRef pointer) {  // the one private variable it points into, also if it's chosen between places there (i169)
-    std::vector<LLVMValueRef> open = {pointer};
-    std::set<LLVMValueRef> seen;
-    LLVMValueRef variable = nullptr;
-    while (!open.empty()) {
-        LLVMValueRef v = open.back();
-        open.pop_back();
-        if (!seen.insert(v).second) continue;
-        if (choices::isChoice(v) || choices::isStep(v)) choices::eachSource(v, [&](LLVMValueRef source) { open.push_back(source); });
-        else if (!LLVMIsAAllocaInst(v) || (variable && variable != v)) return nullptr;
-        else variable = v;
-    }
-    return variable;
-}
 static unsigned narrowPrivateAccesses(LLVMModuleRef module) {
     const char *dataLayout = LLVMGetDataLayoutStr(module);
     if (disabled("INTEL_NARROW_PRIVATE_FIX") || !dataLayout) return 0;
@@ -10366,6 +10183,105 @@ static unsigned narrowPrivateAccesses(LLVMModuleRef module) {
     LLVMDisposeTargetData(layout);
     LLVMDisposeBuilder(b);
     return fixed;
+}
+
+// ---- over-aligned byte accesses to private memory ------------------------------------------------------------------
+// A byte or halfword load from private memory aligned to 4 or more (the first small field of a 16-byte-aligned struct
+// in a dynamically indexed private array) has no instruction pattern in the back end and aborts MTLCompilerService
+// (c03). Lowering the alignment doesn't last, so such an access becomes a volatile one of its 32-bit word (instruction
+// selection narrows a plain one back). For `row.normal[k]` of a packed_short3, Xcode's newer compilers state the alignment of the first number, which isn't
+// true of the second: there, the place in the word is worked out. The volatile access of a variable that would otherwise be kept in registers ended the compiler
+// service itself in vertex and fragment functions, and in kernels plain reads beside it gave old values (all i171).
+static bool isAtWordAsStated(LLVMTargetDataRef layout, LLVMValueRef pointer) {  // no step by a computed number of elements that aren't whole words
+    enum { kWord = 4 };
+    std::vector<LLVMValueRef> open = {pointer};
+    std::set<LLVMValueRef> seen;
+    while (!open.empty()) {
+        LLVMValueRef v = open.back();
+        open.pop_back();
+        if (!seen.insert(v).second || (!choices::isStep(v) && !choices::isChoice(v))) continue;
+        choices::eachSource(v, [&](LLVMValueRef source) { open.push_back(source); });
+        if (!LLVMIsAGetElementPtrInst(v)) continue;
+        LLVMTypeRef type = LLVMTypeOf(LLVMGetOperand(v, 0));
+        for (unsigned k = 1; k < (unsigned)LLVMGetNumOperands(v); k++) {
+            LLVMValueRef index = LLVMGetOperand(v, k);
+            if (LLVMGetTypeKind(type) == kTypeKindStruct) {
+                type = LLVMStructGetTypeAtIndex(type, (unsigned)LLVMConstIntGetZExtValue(index));
+                continue;
+            }
+            type = LLVMGetElementType(type);
+            if (!LLVMIsAConstantInt(index) && LLVMABISizeOfType(layout, type) % kWord) return false;
+        }
+    }
+    return true;
+}
+static bool endsUpInRegisters(LLVMValueRef pointer) {  // the back end's SROA sees to it, unless an access is volatile
+    for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
+        LLVMValueRef user = LLVMGetUser(u);
+        const bool isStep = LLVMIsAGetElementPtrInst(user) || LLVMIsABitCastInst(user), isStored = LLVMIsAStoreInst(user) && LLVMGetOperand(user, 0) == pointer;
+        if (isStep ? !endsUpInRegisters(user) : isStored || (!LLVMIsALoadInst(user) && !LLVMIsAStoreInst(user) && !isCopyOrLifetime(user))) return false;
+    }
+    return !sharing::hasVariableIndex(pointer);
+}
+static unsigned wordPrivateSubwords(LLVMModuleRef module) {
+    if (disabled("INTEL_PRIVATE_ALIGN_FIX")) return 0;
+    enum { kIntegerKind = 8 };  // LLVMTypeKind
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(context), i32Pointer = LLVMPointerType(i32, 0);
+    std::vector<LLVMValueRef> accesses;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                bool load = LLVMIsALoadInst(inst), store = !load && LLVMIsAStoreInst(inst);
+                if (!load && !store) continue;
+                LLVMValueRef pointer = LLVMGetOperand(inst, load ? 0 : 1);
+                LLVMTypeRef type = load ? LLVMTypeOf(inst) : LLVMTypeOf(LLVMGetOperand(inst, 0));
+                if (LLVMGetPointerAddressSpace(LLVMTypeOf(pointer)) != 0 || LLVMGetTypeKind(type) != kIntegerKind || !subwordBits(type) ||
+                    LLVMGetAlignment(inst) < 4)
+                    continue;
+                LLVMValueRef variable = disabled("INTEL_STATED_ALIGNMENT_FIX") ? nullptr : onlyVariable(pointer);
+                if (!variable || !endsUpInRegisters(variable)) accesses.push_back(inst);
+            }
+    }
+    if (accesses.empty()) return 0;
+    const char *dataLayout = LLVMGetDataLayoutStr(module);
+    LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout ? dataLayout : "");
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    PrivateWords words(b, layout, context);
+    for (LLVMValueRef inst : accesses) {
+        LLVMValueRef to = LLVMGetOperand(inst, LLVMIsALoadInst(inst) ? 0 : 1);
+        if (!disabled("INTEL_STATED_ALIGNMENT_FIX") && !isAtWordAsStated(layout, to)) {
+            LLVMValueRef variable = onlyVariable(to);
+            const unsigned natural = subwordBits(LLVMTypeOf(LLVMIsALoadInst(inst) ? inst : LLVMGetOperand(inst, 0))) / 8;
+            LLVMSetAlignment(inst, natural);
+            if (!variable) continue;
+            LLVMSetAlignment(variable, std::max(LLVMGetAlignment(variable), 4u));
+            words.replace(inst, variable);
+            continue;
+        }
+        LLVMPositionBuilderBefore(b, inst);
+        bool load = LLVMIsALoadInst(inst);
+        LLVMValueRef pointer = LLVMGetOperand(inst, load ? 0 : 1);
+        LLVMTypeRef type = load ? LLVMTypeOf(inst) : LLVMTypeOf(LLVMGetOperand(inst, 0));
+        LLVMValueRef word = LLVMBuildBitCast(b, pointer, i32Pointer, "");
+        LLVMValueRef old = LLVMBuildLoad(b, word, "");
+        LLVMSetVolatile(old, 1);
+        LLVMSetAlignment(old, 4);
+        if (load) {
+            LLVMReplaceAllUsesWith(inst, LLVMBuildTrunc(b, old, type, ""));
+        } else {
+            unsigned long long mask = subwordBits(type) == 8 ? 0xffu : 0xffffu;
+            LLVMValueRef kept = LLVMBuildAnd(b, old, LLVMConstInt(i32, ~mask & 0xffffffffu, false), "");
+            LLVMValueRef merged = LLVMBuildOr(b, kept, LLVMBuildZExt(b, LLVMGetOperand(inst, 0), i32, ""), "");
+            LLVMValueRef put = LLVMBuildStore(b, merged, word);
+            LLVMSetVolatile(put, 1);
+            LLVMSetAlignment(put, 4);
+        }
+        LLVMInstructionEraseFromParent(inst);
+    }
+    LLVMDisposeTargetData(layout);
+    LLVMDisposeBuilder(b);
+    return (unsigned)accesses.size();
 }
 
 // In vertex and fragment functions the plugin reads a buffer of only float4s or only half2s through a typed view, whose index it takes
@@ -10817,6 +10733,77 @@ static void hookPickedNumbers(void *iCBE) {
     if (destination) originalLoadPickedDestination = (LoadPickedDestination)hookFunction(destination, (void *)loadPickedDestination);
     if (logging()) fprintf(stderr, "[inteltex] iCBE LoadSourceVar and LoadDestinationVar %s\n", originalLoadPickedSource && originalLoadPickedDestination ? "hooked" : "NOT hooked");
 }
+// Before it gives out registers, iCBE reorders the instructions of a whole region (USC::CPassRegionPreschedulerOpt) along a graph of what has to stay
+// in order. CGen4LIRDepGraph::BuildDepGraph puts memory accesses into it: a read stays after the store before it and before the store after it. Two kinds
+// of reads are missing there: of all those before a region's first store only the first is held back from it (the loop over them ends after one), and
+// reads of a vertex program aren't known as reads at all, as their class doesn't override IsLdInstruction. `r = d[0]; t = *p; *q = r;` then
+// read *p after the store, and `d[2] = s; r = d[j];` in a vertex function read d[j] before it (i175). Both get their edges here.
+namespace dependencies {
+enum EdgeType { kReadBeforeStore = 3, kReadAfterStore = 4 };
+typedef int (*AddEdge)(char *graph, const char *from, const char *to, unsigned reg, unsigned channels, EdgeType type, unsigned latency, bool, bool, bool);
+typedef int (*BuildGraph)(char *graph, unsigned options);
+static const uint64_t kBuildGraphHash = 0xa8c7f3cf2c6c7ce6ULL;  // the same code in Haswell's iCBE and in Ivy Bridge's
+static const size_t kBuildGraphSize = 2484;
+static AddEdge addEdge;
+static BuildGraph originalBuildGraph;
+static const void *vertexReads[2];  // the vtables of the forgotten classes, one for each GPU
+
+// The layout of the graph, of its two sets of node numbers, and of a node
+enum { kNodeCount = 0x23c, kNodes = 0x240, kReads = 0x248, kStores = 0x270, kOrdersMemory = 0x2da };
+enum { kArrayElements = 0x18, kSetPlaces = 0x10, kSetMembers = 0x18, kSetCapacity = 0x20, kSetCount = 0x24, kNodeInstruction = 0x18 };
+template <typename T> static T field(const char *object, size_t offset) {
+    T value;
+    memcpy(&value, object + offset, sizeof value);
+    return value;
+}
+static bool contains(const char *set, uint32_t number) {
+    if (number >= field<uint32_t>(set, kSetCapacity)) return false;
+    const uint32_t place = field<const uint32_t *>(set, kSetPlaces)[number] - 1;
+    return place < field<uint32_t>(set, kSetCount) && field<const uint32_t *>(set, kSetMembers)[place] == number;
+}
+static bool isForgottenRead(const char *node) {
+    const void *const table = field<const void *>(field<const char *>(node, kNodeInstruction), 0);
+    return table == vertexReads[0] || table == vertexReads[1];
+}
+static void addMissingEdges(char *graph) {
+    const char *const *const nodes = field<const char *const *>(field<const char *>(graph, kNodes), kArrayElements);
+    const char *lastStore = nullptr;
+    std::vector<const char *> readsSinceStore;  // those that the original doesn't hold back from the next store
+    bool isFirstKnownRead = true;
+    unsigned added = 0;
+    for (uint32_t number = 0; number < field<uint32_t>(graph, kNodeCount); number++) {
+        const char *const node = nodes[number];
+        if (!node) continue;
+        if (contains(graph + kStores, number)) {
+            for (const char *read : readsSinceStore) addEdge(graph, read, node, 0, 0, kReadBeforeStore, 1, false, false, false), added++;
+            readsSinceStore.clear();
+            lastStore = node;
+        } else if (isForgottenRead(node)) {
+            if (lastStore) addEdge(graph, lastStore, node, 0, 0, kReadAfterStore, 1, false, false, false), added++;
+            readsSinceStore.push_back(node);
+        } else if (!lastStore && contains(graph + kReads, number)) {
+            if (!isFirstKnownRead) readsSinceStore.push_back(node);
+            isFirstKnownRead = false;
+        }
+    }
+    if (added && logging()) fprintf(stderr, "[inteltex] iCBE prescheduler: %u more edge(s) between reads and stores\n", added);
+}
+static int buildGraph(char *graph, unsigned options) {
+    if (field<bool>(graph, kOrdersMemory) && field<const void *>(graph, kNodes)) addMissingEdges(graph);
+    return originalBuildGraph(graph, options);
+}
+static void hook(void *iCBE) {
+    if (disabled("INTEL_READ_ORDER_FIX")) return;
+    unsigned char *const build = (unsigned char *)dlsym(iCBE, "_ZN3USC16CGen4LIRDepGraph13BuildDepGraphEj");
+    addEdge = (AddEdge)dlsym(iCBE, "_ZN3USC16CGen4LIRDepGraph7AddEdgeEPNS_16CLirDepGraphNodeES2_jjNS_12LIR_DEP_TYPEEjbbb");
+    static const char *const kVertexReads[] = {"_ZTVN3USC20CGen7CPLdInstructionE", "_ZTVN3USC22CGen7_5CPLdInstructionE"};
+    enum { kVtableStart = 0x10 };
+    for (int k = 0; k < 2; k++) if (const char *table = (const char *)dlsym(iCBE, kVertexReads[k])) vertexReads[k] = table + kVtableStart;
+    const bool isKnown = build && addEdge && vertexReads[0] && vertexReads[1] && fnv1a(build, kBuildGraphSize) == kBuildGraphHash;
+    if (isKnown) originalBuildGraph = (BuildGraph)hookFunction(build, (void *)buildGraph);
+    if (logging()) fprintf(stderr, "[inteltex] iCBE BuildDepGraph %s\n", originalBuildGraph ? "hooked" : "NOT hooked");
+}
+}  // namespace dependencies
 // The two functions have no name to look up: each is found by code that only it has, and starts at the prologue before that.
 template <size_t kLength> static unsigned char *functionWith(void *iCBE, const unsigned char (&code)[kLength]) {
     Dl_info info;
@@ -10894,7 +10881,7 @@ static void installICBEHook() {
         void *h = dlopen(path, RTLD_NOLOAD | RTLD_LAZY);
         if (!h) h = dlopen(path, RTLD_LAZY);
         unsigned char *entry = h ? (unsigned char *)dlsym(h, "CompilePixelShaderOpenGL") : nullptr;
-        if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h), hookPickedNumbers(h), hookCubeSamplers(h), hookSampleReads(h);
+        if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h), hookPickedNumbers(h), hookCubeSamplers(h), hookSampleReads(h), dependencies::hook(h);
         if (entry) originalCompilePixelShaderIVB = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShaderIVB);
         if (logging()) fprintf(stderr, "[inteltex] Ivy Bridge iCBE CompilePixelShaderOpenGL %s\n", originalCompilePixelShaderIVB ? "hooked" : "NOT hooked");
         return;
@@ -10904,7 +10891,7 @@ static void installICBEHook() {
     for (const char *path : kICBEPaths) if ((h = dlopen(path, RTLD_NOLOAD | RTLD_LAZY))) break;
     for (const char *path : kICBEPaths) if (!h && (h = dlopen(path, RTLD_LAZY))) break;  // the plugin loads it on demand
     unsigned char *entry = h ? (unsigned char *)dlsym(h, "CompilePixelShaderOpenGL") : nullptr;
-    if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h), hookPickedNumbers(h), hookCubeSamplers(h), hookSampleReads(h);
+    if (h) fixRegisterAllocator(h), hookSelectWidths(h), hookMayMove(h), hookNoteRegisters(h), hookPickedNumbers(h), hookCubeSamplers(h), hookSampleReads(h), dependencies::hook(h);
     if (entry) originalCompilePixelShader = (CompilePixelShaderFn)hookFunction(entry, (void *)hookedCompilePixelShader);
     if (logging()) fprintf(stderr, "[inteltex] iCBE CompilePixelShaderOpenGL %s\n", originalCompilePixelShader ? "hooked" : "NOT hooked");
 }
@@ -12284,13 +12271,13 @@ static const ModuleFix kModuleFixes[] = {
     {selectNarrowVectorInserts, "%u insert(s) at a run-time index into a bool / byte / halfword vector done with a select per lane"},
     {widenThreadgroupBools, "%u threadgroup bool(s) widened to i8"},
     {pinConstantThreadgroupAtomics, "%u threadgroup atomic(s) holding only constants read once, volatile"},
-    {wordPrivateSubwords, "%u aligned byte/halfword access(es) to private memory done on the 32-bit word"},
     {fixFloat3Inputs, "%u float3 vertex/fragment input(s) read through fmax"},
     {foldNumSamples, "%u get_num_samples() call(s) replaced by the pipeline's sample count"},
     {splitPrivatePointerSelects, "%u load(s)/store(s) through a select of private pointers split per pointer"},
     {choicesFromBufferTables, "%u table(s) of buffers that a variable picks from made choices between buffers"},  // before the rewrites of private arrays, which pad such tables
     {widenNarrowPrivateArrays, "%u private array(s) of bytes / halfwords done on 32-bit words"},  // before selectPrivateArrayIndices, which then rewrites the i32 arrays
     {selectPrivateArrayIndices, "%u variable-index private array access(es) done at constant indices"},
+    {wordPrivateSubwords, "%u aligned byte/halfword access(es) to private memory done on the 32-bit word"},  // after the one before it: a variable without a variable index ends up in registers
     {padUnevenArrays, "%u private array(s) padded to a multiple of 16 bytes"},
     {sharePrivateArrays, "%u private array(s) put in the memory of one that no path uses with them"},
     {volatilizePunnedAccesses, "%u access(es) to a buffer viewed as different types made volatile"},
@@ -12305,7 +12292,6 @@ static const ModuleFix kModuleFixes[] = {
     {chooseBufferOffsets, "%u access(es) in a kernel through a pointer selected within a buffer done at a selected offset"},  // after the split, which leaves such pointers
     {accessesToPickedElements, "%u call(s) with a writable, multisampled or patch texture or a sampler that a variable picks from an array done with a branch for each"},  // after the loads at a chosen index
     {keepBufferSteps, "%u load(s) in a vertex/fragment function done at an offset in bytes from the buffer's start"},
-    {volatileStaleReloads, "%u load(s) after a store through a pointer that may alias made volatile"},  // after the rewrites that add loads and stores
     {volatilePrivateReloads, "%u load(s) from private variables that are copied and stored to at a run-time index made volatile"},
     {structurizeNestedEscapes, "%u function(s) with nested early exits structurized"},  // after the rewrites that change the control flow
     {keepForkingLoopsRolled, "%u loop(s) whose rounds fork kept from unrolling"},
@@ -12317,13 +12303,27 @@ static const ModuleFix kModuleFixes[] = {
     {widenNarrowVectorCompares, "%u compare(s), select(s) and operation(s) on byte / halfword vectors in a vertex/fragment module done on 32-bit lanes"},
     {splitHalfwordBytes, "%u bitcast(s) of halfwords to bytes in a vertex/fragment module done lane by lane"},  // after the rewrites above, which see the module as before
     {packByteHalfwords, "%u bitcast(s) of bytes to halfwords put together lane by lane (Ivy Bridge)"},
+    {orderTables, "%u constant table(s) put in the order of their alignments"},  // after the rewrites that add tables
     {patchArraysByReference, "%u array(s) of textures or samplers passed to a tessellated function by reference"},  // last: other rewrites know such arrays by this
 };
 
 static bool appliesToThisPlugin(PluginScope scope) {
     return scope == kEveryPlugin || (scope == kIvyBridgeOnly) == ivyBridgePlugin;
 }
+// INTEL_LLVM_ARGS="-print-after-all ...": options of the plugin's LLVM, for diagnostics
+static void parseLLVMOptionsOnce() {
+    static bool optionsParsed;
+    const char *llvmArgs = getenv("INTEL_LLVM_ARGS");
+    if (!llvmArgs || optionsParsed) return;
+    optionsParsed = true;
+    std::istringstream words(llvmArgs);
+    static std::vector<std::string> options{std::istream_iterator<std::string>(words), {}};
+    std::vector<const char *> argv = {"IntelTextureAtomics"};
+    for (const std::string &option : options) argv.push_back(option.c_str());
+    LLVMParseCommandLineOptions((int)argv.size(), argv.data(), "");
+}
 static void applyModuleFixes(LLVMModuleRef module) {
+    parseLLVMOptionsOnce();
     unsigned previousChanges = 0;
     for (const ModuleFix &fix : kModuleFixes) {
         bool runs = appliesToThisPlugin(fix.scope) && (fix.condition == kAlways || previousChanges);

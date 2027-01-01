@@ -4725,95 +4725,6 @@ static int singleLoopExits(const char *in, Text *out) {
     return usable ? text.rewritten : 0;
 }
 
-// SC numbers a buffer load by its address and the last store before it that may write there, and two stores of the same
-// value to the same address count as one: `(*a)++; *b = 7; (*a)++; *b = 7; (*a)++;` with pointers that may be equal
-// reads `*a` twice for the three increments, as if the second store to `*b` left memory as the first did (R9 fuzz).
-// A memory fence goes right before such a load: one of an address also loaded earlier in the same block with two stores
-// or more after that load, the last of them to another address and no fence after it. A fence anywhere else doesn't
-// help: SC still takes the two stores for one memory state. Returns the count.
-typedef enum { kBufferLoad, kBufferStore, kMemoryFence } BufferAccessKind;
-typedef struct { char key[64]; int addressRegister; BufferAccessKind kind; } BufferAccess;
-// A buffer access's address as "<uav id>:<descriptor>:<address register>" (its first source operand).
-static bool bufferAccessKey(const char *text, const char *descriptor, char *key, size_t size, int *addressRegister) {
-    if (strncmp(text, "uav_", 4)) return false;
-    const char *operands = strchr(text, ' '), *address = operands ? strchr(operands, ',') : NULL;
-    unsigned reg;
-    if (!address || sscanf(address + 1, " r%u", &reg) != 1) return false;
-    const char *id = strstr(text, "_id(");
-    snprintf(key, size, "%.*s:%s:r%u", id ? (int)(strcspn(id, ")") + 1) : 0, id ? id : "", strstr(text, "_ext_") ? descriptor : "", reg);
-    *addressRegister = (int)reg;
-    return true;
-}
-static bool isBufferStore(const char *text) {
-    return strstr(text, "_store") != NULL || strstr(text, "_atomic") != NULL || !strncmp(text, "uav_read_", 9);
-}
-static bool endsBlock(const char *text) {
-    static const char *const kControl[] = {"if_", "else", "endif", "whileloop", "endloop", "break", "continue", "switch",
-                                           "case", "default", "endswitch", "ret", "call", "func", "endfunc", "discard"};
-    for (size_t i = 0; i < sizeof kControl / sizeof *kControl; i++) if (!strncmp(text, kControl[i], strlen(kControl[i]))) return true;
-    return false;
-}
-static bool loadNeedsFence(const BufferAccess *accesses, int count, const char *key) {
-    int storesSince = 0;
-    for (int i = count - 1; i >= 0; i--) {
-        bool sameAddress = !strcmp(accesses[i].key, key);
-        switch (accesses[i].kind) {
-            case kMemoryFence:
-                if (storesSince == 0) return false;
-                break;
-            case kBufferStore:
-                if (storesSince++ == 0 && sameAddress) return false;  // SC passes the stored value on
-                break;
-            case kBufferLoad:
-                if (sameAddress && storesSince >= 2) return true;
-                break;
-        }
-    }
-    return false;
-}
-static void addBufferAccess(BufferAccess **accesses, int *count, int *capacity, const char *key, int addressRegister, BufferAccessKind kind) {
-    if (*count == *capacity) *accesses = realloc(*accesses, (*capacity *= 2) * sizeof **accesses);
-    BufferAccess *access = &(*accesses)[(*count)++];
-    snprintf(access->key, sizeof access->key, "%s", key);
-    access->addressRegister = addressRegister;
-    access->kind = kind;
-}
-static int fenceLoadsAfterRepeatedStores(const char *in, Text *out) {
-    if (disabled("AMD_REPEATED_STORE_FIX") || !strstr(in, "_store")) return 0;
-    int n = 0, count = 0, cap = 64;
-    BufferAccess *accesses = malloc(cap * sizeof *accesses);
-    char descriptor[32] = "";
-    char *copy = strdup(in);
-    for (char *save, *line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-        const char *text = line + strspn(line, " \t");
-        char key[64];
-        int addressRegister, written = writtenRegister(text);
-        if (endsBlock(text)) {
-            count = 0;
-        } else if (!strncmp(text, "fence", 5)) {
-            if (strstr(text, "memory")) addBufferAccess(&accesses, &count, &cap, "", -1, kMemoryFence);
-        } else if (!strncmp(text, "set_descriptor ", 15)) {
-            snprintf(descriptor, sizeof descriptor, "%s", text + 15);
-        } else if (bufferAccessKey(text, descriptor, key, sizeof key, &addressRegister)) {
-            bool store = isBufferStore(text);
-            if (!store && loadNeedsFence(accesses, count, key)) {
-                append(out, line, (size_t)(text - line));
-                append(out, "fence_memory\n", 13);
-                addBufferAccess(&accesses, &count, &cap, "", -1, kMemoryFence);
-                n++;
-            }
-            addBufferAccess(&accesses, &count, &cap, key, addressRegister, store ? kBufferStore : kBufferLoad);
-        }
-        if (written >= 0)  // an address register given a new value: earlier accesses through it are another address
-            for (int i = 0; i < count; i++) if (accesses[i].addressRegister == written) accesses[i].key[0] = 0;
-        append(out, line, strlen(line));
-        append(out, "\n", 1);
-    }
-    free(copy);
-    free(accesses);
-    return n;
-}
-
 // SC turns the helper pixels off for a store, and doesn't turn them on again once the function goes on in another block: after an `if`, a loop or
 // a switch that takes all pixels of a group the same way, with the store in it or before it. Derivatives from there on, and the level that a
 // sample picks by them, are wrong along every edge of a triangle, and next to all discarded pixels (a51, n78). After an `if` on something that
@@ -4953,14 +4864,6 @@ static int hookedSCCompileShader(void *sc, void *src, void *out) {
         free(il.buf);
         il = exits;
     }
-    Text fenced = {0};
-    int repeatedStores = il.buf ? fenceLoadsAfterRepeatedStores(il.buf, &fenced) : 0;
-    if (repeatedStores) {
-        free(il.buf);
-        il = fenced;
-    } else {
-        free(fenced.buf);
-    }
     Text apart = {0};
     const int storesApart = il.buf ? storesThatKeepHelperPixels(il.buf, &apart) : 0;
     if (storesApart) {
@@ -4973,12 +4876,12 @@ static int hookedSCCompileShader(void *sc, void *src, void *out) {
         free(il.buf);
         il = fetched;
     }
-    if (atomics || ldsBase || gathers || fmasks || loops || repeatedStores || storesApart || unfetchedInputs) {
+    if (atomics || ldsBase || gathers || fmasks || loops || storesApart || unfetchedInputs) {
         Text edited = {0}, based = {0};
         int n = atomics ? rewriteIL(il.buf, &edited) : 0;
         if (atomics && n == 0) atomics = false;  // "0x7A70" / "0x7A71" in an unrelated constant (0x7A71AD9B): no tags
         int k = ldsBase && (!atomics || n > 0) ? dropThreadgroupBase(atomics ? edited.buf : il.buf, &based) : 0;
-        const char *text = k > 0 ? based.buf : atomics && n > 0 ? edited.buf : gathers || fmasks || loops || repeatedStores || storesApart || unfetchedInputs ? il.buf : NULL;
+        const char *text = k > 0 ? based.buf : atomics && n > 0 ? edited.buf : gathers || fmasks || loops || storesApart || unfetchedInputs ? il.buf : NULL;
         void *binary = NULL;
         unsigned dwords = 0;
         int ok = text ? ilXltTextToBinary(text, &binary, &dwords) : 0;
@@ -4988,7 +4891,6 @@ static int hookedSCCompileShader(void *sc, void *src, void *out) {
             if (gathers) fprintf(stderr, "[texatomic] IL: %d integer gather(s) use normalized coordinates\n", gathers);
             if (fmasks) fprintf(stderr, "[texatomic] IL: %d multisample read(s) without FMASK\n", fmasks);
             if (loops) fprintf(stderr, "[texatomic] IL: %d loop(s) given a single exit\n", loops);
-            if (repeatedStores) fprintf(stderr, "[texatomic] IL: %d load(s) fenced after a repeated store\n", repeatedStores);
             if (storesApart) fprintf(stderr, "[texatomic] IL: %d store(s) that keep the helper pixels\n", storesApart);
             if (unfetchedInputs) fprintf(stderr, "[texatomic] IL: %d unused vertex input(s) set to 0\n", unfetchedInputs);
             if (text) fprintf(stderr, "[texatomic] IL: assembled %s\n", ok == 1 ? "ok" : "FAILED");
@@ -5208,6 +5110,215 @@ static void hookConstantTables(void) {
         redirectPass(api.constantTablesVtable, (void *)api.makeConstantTables, (void *)hookedMakeConstantTables);
 }
 
+// ---- SC and stores (libSC) --------------------------------------------------------------------------------------------
+// A function or table that libSC doesn't export, by its name in the library's list of symbols. It ends where the next one starts.
+typedef struct { unsigned char *start, *end; } SCSymbol;
+typedef struct { const struct nlist_64 *list; const char *names; uint32_t count; uint64_t slide; } SCSymbols;
+static SCSymbols symbolsOfSC(void) {
+    Dl_info sc;
+    if (!dladdr((void *)SCCompileShader, &sc)) return (SCSymbols){0};
+    const struct mach_header_64 *const header = sc.dli_fbase;
+    const struct symtab_command *symbols = NULL;
+    uint64_t textAddress = 0, linkedit = 0;  // linkedit: the address that the file's first byte would have
+    const char *p = (const char *)(header + 1);
+    for (uint32_t i = 0; i < header->ncmds; i++, p += ((const struct load_command *)p)->cmdsize) {
+        const struct segment_command_64 *const segment = (const struct segment_command_64 *)p;
+        if (segment->cmd == LC_SYMTAB) symbols = (const struct symtab_command *)p;
+        if (segment->cmd != LC_SEGMENT_64) continue;
+        if (!strcmp(segment->segname, "__TEXT")) textAddress = segment->vmaddr;
+        if (!strcmp(segment->segname, "__LINKEDIT")) linkedit = segment->vmaddr - segment->fileoff;
+    }
+    if (!symbols || !linkedit) return (SCSymbols){0};
+    const uint64_t slide = (uint64_t)header - textAddress;
+    return (SCSymbols){(const struct nlist_64 *)(linkedit + slide + symbols->symoff), (const char *)(linkedit + slide + symbols->stroff), symbols->nsyms, slide};
+}
+static SCSymbol findInSC(const char *name) {
+    const SCSymbols symbols = symbolsOfSC();
+    uint64_t start = 0, end = UINT64_MAX;
+    for (uint32_t k = 0; k < symbols.count && !start; k++)
+        if (!(symbols.list[k].n_type & N_STAB) && !strcmp(symbols.names + symbols.list[k].n_un.n_strx, name)) start = symbols.list[k].n_value;
+    if (!start) return (SCSymbol){0};
+    for (uint32_t k = 0; k < symbols.count; k++)
+        if (!(symbols.list[k].n_type & N_STAB) && symbols.list[k].n_value > start && symbols.list[k].n_value < end) end = symbols.list[k].n_value;
+    return (SCSymbol){(unsigned char *)(start + symbols.slide), (unsigned char *)(end + symbols.slide)};
+}
+
+// SC numbers the values of a function, and takes instructions with equal inputs for one value. Of one that writes memory it leaves out the input
+// that stands for the memory as it was. So two stores of the same value to the same address count as one state of memory, whatever was stored
+// elsewhere between them, and a load after the second gets what a load after the first got: `d[5] = 7; x = d[a]; d[a] = y; d[5] = 7; z = d[a];`
+// gave x for z (a35), also across blocks (a69). Six functions of the numbering ask for `writes memory && functional inputs ? functional inputs
+// : all inputs`. Where the first jump is always taken all inputs count, as they do for loads.
+static const char *const kCountInputs[] = {"__Z15HashSCOperationPv", "__Z21BinderHashSCOperationPv", "__ZN8SC_SCCVN9NumInputsEP6SCInst", "__ZN8SC_SCCVN9MakeNewCVEP6SCInstj",
+                                           "__ZN8SC_SCCVN20FindOrCreateShadowCVEP15SC_CurrentValue", "__ZN8SC_SCCVN6IsCopyEP6SCInst"};
+enum { kInputCounts = sizeof kCountInputs / sizeof *kCountInputs, kJumpIfZero = 0x74, kJumpAlways = 0xeb };
+static unsigned char *jumpWhereItCounts(SCSymbol function) {
+    static const unsigned char kAsksWhetherItWrites[] = {0xff, 0x90, 0x18, 0x01, 0x00, 0x00, 0x84, 0xc0, kJumpIfZero};  // call *0x118(%rax); test al, al; je
+    // and then: mov rdi, <instruction>; call NumFunctionalInputs; test eax, eax; je to the same place
+    enum { kCall = 5, kTest = 10, kSecondJump = 12 };
+    unsigned char *const at = function.start ? memmem(function.start, function.end - function.start, kAsksWhetherItWrites, sizeof kAsksWhetherItWrites) : NULL;
+    unsigned char *const jump = at ? at + sizeof kAsksWhetherItWrites - 1 : NULL;
+    const bool isKnown = jump && jump[kCall] == 0xe8 && jump[kTest] == 0x85 && jump[kTest + 1] == 0xc0 && jump[kSecondJump] == kJumpIfZero && jump[1] == jump[kSecondJump + 1] + kSecondJump;
+    return isKnown ? jump : NULL;
+}
+static bool overwriteCode(void *code, const void *bytes, size_t size) {
+    const vm_address_t page = (vm_address_t)code & ~(vm_address_t)(vm_page_size - 1);
+    const vm_size_t length = (vm_address_t)code + size - page;
+    if (vm_protect(mach_task_self(), page, length, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) return false;
+    memcpy(code, bytes, size);
+    return !vm_protect(mach_task_self(), page, length, false, VM_PROT_READ | VM_PROT_EXECUTE);
+}
+// Puts another function into a class's table of virtual functions, if the one expected is there. entry: as the class counts them.
+static bool replaceInTable(const char *tableName, unsigned entry, const void *expected, void *replacement) {
+    enum { kWordsBeforeFirst = 2 };
+    void **const table = (void **)findInSC(tableName).start;
+    const bool isKnown = table && expected && table[kWordsBeforeFirst + entry] == expected;
+    if (isKnown) replacePointer(&table[kWordsBeforeFirst + entry], replacement);
+    return isKnown;
+}
+
+// Shaders pass through an older numbering first. There every operation that writes memory is a value of its own, but for one: a store to a function's
+// own array is looked up among the ones before it, by address and value, and filed for the ones after it (a69). Without these two jumps it
+// is a value of its own, too.
+static bool numberEachOwnArrayStore(void) {
+    static const unsigned char kIsOwnArrayStore[] = {0x81, 0x78, 0x08, 0xfe, 0x00, 0x00, 0x00, 0x0f, 0x84};  // cmp dword [rax+8], 0xfe; je (to a place 32 bits away)
+    static const unsigned char kNothing[] = {0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00};
+    enum { kPlaces = 2, kJump = 7 };
+    const SCSymbol function = findInSC("__ZN12CurrentValue21FindOrCreateOperationEP3CFGb");
+    unsigned char *places[kPlaces] = {NULL}, *at = function.start;
+    unsigned found = 0;
+    while (at && (at = memmem(at, function.end - at, kIsOwnArrayStore, sizeof kIsOwnArrayStore))) {
+        if (found < kPlaces) places[found] = at + kJump;
+        found++, at += sizeof kIsOwnArrayStore;
+    }
+    for (unsigned k = 0; found == kPlaces && k < kPlaces; k++) overwriteCode(places[k], kNothing, sizeof kNothing);
+    return found == kPlaces;
+}
+static void countMemoryAsInputOfStores(void) {
+    static const unsigned char always = kJumpAlways;
+    unsigned char *jumps[kInputCounts];
+    unsigned found = 0;
+    for (unsigned k = 0; k < kInputCounts; k++) found += (jumps[k] = jumpWhereItCounts(findInSC(kCountInputs[k]))) != NULL;
+    const bool isKnown = found == kInputCounts, isOlderKnown = numberEachOwnArrayStore();
+    for (unsigned k = 0; isKnown && k < kInputCounts; k++) overwriteCode(jumps[k], &always, sizeof always);
+    if (logging()) fprintf(stderr, "[texatomic] SC: %u of %u counts of inputs found%s, older numbering %s\n", found, kInputCounts, isKnown ? ", stores depend on memory" : "",
+                           isOlderKnown ? "too" : "NOT as expected");
+}
+
+// SC joins stores to neighbouring places into one, where the last of them was. It keeps groups of stores that may be joined and writes them out
+// at each load, but not at a store to another place, though that may be the same as one of the group's: `d[0] = 1; d[q] = 7; d[1] = 2;` lost the 7
+// where q is 0 (a70). It does compare which kind of memory the stores write to (by the number of the "token" that they take in), so that is
+// known here, too: a store only joins a group that has the last store before it to the same memory, not counting those that can't hit its place.
+typedef struct SCInst SCInst;
+typedef struct { uint32_t kind, number; uint64_t unused; union { const SCInst *definition; uint32_t immediate; }; } SCOperand;
+typedef struct { const SCOperand *operand; uint16_t size, unused[3]; } SCInput;
+struct SCInst {
+    bool (*const *functions)(const SCInst *);
+    const SCInst *previous, *next;
+    uint32_t unused, operation;
+    void *results;
+    uint64_t unused2;
+    const SCInput *inputs;
+    uint32_t inputCount, unused3[27];
+    uint32_t offset;
+};
+_Static_assert(offsetof(SCInst, inputCount) == 0x38 && offsetof(SCInst, offset) == 0xa8, "SC's layout");
+typedef struct { void *functions; const SCInst *store; } SCGroupMember;
+typedef struct { void *functions; const SCInst *first; uint64_t unused[2]; uint32_t capacity, count; SCGroupMember *const *members; } SCGroup;
+enum { kGivenToShader = 2, kImmediate = 0x21 };                // kinds of operands
+enum { kAddress, kBase, kStored, kDescriptor, kStoreInputs };  // a store's inputs; then comes its token
+enum { kAdd = 0x26d, kMakeDescriptor = 0x148, kTypedStore = 0x257 };
+// SC has a table with the GPU's own number for each of its operations. These numbers are those of the libraries with this one:
+static bool knowsOperations(void) {
+    static int known = -1;
+    enum { kNoneOfTheGPU = 0xfffd, kTypedStoreOfTheGPU = 4, kAfterAdd = 0x270, kAfterAddOfTheGPU = 0x14e };
+    if (known < 0) {
+        const uint16_t *const numbers = (const uint16_t *)findInSC("__ZN17SCOpcodeInfoTable15_hw_opcode_gfx6E").start;
+        known = numbers && numbers[kAdd] == kNoneOfTheGPU && numbers[kAfterAdd] == kAfterAddOfTheGPU && numbers[kTypedStore] == kTypedStoreOfTheGPU;
+    }
+    return known;
+}
+static const SCOperand *memoryBefore(const SCInst *inst) {
+    const uint64_t kIsToken = 0x4001ff00000;  // as HaveMergableTokens has it
+    for (uint32_t k = 0; k < inst->inputCount; k++) {
+        const SCOperand *const operand = inst->inputs[k].operand;
+        if (operand && operand->kind < 64 && kIsToken >> operand->kind & 1) return operand;
+    }
+    return NULL;
+}
+static bool writesMemory(const SCInst *inst) { return inst->functions[0x118 / sizeof(void *)](inst); }
+static bool isImmediate(const SCOperand *operand) { return operand && operand->kind == kImmediate; }
+static bool areEqual(const SCOperand *a, const SCOperand *b) { return a == b || (isImmediate(a) && isImmediate(b) && a->immediate == b->immediate); }
+// A buffer whose address was given to the shader directly. Metal declares those as separate; what comes out of an argument buffer or a choice isn't.
+static const SCOperand *argumentBuffer(const SCInst *store) {
+    const SCOperand *const descriptor = store->inputs[kDescriptor].operand;
+    const SCInst *const make = descriptor && !isImmediate(descriptor) ? descriptor->definition : NULL;
+    const SCOperand *const address = make && make->operation == kMakeDescriptor ? make->inputs[0].operand : NULL;
+    return address && address->kind == kGivenToShader ? address : NULL;
+}
+typedef struct { const SCOperand *start; uint32_t offset; } SCPlace;
+static SCPlace placeOfStore(const SCInst *store) {
+    SCPlace place = {store->inputs[kAddress].operand, store->offset};
+    for (;;) {
+        const SCInst *const add = place.start && !isImmediate(place.start) ? place.start->definition : NULL;
+        if (!add || add->operation != kAdd || add->inputCount != 2 || !isImmediate(add->inputs[1].operand)) return place;
+        place = (SCPlace){add->inputs[0].operand, place.offset + add->inputs[1].operand->immediate};
+    }
+}
+static bool mayHitSamePlace(const SCInst *a, const SCInst *b) {
+    if (!knowsOperations() || a->functions != b->functions || a->inputCount <= kStoreInputs || b->inputCount <= kStoreInputs) return true;
+    const SCOperand *const bufferOfA = argumentBuffer(a), *const bufferOfB = argumentBuffer(b);
+    if (bufferOfA && bufferOfB && bufferOfA->number != bufferOfB->number) return false;
+    if (a->inputs[kDescriptor].operand != b->inputs[kDescriptor].operand || !areEqual(a->inputs[kBase].operand, b->inputs[kBase].operand)) return true;
+    const SCPlace placeOfA = placeOfStore(a), placeOfB = placeOfStore(b);
+    if (!areEqual(placeOfA.start, placeOfB.start)) return true;
+    return placeOfB.offset - placeOfA.offset < a->inputs[kStored].size || placeOfA.offset - placeOfB.offset < b->inputs[kStored].size;
+}
+static bool isMember(const SCGroup *group, const SCInst *inst) {
+    for (uint32_t k = 0; k < group->count; k++) if (group->members[k]->store == inst) return true;
+    return false;
+}
+static bool hasLastStoreBefore(const SCGroup *group, const SCInst *store) {
+    const SCOperand *const memory = memoryBefore(store);
+    for (const SCInst *inst = store->previous; memory && inst && inst->previous; inst = inst->previous) {
+        if (isMember(group, inst)) return true;
+        const SCOperand *const other = writesMemory(inst) ? memoryBefore(inst) : NULL;
+        if (other && other->kind == memory->kind && other->number == memory->number && mayHitSamePlace(store, inst)) return false;
+    }
+    return true;
+}
+typedef bool (*IsInGroup)(const SCGroup *, const SCInst *);
+static IsInGroup storeIsInGroup, typedStoreIsInGroup;
+static bool hookedStoreIsInGroup(const SCGroup *group, const SCInst *store) { return storeIsInGroup(group, store) && hasLastStoreBefore(group, store); }
+static bool hookedTypedStoreIsInGroup(const SCGroup *group, const SCInst *store) { return typedStoreIsInGroup(group, store) && hasLastStoreBefore(group, store); }
+static void keepStoresInOrder(void) {
+    enum { kIsInGroup = 2 };
+    const struct { const char *table, *function; IsInGroup *original, hooked; } kinds[] = {
+        {"__ZTV25SCMergeMemOp_BUFFER_STORE", "__ZN25SCMergeMemOp_BUFFER_STORE9IsInGroupEP6SCInst", &storeIsInGroup, hookedStoreIsInGroup},
+        {"__ZTV26SCMergeMemOp_TBUFFER_STORE", "__ZN26SCMergeMemOp_TBUFFER_STORE9IsInGroupEP6SCInst", &typedStoreIsInGroup, hookedTypedStoreIsInGroup}};
+    for (size_t k = 0; k < sizeof kinds / sizeof *kinds; k++) {
+        void *const function = findInSC(kinds[k].function).start;
+        *kinds[k].original = (IsInGroup)function;
+        const bool isKnown = replaceInTable(kinds[k].table, kIsInGroup, function, (void *)kinds[k].hooked);
+        if (logging()) fprintf(stderr, "[texatomic] SC: %s %s\n", kinds[k].table, isKnown ? "keeps stores in order" : "NOT as expected");
+    }
+}
+
+// A pass of SC's ("refine memory") splits the state of the memory for a function's own arrays: each place with a fixed number gets a state of its
+// own. A load from a computed place then depends on the stores before it, but a later store to a fixed place no longer knows about that load, and
+// may move before it: `v[p] = 7; v[1] = 4; x = v[q]; v[2] = 8;` gave 8 for x where q is 2 (a71). Without the pass loads and stores stay in order; its
+// function says itself whether it changed anything, and `no` skips all that follows from it.
+static void keepOwnArraysInOneState(void) {
+    static const unsigned char kReturnFalse[] = {0x31, 0xc0, 0xc3};  // xor eax, eax; ret
+    void *const analyzeMemory = findInSC("__ZN14SCRefineMemory15SCAnalyzeMemoryEv").start;
+    const bool isOff = analyzeMemory && overwriteCode(analyzeMemory, kReturnFalse, sizeof kReturnFalse);
+    if (logging()) fprintf(stderr, "[texatomic] SC: %s\n", isOff ? "own arrays have one state" : "memory refinement NOT found");
+}
+static void fixSC(void) {
+    if (!disabled("AMD_REPEATED_STORE_FIX")) countMemoryAsInputOfStores();
+    if (!disabled("AMD_JOINED_STORES_FIX")) keepStoresInOrder();
+    if (!disabled("AMD_OWN_ARRAY_STATES_FIX")) keepOwnArraysInOneState();
+}
+
 // ---- installation ---------------------------------------------------------------------------------------------------
 // System-wide, this library is a weak dependency of AMDShared (the compiler plugin MTLCompilerService dlopens). dyld has
 // bound AMDShared's imports before our initializer runs, so redirect the imported pointers there (found by value in
@@ -5243,6 +5354,7 @@ static bool isCompilerPlugin(const char *path) {
 
 __attribute__((constructor)) static void installIntoAMDShared(void) {
     watchMemoryLimit();
+    fixSC();
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         const char *name = _dyld_get_image_name(i);
         if (!isCompilerPlugin(name)) continue;
