@@ -13,7 +13,7 @@ for root, folders, files in os.walk(tests):
         text = open(path, errors='replace').read()
         for part in re.split(r'(?=^//\n// \w+\n//\n)', text, flags=re.M):
             if 'SKIP:' in part or not ENTRY.search(part): without += bool(part.strip()); continue
-            body = re.sub(r'^\s*(#include <metal_stdlib>|using namespace metal;)\s*$', '', part, flags=re.M).strip()
+            body = re.sub(r'^\s*(#include <metal_stdlib>|using namespace metal;)\s*$', '', part[part.index('#include <metal_stdlib>'):], flags=re.M).strip()
             digest = hashlib.md5(re.sub(r'\s+', ' ', re.sub(r'//[^\n]*', '', body)).encode()).digest()
             if digest in known: same += 1; continue
             known.add(digest)
