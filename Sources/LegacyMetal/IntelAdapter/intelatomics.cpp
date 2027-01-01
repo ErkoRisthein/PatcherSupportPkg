@@ -2158,6 +2158,51 @@ static unsigned storedConstantVectors(std::string &s) {
     return (unsigned)vectors.size();
 }
 
+// ---- shifts by vectors in vertex functions --------------------------------------------------------------------------------
+// `x << y` of a uint2 is a shift by y & (31, 31, 0, 0) here. In vertex functions iCBE checks if a mask changes the amount or leaves nothing of it, but it
+// makes such a vector with a write for each of its numbers, and takes the last one for all lanes: it shifted by 0, and by all of y with (0, 31, 31, 31)
+// (i164). The smaller of the amount and 31 is the same amount, and hides the mask. One number for all lanes is right as it is, and so are constants.
+static bool isRightAmount(const std::vector<std::string> &lines, size_t before, const std::string &amount) {
+    const std::string reg = operandRegister(amount);
+    const size_t dot = amount.find('.');
+    const bool isOneLane = dot != std::string::npos && amount.size() == dot + 2;
+    if (reg.empty() || isOneLane || constantVector(lines, before, reg) >= 0) return true;
+    std::string opcode;
+    std::vector<std::string> operands;
+    const long at = definition(lines, before, reg, opcode, operands);
+    if (at < 0 || opcode != "AND") return false;
+    return std::any_of(operands.begin() + 1, operands.end(), [&](const std::string &mask) {
+        const long vector = constantVector(lines, (size_t)at, operandRegister(mask));
+        if (vector < 0) return false;
+        const std::vector<std::string> lanes = instructionOperands(lines[(size_t)vector], nullptr);  // the target and four lanes
+        return std::all_of(lanes.begin() + 2, lanes.end(), [&](const std::string &lane) { return lane == lanes[1]; });
+    });
+}
+static unsigned shiftsByVectors(std::string &s) {
+    const size_t temporaries = s.find("\tDCL_TEMPS r0..r");
+    if ((s.find("\tVERTEXSHADER ") == std::string::npos && s.find("\tDOMAINSHADER ") == std::string::npos) || temporaries == std::string::npos || disabled("INTEL_VECTOR_SHIFT_FIX"))
+        return 0;
+    std::vector<std::string> lines = splitLines(s);
+    unsigned long last = strtoul(s.c_str() + temporaries + 16, nullptr, 10);
+    unsigned fixed = 0;
+    for (size_t at = 0; at < lines.size(); at++) {
+        std::string opcode;
+        const std::vector<std::string> operands = instructionOperands(lines[at], &opcode);
+        if ((opcode != "SHL" && opcode != "SHR" && opcode != "SAR") || operands.size() != 3) continue;
+        if (isRightAmount(lines, at, operands[2])) continue;
+        const std::string amount = operandRegister(operands[2]);
+        const std::string same = "r" + std::to_string(++last);
+        std::string &line = lines[at];
+        line.replace(line.rfind(amount), amount.size(), same);
+        line = "\tUMIN " + same + ", " + amount + ", 31;\n" + line;
+        fixed++;
+    }
+    if (!fixed) return 0;
+    s = joinLines(lines);
+    declareTemporariesUpTo(s, last);
+    return fixed;
+}
+
 // ---- textures with a fixed number ---------------------------------------------------------------------------------------
 // The plugin names an array's fixed element by a register, u[r69.x], that holds a constant. iCBE keeps equal constants in one register, and if a loop starts with
 // the same one (`uint u = 0, v = 1; for (...) swap(u, v)`), it takes the element for one that differs between lanes. Then it reads the number at the place of the
@@ -2269,6 +2314,7 @@ static const IGILTextFix kIGILTextFixes[] = {
     {vertexBufferWrites, "%u buffer texture(s) written in a vertex function declared as 1D"},
     {separateBufferPlaces, "%u read(s) of a buffer texture of an array given a place of their own"},
     {storedConstantVectors, "%u vector(s) of constants that a vertex function stores given a lane that isn't one"},
+    {shiftsByVectors, "%u shift(s) by a vector in a vertex function given amounts whose mask iCBE can't see"},
     {highHalvesOfSmallProducts, "%u product(s) with a small constant given their high half"},
     {privateMemoryByAddress, "%u access(es) to private memory done by byte address"},
     {fixedElementsByNumber, "%u fixed element(s) of arrays of textures named by their number"},  // last: others look for elements
