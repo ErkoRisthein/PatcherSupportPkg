@@ -42,7 +42,7 @@ static BOOL generateVertexFetch(id self, SEL _cmd, id descriptor) {
     const int missing = missingInput(function);
     if (missing == kNone) return originalVertexFetch(self, _cmd, descriptor);
 
-    CompiledFunction *const onlyMissing = malloc(sizeof *onlyMissing);  // other pipelines share the compiled one
+    CompiledFunction *const onlyMissing = malloc(sizeof *onlyMissing);  // the compiled one stays as it is
     memcpy(onlyMissing, function, sizeof *onlyMissing);
     onlyMissing->inputBits = 1, onlyMissing->inputs[0] = function->inputs[missing], onlyMissing->idBits = 0;
     stage->function = (uint64_t)onlyMissing;
