@@ -1,4 +1,4 @@
-"""fix_bronze_driver.py <AMDMTLBronzeDriver>: five fixes to the 12.5 Bronze driver, in place.
+"""fix_bronze_driver.py <AMDMTLBronzeDriver>: seven fixes to the 12.5 Bronze driver, in place.
 
 1. Reversed viewport depth ranges (n21). amdMtlBronzeSetViewports (BronzeRenderCmdEncoderMembersRec *, const MTLViewport *,
 unsigned) sets the depth scale to zfar - znear and the offset to znear, which also works for a reversed range (znear >
@@ -84,6 +84,13 @@ leads straight there:
     cmpq     $1, %r8; jne <end>                    movabsq  $0x88c00000c0034300, %rcx; ...
     movabsq  $0x40fc0004600, %rcx; ...             movl     $0xc0004200, %ecx; ...
 
+7. Copies out of arrays of multisample textures (a56). The driver draws these copies, and its library for that works out the size of the source's FMASK from
+the texture's height instead of the rows that the FMASK was made with, like the driver for shaders (a47; 64 rows instead of 128 for up to 64x64 texels with
+8 samples of one byte). So copies from the layers above the first took wrong samples. Now SiBltAuxSurfMgr::HwlInitFmaskAsTexSurf takes the rows, and so does
+HwlGenerateFmaskTexKey, whose number says which sizes it has worked out already:
+
+    movl     0x60(%rsi), %eax                      movl     0x68(%rsi), %eax
+
 Each function is found through the symbol table and its old bytes must appear exactly once inside it ("??": any byte, for addresses; in the new
 bytes: the one that was there); a file that
 already has the new bytes is refused. Run before signing (build.sh signs the driver afterwards).
@@ -100,6 +107,8 @@ BEGIN_RENDER_ENCODER = b"__Z41amdMtlSurfSyncMgrNotifyBeginRenderEncoderP20Bronze
 END_RENDER_ENCODER = b"__Z39amdMtlSurfSyncMgrNotifyEndRenderEncoderP20BronzeSurfSyncMgrRecP19BronzeCmdBufInfoRec"
 BARRIER_BY_SCOPE = b"-[BronzeMtlRenderCmdEncoder memoryBarrierWithScope:afterStages:beforeStages:]"
 BARRIER_BY_RESOURCES = b"-[BronzeMtlRenderCmdEncoder memoryBarrierWithResources:count:afterStages:beforeStages:]"
+COPY_FMASK_SIZE = b"__ZN15SiBltAuxSurfMgr21HwlInitFmaskAsTexSurfEPK13_UBM_SURFINFOP13CachedAuxSurf"
+COPY_FMASK_KEY = b"__ZN15SiBltAuxSurfMgr22HwlGenerateFmaskTexKeyEPK13_UBM_SURFINFO"
 FIXES = [  # function, old bytes, new bytes, what
     (SET_VIEWPORTS,
      "0f57e4 f20f5a640620 f3420f11a4e3f0030000 0f57c9 f20f5a4c0628 f3420f118ce3f4030000",
@@ -132,6 +141,8 @@ FIXES = [  # function, old bytes, new bytes, what
      "48894818 b9004200c0 48894824 ebce",
      "barriers in a render pass clear the shaders' caches"),
     (BARRIER_BY_SCOPE, "4883f901 740e 4883f902 7535", "4989c8 31c9 e8{barrier by resources} eb35", "and so do those by scope"),
+    (COPY_FMASK_SIZE, "8b4660 89430c", "8b4668 89430c", "copies find the FMASK of an array's layers"),
+    (COPY_FMASK_KEY, "8b4660 894704", "8b4668 894704", "and keep its size by its rows"),
 ]
 CALLED = {"{barrier by resources}": BARRIER_BY_RESOURCES}  # in new bytes: the distance to that function from the byte after it
 LC_SEGMENT_64, LC_SYMTAB, MH_MAGIC_64, CPU_TYPE_X86_64 = 0x19, 0x2, 0xFEEDFACF, 0x01000007

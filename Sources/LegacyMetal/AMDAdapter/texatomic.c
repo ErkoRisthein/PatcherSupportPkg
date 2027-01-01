@@ -338,6 +338,7 @@ static unsigned numOperands(void *user) { return operandBits(user) & 0x0FFFFFFF;
 static bool hungOffUses(void *user) { return operandBits(user) & (1u << 30); }
 static void *operand(void *user, unsigned i) { return *(void **)((char *)user - (numOperands(user) - i) * kUseSize); }
 static void *returnType(void *functionType) { return (*(void ***)((char *)functionType + 16))[0]; }
+static void *firstParameterType(void *functionType) { return (*(void ***)((char *)functionType + 16))[1]; }
 static void *globalValueType(void *global) { return *(void **)((char *)global + 24); }
 static uint16_t subclassData(void *value) { return *(uint16_t *)((char *)value + 0x12); }
 static bool hasLazyArguments(void *function) { return *(unsigned char *)((char *)function + 0x12) & 1; }  // SubclassData bit 0
@@ -646,7 +647,7 @@ static unsigned lowerTextureAtomics(void *module) {
 enum { kModuleFunctions = 0x18, kFunctionValueType = 0x18, kFunctionParent = 0x28, kFunctionNode = 0x38, kFunctionBlocks = 0x48,
        kFunctionArgs = 0x58, kFunctionNumArgs = 0x60, kArgumentSize = 40, kBlockNode = 0x18, kBlockInstructions = 0x28,
        kBlockParent = 0x38, kInstructionNode = 0x18, kInstructionParent = 0x28 };
-enum { kTypeStruct = 13, kTypeArray = 14, kTypePointer = 15 };  // Type::TypeID @8
+enum { kTypeStruct = 13, kTypeArray = 14, kTypePointer = 15, kTypeVector = 16 };  // Type::TypeID @8
 enum { kValueArgument = 0, kValueFunction = 5, kValueGlobalVariable = 8, kValueInstruction = 24 };  // SubclassID; an instruction's is kValueInstruction + opcode
 enum { kOpcodeAlloca = 29, kOpcodeLoad = 30, kOpcodeStore = 31, kOpcodeGEP = 32, kOpcodeIntToPtr = 46, kOpcodeBitCast = 47, kOpcodePHI = 53, kOpcodeSelect = 55 };
 enum { kMaxHandleVariables = 32, kMaxPointerSteps = 8, kMaxHandleArrays = 8, kMaxHandleElements = 32, kMaxHandleLoads = 256, kMaxUsers = 64, kMaxOrigins = 32 };
@@ -655,6 +656,7 @@ static void *nextNode(void *node) { return *(void **)((char *)node + 8); }
 static void *prevNode(void *node) { return *(void **)node; }  // ilist_node_base: Prev @0, Next @8
 static unsigned typeID(void *type) { return *(unsigned char *)((char *)type + 8); }
 static void *elementType(void *type) { return (*(void ***)((char *)type + 16))[0]; }  // pointee / array element
+static unsigned numContainedTypes(void *type) { return *(unsigned *)((char *)type + 12); }  // Type::NumContainedTys
 static uint64_t arrayLength(void *type) { return *(uint64_t *)((char *)type + 32); }
 static uint32_t typeSubclassData(void *type) { return *(uint32_t *)((char *)type + 8) >> 8; }  // the bits above TypeID
 static bool isInstruction(void *value, unsigned opcode) { return subclassID(value) == kValueInstruction + opcode; }
@@ -1313,6 +1315,52 @@ static unsigned wideSampleCoordinates(void *module) {
     return widened;
 }
 
+// Reads of depth2d_ms_array: libAMDIL902 takes the layer for the sample and reads layer 0 (a57). Read as a color texture, they're right. Depth has no
+// FMASK, and BronzeCompat's item 16 gives each such texture the descriptor that tells the color form so.
+static bool onlyReadForItsDepth(void *call, void *f32) {  // newer compilers return {float, i8}, with whether the texel is resident
+    for (void *use = firstUse(call); use && typeOf(call) != f32; use = nextUse(use))
+        if (!isInstruction(api.getUser(use), kOpcodeExtractValue) || typeOf(api.getUser(use)) != f32) return false;
+    return true;
+}
+static void replaceDepthOfRead(void *call, void *depth, void *f32) {
+    if (typeOf(call) == f32) api.replaceAllUsesWith(call, depth);
+    for (void *use = firstUse(call); use; use = firstUse(call)) {
+        void *member = api.getUser(use);
+        api.replaceAllUsesWith(member, depth);
+        api.eraseFromParent(member);
+    }
+    api.eraseFromParent(call);
+}
+static unsigned depthSamplesAsColor(void *module) {
+    if (disabled("AMD_DEPTH_SAMPLE_ARRAY_FIX") || !api.getFloatTy || !api.extractValueCreate) return 0;
+    static const char kColorName[] = "air.read_texture_2d_ms_array.v4f32", *const kNames[] = {"air.read_depth_2d_ms_array.f32", "air.read_depth_2d_ms_array.i16.f32"};
+    enum { kTexture, kCoordinates, kLayer, kSample, kAccess, kArguments, kDepthArguments };  // the depth form has one more, in front of the coordinates
+    unsigned changed = 0;
+    for (size_t n = 0; n < sizeof kNames / sizeof *kNames; n++) {
+        void *function = api.getFunction(module, kNames[n], strlen(kNames[n])), *next;
+        if (!function) continue;
+        void *context = api.getContext(function), *i16 = api.getInt16Ty(context), *i32 = api.getInt32Ty(context), *f32 = api.getFloatTy(context);
+        for (void *use = firstUse(function); use; use = next) {
+            next = nextUse(use);
+            void *call = api.getUser(use), *args[kArguments], *params[kArguments];
+            if (!isCall(call, function, kDepthArguments + 1) || typeID(typeOf(operand(call, kCoordinates + 1))) != kTypeVector || !onlyReadForItsDepth(call, f32)) continue;
+            for (unsigned a = 0; a < kArguments; a++) args[a] = asWide(operand(call, a == kTexture ? a : a + 1), i16, i32, call), params[a] = typeOf(args[a]);
+            void *color = api.getFunction(module, kColorName, sizeof kColorName - 1);  // there if the shader reads such a color texture, too
+            void *type = color ? elementType(typeOf(color)) : api.functionTypeGet(api.vectorTypeGet(f32, 4), params, kArguments, false);
+            if (!color) color = api.getOrInsertFunction(module, kColorName, sizeof kColorName - 1, type);
+            if (numContainedTypes(type) != kArguments + 1) return changed;
+            if (firstParameterType(type) != params[kTexture]) args[kTexture] = api.castCreate(kOpcodeBitCast, args[kTexture], firstParameterType(type), &kNoName, call);
+            void *texel = createCall(color, type, args, kArguments, call), *depth = api.userNew(96, 2);
+            const unsigned firstMember = 0;
+            if (typeID(returnType(type)) == kTypeStruct) texel = api.extractValueCreate(texel, (ArrayRef){(void **)&firstMember, 1}, &kNoName, call);
+            api.extractElement(depth, texel, api.constantIntGet(i32, 0, false), &kNoName, call);
+            replaceDepthOfRead(call, depth, f32);
+            changed++;
+        }
+    }
+    return changed;
+}
+
 // Quad groups in fragment functions (n81). The prefix sums and products also counted helper threads, or took them as 0. And the driver flattens a small
 // `if` that has a quad_broadcast_first or a quad_broadcast from a computed lane, so that threads that aren't in the `if` count as active; shuffles
 // from a computed lane don't have that. So both are worked out here, from shuffles and the mask of the active threads.
@@ -1700,7 +1748,6 @@ enum { kMaxArrayLength = 32, kMaxIndexed = 64, kAllocaAllocatedType = 0x38, kGEP
 typedef struct { void *access, *array; } IndexedAccess;
 
 static bool isAllocaInstruction(void *v) { return isInstruction(v, kOpcodeAlloca); }
-static unsigned numContainedTypes(void *type) { return *(unsigned *)((char *)type + 12); }  // Type::NumContainedTys
 
 // The [N x T] an array alloca holds: its own type, or the one field of a struct around it (metal::array; *wrapped).
 static void *privateArrayType(void *alloca, bool *wrapped) {
@@ -1895,7 +1942,7 @@ static unsigned privateArrayIndexedStores(void *module) {
 // SC lowers usub_sat / uadd_sat whose second operand it knows is 0 to a float clamp, `v_max_f32 x, x clamp` (a14).
 // Every air.add_sat.u / sub_sat.u call becomes arithmetic with nothing for SC to fold:
 //   add_sat(a, b) = a + b < a ? ~0 : a + b        sub_sat(a, b) = a < b ? 0 : a - b
-enum { kPredicateULT = 36, kTypeInteger = 11, kTypeVector = 16 };
+enum { kPredicateULT = 36, kTypeInteger = 11 };
 static unsigned plainSaturatingAddSub(void *module) {
     if (disabled("AMD_SATURATE_FIX") || !api.binaryCreate || !api.selectInit || !api.splat) return 0;
     static const char *const kOps[] = {"add", "sub"}, *const kTypes[] = {"i8", "i16", "i32", "i64"}, *const kWidths[] = {"", "v2", "v3", "v4"};
@@ -3661,6 +3708,7 @@ static const ModuleFix kModuleFixes[] = {
     {cubeIntegerGathers, "%u integer cube gather(s): 4 samples each"},
     {gradientSamplesAtLevel, "%u cube sample(s) or depth comparison(s) with gradients taken at the level they select"},
     {wideSampleCoordinates, "%u integer read(s) of multisampled textures at 32-bit coordinates"},
+    {depthSamplesAsColor, "%u read(s) of multisampled depth arrays done as color"},
     {helperThreadsTurnedRound, "%u question(s) for helper threads turned round"},
     {quadGroupsOfActiveThreads, "%u quad-group function(s) worked out from the active threads"},
     {groupCallsApart, "%u question(s) to SIMD groups kept where they are"},
