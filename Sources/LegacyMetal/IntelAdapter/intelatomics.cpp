@@ -5328,6 +5328,24 @@ static unsigned selectWideDivisionLanes(LLVMModuleRef module) {
     return fixed;
 }
 
+// ---- magnitudes ---------------------------------------------------------------------------------------------------------
+// Apple's front end makes LLVM's own fabs of x < 0 ? -x : x and the like (with fast math, so by default). The plugin knows it for a single
+// float only, and crashed on vectors and halves (i163). Metal's own fabs does the same, and the plugin's library has it for all types.
+static unsigned metalMagnitudes(LLVMModuleRef module) {
+    if (disabled("INTEL_MAGNITUDE_FIX") || runtimeNamesBound(module)) return 0;
+    static const char kOfLLVM[] = "llvm.fabs.", kOfMetal[] = "air.fabs.";
+    std::vector<LLVMValueRef> functions;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+        if (!strncmp(LLVMGetValueName(f), kOfLLVM, strlen(kOfLLVM))) functions.push_back(f);
+    for (LLVMValueRef f : functions) {
+        const std::string name = kOfMetal + std::string(LLVMGetValueName(f)).substr(strlen(kOfLLVM));
+        const LLVMTypeRef type = LLVMTypeOf(LLVMGetParam(f, 0));
+        LLVMReplaceAllUsesWith(f, declared(module, name.c_str(), type, type));
+        LLVMDeleteFunction(f);
+    }
+    return (unsigned)functions.size();
+}
+
 // ---- narrow integer min / max / clamp ---------------------------------------------------------------------------------
 // min, max and clamp on 8- and 16-bit integers compare a lane the back end zero-extended against a constant it
 // sign-extended: min(uchar2 a, uchar2(130, 183)) returned a (i22). They're done on 32-bit lanes.
@@ -11666,6 +11684,7 @@ static const ModuleFix kModuleFixes[] = {
     {ivbInlineConstants, "%u load(s) of program-scope constants read their values", kIvyBridgeOnly},
     {ivbArgumentBuffers, "%u function(s): argument-buffer pointers made hidden buffers", kIvyBridgeOnly},
     {ivbArgumentBufferOffsets, "%u argument-buffer member access(es) in vertex/fragment functions done at byte offsets", kIvyBridgeOnly},
+    {metalMagnitudes, "%u type(s) of LLVM's fabs made Metal's"},
     {dropInlineAsm, "%u inline asm call(s) dropped"},
     {dropMaxWorkGroupSize, "%u air.max_work_group_size attribute(s) dropped"},
     {returnFromEndlessLoops, "%u loop(s) that never exit made returns"},
