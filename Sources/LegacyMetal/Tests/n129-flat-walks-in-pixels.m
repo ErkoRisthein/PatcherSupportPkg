@@ -3,6 +3,7 @@
 // the index for one inside the row: a read gave another value, and a store was lost. Fix: NVAIR_HELPER_ARRAYS_FIX picks by the place in memory, and only from
 // one row if the index is known to stay in it. So also the forms it knows that from: masks, remainders, limits and loops.
 // The language allows such a walk only by bytes (the cases byte...); Apple's own compiler gets others wrong too, but plain rc.6 has them all right here.
+// On AMD only the cases the language allows: libAMDIL902 gets the others wrong with plain rc.6 as well, and so does the M3 (ANY=1 runs them).
 // Each case's lines are compiled twice, for the pixels and as C for the value to expect. Argument: GPU name (default: NVIDIA).
 #import "repro.h"
 #import <simd/simd.h>
@@ -48,6 +49,8 @@ typedef struct { const char *name, *text; Expected expected; int count; } Case; 
          return f[(x + y) % n] + s.b[0];) \
     CASE(byterows, 12, unsigned char s[3][4]; for (uint k = 0; k < 12; k++) s[k / 4][k % 4] = k * 9 + y; thread unsigned char *f = (thread unsigned char *)&s; \
          return seed + f[(x + y) % n];) \
+    CASE(byterowstores, 12, unsigned char s[3][4]; for (uint k = 0; k < 12; k++) s[k / 4][k % 4] = k * 9 + y; thread unsigned char *f = (thread unsigned char *)&s; \
+         f[(x * 5 + y) % n] = 200; return seed + s[y % 3][x & 3];) \
     CASE(bytemembers, 9, struct { unsigned char a[4]; unsigned char b[5]; } s; for (uint k = 0; k < 4; k++) s.a[k] = k * 9 + y; for (uint k = 0; k < 5; k++) s.b[k] = k + 100; \
          thread unsigned char *f = (thread unsigned char *)&s; return seed + f[(x + y) % n];) \
     CASE(bytestores, 12, struct { unsigned char a[4]; unsigned char b[8]; } s; thread unsigned char *f = (thread unsigned char *)&s; for (uint k = 0; k < n; k++) f[k] = k; \
@@ -90,8 +93,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLBuffer> out = [dev newBufferWithLength:Wide * High * 16 options:MTLResourceStorageModeShared];
     NSMutableString *wrong = [NSMutableString string];
     int bad = 0, run = 0;
+    const BOOL allowedOnly = ![dev.name containsString:@"NVIDIA"] && ![dev.name containsString:@"Intel"] && !getenv("ANY");
     for (int c = 0; c < Cases; c++) {
-        if (only && strcmp(only, kCases[c].name)) continue;
+        if ((only && strcmp(only, kCases[c].name)) || (allowedOnly && !strstr(kCases[c].name, "byte"))) continue;
         MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
         d.vertexFunction = [library newFunctionWithName:@"whole"];
         d.fragmentFunction = [library newFunctionWithName:[NSString stringWithFormat:@"%s_", kCases[c].name]];

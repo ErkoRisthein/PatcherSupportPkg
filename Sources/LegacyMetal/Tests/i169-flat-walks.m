@@ -1,7 +1,7 @@
 // i169: a shader's own small array or struct, walked as one flat list: `thread float *flat = &m[0][0]; flat[i]` over a float m[3][4], or
 // `((thread uchar *)&s)[i]` over a struct of bytes. The index goes past the first row or member on purpose, and stays inside the variable.
 // C++ only allows that for bytes: Apple's compiler for the M3 gets the others wrong as well (90 of 168). They're here because OCLP 3.0.0 alone gets them right in kernels.
-// Each shape is filled flat and read by its members, and the other way round, in kernels, vertex and fragment functions.
+// Each shape is filled flat and read by its members, and the other way round, and bytes also one at a time, in kernels, vertex and fragment functions.
 #import "repro.h"
 static const char *const bug = "i169-flat-walks";
 typedef struct { const char *name, *declaration, *element, *flat; int count; const char *member; } Shape;  // member: the element at place k, by its members
@@ -20,12 +20,15 @@ static const Shape kShapes[] = {
     {"long arrays", "int a[6]; int b[20]", "int", "s.a", 26, "(k < 6 ? s.a[min(k, 5u)] : s.b[min(k - 6, 19u)])"},
     {"numbers and a half3", "half a[4]; half3 b", "half", "s.a", 7, "(k < 4 ? s.a[k & 3] : s.b[min(k - 4, 2u)])"},
     {"numbers and a float3", "float a[4]; float3 b", "float", "s.a", 7, "(k < 4 ? s.a[k & 3] : s.b[min(k - 4, 2u)])"},
+    {"uchar m[3][4]", "uchar v[3][4]", "uchar", "(thread uchar *)&s", 12, "s.v[k / 4][k % 4]"},
+    {"uchar m[2][2][3]", "uchar v[2][2][3]", "uchar", "(thread uchar *)&s", 12, "s.v[k / 6][k / 3 % 2][k % 3]"},
     {"the bytes of uint m[3]", "uint v[3]", "uchar", "(thread uchar *)&s", 12, "(k < 12 ? as_type<uchar4>(s.v[min(k / 4, 2u)])[k & 3] : uchar(0))"},
     {"the bytes of float m[2][3]", "float v[2][3]", "uchar", "(thread uchar *)&s", 24, "(k < 24 ? as_type<uchar4>(s.v[k / 12 & 1][k / 4 % 3])[k & 3] : uchar(0))"},
 };
 enum { Shapes = sizeof kShapes / sizeof *kShapes, Threads = 32, Rounds = 4 };
-static const char *const kWays[] = {"filled by members, read flat", "filled flat, read by members", "filled flat in a loop from i on, read flat", "one place changed flat, read by members"};
-enum { Ways = sizeof kWays / sizeof *kWays };
+static const char *const kWays[] = {"filled by members, read flat", "filled flat, read by members", "filled flat in a loop from i on, read flat", "one place changed flat, read by members",
+                                    "one byte read flat", "one byte written flat, one read by members"};
+enum { Ways = sizeof kWays / sizeof *kWays, FirstForBytes = 4 };  // without a loop libAMDIL902 picked among the first row's bytes (a67)
 
 static NSString *bodyOf(const Shape *shape, int way) {  // gives `uint sum` of the variable's places, each weighted; v(k) is the value for place k
     NSMutableString *s = [NSMutableString stringWithFormat:@"struct S { %s; } s; thread %s *flat = %s; const uint count = %d; uint sum = 0;\n", shape->declaration, shape->element, shape->flat, shape->count];
@@ -39,7 +42,10 @@ static NSString *bodyOf(const Shape *shape, int way) {  // gives `uint sum` of t
         }
         return (NSString *)all;
     };
-    if (way == 0 || way == 3) [s appendString:byMembers()];
+    if (way == 0 || way >= 3) [s appendString:byMembers()];
+    if (way == 4) [s appendString:@"sum = flat[(i * 5 + seed) % n];\n"];
+    if (way == 5) [s appendFormat:@"flat[(i * 5 + seed) %% n] = 99; { uint k = (i * 3 + seed) %% n; sum = %s; }\n", shape->member];
+    if (way >= FirstForBytes) return s;
     if (way == 1) [s appendFormat:@"for (uint k = 0; k < n; k++) flat[k] = %@;\n", assign];
     if (way == 2) [s appendFormat:@"for (uint j = 0; j < n; j++) { uint k = (i + j) %% n; flat[k] = %@; }\n", assign];
     if (way == 3) [s appendFormat:@"{ uint k = i %% n; flat[k] = %s(99); }\n", shape->element];
@@ -48,8 +54,10 @@ static NSString *bodyOf(const Shape *shape, int way) {  // gives `uint sum` of t
     return s;
 }
 static uint32_t expected(const Shape *shape, int way, uint32_t i, uint32_t seed) {
+    const uint32_t n = shape->count, flat = (i * 5 + seed) % n, read = way == 4 ? flat : (i * 3 + seed) % n;
+    if (way >= FirstForBytes) return way == 5 && read == flat ? 99 : seed + read * 3;
     uint32_t sum = 0;
-    for (uint32_t k = 0; k < (uint32_t)shape->count; k++) sum = sum * 31 + (way == 3 && k == i % shape->count ? 99 : seed + k * 3);
+    for (uint32_t k = 0; k < n; k++) sum = sum * 31 + (way == 3 && k == i % n ? 99 : seed + k * 3);
     return sum;
 }
 
@@ -64,6 +72,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     for (int t = 0; t < Shapes; t++) for (int way = 0; way < Ways; way++) {
         if ((onlyShape && atoi(onlyShape) != t) || (onlyWay && atoi(onlyWay) != way)) continue;
         const Shape *const shape = &kShapes[t];
+        if (way >= FirstForBytes && strcmp(shape->element, "uchar")) continue;
         NSString *const body = bodyOf(shape, way), *const head = @"#include <metal_stdlib>\nusing namespace metal;\n";
         NSString *const source = [head stringByAppendingFormat:
             @"kernel void k(device uint *out [[buffer(0)]], constant uint &n [[buffer(1)]], constant uint &seed [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n%@ out[i] = sum; }\n"
