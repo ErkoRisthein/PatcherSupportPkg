@@ -100,10 +100,12 @@ void clearTargetsApart(IntelPass *pass) {
 }
 
 // The driver always resolves into level 0, slice 0, and crashes when the level isn't 0: such resolves go into a temporary texture that
-// is copied to its place after the pass. With a store action that comes later, only if that one resolves. (s15a, n61)
+// is copied to its place after the pass. With a store action that comes later, only if that one resolves. (s15a, n61) Ivy Bridge's resolves
+// into a texture on a buffer also land at the buffer's start, over what the app has there, wherever the texture starts. (i160)
 static BOOL resolves(MTLStoreAction action) {
     return action == MTLStoreActionMultisampleResolve || action == MTLStoreActionStoreAndMultisampleResolve;
 }
+static BOOL startsInsideBuffer(id<MTLTexture> texture) { return isIvyBridgeDriver() && texture.buffer && texture.bufferOffset; }
 static id<MTLTexture> temporaryResolveTarget(id<MTLDevice> device, id<MTLTexture> target, NSUInteger level) {
     MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target.pixelFormat width:widthAt(target, level)
                                                                                          height:heightAt(target, level) mipmapped:NO];
@@ -118,7 +120,7 @@ void resolveThroughTemporaries(IntelPass *pass) {
         if (!a.resolveTexture || (!resolves(a.storeAction) && !decidedLater)) continue;
         NSUInteger level = a.resolveLevel, slice = a.resolveSlice, plane = a.resolveDepthPlane;
         id<MTLTexture> target = viewedTexture(a.resolveTexture, &level, &slice);
-        if (!level && !slice && !plane) continue;
+        if (!level && !slice && !plane && !startsInsideBuffer(target)) continue;
         id<MTLCommandBuffer> commandBuffer = pass->commandBuffer;
         MTLPixelFormat format = a.resolveTexture.pixelFormat;
         id<MTLTexture> temporary = temporaryResolveTarget(commandBuffer.device, target, level);
