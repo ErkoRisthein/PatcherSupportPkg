@@ -23,6 +23,8 @@
 //  19. viewports beyond the target's left or top edge (drawn into its first pixels) and with fractions (their last pixels are lost)
 //  20. texels that the CPU writes into a texture on an IOSurface after the GPU has drawn into it (the GPU never gets them)
 //  21. copies of multisample color textures (the next render pass reads wrong samples, unless it clears its target)
+//  22. multisample color textures from heaps in passes that don't care for their contents (wrong samples where only a part is drawn)
+//  23. copies of whole slices inside one texture, buffer or surface, or next to one (nothing is copied, or too much: over the memory after the target)
 // 1 and 2 come from riptidewave93's bronzefix, found and tested on Tahoe with a MacPro6,1's FirePro D700s.
 // AMD_BRONZE_COMPAT=0 turns everything off for a process, AMD_EXACT_TRILINEAR=0 only item 3,
 // AMD_BRONZE_SRGB_RESOLVE=0 only item 4, AMD_BRONZE_MEMORYLESS=0 only item 8, AMD_BRONZE_DEPTH_MIPS=0 only item 10,
@@ -31,7 +33,7 @@
 // AMD_BRONZE_VIEWPORTS=0 only item 13, AMD_BRONZE_VIEW_UPLOADS=0 only item 14,
 // AMD_BRONZE_LOGIC_OPERATION=0 only item 15, AMD_BRONZE_FMASK=0 only item 16, AMD_BRONZE_CLEARS=0 only item 17,
 // AMD_BRONZE_FMASK_LAYERS=0 only item 18, AMD_BRONZE_VIEWPORT_EDGES=0 only item 19, AMD_BRONZE_SURFACE_WRITES=0 only item 20,
-// AMD_BRONZE_SAMPLE_COPIES=0 only item 21,
+// AMD_BRONZE_SAMPLE_COPIES=0 only item 21, AMD_BRONZE_HEAP_SAMPLES=0 only item 22, AMD_BRONZE_SLICE_COPIES=0 only item 23,
 // AMD_BRONZE_PARALLEL=0 only the changes to parallel passes, AMD_BRONZE_HEAP_TEXTURES=0 only those to textures from heaps, AMD_BRONZE_HEAP_DEPTH=0 only that their depth stays uncompressed;
 // AMD_BRONZE_VERBOSE=1 logs.
 #import <Foundation/Foundation.h>
@@ -546,9 +548,32 @@ static void setDefaultViewport(id<MTLRenderCommandEncoder> encoder, MTLRenderPas
     [encoder setViewport:(MTLViewport){0, 0, (double)width, (double)height, 0, 1}];
 }
 
+static id<MTLTexture> ownerOf(id<MTLTexture> texture) {  // the texture itself, or the one that a view shows
+    while (texture.parentTexture) texture = texture.parentTexture;
+    return texture;
+}
+
+// ---- 22. Multisample textures from heaps that a pass doesn't clear -------------------------------------------------
+// macOS fills the compression tables of a new multisample texture, but not of one from a heap: they hold whatever the memory held before. A pass that
+// starts without caring for the contents and draws over a part of them got wrong samples. Clearing sets the tables up, is nearly free, and the
+// contents are undefined in such a pass anyway. Passes that load keep what's there, whatever it is. Test: a58.
+static BOOL heapSamplesFix;
+static MTLRenderPassDescriptor *heapSamplesCleared(MTLRenderPassDescriptor *descriptor) {
+    enum { kColorAttachments = 8 };
+    MTLRenderPassDescriptor *changed = nil;
+    for (NSUInteger i = 0; heapSamplesFix && i < kColorAttachments; i++) {
+        MTLRenderPassColorAttachmentDescriptor *color = descriptor.colorAttachments[i];
+        if (color.texture.sampleCount < 2 || color.loadAction != MTLLoadActionDontCare || !ownerOf(color.texture).heap) continue;
+        if (!changed) changed = [descriptor copy];
+        changed.colorAttachments[i].loadAction = MTLLoadActionClear;
+        changed.colorAttachments[i].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    }
+    return changed ?: descriptor;
+}
+
 // What the items above change in a pass, and what's left to do when its encoder ends.
 static MTLRenderPassDescriptor *changedPass(id commandBuffer, MTLRenderPassDescriptor *descriptor, BOOL *depthAdded, NSMutableArray **resolves, NSArray **route) {
-    MTLRenderPassDescriptor *parented = stencilViewToParent(descriptor), *withDepth = stencilOnlyWithDepth(parented);
+    MTLRenderPassDescriptor *parented = stencilViewToParent(heapSamplesCleared(descriptor)), *withDepth = stencilOnlyWithDepth(parented);
     *depthAdded = withDepth != parented;
     return routeDepthMipStencil(commandBuffer, takeSrgbResolves(withDepth, resolves), route);
 }
@@ -588,10 +613,7 @@ static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) 
 // The driver keeps depth compressed. When a parallel pass clears the depth of an array's slice, it leaves the slice's compression table as
 // it is, so of a new texture only the cleared depth was read back, not what the parts drew. Ordinary passes set the table up: one of them
 // does the clear, and the parallel pass loads the result. Test: s108.
-static BOOL belongsToArray(id<MTLTexture> texture) {
-    while (texture.parentTexture) texture = texture.parentTexture;
-    return texture.arrayLength > 1;
-}
+static BOOL belongsToArray(id<MTLTexture> texture) { return ownerOf(texture).arrayLength > 1; }
 static MTLRenderPassDescriptor *withDepthArrayCleared(id commandBuffer, MTLRenderPassDescriptor *descriptor) {
     if (descriptor.depthAttachment.loadAction != MTLLoadActionClear || !belongsToArray(descriptor.depthAttachment.texture)) return descriptor;
     MTLRenderPassDescriptor *clearing = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -676,7 +698,8 @@ static void installRenderPassHooks(void) {
         origRenderEndEncoding = (EndEncodingIMP)swizzle(encoder, @selector(endEncoding), (IMP)renderEndEncoding);
     srgbResolveFix = srgbResolve && origRenderEndEncoding;
     viewportFix = !disabled("AMD_BRONZE_VIEWPORTS") && definesMethod(encoder, @selector(setViewport:));
-    if (!origViewInit && !origRenderEndEncoding && !viewportFix) return;
+    heapSamplesFix = !disabled("AMD_BRONZE_HEAP_SAMPLES");
+    if (!origViewInit && !origRenderEndEncoding && !viewportFix && !heapSamplesFix) return;
     origRenderEncoder = (RenderEncoderIMP)swizzle(commandBuffer, @selector(renderCommandEncoderWithDescriptor:), (IMP)renderEncoder);
     if (origRenderEndEncoding) installParallelPassHooks(commandBuffer);
 }
@@ -1452,11 +1475,7 @@ static const CompressionTable *compressionTable(const void *texture, ptrdiff_t t
     return *(const CompressionTable *const *)((const char *)texture + textureMembers + table);
 }
 // A view shares its texture's tables, so its own number of layers doesn't tell their size.
-static uint32_t layersInTables(const void *texture) {
-    id<MTLTexture> owner = (__bridge id<MTLTexture>)texture;
-    while (owner.parentTexture) owner = owner.parentTexture;
-    return (uint32_t)owner.arrayLength;
-}
+static uint32_t layersInTables(const void *texture) { return (uint32_t)ownerOf((__bridge id<MTLTexture>)texture).arrayLength; }
 static const uint32_t *colorDescriptor(const void *texture) { return (const uint32_t *)((const char *)texture + resourceMembers); }
 static uint32_t firstLayer(const void *texture) { return colorDescriptor(texture)[5] & 0x1fff; }
 typedef struct {
@@ -1679,6 +1698,36 @@ static BOOL installSampleCopyFix(void) {  // after item 17, whose flush it uses
     return YES;
 }
 
+// ---- 23. Copies of whole slices between textures that share memory -----------------------------------------------------
+// The driver looks whether the two textures overlap, and takes each one's address with the size of all the memory behind it: of the whole buffer or
+// surface. So two textures on one buffer seem to overlap, and one that starts late in its buffer seems to reach into the memory after it. The driver
+// then moves all of that memory instead of copying, past the end of the target. And between two slices of one texture, whose addresses are
+// the same, it copies nothing. Copies with a region don't look. Test: a59.
+static void (*origCopyWholeSlices)(id, SEL, id<MTLTexture>, NSUInteger, NSUInteger, id<MTLTexture>, NSUInteger, NSUInteger, NSUInteger, NSUInteger);
+static BOOL isOnOtherMemory(id<MTLTexture> owner) { return owner.buffer || owner.iosurface; }
+static BOOL seemToOverlap(id<MTLTexture> from, id<MTLTexture> to) {
+    id<MTLTexture> ownerOfSource = ownerOf(from), ownerOfTarget = ownerOf(to);
+    return ownerOfSource == ownerOfTarget || isOnOtherMemory(ownerOfSource) || isOnOtherMemory(ownerOfTarget);
+}
+static MTLSize sizeOfLevel(id<MTLTexture> texture, NSUInteger level) {
+    return MTLSizeMake(MAX(texture.width >> level, 1), MAX(texture.height >> level, 1), MAX(texture.depth >> level, 1));
+}
+static void copyWholeSlices(id<MTLBlitCommandEncoder> blit, SEL selector, id<MTLTexture> from, NSUInteger fromSlice, NSUInteger fromLevel,
+                            id<MTLTexture> to, NSUInteger toSlice, NSUInteger toLevel, NSUInteger slices, NSUInteger levels) {
+    if (!seemToOverlap(from, to)) return origCopyWholeSlices(blit, selector, from, fromSlice, fromLevel, to, toSlice, toLevel, slices, levels);
+    const MTLOrigin corner = {0, 0, 0};
+    for (NSUInteger level = 0; level < levels; level++) for (NSUInteger slice = 0; slice < slices; slice++)
+        [blit copyFromTexture:from sourceSlice:fromSlice + slice sourceLevel:fromLevel + level sourceOrigin:corner sourceSize:sizeOfLevel(from, fromLevel + level)
+                    toTexture:to destinationSlice:toSlice + slice destinationLevel:toLevel + level destinationOrigin:corner];
+}
+static BOOL installSharedMemoryCopyFix(void) {
+    Class blit = objc_getClass("BronzeMtlBlitCmdEncoder");
+    const SEL slices = @selector(copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:);
+    if (disabled("AMD_BRONZE_SLICE_COPIES") || !definesMethod(blit, slices)) return NO;
+    origCopyWholeSlices = (void *)swizzle(blit, slices, (IMP)copyWholeSlices);
+    return YES;
+}
+
 __attribute__((constructor)) static void init(void) {
     if (disabled("AMD_BRONZE_COMPAT")) return;
     static const char kSuffix[] = "/AMDMTLBronzeDriver";
@@ -1703,9 +1752,9 @@ __attribute__((constructor)) static void init(void) {
         BOOL clears = !disabled("AMD_BRONZE_CLEARS") && installClearFix(name);
         BOOL fmaskLayers = !disabled("AMD_BRONZE_FMASK_LAYERS") && installFmaskLayersFix((const struct mach_header_64 *)_dyld_get_image_header(i));
         BOOL viewportEdges = !disabled("AMD_BRONZE_VIEWPORT_EDGES") && installViewportEdgesFix((const struct mach_header_64 *)_dyld_get_image_header(i));
-        BOOL surfaceWrites = installSurfaceWriteFix(), sampleCopies = installSampleCopyFix();
-        if (verbose()) fprintf(stderr, "[bronzecompat] logic operations %s, missing FMASK %s, multisample clears %s, FMASK layers %s, viewport edges %s, surface writes %s, sample copies %s\n",
-                               logicOperation ? "on" : "off", fmask ? "on" : "off", clears ? "on" : "off", fmaskLayers ? "on" : "off", viewportEdges ? "on" : "off", surfaceWrites ? "on" : "off", sampleCopies ? "on" : "off");
+        BOOL surfaceWrites = installSurfaceWriteFix(), sampleCopies = installSampleCopyFix(), sliceCopies = installSharedMemoryCopyFix();
+        if (verbose()) fprintf(stderr, "[bronzecompat] logic operations %s, missing FMASK %s, multisample clears %s, FMASK layers %s, viewport edges %s, surface writes %s, sample copies %s, heap samples %s, slice copies %s\n",
+                               logicOperation ? "on" : "off", fmask ? "on" : "off", clears ? "on" : "off", fmaskLayers ? "on" : "off", viewportEdges ? "on" : "off", surfaceWrites ? "on" : "off", sampleCopies ? "on" : "off", heapSamplesFix && origRenderEncoder ? "on" : "off", sliceCopies ? "on" : "off");
         if (verbose()) fprintf(stderr, "[bronzecompat] view fix %s, sRGB mipmaps %s, trilinear %s, sRGB resolve %s, copy pitch %s, memoryless %s, "
                                "device coherence %s, depth mips %s, default viewports %s\n",
                                origViewInit ? "on" : "off", origGenerateMipmaps ? "on" : "off", origSamplerInit ? "on" : "off",
