@@ -1,6 +1,6 @@
 // n131-earlier-read-kept: a value that is read, kept and used after a loop that reads the same place again and also writes, as in `first = a[0]; while (...) { if (c)
 // { z = a[0]; a[i] = y; } if (d) break; } use(first);`. Kepler's compiler put both reads into one register, so the kept value changed with the later read. It happened
-// in buffers, threadgroup memory and a function's own arrays, where the loop can end early; build 18 had cured only own arrays of one dimension (n26).
+// in buffers, threadgroup memory and a function's own arrays, mostly where the loop can end early; build 18 had cured only own arrays of one dimension (n26).
 // Fix: GeForceAIRCompat, NVAIR_EARLIER_READ_FIX.
 // Checks five kinds of arrays of uint, ushort, uchar, uint4 and ushort4, and one of atomics, in three kinds of memory and four forms of the loop, in kernels and (with
 // ushort) in fragment functions: every value of 64 threads against the same text compiled for the CPU. The arrays are filled at computed places: a compiler that knows
