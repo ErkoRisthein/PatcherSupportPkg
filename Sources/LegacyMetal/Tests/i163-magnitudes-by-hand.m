@@ -2,7 +2,8 @@
 // Apple's front end turns this, x > 0 ? x : -x and the like into LLVM's own fabs, with fast math, which is the default. The old compilers of
 // Intel and NVIDIA don't know it. Haswell's knows it for a single float and crashes on vectors and halves; Kepler's refuses all of them
 // ("Unhandled atom in intrinsic: llvm.fabs.f32"). OCLP 3.0.0 alone does it, too. Metal's own fabs and abs are fine.
-// Fixed in IntelAdapter/intelatomics.cpp (metalMagnitudes; INTEL_MAGNITUDE_FIX=0 turns it off) and NVIDIAAdapter/nvair.cpp.
+// Fixed in IntelAdapter/intelatomics.cpp (metalMagnitudes; INTEL_MAGNITUDE_FIX=0 turns it off) and NVIDIAAdapter/nvair.cpp
+// (callMetalsMath; NVAIR_LLVM_MATH=0).
 // Each way is built for all floats and halves, as a kernel, a vertex and a fragment function, and as a kernel without fast math. The numbers are
 // quarters from -8 to 8, so every result is exact in a half, too. SHOW=1 prints all that is wrong.
 #import "stages.h"
