@@ -33,6 +33,12 @@ static NSString *sourceText(void) {
         [s appendFormat:@"kernel void carried%d(uint i [[thread_index_in_threadgroup]], constant uint &n [[buffer(1)]], device S%d *w [[buffer(0)]], const device S%d *from [[buffer(2)]], threadgroup S%d *m [[threadgroup(0)]]) {\n"
                          "    for (uint k = i; k < 24; k++) m[k].body = from[k ^ 1].body;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
                          "    for (uint k = i + 3; k < n; k++) w[k].body = m[k].body;\n}\n", t, t, t, t];
+        // through a thread's own array, with writes at computed places between two reads of the same one. All threads do the same, the array ends up as ownSlots() says
+        [s appendFormat:@"kernel void kept%d(uint i [[thread_position_in_grid]], constant uint &n [[buffer(1)]], device S%d *w [[buffer(0)]], const device S%d *from [[buffer(2)]]) {\n"
+                         "    T%d a[6]; for (uint k = 0; k < 6; k++) a[k] = from[k].body;\n"
+                         "    for (uint k = 0; k < n; k++) { a[(k * 5) %% 6] = from[k ^ 1].body; a[k %% 6] = a[(k * 5 + 1) %% 6]; }\n"
+                         "    T%d x = a[2]; a[(n + 5) %% 6] = from[1].body; T%d y = a[2];\n"
+                         "    for (uint k = i + 3; k < n; k++) { if (k %% 4 == 0) w[k].body = x; else if (k %% 4 == 1) w[k].body = y; else w[k].body = a[k %% 6]; }\n}\n", t, t, t, t, t, t];
     }
     // one thread's own array, zeroed again and again between uses; and bytes set to something else than zero
     [s appendString:@"kernel void own(uint i [[thread_position_in_grid]], constant uint &n [[buffer(1)]], device int *out [[buffer(0)]]) {\n"
@@ -42,6 +48,14 @@ static NSString *sourceText(void) {
                      "kernel void sevens(uint i [[thread_position_in_grid]], constant uint &n [[buffer(1)]], device S1 *w [[buffer(0)]]) {\n"
                      "    for (uint k = i + 3; k < n; k++) for (uint j = 0; j < 61; j++) w[k].body.p[j] = 7;\n}\n"];
     return s;
+}
+// Which of the slots that kept<t> copied from is in slot k after it
+static size_t ownSlots(size_t k) {
+    size_t a[6], x;
+    for (size_t j = 0; j < 6; j++) a[j] = j;
+    for (size_t j = 0; j < End; j++) a[j * 5 % 6] = j ^ 1, a[j % 6] = a[(j * 5 + 1) % 6];
+    x = a[2], a[(End + 5) % 6] = 1;
+    return k % 4 == 0 ? x : k % 4 == 1 ? a[2] : a[k % 6];
 }
 static uint8_t before(size_t i) { return (uint8_t)(i * 31 + 129) | 1; }  // never 0
 
@@ -67,6 +81,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         }
         if (!made) return FAIL(bug, "%s: the function %s: %s", name, function.UTF8String, problem.localizedDescription.UTF8String);
         slowest = MAX(slowest, CFAbsoluteTimeGetCurrent() - start);
+        if (getenv("SHOW")) printf("%-10s %.2f s\n", function.UTF8String, CFAbsoluteTimeGetCurrent() - start);
         pipelines[function] = made;
     }
     if (getenv("BUILD")) return SKIP(bug, "%s: %lu functions built, the slowest in %.1f s; nothing run (BUILD)", name, pipelines.count, slowest);
@@ -88,9 +103,9 @@ int main(int argc, char **argv) { @autoreleasepool {
         [cb waitUntilCompleted];
         return (BOOL)(cb.status == MTLCommandBufferStatusCompleted);
     };
-    static const char *const kWays[] = {"device", "shared", "copied", "carried"};
+    static const char *const kWays[] = {"device", "shared", "copied", "carried", "kept"};
     for (int t = 0; t <= Types; t++)  // the last one: `sevens`, on the bytes' slots
-        for (int way = 0; way < (t < Types ? 4 : 1); way++) {
+        for (int way = 0; way < (t < Types ? 5 : 1); way++) {
             const int type = t < Types ? t : 1, align = kTypes[type].align, body = kTypes[type].bytes;
             const size_t stride = (body + Guard + align - 1) / align * align, size = stride * Slots, shared = way & 1 ? size : 0;
             if (shared > dev.maxThreadgroupMemoryLength) continue;
@@ -103,7 +118,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             for (size_t i = 0; i < size + 64; i++, checked++) {
                 const size_t slot = i / stride, at = i % stride;
                 const BOOL written = i < size && at < (size_t)body && slot >= First && slot < End;
-                const uint8_t want = !written ? before(i) : t == Types ? 7 : way > 1 ? source[(slot ^ 1) * stride + at] : 0;
+                const uint8_t want = !written ? before(i) : t == Types ? 7 : way > 1 ? source[(way == 4 ? ownSlots(slot) : slot ^ 1) * stride + at] : 0;
                 if (bytes[i] != want)
                     return FAIL(bug, "%s: %s (%d bytes of %s): byte %zu of slot %zu is %d instead of %d", name, function.UTF8String, body, kTypes[type].type, at, slot, bytes[i], want);
             }
