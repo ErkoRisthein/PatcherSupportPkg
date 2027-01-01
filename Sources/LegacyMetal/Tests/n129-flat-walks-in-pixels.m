@@ -2,6 +2,7 @@
 // compiler makes m[0][i]. Where the value gets to a derivative, a texture sample or a shuffle, GeForceAIRCompat keeps such an array in registers (n73) and took
 // the index for one inside the row: a read gave another value, and a store was lost. Fix: NVAIR_HELPER_ARRAYS_FIX picks by the place in memory, and only from
 // one row if the index is known to stay in it. So also the forms it knows that from: masks, remainders, limits and loops.
+// The language allows such a walk only by bytes (the cases byte...); Apple's own compiler gets others wrong too, but plain rc.6 has them all right here.
 // Each case's lines are compiled twice, for the pixels and as C for the value to expect. Argument: GPU name (default: NVIDIA).
 #import "repro.h"
 #import <simd/simd.h>
@@ -45,6 +46,14 @@ typedef struct { const char *name, *text; Expected expected; int count; } Case; 
          s.a[y % n] += 3; return s.a[(x + y) % n] + s.b + s.c * s.d.x;) \
     CASE(bytes, 12, struct { unsigned char a[4]; float b[2]; } s; for (uint k = 0; k < 4; k++) s.a[k] = k * 9 + y; s.b[0] = seed; s.b[1] = x; thread unsigned char *f = s.a; \
          return f[(x + y) % n] + s.b[0];) \
+    CASE(byterows, 12, unsigned char s[3][4]; for (uint k = 0; k < 12; k++) s[k / 4][k % 4] = k * 9 + y; thread unsigned char *f = (thread unsigned char *)&s; \
+         return seed + f[(x + y) % n];) \
+    CASE(bytemembers, 9, struct { unsigned char a[4]; unsigned char b[5]; } s; for (uint k = 0; k < 4; k++) s.a[k] = k * 9 + y; for (uint k = 0; k < 5; k++) s.b[k] = k + 100; \
+         thread unsigned char *f = (thread unsigned char *)&s; return seed + f[(x + y) % n];) \
+    CASE(bytestores, 12, struct { unsigned char a[4]; unsigned char b[8]; } s; thread unsigned char *f = (thread unsigned char *)&s; for (uint k = 0; k < n; k++) f[k] = k; \
+         f[(x * 5 + y) % n] = 200; return s.a[x & 3] + s.b[y & 7];) \
+    CASE(byteshorts, 8, struct { unsigned char a[4]; short b[2]; } s; for (uint k = 0; k < 4; k++) s.a[k] = k; s.b[0] = 300 + y; s.b[1] = 700; \
+         thread unsigned char *f = (thread unsigned char *)&s; return f[(x + y) % n];) \
     CASE(small, 12, short m[3][4]; for (uint k = 0; k < 12; k++) m[k / 4][k % 4] = (short)(k * 100 - 300); thread short *flat = &m[0][0]; flat[x % n] += 7; return seed + flat[(x + y) % n];) \
     CASE(both, 12, ROWS m[x % 3][y % 4] = -1; return m[y % 3][x & 3];)
 #define CASE(name, count, ...) __attribute__((optnone)) static float name(uint x, uint y, uint n, float seed) { __VA_ARGS__ }
