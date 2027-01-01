@@ -427,6 +427,12 @@ static void measureAllDraws(void) {
     draws(@"draw, setVertexBytes 4096", ^(Render e, int i) { [e setVertexBytes:kZeros length:4096 atIndex:0]; });
     draws(@"draw, setVertexBuffer", ^(Render e, int i) { [e setVertexBuffer:shared offset:16384 + (i & 7) * 256 atIndex:0]; });
     draws(@"draw, pipeline changes", ^(Render e, int i) { [e setRenderPipelineState:i & 1 ? flat : blending]; });
+    draws(@"draw, barrier for pixels", ^(Render e, int i) {
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:MTLRenderStageVertex beforeStages:MTLRenderStageFragment];
+    });
+    draws(@"draw, barrier for both stages", ^(Render e, int i) {
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:MTLRenderStageVertex | MTLRenderStageFragment beforeStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    });
     draws(@"draw, viewport + scissor", ^(Render e, int i) {
         [e setViewport:(MTLViewport){0, 0, 512 - (i & 1), 512, 0, 1}];
         [e setScissorRect:(MTLScissorRect){0, 0, 512 - (i & 1), 512}];
