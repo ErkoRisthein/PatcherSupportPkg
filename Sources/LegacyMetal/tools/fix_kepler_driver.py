@@ -36,9 +36,10 @@ The driver's own draws for copies bind its table of constants for all five stage
 three of five bindings that no stage uses up. The function that binds it is called with its object in r15 by the ten copy routines and by nobody
 else; for those it now stops after two stages. The code for this is where the function that unbinds was.
 
-In tessellated draws, a pixel's first read of a constant now and then came from an older binding (19 of 64 million slow draws). When the
-program that binds the pixels' buffers (macro 0x4a) sends the last command, the binding itself, twice, none of 90 million does. Why, and why
-only with tessellation, isn't known. The second binding costs 9 ns, so only pipelines that tessellate do it, which scratch 127 says.
+The first constant a function reads now and then came from an older binding: what was at its place in the driver's ring before, or nothing. It
+happens with tessellation (19 of 64 million slow draws) and to functions that need scratch memory, and as an address it ends in a GPU error. When
+the programs that bind the buffers (macro 0x4a for pixels, 0x51 for vertices) send their last command, the binding itself, twice, none is wrong.
+Why isn't known.
 
 Done here rather than in memory: macOS may end a process that rewrites its code pages. Stops if not all places are there; sign the file
 afterwards.
@@ -88,21 +89,20 @@ def add(to, register, number, then=1):  # r[to] = r[register] + number; then: 4 
 
 
 BIND = 0x22410021  # "method 0x2410, then every 0x20", six words before the end
-ONE_STAGE = [0x035FC115, BIND | 1 << 11]  # r1 = scratch 127; method 0x2410 + r1
-# macro 0x51: words, their SHA-256, and by position what takes a word's place. Three sends for the stages become one, and an addition that
-# took two instructions takes one.
+ONE_STAGE = [0x035FC115, 0x02410021 | 1 << 11]  # r1 = scratch 127; method 0x2410 + r1, without a step
+# macro 0x51: words, their SHA-256, and by position what takes a word's place. Three sends for the stages become two for one stage, and an
+# addition that took two instructions takes one.
 BINDERS = (
-    (70, "6d56efab9a934ca1", {62: [], 63: [], 64: ONE_STAGE, 65: [add(7, 7, 1, 4) | LAST], 66: [NOTHING], 67: []}),
-    (78, "17bfd27ca44e3932", {19: [], 20: [], 21: [], 66: [], 72: ONE_STAGE, 73: [add(6, 6, 1, 4) | LAST], 74: [NOTHING], 75: []}))
+    (70, "6d56efab9a934ca1", {62: [], 63: [], 64: ONE_STAGE, 65: [add(7, 7, 1, 4) | LAST], 66: [add(7, 7, 0, 4)], 67: []}),
+    (78, "17bfd27ca44e3932", {19: [], 20: [], 21: [], 66: [], 72: ONE_STAGE, 73: [add(6, 6, 1, 4) | LAST], 74: [add(6, 6, 0, 4)], 75: []}))
 
-# macro 0x4a, for the pixels' constant buffers, in the version for GK104 and its like. It ends with "method 0x2490, a step" and the word for it.
-# Now it reads scratch 127 first, and where the pipeline tessellates it jumps to a copy without the step, which sends the word twice. A draw with
-# many buffers waits for this program, 1 ns per instruction, so two others go: they only loaded a number that the next one can add itself. The
-# PIPE_NOPs' words make the room. The version for GK110 and GK208 stays as it is: nobody could try the change on one.
+# macro 0x4a, for the pixels' constant buffers, in the version for GK104 and its like. It ends with "method 0x2490, a step" and the word for it,
+# which it now sends twice, without the step. A draw with many buffers waits for this program, 1 ns per instruction, so two others go: they only
+# loaded a number that the next one can add itself. One of the PIPE_NOPs' words makes the room. The version for GK110 and GK208 stays as it is:
+# nobody could try the change on one.
 PIXEL_BIND, NO_STEP, SEND = 0x064900A1, 0x02490021, add(0, 7, 1, 4)
 PIXEL_BINDER = (62, 58, "6f160541cee27b82", {
-    10: [], 11: [], 12: [], 35: [], 36: [add(1, 7, -0x12, 1)], 51: [0x035FC115, 0x06380021], 52: [],
-    58: [3 << 14 | 1 << 11 | 0x37, PIXEL_BIND], 59: [SEND, NO_STEP, SEND | LAST, SEND]})
+    10: [], 11: [], 12: [], 35: [], 36: [add(1, 7, -0x12, 1)], 52: [], 58: [NO_STEP], 59: [SEND | LAST, SEND]})
 
 
 def edited(words, edits):  # a program with these edits, as long as before; its jumps (operation 7) go where they went
@@ -161,4 +161,4 @@ data = struct.pack(f"<{len(words)}I", *words) + data[len(words) * 4 :]
 
 open(path, "wb").write(data)
 print(f"{path}: viewport clip control changed at {EACH * len(CLIP)} places, PIPE_NOP taken out at {GROUPS}, layers of cube arrays corrected, "
-      f"buffers bound for one stage, base instance kept after textures at {EACH}, constants of copies bound for two stages, those of pixels twice")
+      f"buffers bound for one stage, base instance kept after textures at {EACH}, constants of copies bound for two stages, those of draws twice")
