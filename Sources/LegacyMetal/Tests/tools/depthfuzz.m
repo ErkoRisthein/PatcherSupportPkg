@@ -2,7 +2,7 @@
 // model kept by the CPU. Prints a line for each check: seed.number, texture | how it was read: right, or what is wrong. Many are wrong with
 // any driver, so compare two builds with depthfuzz-compare.py, which lists what only the second gets wrong. Seeds always give the same steps.
 // SHOW=1 prints the steps, ONLY=<text> keeps to seeds whose textures' descriptions contain it, ARGUMENTS=1 reads through argument buffers too
-// (plain OCLP 3.0.0 aborts on those). Passes have one or several layers, all planes of the format or one, may draw through a view, beside a color
+// (plain OCLP 3.0.0 aborts on those), EARLY=1 makes all views with their texture, not when they're used, and the first passes use them, too. Passes have one or several layers, all planes of the format or one, may draw through a view, beside a color
 // target, or in parts (a parallel encoder).
 #import "../repro.h"
 
@@ -23,6 +23,7 @@ static const char *const kReaderNames[] = {"kernel", "argument buffer", "fragmen
     uint32_t w, h, levels, slices;
     BOOL viewable;
     NSMutableDictionary<NSNumber *, NSMutableData *> *depth, *stencil;  // by part: a float, a byte for each sample
+    NSMutableDictionary<NSString *, id<MTLTexture>> *earlyViews;
     NSString *name;
 }
 @end
@@ -86,6 +87,27 @@ static id orDie(id object, NSError *error) {
 
 // Textures
 
+static BOOL makesViewsEarly(void) { return getenv("EARLY") != NULL; }
+static id<MTLTexture> viewOf(Texture *t, MTLPixelFormat shown, MTLTextureType type, NSRange levels, NSRange slices) {
+    NSString *key = [NSString stringWithFormat:@"%lu %lu %@ %@", (unsigned long)shown, (unsigned long)type, NSStringFromRange(levels), NSStringFromRange(slices)];
+    id<MTLTexture> view = t->earlyViews[key] ?: orDie([t->texture newTextureViewWithPixelFormat:shown textureType:type levels:levels slices:slices], nil);
+    if (makesViewsEarly()) t->earlyViews[key] = view;
+    return view;
+}
+static id<MTLTexture> viewOfPart(Texture *t, uint32_t level, uint32_t slice, BOOL alone) {  // one level and slice, or all from there on
+    return viewOf(t, format, samples > 1 ? MTLTextureType2DMultisample : alone ? MTLTextureType2D : MTLTextureType2DArray,
+                  NSMakeRange(level, alone ? 1 : t->levels - level), NSMakeRange(slice, alone ? 1 : t->slices - slice));
+}
+static id<MTLTexture> viewOfAll(Texture *t, MTLPixelFormat shown) {
+    return viewOf(t, shown, t->texture.textureType, NSMakeRange(0, t->levels), NSMakeRange(0, t->slices));
+}
+static void makeViews(Texture *t) {
+    viewOfAll(t, format);
+    if (hasDepth() && hasStencil()) viewOfAll(t, MTLPixelFormatX32_Stencil8);
+    for (uint32_t level = 0; level < t->levels; level++)
+        for (uint32_t slice = 0; slice < t->slices; slice++)
+            for (int alone = samples > 1; alone < 2; alone++) viewOfPart(t, level, slice, alone);
+}
 static Texture *newTexture(void) {
     Texture *t = [Texture new];
     t->shape = samples > 1 ? kMultisampled : (Shape)pick(3);
@@ -120,6 +142,8 @@ static Texture *newTexture(void) {
     static const char *const uses[] = {"", " only drawn", " only read"};
     t->name = [NSString stringWithFormat:@"%s %s%s %ux%u levels %u slices %u%s%s%s", formatName, kShapeNames[t->shape], samples == 8 ? " 8x" : "", t->w, t->h, t->levels, t->slices,
                                          uses[t->use], inHeap ? " in a heap" : "", t->viewable ? " viewable" : ""];
+    t->earlyViews = [NSMutableDictionary new];
+    if (t->viewable && makesViewsEarly()) makeViews(t);
     t->depth = [NSMutableDictionary new];
     t->stencil = [NSMutableDictionary new];
     for (uint32_t level = 0; level < t->levels; level++)
@@ -286,9 +310,9 @@ static id<MTLTexture> colorTarget(Region part) {
 }
 static id<MTLTexture> viewForPass(Texture *t, Region *part) {  // of one level and slice, or of all from there on; the part's place in it
     const BOOL alone = samples > 1 || chance(50);
-    const NSRange levels = {part->level, alone ? 1 : t->levels - part->level}, slices = {part->slice, alone ? 1 : t->slices - part->slice};
+    id<MTLTexture> view = viewOfPart(t, part->level, part->slice, alone);
     part->level = part->slice = 0;
-    return [t->texture newTextureViewWithPixelFormat:format textureType:samples > 1 ? MTLTextureType2DMultisample : alone ? MTLTextureType2D : MTLTextureType2DArray levels:levels slices:slices];
+    return view;
 }
 static void drawSome(MTLRenderPassDescriptor *pass, Texture *t, Region part, Attached to, uint32_t draws, uint8_t cleared) {
     const uint32_t parts = chance(15) ? 1 + pick(3) : 0;
@@ -314,7 +338,7 @@ static void pass(Texture *t, Region part, BOOL first) {
     const Attached to = first ? (Attached){hasDepth(), hasStencil(), NO, 1} : pickAttached(t);
     if (to.layers > 1) part.slice = 0;
     Region place = part;
-    const BOOL throughView = !first && t->viewable && chance(30);
+    const BOOL throughView = (!first || makesViewsEarly()) && t->viewable && chance(30);
     id<MTLTexture> target = throughView ? viewForPass(t, &place) : t->texture;
     if (to.layers > 1 && target.textureType == MTLTextureType2D) target = t->texture, place = part;
     MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -476,7 +500,7 @@ static void check(Texture *t, Region part) {
     const Reader reader = pickReader(t, part, stencil);
     if (reader == kReaders) return;  // nothing can read it
     const BOOL stencilView = stencil && hasDepth() && reader != kCopyOut, throughView = reader != kCopyOut && t->viewable && (stencilView || chance(50));
-    id<MTLTexture> read = throughView ? [t->texture newTextureViewWithPixelFormat:stencilView ? MTLPixelFormatX32_Stencil8 : format] : t->texture;
+    id<MTLTexture> read = throughView ? viewOfAll(t, stencilView ? MTLPixelFormatX32_Stencil8 : format) : t->texture;
     Check *c = [Check new];
     c->stencil = stencil;
     c->copied = reader == kCopyOut;
