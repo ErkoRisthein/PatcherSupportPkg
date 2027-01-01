@@ -3928,6 +3928,59 @@ static unsigned smallNumbersOneByOne(void *module) {
     return changed + found;
 }
 
+// A walk by bytes over a function's own rows, `((thread uchar *)&s)[i]` over a uchar s[3][4], is s[0][i] by the time it gets here. libAMDIL902's SROA picks
+// among the bytes of row 0 alone, so that any place behind them gave byte 0 (a67). As a step from the row's start it leaves the variable in memory. Only for
+// bytes: the language doesn't allow such walks by other types, and the M3's compiler gets those wrong as well.
+static bool staysBelow(void *index, uint64_t length) {
+    enum { kOpcodeURemainder = 20 };
+    uint64_t limit;
+    while (isInstruction(index, kOpcodeZExt)) index = operand(index, 0);
+    if (subclassID(index) == kValueConstantInt) return constantIntValue(index, &limit) && limit < length;
+    if (isInstruction(index, kOpcodeURemainder)) return subclassID(operand(index, 1)) == kValueConstantInt && constantIntValue(operand(index, 1), &limit) && limit <= length;
+    for (unsigned k = 0; isInstruction(index, kOpcodeAndBits) && k < 2; k++)
+        if (subclassID(operand(index, k)) == kValueConstantInt && constantIntValue(operand(index, k), &limit) && limit < length) return true;
+    return false;
+}
+static bool canLeaveItsRow(void *gep) {
+    if (!isInstruction(gep, kOpcodeGEP) || hungOffUses(gep) || numOperands(gep) < 3 || pointerAddressSpace(typeOf(gep))) return false;
+    void *type = *(void **)((char *)gep + kGEPSourceType), *variable = operand(gep, 0);
+    const unsigned last = numOperands(gep) - 1;
+    for (unsigned k = 2; k < last; k++) {
+        uint64_t member = 0;
+        if (typeID(type) == kTypeStruct && (!constantIntValue(operand(gep, k), &member) || member >= numContainedTypes(type))) return false;
+        type = typeID(type) == kTypeStruct ? (*(void ***)((char *)type + 16))[member] : elementType(type);
+    }
+    if (typeID(type) != kTypeArray || typeID(elementType(type)) != kTypeInteger || allocatedSize(elementType(type)) != 1) return false;
+    while (isInstruction(variable, kOpcodeGEP) || isInstruction(variable, kOpcodeBitCast)) variable = operand(variable, 0);
+    const bool isWholeVariable = isInstruction(variable, kOpcodeAlloca) && layoutOf(elementType(typeOf(variable))).size == arrayLength(type);
+    return !isWholeVariable && !staysBelow(operand(gep, last), arrayLength(type));
+}
+static unsigned byteWalksInMemory(void *module) {
+    if (disabled("AMD_BYTE_WALK_FIX")) return 0;
+    enum { kMaxWalks = 256, kMaxIndices = 8 };
+    void *walks[kMaxWalks];
+    unsigned found = 0;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *fn = nextNode(functions); fn != functions; fn = nextNode(fn)) {
+        char *function = fn - kFunctionNode, *blocks = function + kFunctionBlocks;
+        if (*(void **)(function + kFunctionParent) != module) return 0;  // layout mismatch: leave the module alone
+        for (char *bn = nextNode(blocks); bn != blocks; bn = nextNode(bn)) {
+            char *instructions = bn - kBlockNode + kBlockInstructions;
+            for (char *in = nextNode(instructions); in != instructions; in = nextNode(in))
+                if (found < kMaxWalks && canLeaveItsRow(in - kInstructionNode) && numOperands(in - kInstructionNode) <= kMaxIndices + 1) walks[found++] = in - kInstructionNode;
+        }
+    }
+    for (unsigned k = 0; k < found; k++) {
+        void *walk = walks[k], *indices[kMaxIndices], *index = operand(walk, numOperands(walk) - 1);
+        const unsigned count = numOperands(walk) - 1;
+        for (unsigned n = 0; n < count; n++) indices[n] = operand(walk, n + 1);
+        indices[count - 1] = api.constantIntGet(typeOf(index), 0, false);
+        void *row = api.gepCreate(*(void **)((char *)walk + kGEPSourceType), operand(walk, 0), (ArrayRef){indices, count}, &kNoName, walk);
+        api.replaceAllUsesWith(walk, api.gepCreate(api.getInt8Ty(api.getContext(walk)), row, (ArrayRef){&index, 1}, &kNoName, walk));
+    }
+    return found;
+}
+
 static const ModuleFix kModuleFixes[] = {
     {fixEscapedHandleLoads, NULL},
     {keepCompareNaNs, "%u function(s) compiled with NaN-safe compares"},
@@ -3967,6 +4020,7 @@ static const ModuleFix kModuleFixes[] = {
     {halfTanhsInRange, "%u tanh call(s) on halves kept in range"},
     {privateArrayIndexedStores, "%u variable-index private array store(s) done per element"},
     {smallNumbersOneByOne, "%u cop(ies) or clear(s) of small numbers at odd places done one by one"},
+    {byteWalksInMemory, "%u walk(s) by bytes that may leave their row kept in memory"},
 };
 
 // One line per fix that changed something: "[texatomic] <format with the count>".
