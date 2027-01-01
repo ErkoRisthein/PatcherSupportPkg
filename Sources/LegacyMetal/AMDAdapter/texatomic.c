@@ -66,32 +66,34 @@ static const unsigned char kProviderUUIDs[][16] = {
 static const unsigned char kProviderTextHashes[][32] = {{
     0x50, 0x56, 0x8d, 0x67, 0x34, 0x16, 0xa4, 0xeb, 0x65, 0x13, 0xf5, 0x0d, 0xe0, 0x9c, 0x43, 0x2e,
     0x75, 0x3a, 0x0a, 0x00, 0xd0, 0x3c, 0x23, 0x75, 0x11, 0xf4, 0x28, 0x44, 0xab, 0x8f, 0x84, 0x74}, {
+    0xa4, 0x57, 0x50, 0xbd, 0x63, 0x1a, 0xce, 0xad, 0xfc, 0xd0, 0x16, 0x6e, 0x19, 0xbe, 0xb4, 0x04,
+    0x6e, 0x98, 0xf6, 0xa3, 0xcf, 0xfd, 0x06, 0x3d, 0xbe, 0xa3, 0x86, 0xab, 0xc3, 0xe3, 0x55, 0xcb}, {
+    0xb4, 0xc4, 0x78, 0x40, 0x1b, 0x76, 0xb9, 0x61, 0xfe, 0xb9, 0x47, 0xc9, 0xb6, 0xa3, 0xae, 0x50,
+    0x88, 0x11, 0xcb, 0x38, 0xd9, 0x48, 0xcc, 0x7e, 0xde, 0x51, 0x53, 0x9d, 0x88, 0x3c, 0x74, 0xb4}, {
+    0x8d, 0x7b, 0x7a, 0xf3, 0x20, 0x12, 0xc6, 0xd6, 0xba, 0xa4, 0xa9, 0xaa, 0x68, 0x87, 0x46, 0x77,
+    0x6d, 0x14, 0xc4, 0xac, 0xf7, 0xb2, 0xa5, 0x58, 0xcb, 0xd7, 0xdb, 0xe7, 0x37, 0x76, 0x57, 0x48}, {
+    0x44, 0xa0, 0x43, 0x1f, 0x24, 0xc8, 0x38, 0x7f, 0xd4, 0x4d, 0x36, 0x9c, 0x86, 0x6a, 0x39, 0xfa,
+    0xd3, 0x30, 0x13, 0x3a, 0x95, 0x19, 0x70, 0x17, 0x7c, 0xfa, 0xfc, 0x9c, 0x04, 0x11, 0x25, 0x6a}, {
+    0xb9, 0xf5, 0x01, 0x72, 0x36, 0x65, 0x73, 0xf0, 0xb0, 0x59, 0xe8, 0x5e, 0x1f, 0xe1, 0x7b, 0xc1,
+    0x4a, 0x52, 0x80, 0xa2, 0x89, 0xa8, 0x90, 0x4b, 0x00, 0x50, 0xe4, 0x16, 0xcc, 0x67, 0xb0, 0xd3}, {
+    0x99, 0xc6, 0x3b, 0x9b, 0xf0, 0x35, 0xf7, 0x47, 0x4c, 0xfb, 0x54, 0x6e, 0x11, 0x85, 0x14, 0x4c,
+    0x83, 0x40, 0xa7, 0xe6, 0xde, 0xaf, 0x73, 0xb4, 0x05, 0xcf, 0x72, 0x4b, 0x16, 0xc1, 0xcc, 0x9b}, {
+    0x63, 0x4c, 0xdc, 0x72, 0xa5, 0xbe, 0xec, 0x0a, 0xa4, 0xd2, 0x66, 0x9a, 0x86, 0x94, 0x6e, 0x61,
+    0x4f, 0x53, 0x2f, 0xe3, 0xac, 0xb3, 0xfc, 0x1a, 0x53, 0x4d, 0xc7, 0x34, 0x19, 0x49, 0xb8, 0x69}, {
+    0x0b, 0xf5, 0x3e, 0x9f, 0x7e, 0x5b, 0xd6, 0x66, 0xaa, 0xdc, 0x12, 0xc6, 0x35, 0xbe, 0x83, 0x8e,
+    0x9c, 0x04, 0x63, 0xa8, 0xc1, 0x67, 0x12, 0x11, 0x85, 0xe9, 0x75, 0x25, 0x36, 0xd3, 0x90, 0x8e}, {
     0x5c, 0xfc, 0xb3, 0xf7, 0xb7, 0xdf, 0xd5, 0x1b, 0xbd, 0x77, 0xa0, 0x8e, 0x27, 0x3e, 0x48, 0xac,
     0x75, 0x46, 0xe1, 0x02, 0xfe, 0xd4, 0xb4, 0x62, 0x39, 0xa2, 0xe8, 0x6e, 0xfa, 0xfe, 0x34, 0x66}, {
-    0x6b, 0x55, 0xde, 0x3e, 0x93, 0xd5, 0x2b, 0x4c, 0x1f, 0x51, 0xfe, 0x95, 0xe0, 0x3a, 0xbb, 0xce,
-    0xd9, 0x92, 0xb3, 0xd1, 0x93, 0x65, 0xf0, 0xeb, 0x32, 0x37, 0x3e, 0xb1, 0xaf, 0xce, 0x92, 0x36}, {
-    0x09, 0x3e, 0x83, 0xf8, 0xc2, 0xd3, 0xf8, 0x95, 0xd3, 0xe7, 0x7c, 0x21, 0xc6, 0x7d, 0xbd, 0xbf,
-    0x0b, 0xd7, 0xe7, 0x09, 0xc3, 0xd8, 0xaf, 0x6d, 0x66, 0x93, 0x5c, 0x6b, 0x72, 0xaf, 0xc6, 0xf9}, {
-    0x61, 0xf0, 0x87, 0xd6, 0x4d, 0xb2, 0x75, 0xe3, 0xa2, 0x2c, 0xda, 0x9f, 0x11, 0x8c, 0x49, 0x5d,
-    0x24, 0xde, 0x63, 0xbd, 0xdd, 0x8f, 0xb5, 0x93, 0x5b, 0xae, 0x01, 0xd7, 0xb8, 0x17, 0x79, 0x53}, {
-    0x9d, 0x8a, 0x61, 0x29, 0x85, 0xc0, 0x72, 0x30, 0x2f, 0x12, 0x53, 0x9e, 0xa9, 0x97, 0xc1, 0x74,
-    0x35, 0x60, 0xd3, 0x50, 0x62, 0x7e, 0x93, 0x74, 0x9a, 0x23, 0x23, 0x73, 0xce, 0xdd, 0x95, 0x14}, {
-    0x8c, 0x8c, 0x0b, 0x63, 0x8c, 0x4f, 0xa3, 0x5b, 0x9d, 0x8c, 0xdd, 0xc6, 0xd6, 0xd6, 0x1b, 0xb1,
-    0xc2, 0x98, 0xa2, 0xb2, 0x31, 0x92, 0x8f, 0x5e, 0xe2, 0xf4, 0x69, 0x5f, 0x8f, 0x3d, 0xee, 0x46}, {
-    0xfc, 0xac, 0x5b, 0xbc, 0x06, 0xd3, 0xb1, 0x21, 0xa8, 0x5a, 0x7b, 0xdb, 0xfd, 0xdc, 0x27, 0x5e,
-    0xf8, 0x6e, 0xd8, 0xe0, 0xba, 0x2e, 0x9b, 0x57, 0xc4, 0x3f, 0xb2, 0x9f, 0x21, 0xf4, 0x92, 0x8c}, {
-    0xb3, 0x56, 0xcb, 0x8c, 0x43, 0x3a, 0xcd, 0x04, 0x06, 0x56, 0xc1, 0x77, 0x79, 0x3b, 0x85, 0xe4,
-    0xc8, 0xe0, 0x70, 0xf8, 0x02, 0xa3, 0x9c, 0x6d, 0x12, 0x96, 0x41, 0x5d, 0x3e, 0xb7, 0x73, 0x24}, {
     0xe4, 0x38, 0x93, 0xcb, 0x0b, 0x79, 0xed, 0x81, 0x99, 0xad, 0x29, 0x80, 0x13, 0xb2, 0xe1, 0xcc,
     0xc3, 0x7c, 0xa5, 0x51, 0x03, 0x46, 0x90, 0x06, 0x40, 0x6c, 0xbb, 0xb1, 0xa2, 0x76, 0x9c, 0x49}, {
-    0x64, 0x19, 0x54, 0x4d, 0x73, 0x79, 0x8f, 0xd4, 0x36, 0x51, 0xdf, 0x60, 0xd2, 0x48, 0xa8, 0x67,
-    0x21, 0xdf, 0xa7, 0xe5, 0x4c, 0xdd, 0x42, 0x18, 0x52, 0x6a, 0xe7, 0xf4, 0x1d, 0xc7, 0x87, 0xca}, {
+    0xcb, 0x32, 0x9d, 0x19, 0xd9, 0x19, 0x41, 0xd5, 0x2d, 0xa1, 0x39, 0x08, 0xe8, 0x0f, 0x7a, 0xc3,
+    0xb5, 0x15, 0x3b, 0xa1, 0x84, 0xcd, 0xc2, 0xf3, 0x06, 0x5b, 0xe0, 0x37, 0xc9, 0x5a, 0xf6, 0xa7}, {
     0x56, 0xdf, 0x17, 0x9a, 0x64, 0x0a, 0x63, 0x55, 0xd7, 0x6f, 0xd8, 0x90, 0x65, 0xb5, 0x7e, 0x5e,
     0x35, 0x19, 0xa7, 0x1e, 0x11, 0xd3, 0x46, 0x93, 0xf5, 0xdb, 0x32, 0x73, 0x5f, 0xfc, 0x36, 0x2a}, {
-    0xfd, 0x77, 0xd4, 0x40, 0xe5, 0x4d, 0x4f, 0x9e, 0xda, 0x4a, 0x1e, 0x68, 0x7d, 0xe8, 0x40, 0x73,
-    0x3a, 0x64, 0xc5, 0x9e, 0x9a, 0x6c, 0x1b, 0x0c, 0xea, 0x5f, 0xe6, 0x64, 0x2a, 0xfd, 0xe0, 0xa7}};
-// 12.7.6-GCN-Extended: stock; patches 1-10; and without patch 4, 5, 6, 7, 8, 9 or 10 (the tests' "without the fix"). 12.5: stock, patches 1-10.
-// 12.5-25 and 12.5-GCN-25: stock, patches 2-10 (OCLP's own stub stands in for patch 1).
+    0xc8, 0x54, 0x90, 0xfc, 0xa1, 0x03, 0xe0, 0x52, 0x07, 0xa7, 0xf8, 0xd5, 0xfc, 0x3e, 0x5a, 0x9d,
+    0x2a, 0xb3, 0x0d, 0xb9, 0x14, 0x50, 0xe7, 0x07, 0xa0, 0xe2, 0x11, 0x6b, 0x14, 0xbd, 0xa0, 0xa8}};
+// 12.7.6-GCN-Extended: stock; patches 1-11; and without patch 4, 5, 6, 7, 8, 9, 10 or 11 (the tests' "without the fix"). 12.5: stock, patches 1-11.
+// 12.5-25 and 12.5-GCN-25: stock, patches 2-11 (OCLP's own stub stands in for patch 1).
 
 static bool isProviderUUID(const unsigned char *uuid) {
     for (size_t k = 0; k < sizeof kProviderUUIDs / sizeof kProviderUUIDs[0]; k++)
@@ -199,11 +201,14 @@ static struct {
     void (*allocaInit)(void *self, void *type, unsigned addressSpace, const Twine *name, void *insertBefore);
     void **structurizerVtable;  // the pass that turns branches into IL loops (keepLoopExits)
     bool (*structurizeLoops)(void *pass, void *machineFunction);
+    void **constantTablesVtable;  // the pass that turns variables filled with constants into tables (tablesInOrder)
+    bool (*makeConstantTables)(void *pass, void *module);
     const char *instructionDescriptions;
     void *(*createMachineInstruction)(void *machineFunction, const void *description, void *const *debugLocation, bool noImplicit);
     void *(*insertMachineInstruction)(void *machineBlock, void *before, void *instruction);
 } api;
 static void hookLoopStructurizer(void);
+static void hookConstantTables(void);
 
 static void *resolveIn(const char *bytes, size_t length, const struct symtab_command *table, uint64_t textAddress,
                        void *base, const char *name) {
@@ -308,6 +313,8 @@ static bool resolveAPI(void) {
         RESOLVE(extractValueCreate, "__ZN4llvm16ExtractValueInst6CreateEPNS_5ValueENS_8ArrayRefIjEERKNS_5TwineEPNS_11InstructionE");
         RESOLVE(structurizerVtable, "__ZTVN4llvm12ILCFGPerformE");
         RESOLVE(structurizeLoops, "__ZN4llvm12ILCFGPerform20runOnMachineFunctionERNS_15MachineFunctionE");
+        RESOLVE(constantTablesVtable, "__ZTVN12_GLOBAL__N_111ILStorePoolE");
+        RESOLVE(makeConstantTables, "__ZN12_GLOBAL__N_111ILStorePool11runOnModuleERN4llvm6ModuleE");
         RESOLVE(instructionDescriptions, "__ZN4llvm7ILInstsE");
         RESOLVE(createMachineInstruction, "__ZN4llvm15MachineFunction18CreateMachineInstrERKNS_11MCInstrDescERKNS_8DebugLocEb");
         RESOLVE(insertMachineInstruction, "__ZN4llvm17MachineBasicBlock6insertENS_14ilist_iteratorINS_12ilist_detail12node_optionsINS_12MachineInstrELb1ELb1EvEELb0ELb0EEEPS4_");
@@ -320,7 +327,7 @@ static bool resolveAPI(void) {
                     api.castCreate && api.vectorTypeGet && api.getInt16Ty;
     }
     free(bytes);
-    if (api.valid) hookLoopStructurizer();
+    if (api.valid) hookLoopStructurizer(), hookConstantTables();
     state = api.valid ? 1 : -1;
     return api.valid;
 }
@@ -4503,6 +4510,51 @@ static int storesThatKeepHelperPixels(const char *in, Text *out) {
     return stores;
 }
 
+// The driver reads a vertex function's inputs in the function itself, as its vertex descriptor says. Inputs that the function doesn't use stay as they are
+// where the app passes an empty descriptor, and for those SC looks for the address of a fetch function that nobody passes: it crashes (a63). They are 0.
+static const char kFetchedInput[] = "dcl_input_generic v";
+static bool ilReadsInput(const char *operand, unsigned input) {
+    char *end;
+    return operand[0] == 'v' && (operand[-1] == ' ' || operand[-1] == ',') && operand[1] >= '0' && operand[1] <= '9' &&
+           strtoul(operand + 1, &end, 10) == input && (*end == '.' || *end == ',' || *end == 0);
+}
+static void ilPutWithRegister(LoopText *t, const char *line, unsigned input, unsigned reg) {  // the line, with v<input> read from r<reg>
+    const char *from = line;
+    for (const char *p = line + 1; *line && *p; p++) {
+        if (!ilReadsInput(p, input)) continue;
+        append(t->out, from, (size_t)(p - from));
+        append(t->out, "r", 1);
+        char number[16];
+        append(t->out, number, (size_t)snprintf(number, sizeof number, "%u", reg));
+        from = p + 1 + strspn(p + 1, "0123456789");
+    }
+    append(t->out, from, strlen(from));
+    append(t->out, "\n", 1);
+}
+static int zeroUnfetchedInputs(const char *in, Text *out) {
+    const char *declaration = strstr(in, kFetchedInput);
+    if (disabled("AMD_UNFETCHED_INPUT_FIX") || strncmp(in, "il_vs", 5) || !declaration) return 0;
+    const unsigned input = (unsigned)strtoul(declaration + strlen(kFetchedInput), NULL, 10), reg = ilFreeRegister(in);
+    if (reg >= kFirstSpecialRegister) return 0;
+    char *copy = strdup(in);
+    LoopText t = ilLines(copy, out);
+    for (size_t i = 0; i < t.count; i++) {
+        const char *instruction = t.lines[i] + ilIndent(t.lines[i]);
+        if (!strncmp(instruction, kFetchedInput, strlen(kFetchedInput)) && ilReadsInput(strrchr(instruction, 'v'), input))
+            ilPut(&t, ilIndent(t.lines[i]), "mov_lit r%u, 0x00000000, 0x00000000, 0x00000000, 0x00000000", reg);
+        else ilPutWithRegister(&t, t.lines[i], input, reg);
+    }
+    free(t.lines);
+    free(copy);
+    Text rest = {0};
+    const int others = zeroUnfetchedInputs(out->buf, &rest);
+    if (others) {
+        free(out->buf);
+        *out = rest;
+    }
+    return others + 1;
+}
+
 // Threads that pick different textures or buffers take turns in a loop. Apple's driver lets SC add that loop after it has
 // given out the registers, so the thread mask that the loop saves can be overwritten by a value from outside of the loop,
 // and the threads that it loses skip the rest of the function (a50). This is SC's own option for adding it before.
@@ -4555,12 +4607,18 @@ static int hookedSCCompileShader(void *sc, void *src, void *out) {
         free(il.buf);
         il = apart;
     }
-    if (atomics || ldsBase || gathers || fmasks || loops || repeatedStores || storesApart) {
+    Text fetched = {0};
+    const int unfetchedInputs = il.buf ? zeroUnfetchedInputs(il.buf, &fetched) : 0;
+    if (unfetchedInputs) {
+        free(il.buf);
+        il = fetched;
+    }
+    if (atomics || ldsBase || gathers || fmasks || loops || repeatedStores || storesApart || unfetchedInputs) {
         Text edited = {0}, based = {0};
         int n = atomics ? rewriteIL(il.buf, &edited) : 0;
         if (atomics && n == 0) atomics = false;  // "0x7A70" / "0x7A71" in an unrelated constant (0x7A71AD9B): no tags
         int k = ldsBase && (!atomics || n > 0) ? dropThreadgroupBase(atomics ? edited.buf : il.buf, &based) : 0;
-        const char *text = k > 0 ? based.buf : atomics && n > 0 ? edited.buf : gathers || fmasks || loops || repeatedStores || storesApart ? il.buf : NULL;
+        const char *text = k > 0 ? based.buf : atomics && n > 0 ? edited.buf : gathers || fmasks || loops || repeatedStores || storesApart || unfetchedInputs ? il.buf : NULL;
         void *binary = NULL;
         unsigned dwords = 0;
         int ok = text ? ilXltTextToBinary(text, &binary, &dwords) : 0;
@@ -4572,6 +4630,7 @@ static int hookedSCCompileShader(void *sc, void *src, void *out) {
             if (loops) fprintf(stderr, "[texatomic] IL: %d loop(s) given a single exit\n", loops);
             if (repeatedStores) fprintf(stderr, "[texatomic] IL: %d load(s) fenced after a repeated store\n", repeatedStores);
             if (storesApart) fprintf(stderr, "[texatomic] IL: %d store(s) that keep the helper pixels\n", storesApart);
+            if (unfetchedInputs) fprintf(stderr, "[texatomic] IL: %d unused vertex input(s) set to 0\n", unfetchedInputs);
             if (text) fprintf(stderr, "[texatomic] IL: assembled %s\n", ok == 1 ? "ok" : "FAILED");
             if (getenv("TEXATOMIC_DUMP")) fprintf(stderr, "%s\n", text ? text : "");
         }
@@ -4666,13 +4725,144 @@ static bool hookedStructurizeLoops(void *pass, void *function) {
     if (kept && logging()) logCount("%u branch(es) kept apart from a constant", kept);
     return api.structurizeLoops(pass, function);
 }
+static void redirectPass(void **vtable, void *run, void *replacement) {
+    enum { kVtableSlots = 24 };
+    for (void **slot = vtable; slot < vtable + kVtableSlots; slot++) if (*slot == run) replacePointer(slot, replacement);
+}
 static void hookLoopStructurizer(void) {
     if (disabled("AMD_LOOP_TEST_FIX") || !api.structurizerVtable || !api.structurizeLoops || !api.instructionDescriptions ||
         !api.createMachineInstruction || !api.insertMachineInstruction)
         return;
-    enum { kVtableSlots = 24 };
-    for (void **slot = api.structurizerVtable; slot < api.structurizerVtable + kVtableSlots; slot++)
-        if (*slot == (void *)api.structurizeLoops) replacePointer(slot, (void *)hookedStructurizeLoops);
+    redirectPass(api.structurizerVtable, (void *)api.structurizeLoops, (void *)hookedStructurizeLoops);
+}
+
+// libAMDIL902 turns a variable that only gets constants into a table of constants. It goes by the last constant of each entry, so an entry that was changed
+// later had its new value from the start. And its list has 48 places, but it didn't count the entries inside a struct, and wrote behind the list's end (a64).
+// And it mixed up rows, zeros in structs and structs of several members, or crashed on them. Here it only gets to see what it can do: up to 48 entries in
+// an array, in a struct with an array or in an array of those, each entry written by one instruction.
+enum { kMaxTableEntries = 48, kTypeHalf = 1, kTypeFloat = 2, kTypeDouble = 3, kLastConstantValue = 21 };
+typedef struct { void *entryType; uint64_t entries, entrySize; bool mayBeCleared, isWritten[kMaxTableEntries]; } ConstantTable;
+
+static uint64_t allocatedSize(void *type) {  // or 0 if it isn't a type of a table
+    switch (typeID(type)) {
+        case kTypeHalf: return 2;
+        case kTypeFloat: return 4;
+        case kTypeDouble: return 8;
+        case kTypeInteger: return typeSubclassData(type) / 8;
+        case kTypeArray: return allocatedSize(elementType(type)) * arrayLength(type);
+        case kTypeStruct: return numContainedTypes(type) == 1 ? allocatedSize(elementType(type)) : 0;
+        case kTypeVector: {
+            const uint64_t used = allocatedSize(elementType(type)) * arrayLength(type);
+            uint64_t aligned = 1;
+            while (aligned < used) aligned *= 2;
+            return used ? aligned : 0;
+        }
+        default: return 0;
+    }
+}
+static bool isConstantValue(void *value) { return subclassID(value) >= kValueFunction && subclassID(value) <= kLastConstantValue; }
+static bool constantDistance(void *gep, uint64_t *bytes) {
+    void *type = *(void **)((char *)gep + kGEPSourceType);
+    *bytes = 0;
+    for (unsigned i = 1; i < numOperands(gep); i++) {
+        uint64_t index;
+        if (subclassID(operand(gep, i)) != kValueConstantInt || !constantIntValue(operand(gep, i), &index)) return false;
+        if (i > 1) type = elementType(type);
+        *bytes += index * allocatedSize(type);
+    }
+    return true;
+}
+static bool isOnlyRead(void *pointer, int steps) {
+    for (void *use = firstUse(pointer); use; use = nextUse(use)) {
+        void *user = api.getUser(use);
+        const bool leadsOn = isInstruction(user, kOpcodeGEP) || isInstruction(user, kOpcodeBitCast);
+        if (!isInstruction(user, kOpcodeLoad) && !(leadsOn && steps && isOnlyRead(user, steps - 1))) return false;
+    }
+    return true;
+}
+static bool writesFirst(ConstantTable *table, uint64_t place, uint64_t size) {
+    const uint64_t first = place / table->entrySize, count = size / table->entrySize;
+    if (place % table->entrySize || size % table->entrySize || first > table->entries || count > table->entries - first) return false;
+    for (uint64_t k = first; k < first + count; k++) {
+        if (table->isWritten[k]) return false;
+        table->isWritten[k] = true;
+    }
+    return true;
+}
+static bool callWritesOnce(ConstantTable *table, void *call, uint64_t place) {
+    enum { kSetValue = 1, kSetSize = 2 };
+    void *called = operand(call, numOperands(call) - 1);
+    const StringRef name = subclassID(called) == kValueFunction ? api.getName(called) : (StringRef){"", 0};
+    uint64_t size;
+    if (name.size > 14 && !strncmp(name.data, "llvm.lifetime.", 14)) return true;
+    return table->mayBeCleared && name.size > 12 && !strncmp(name.data, "llvm.memset.", 12) && isConstantValue(operand(call, kSetValue)) &&
+           subclassID(operand(call, kSetSize)) == kValueConstantInt && constantIntValue(operand(call, kSetSize), &size) && writesFirst(table, place, size);
+}
+static bool isWrittenOnce(ConstantTable *table, void *pointer, uint64_t place, int steps) {
+    for (void *use = firstUse(pointer); use; use = nextUse(use)) {
+        void *user = api.getUser(use);
+        uint64_t further = 0;
+        if (isInstruction(user, kOpcodeLoad)) continue;
+        if (isInstruction(user, kOpcodeStore)) {
+            void *value = operand(user, 0);
+            if (!isConstantValue(value) || typeOf(value) != table->entryType || !writesFirst(table, place, table->entrySize)) return false;
+        } else if (isInstruction(user, kOpcodeCall)) {
+            if (!callWritesOnce(table, user, place)) return false;
+        } else if (isInstruction(user, kOpcodeBitCast) || (isInstruction(user, kOpcodeGEP) && constantDistance(user, &further))) {
+            if (!steps || !isWrittenOnce(table, user, place + further, steps - 1)) return false;
+        } else if (!isInstruction(user, kOpcodeGEP) || !isOnlyRead(user, steps)) {
+            return false;
+        }
+    }
+    return true;
+}
+static bool isSafeTable(void *variable) {
+    void *type = elementType(typeOf(variable));
+    ConstantTable table = {.mayBeCleared = true};
+    for (bool isInArray = false; typeID(type) == kTypeArray || typeID(type) == kTypeStruct; type = elementType(type)) {
+        const bool isArray = typeID(type) == kTypeArray;
+        if (isArray && isInArray) return false;
+        table.mayBeCleared &= isArray;
+        isInArray = isArray;
+    }
+    table.entryType = type;
+    table.entrySize = allocatedSize(type);
+    if (!table.entrySize) return false;
+    table.entries = allocatedSize(elementType(typeOf(variable))) / table.entrySize;
+    return table.entries && table.entries <= kMaxTableEntries && isWrittenOnce(&table, variable, 0, kMaxPointerSteps);
+}
+// The pass leaves variables with a count alone.
+typedef struct { void *variable, *one, *two; } HiddenVariable;
+static unsigned hideUnsafeTables(void *module, HiddenVariable *hidden, unsigned max) {
+    unsigned count = 0;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *node = nextNode(functions); node != functions; node = nextNode(node)) {
+        char *blocks = node - kFunctionNode + kFunctionBlocks;
+        for (char *block = nextNode(blocks); block != blocks; block = nextNode(block)) {
+            char *instructions = block - kBlockNode + kBlockInstructions;
+            for (char *each = nextNode(instructions); each != instructions && count < max; each = nextNode(each)) {
+                void *variable = each - kInstructionNode, *one = isInstruction(variable, kOpcodeAlloca) ? operand(variable, 0) : NULL;
+                const unsigned type = one ? typeID(elementType(typeOf(variable))) : 0;
+                if ((type != kTypeArray && type != kTypeStruct) || isSafeTable(variable)) continue;
+                hidden[count] = (HiddenVariable){variable, one, api.constantIntGet(typeOf(one), 2, false)};
+                api.replaceUsesOfWith(variable, one, hidden[count++].two);
+            }
+        }
+    }
+    return count;
+}
+static bool hookedMakeConstantTables(void *pass, void *module) {
+    enum { kMaxHidden = 256 };
+    HiddenVariable hidden[kMaxHidden];
+    const unsigned count = hideUnsafeTables(module, hidden, kMaxHidden);
+    const bool changed = count < kMaxHidden && api.makeConstantTables(pass, module);
+    for (unsigned k = 0; k < count; k++) api.replaceUsesOfWith(hidden[k].variable, hidden[k].two, hidden[k].one);
+    if (count && logging()) logCount("%u variable(s) kept from becoming a table of constants", count);
+    return changed;
+}
+static void hookConstantTables(void) {
+    if (!disabled("AMD_CONSTANT_TABLES_FIX") && api.constantTablesVtable && api.makeConstantTables)
+        redirectPass(api.constantTablesVtable, (void *)api.makeConstantTables, (void *)hookedMakeConstantTables);
 }
 
 // ---- installation ---------------------------------------------------------------------------------------------------

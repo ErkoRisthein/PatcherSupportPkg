@@ -49,6 +49,9 @@ Fix: PERF_MIP stays 0.
 its offset from the pointer as an unsigned 32-bit number, so p[-1] is 4 GB further on. Fix: such an offset is added to the pointer first.
 10. The bytes of a 64-bit number reversed by hand (Tests/a62): the optimizer makes one llvm.bswap.i64 of the shifts, for which there are no instructions, and
 the compiler service crashes. Fix: recognizeBSwapOrBitReverseIdiom leaves numbers wider than 63 bits alone, not only those wider than 128.
+11. Arrays inside small arrays of structs (Tests/a65): the pass of patch 4 looks up how many elements a computed index can pick from by following the indices
+before it into the variable's type. At a struct it stopped following, and took the number of structs: in `S t[2]; t[1].v[i]` only v[0] and v[1] were read. It also
+followed indices that start from a part of the variable, not from its type. Fix: it follows them into structs, and leaves the other ones alone.
 
 The input is the stock 12.5 file or the 12.5-GCN-25 one (Tahoe), which is the stock file with OCLP's stub at the
 start of initializeIABArgTypeSet (0x7dbbc: return 0). The GCN-25 output keeps that stub and leaves out patch 1.
@@ -61,6 +64,7 @@ usage: python3 make_parser_fix.py <stock 12.5 or 12.5-GCN-25 libAMDIL902.dylib> 
        PARSERFIX_SKIP_EXACT_TRILINEAR=1: without patch 8
        PARSERFIX_SKIP_NEGATIVE_INDEX=1: without patch 9 (the same for a44)
        PARSERFIX_SKIP_WIDE_SWAP=1: without patch 10 (the same for a62)
+       PARSERFIX_SKIP_STRUCT_STEP=1: without patch 11 (the same for a65)
 """
 
 import hashlib
@@ -341,6 +345,30 @@ if os.environ.get("PARSERFIX_SKIP_WIDE_SWAP") != "1":
     off = SWAP_SITE - BASE
     assert data[off : off + len(SWAP_SITE_BYTES)] == SWAP_SITE_BYTES
     data[off : off + len(SWAP_SITE_BYTES)] = SWAP_FIXED_BYTES
+# Patch 11: ILGEPSelect::runOnFunction. r13 = the GEP, r14 = the type reached so far, r15d = its number of elements (the pass takes up to 4), rbx = an index.
+LENGTH_SITE, LENGTH_SITE_BYTES = 0x4FFA0D39B895, bytes.fromhex("448b7820" "418b4514")  # movl 0x20(%rax),%r15d ; movl 0x14(%r13),%eax
+STEP_SITE, STEP_SITE_BYTES = 0x4FFA0D39B918, bytes.fromhex("498b5e10" "488b1b" "807b080e" "7507" "448b7b20" "4989de")  # r14 = its element, if that is an array
+NEXT_GEP, CAVE11 = 0x4FFA0D39BB4D, CAVE + 0x600
+steps = bytearray(bytes.fromhex(
+    "4d3b7538 0f8500000000"  # cmpq 0x38(%r13),%r14 ; jne NEXT_GEP: its indices start from another type than the variable's
+    "448b7820 418b4514 e900000000"  # the two instructions the jump at LENGTH_SITE replaced, and back
+    "4d8b4610 4531c9"  # step: r8 = the types in r14 ; r9 = 0
+    "41807e080d 7504 448b4b18"  # a struct: r9 = the index, its member's number
+    "4f8b34c8 41bf05000000"  # r14 = types[r9] ; r15d = 5, too many, unless
+    "41807e080e 7504 458b7e20"  # it is an array: r15d = its number of elements
+    "e900000000"  # back
+))
+STEP = steps.index(bytes.fromhex("4d8b46104531c9"))
+for at, target in ((6, NEXT_GEP), (STEP - 4, LENGTH_SITE + 8), (len(steps) - 4, STEP_SITE + 20)):
+    assert steps[at : at + 4] == bytes(4)
+    steps[at : at + 4] = struct.pack("<i", target - (CAVE11 + at + 4))
+if os.environ.get("PARSERFIX_SKIP_STRUCT_STEP") != "1":
+    for site, site_bytes, to in ((LENGTH_SITE, LENGTH_SITE_BYTES, CAVE11), (STEP_SITE, STEP_SITE_BYTES, CAVE11 + STEP)):
+        off = site - BASE
+        assert data[off : off + len(site_bytes)] == site_bytes
+        data[off : off + len(site_bytes)] = b"\xe9" + struct.pack("<i", to - (site + 5)) + b"\x90" * (len(site_bytes) - 5)
+    assert data[CAVE11 - BASE : CAVE11 - BASE + len(steps) + 16] == bytes(len(steps) + 16), "cave 11 is not free"
+    data[CAVE11 - BASE : CAVE11 - BASE + len(steps)] = steps
 open(sys.argv[2], "wb").write(data)
 patch1 = "OCLP's stub kept instead of patch 1" if gcn25 else f"cave {len(code)} bytes at {hex(cave)}"
 print(f"{patch1}; text pin {text_pin(data)[1]} (re-sign the output: its signature is stale)")
