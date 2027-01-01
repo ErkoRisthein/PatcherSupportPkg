@@ -4482,18 +4482,34 @@ static LLVMValueRef levelOfLonger(LLVMBuilderRef b, LLVMModuleRef module, LLVMVa
     LLVMValueRef log = LLVMBuildCall(b, declared(module, "air.fast_log2.f32", f32, f32), &longer, 1, "");
     return LLVMBuildFMul(b, log, LLVMConstReal(f32, 0.5), "");
 }
-// The level between two mip levels that gradients dPdx and dPdy (normalized coordinates) select: 0.5 * log2(max(|dPdx * size|^2,
-// |dPdy * size|^2)), the size level 0's; a float
+// How long the GPU takes a step through a 3D texture to be, from its three parts in texels: the longest part, 3/8 of the middle one and 1/4 of the shortest
+static LLVMValueRef lengthOfStep(LLVMBuilderRef b, const LLVMValueRef parts[3]) {
+    LLVMValueRef zero = LLVMConstReal(LLVMTypeOf(parts[0]), 0.0), longest = zero, shortest = nullptr, sum = zero;
+    for (unsigned d = 0; d < 3; d++) {
+        LLVMValueRef part = LLVMBuildSelect(b, LLVMBuildFCmp(b, 4 /* OLT */, parts[d], zero, ""), LLVMBuildFSub(b, zero, parts[d], ""), parts[d], "");
+        longest = LLVMBuildSelect(b, LLVMBuildFCmp(b, 2 /* OGT */, part, longest, ""), part, longest, "");
+        shortest = shortest ? LLVMBuildSelect(b, LLVMBuildFCmp(b, 4 /* OLT */, part, shortest, ""), part, shortest, "") : part;
+        sum = LLVMBuildFAdd(b, sum, part, "");
+    }
+    LLVMValueRef middle = LLVMBuildFSub(b, LLVMBuildFSub(b, sum, longest, ""), shortest, "");
+    auto share = [&](LLVMValueRef part, double factor) { return LLVMBuildFMul(b, part, LLVMConstReal(LLVMTypeOf(part), factor), ""); };
+    return LLVMBuildFAdd(b, longest, LLVMBuildFAdd(b, share(middle, 0.375), share(shortest, 0.25), ""), "");
+}
+// The level between two mip levels that gradients dPdx and dPdy (normalized coordinates) select: log2 of the longer one in texels of level 0, a float
 static LLVMValueRef exactLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef texture, const char *type, unsigned dims, LLVMValueRef dPdx, LLVMValueRef dPdy) {
     LLVMContextRef context = LLVMGetModuleContext(module);
     LLVMTypeRef i32 = LLVMInt32TypeInContext(context), f32 = LLVMFloatTypeInContext(context);
-    LLVMValueRef rho[2] = {LLVMConstReal(f32, 0.0), LLVMConstReal(f32, 0.0)};
+    LLVMValueRef rho[2] = {LLVMConstReal(f32, 0.0), LLVMConstReal(f32, 0.0)}, texels[2][3];
     for (unsigned d = 0; d < dims; d++) {
         LLVMValueRef size = textureSize(b, module, texture, type, d, LLVMConstInt(i32, 0, false));
         for (int k = 0; k < 2; k++) {
-            LLVMValueRef texels = LLVMBuildFMul(b, LLVMBuildExtractElement(b, k ? dPdy : dPdx, LLVMConstInt(i32, d, false), ""), size, "");
-            rho[k] = LLVMBuildFAdd(b, rho[k], LLVMBuildFMul(b, texels, texels, ""), "");
+            texels[k][d] = LLVMBuildFMul(b, LLVMBuildExtractElement(b, k ? dPdy : dPdx, LLVMConstInt(i32, d, false), ""), size, "");
+            rho[k] = LLVMBuildFAdd(b, rho[k], LLVMBuildFMul(b, texels[k][d], texels[k][d], ""), "");
         }
+    }
+    for (int k = 0; k < 2 && dims == 3; k++) {
+        LLVMValueRef length = lengthOfStep(b, texels[k]);
+        rho[k] = LLVMBuildFMul(b, length, length, "");
     }
     return levelOfLonger(b, module, rho);
 }
