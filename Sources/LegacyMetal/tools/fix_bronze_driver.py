@@ -1,4 +1,4 @@
-"""fix_bronze_driver.py <AMDMTLBronzeDriver>: seven fixes to the 12.5 Bronze driver, in place.
+"""fix_bronze_driver.py <AMDMTLBronzeDriver>: eight fixes to the 12.5 Bronze driver, in place.
 
 1. Reversed viewport depth ranges (n21). amdMtlBronzeSetViewports (BronzeRenderCmdEncoderMembersRec *, const MTLViewport *,
 unsigned) sets the depth scale to zfar - znear and the offset to znear, which also works for a reversed range (znear >
@@ -91,6 +91,13 @@ HwlGenerateFmaskTexKey, whose number says which sizes it has worked out already:
 
     movl     0x60(%rsi), %eax                      movl     0x68(%rsi), %eax
 
+8. Textures set to nil (a60). Shaders find a texture's description by its number in a table of all textures, and the driver gave nil the number -1. The GPU
+counts in 32 bits from the start of the table, so shaders read the last 32 bytes of the 4 GB behind that. An app with that much memory can have its own data
+there. Number 0 is an entry that the driver keeps empty and that slots without a texture start with, and is_null_texture is true for it as well. Now nil
+gets that one, in encoders and in argument buffers:
+
+    movq     $-1, %rdx                             movq     $0, %rdx
+
 Each function is found through the symbol table and its old bytes must appear exactly once inside it ("??": any byte, for addresses; in the new
 bytes: the one that was there); a file that
 already has the new bytes is refused. Run before signing (build.sh signs the driver afterwards).
@@ -108,6 +115,11 @@ END_RENDER_ENCODER = b"__Z39amdMtlSurfSyncMgrNotifyEndRenderEncoderP20BronzeSurf
 BARRIER_BY_SCOPE = b"-[BronzeMtlRenderCmdEncoder memoryBarrierWithScope:afterStages:beforeStages:]"
 BARRIER_BY_RESOURCES = b"-[BronzeMtlRenderCmdEncoder memoryBarrierWithResources:count:afterStages:beforeStages:]"
 COPY_FMASK_SIZE = b"__ZN15SiBltAuxSurfMgr21HwlInitFmaskAsTexSurfEPK13_UBM_SURFINFOP13CachedAuxSurf"
+SET_COMPUTE_TEXTURE = b"__ZL29amdMtlBronzeSetComputeTextureP33BronzeComputeCmdEncoderMembersRecP15BronzeSRDMgrRecPU21objcproto10MTLTexture11objc_objectm"
+SET_RENDER_TEXTURE = b"__ZL21amdMtl_HWL_SetTextureIL15AMDMtl_SqttMode0EEvP32BronzeRenderCmdEncoderMembersRecjPU21objcproto10MTLTexture11objc_objectjj"
+SET_TRACED_RENDER_TEXTURE = SET_RENDER_TEXTURE.replace(b"SqttMode0", b"SqttMode1")
+ENCODE_TEXTURE = b"-[BronzeMtlIndirectArgumentBufferEncoder setTexture:atIndex:]"
+ENCODE_TEXTURES = b"-[BronzeMtlIndirectArgumentBufferEncoder setTextures:withRange:]"
 COPY_FMASK_KEY = b"__ZN15SiBltAuxSurfMgr22HwlGenerateFmaskTexKeyEPK13_UBM_SURFINFO"
 FIXES = [  # function, old bytes, new bytes, what
     (SET_VIEWPORTS,
@@ -143,6 +155,11 @@ FIXES = [  # function, old bytes, new bytes, what
     (BARRIER_BY_SCOPE, "4883f901 740e 4883f902 7535", "4989c8 31c9 e8{barrier by resources} eb35", "and so do those by scope"),
     (COPY_FMASK_SIZE, "8b4660 89430c", "8b4668 89430c", "copies find the FMASK of an array's layers"),
     (COPY_FMASK_KEY, "8b4660 894704", "8b4668 894704", "and keep its size by its rows"),
+    (SET_COMPUTE_TEXTURE, "48c7c2ffffffff", "48c7c200000000", "no texture is the table's empty entry in compute passes"),
+    (SET_RENDER_TEXTURE, "48c7c2ffffffff", "48c7c200000000", "and in render passes"),
+    (SET_TRACED_RENDER_TEXTURE, "48c7c2ffffffff", "48c7c200000000", "and in those of a GPU trace"),
+    (ENCODE_TEXTURE, "49c7c1ffffffff", "49c7c100000000", "and in argument buffers"),
+    (ENCODE_TEXTURES, "49c7c6ffffffff", "49c7c600000000", "and in several of their textures at once"),
 ]
 CALLED = {"{barrier by resources}": BARRIER_BY_RESOURCES}  # in new bytes: the distance to that function from the byte after it
 LC_SEGMENT_64, LC_SYMTAB, MH_MAGIC_64, CPU_TYPE_X86_64 = 0x19, 0x2, 0xFEEDFACF, 0x01000007
