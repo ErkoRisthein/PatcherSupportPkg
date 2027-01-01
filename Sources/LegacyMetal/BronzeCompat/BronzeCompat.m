@@ -25,6 +25,7 @@
 //  21. copies of multisample color textures (the next render pass reads wrong samples, unless it clears its target)
 //  22. multisample color textures from heaps in passes that don't care for their contents (wrong samples where only a part is drawn)
 //  23. copies of whole slices inside one texture, buffer or surface, or next to one (nothing is copied, or too much: over the memory after the target)
+//  24. passes that load a multisample texture after a pass that resolved it (wrong samples next to what they draw)
 // 1 and 2 come from riptidewave93's bronzefix, found and tested on Tahoe with a MacPro6,1's FirePro D700s.
 // AMD_BRONZE_COMPAT=0 turns everything off for a process, AMD_EXACT_TRILINEAR=0 only item 3,
 // AMD_BRONZE_SRGB_RESOLVE=0 only item 4, AMD_BRONZE_MEMORYLESS=0 only item 8, AMD_BRONZE_DEPTH_MIPS=0 only item 10,
@@ -34,6 +35,7 @@
 // AMD_BRONZE_LOGIC_OPERATION=0 only item 15, AMD_BRONZE_FMASK=0 only item 16, AMD_BRONZE_CLEARS=0 only item 17,
 // AMD_BRONZE_FMASK_LAYERS=0 only item 18, AMD_BRONZE_VIEWPORT_EDGES=0 only item 19, AMD_BRONZE_SURFACE_WRITES=0 only item 20,
 // AMD_BRONZE_SAMPLE_COPIES=0 only item 21, AMD_BRONZE_HEAP_SAMPLES=0 only item 22, AMD_BRONZE_SLICE_COPIES=0 only item 23,
+// AMD_BRONZE_RESOLVES=0 only item 24,
 // AMD_BRONZE_PARALLEL=0 only the changes to parallel passes, AMD_BRONZE_HEAP_TEXTURES=0 only those to textures from heaps, AMD_BRONZE_HEAP_DEPTH=0 only that their depth stays uncompressed;
 // AMD_BRONZE_VERBOSE=1 logs.
 #import <Foundation/Foundation.h>
@@ -555,9 +557,17 @@ static id<MTLTexture> ownerOf(id<MTLTexture> texture) {  // the texture itself, 
 
 // ---- 22. Multisample textures from heaps that a pass doesn't clear -------------------------------------------------
 // macOS fills the compression tables of a new multisample texture, but not of one from a heap: they hold whatever the memory held before. A pass that
-// starts without caring for the contents and draws over a part of them got wrong samples. Clearing sets the tables up, is nearly free, and the
-// contents are undefined in such a pass anyway. Passes that load keep what's there, whatever it is. Test: a58.
+// starts without caring for the contents and draws over a part of them got wrong samples. Such a pass asks for a clear now, with a color that
+// makes item 17 only mark every sample as stored, in the smallest table. The bigger one may keep its old bytes: each of them says in some order
+// where a pixel's samples lie, and that's as good as any other. Passes that load keep what's there, whatever it is. Test: a58.
 static BOOL heapSamplesFix;
+static const uint64_t kOnlyStates = 0x7ff8a58a58a58a58;  // the bits of a NaN that no app clears with
+static MTLClearColor onlyStates(void) {
+    double marker;
+    memcpy(&marker, &kOnlyStates, sizeof marker);
+    return MTLClearColorMake(marker, 0, 0, 0);
+}
+static BOOL isOnlyStates(MTLClearColor color) { return !memcmp(&color.red, &kOnlyStates, sizeof kOnlyStates); }
 static MTLRenderPassDescriptor *heapSamplesCleared(MTLRenderPassDescriptor *descriptor) {
     enum { kColorAttachments = 8 };
     MTLRenderPassDescriptor *changed = nil;
@@ -566,7 +576,7 @@ static MTLRenderPassDescriptor *heapSamplesCleared(MTLRenderPassDescriptor *desc
         if (color.texture.sampleCount < 2 || color.loadAction != MTLLoadActionDontCare || !ownerOf(color.texture).heap) continue;
         if (!changed) changed = [descriptor copy];
         changed.colorAttachments[i].loadAction = MTLLoadActionClear;
-        changed.colorAttachments[i].clearColor = MTLClearColorMake(0, 0, 0, 0);
+        changed.colorAttachments[i].clearColor = onlyStates();
     }
     return changed ?: descriptor;
 }
@@ -1435,6 +1445,8 @@ static uint64_t packedChannel(double value, ChannelKind kind, unsigned bits) {
 typedef unsigned (*PackClearColorFn)(unsigned driverFormat, bool sRGB, MTLClearColor color, uint32_t words[2]);
 static PackClearColorFn origPackClearColor;
 static unsigned packClearColor(unsigned driverFormat, bool sRGB, MTLClearColor color, uint32_t words[2]) {
+    enum { kDoesNotFit = 0 };
+    if (isOnlyStates(color)) return kDoesNotFit;
     const double channels[] = {color.red, color.green, color.blue, color.alpha};
     for (size_t i = 0; i < sizeof kClearLayouts / sizeof *kClearLayouts; i++) {
         const ClearLayout *layout = &kClearLayouts[i];
@@ -1486,9 +1498,10 @@ typedef struct {
     uint32_t size, value;
     uint64_t reserved2[2];
 } MemoryFill;
+enum { kBlitter = 0x100 };  // where the driver's records of a device hold what its own draws and copies use
 static int (*fillMemory)(void *blitter, void *commands, MemoryFill *fill, unsigned event, unsigned reason);
 static void fillCompressionTable(void *device, void *commands, void *texture, ptrdiff_t table, unsigned slice, uint8_t value) {
-    enum { kBlitter = 0x100, kGPUAddress = 0x48, kColorClearEvent = 0x17 };
+    enum { kGPUAddress = 0x48, kColorClearEvent = 0x17 };
     const CompressionTable *record = compressionTable(texture, table);
     const uint32_t layers = layersInTables(texture), layer = firstLayer(texture) + slice;
     if (!record || layer >= layers) return;
@@ -1502,6 +1515,7 @@ static void drawClear(void *device, void *commands, void *texture, unsigned leve
     // As macOS fills them for a new texture: every sample is stored, and all samples of a texel show the first one.
     enum { kEverySampleStored = 0xcc, kFirstSample = 0 };
     fillCompressionTable(device, commands, texture, kSampleStates, slice, kEverySampleStored);
+    if (isOnlyStates(color)) return flushCompressionTables(device, commands);  // item 22
     fillCompressionTable(device, commands, texture, kSampleIndices, slice, kFirstSample);
     flushCompressionTables(device, commands);
     origDrawClear(device, commands, texture, level, slice, plane, color, words, wordsAreValid);
@@ -1728,6 +1742,25 @@ static BOOL installSharedMemoryCopyFix(void) {
     return YES;
 }
 
+// ---- 24. Passes that load a multisample texture after its resolve ------------------------------------------------------
+// The GPU resolves a multisample texture with the texture's compression tables in its cache, as if no sample were marked as cleared, and the
+// driver then flushes only the colors. Where a later pass drew over a part of a tile, it took the tile's other samples for cleared ones: what the
+// first pass had drawn there was gone. The tables are flushed after each resolve. On macOS 15 and 26, whose multisample textures the driver
+// only compresses since ../tools/fix_bronze_texture_descriptor.py, OCLP 3.0.0 alone doesn't show this. Test: a61.
+typedef int (*ResolveFn)(void *blitter, void *commands, void *resolve);
+static ResolveFn origResolve;
+static int resolveAndFlush(void *blitter, void *commands, void *resolve) {
+    const int result = origResolve(blitter, commands, resolve);
+    flushCompressionTables((const char *)blitter - kBlitter, commands);
+    return result;
+}
+static BOOL installResolveFix(const char *driverPath) {  // after item 17, whose flush it uses
+    void *driver = dlopen(driverPath, RTLD_NOLOAD | RTLD_LAZY);
+    if (disabled("AMD_BRONZE_RESOLVES") || !driver || !beginCommands || !endCommands) return NO;
+    origResolve = (ResolveFn)redirect(driver, "_Z21amdMtlBronzeDoResolveP21BronzeUBMInterfaceRecP19BronzeCmdBufInfoRecP18_UBM_AARESOLVEINFO", (void *)resolveAndFlush);
+    return origResolve != NULL;
+}
+
 __attribute__((constructor)) static void init(void) {
     if (disabled("AMD_BRONZE_COMPAT")) return;
     static const char kSuffix[] = "/AMDMTLBronzeDriver";
@@ -1752,9 +1785,9 @@ __attribute__((constructor)) static void init(void) {
         BOOL clears = !disabled("AMD_BRONZE_CLEARS") && installClearFix(name);
         BOOL fmaskLayers = !disabled("AMD_BRONZE_FMASK_LAYERS") && installFmaskLayersFix((const struct mach_header_64 *)_dyld_get_image_header(i));
         BOOL viewportEdges = !disabled("AMD_BRONZE_VIEWPORT_EDGES") && installViewportEdgesFix((const struct mach_header_64 *)_dyld_get_image_header(i));
-        BOOL surfaceWrites = installSurfaceWriteFix(), sampleCopies = installSampleCopyFix(), sliceCopies = installSharedMemoryCopyFix();
-        if (verbose()) fprintf(stderr, "[bronzecompat] logic operations %s, missing FMASK %s, multisample clears %s, FMASK layers %s, viewport edges %s, surface writes %s, sample copies %s, heap samples %s, slice copies %s\n",
-                               logicOperation ? "on" : "off", fmask ? "on" : "off", clears ? "on" : "off", fmaskLayers ? "on" : "off", viewportEdges ? "on" : "off", surfaceWrites ? "on" : "off", sampleCopies ? "on" : "off", heapSamplesFix && origRenderEncoder ? "on" : "off", sliceCopies ? "on" : "off");
+        BOOL surfaceWrites = installSurfaceWriteFix(), sampleCopies = installSampleCopyFix(), sliceCopies = installSharedMemoryCopyFix(), resolves = installResolveFix(name);
+        if (verbose()) fprintf(stderr, "[bronzecompat] logic operations %s, missing FMASK %s, multisample clears %s, FMASK layers %s, viewport edges %s, surface writes %s, sample copies %s, heap samples %s, slice copies %s, resolves %s\n",
+                               logicOperation ? "on" : "off", fmask ? "on" : "off", clears ? "on" : "off", fmaskLayers ? "on" : "off", viewportEdges ? "on" : "off", surfaceWrites ? "on" : "off", sampleCopies ? "on" : "off", heapSamplesFix && origRenderEncoder ? "on" : "off", sliceCopies ? "on" : "off", resolves ? "on" : "off");
         if (verbose()) fprintf(stderr, "[bronzecompat] view fix %s, sRGB mipmaps %s, trilinear %s, sRGB resolve %s, copy pitch %s, memoryless %s, "
                                "device coherence %s, depth mips %s, default viewports %s\n",
                                origViewInit ? "on" : "off", origGenerateMipmaps ? "on" : "off", origSamplerInit ? "on" : "off",
