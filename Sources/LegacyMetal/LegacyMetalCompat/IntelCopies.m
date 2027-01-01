@@ -63,6 +63,47 @@ static MTLSize oneBlock(MTLSize size) {
     return MTLSizeMake(MIN(size.width, kSide), MIN(size.height, kSide), 1);
 }
 
+// Ivy Bridge's driver only notes an ordinary copy, with a description of each texture, and its kernel extension makes it. A larger one is a draw in
+// the texture's own format unless its rows are a multiple of 16 bytes. A float format or one with signs changes bits on the way: denormals become 0,
+// all NaNs the same one, and -128 becomes -127. So the note says the format of whole numbers of the same size, and every bit stays. (i162)
+enum { kFloat4 = 0x000, kUint4 = 0x002, kSnorm16x4 = 0x081, kUint16x4 = 0x083, kHalf4 = 0x084, kFloat2 = 0x085, kUint2 = 0x087, kSnorm8x4 = 0x0c9,
+       kUint8x4 = 0x0cb, kSnorm16x2 = 0x0cd, kUint16x2 = 0x0cf, kHalf2 = 0x0d0, kR11G11B10 = 0x0d3, kUint1 = 0x0d7, kFloat1 = 0x0d8, kSnorm8x2 = 0x107,
+       kUint8x2 = 0x109, kSnorm16 = 0x10b, kUint16 = 0x10d, kHalf1 = 0x10e, kSnorm8 = 0x141, kUint8 = 0x143 };  // the GPU's numbers for its formats
+static uint32_t withoutNumbers(uint32_t format) {
+    switch (format) {
+        case kFloat4: return kUint4;
+        case kSnorm16x4: case kHalf4: return kUint16x4;
+        case kFloat2: return kUint2;
+        case kSnorm8x4: return kUint8x4;
+        case kSnorm16x2: case kHalf2: return kUint16x2;
+        case kR11G11B10: case kFloat1: return kUint1;
+        case kSnorm8x2: return kUint8x2;
+        case kSnorm16: case kHalf1: return kUint16;
+        case kSnorm8: return kUint8;
+        default: return format;
+    }
+}
+typedef struct { uint32_t resource; uint8_t isBuffer, unknown[35]; uint32_t surface[8]; } CopiedResource;
+typedef struct { uint16_t kind, version; uint32_t size, unknown[4]; CopiedResource from, to; } CopyNote;
+_Static_assert(sizeof(CopyNote) == 0xa8, "the driver's own size");
+static void keepBits(CopiedResource *resource) {
+    enum { kFormatShift = 18, kFormatBits = 0x1ff << kFormatShift };
+    if (resource->isBuffer & 1) return;
+    const uint32_t description = resource->surface[0];
+    resource->surface[0] = (description & ~kFormatBits) | withoutNumbers((description & kFormatBits) >> kFormatShift) << kFormatShift;
+}
+static ptrdiff_t driversEncoder;  // in the blit encoder; 0: copies stay as they are
+static void keepBitsOfLastCopy(__unsafe_unretained id blit) {
+    enum { kStart = 0x458, kEnd = 0x460, kCopy = 2 };  // of the notes, in the driver's encoder
+    if (!driversEncoder) return;
+    const uint8_t *encoder = *(uint8_t **)((uint8_t *)(__bridge void *)blit + driversEncoder);
+    uint8_t *start = *(uint8_t **)(encoder + kStart), *end = *(uint8_t **)(encoder + kEnd);
+    if (end - start < (ptrdiff_t)sizeof(CopyNote)) return;
+    CopyNote *last = (CopyNote *)(end - sizeof(CopyNote));
+    if (last->kind != kCopy || last->version != kCopy || last->size != sizeof(CopyNote)) return;  // made by a kernel, which copies bytes
+    keepBits(&last->from), keepBits(&last->to);
+}
+
 static SEL bufferToTexture, textureToBuffer, textureToTexture;  // with options
 static void driverToTexture(id blit, Rows from, MTLSize size, Place to, MTLBlitOption options) {
     ONE_AT_A_TIME;
@@ -70,6 +111,7 @@ static void driverToTexture(id blit, Rows from, MTLSize size, Place to, MTLBlitO
     if (isEarly) driverToTexture(blit, from, oneBlock(size), to, options);
     originalToTexture(blit, bufferToTexture, from.buffer, from.offset, from.bytesPerRow, from.bytesPerImage, size,
                       to.texture, to.slice, to.level, to.origin, options);
+    keepBitsOfLastCopy(blit);
 }
 // On Ivy Bridge a copy of 16-bit depth from an odd column gets other texels if it is at least 8 wide but holds no whole block of 8 columns. It
 // is made as two, on either side of the block's edge. (s119)
@@ -92,6 +134,7 @@ static void driverToBuffer(id blit, Place from, MTLSize size, Rows to, MTLBlitOp
     if (isEarly) driverToBuffer(blit, from, oneBlock(size), to, options);
     originalToBuffer(blit, textureToBuffer, from.texture, from.slice, from.level, from.origin, size, to.buffer,
                      to.offset, to.bytesPerRow, to.bytesPerImage, options);
+    keepBitsOfLastCopy(blit);
 }
 static void driverBetween(id blit, Place from, MTLSize size, Place to, MTLBlitOption options) {
     ONE_AT_A_TIME;
@@ -100,6 +143,7 @@ static void driverBetween(id blit, Place from, MTLSize size, Place to, MTLBlitOp
     if (isEarly) driverBetween(blit, from, oneBlock(size), to, options);
     originalBetween(blit, textureToTexture, from.texture, from.slice, from.level, from.origin, size, to.texture,
                     to.slice, to.level, to.origin, options);
+    keepBitsOfLastCopy(blit);
 }
 
 // Most copies are of color, of whole textures and not of views, with one sample a pixel. None of what follows is for them, but they can overtake
@@ -145,6 +189,7 @@ static void toTexture(Given self, SEL _cmd, Given buffer, NSUInteger offset, NSU
         {
             ONE_AT_A_TIME;
             originalToTexture(self, bufferToTexture, buffer, offset, bytesPerRow, bytesPerImage, size, texture, slice, level, origin, options);
+            keepBitsOfLastCopy(self);
         }
         return textureWrittenByBlit(self, texture);
     }
@@ -180,7 +225,8 @@ static void toBuffer(Given self, SEL _cmd, Given texture, NSUInteger slice, NSUI
                      NSUInteger offset, NSUInteger bytesPerRow, NSUInteger bytesPerImage, MTLBlitOption options) {
     if (isOrdinary(texture) && !overtakesDrawing(buffer, mostBytes(size))) {
         ONE_AT_A_TIME;
-        return originalToBuffer(self, textureToBuffer, texture, slice, level, origin, size, buffer, offset, bytesPerRow, bytesPerImage, options);
+        originalToBuffer(self, textureToBuffer, texture, slice, level, origin, size, buffer, offset, bytesPerRow, bytesPerImage, options);
+        return keepBitsOfLastCopy(self);
     }
     Place from = placeInTexture(texture, slice, level, origin);
     Rows to = {buffer, offset, bytesPerRow, bytesPerImage};
@@ -245,6 +291,7 @@ static void between(Given self, SEL _cmd, Given source, NSUInteger sourceSlice, 
         {
             ONE_AT_A_TIME;
             originalBetween(self, textureToTexture, source, sourceSlice, sourceLevel, sourceOrigin, size, target, slice, level, origin, options);
+            keepBitsOfLastCopy(self);
         }
         return textureWrittenByBlit(self, target);
     }
@@ -327,6 +374,8 @@ void installIntelCopies(void) {
         pthread_mutex_init(&driverLock, &recursive);
         pthread_mutexattr_destroy(&recursive);
         driverSharesState = YES;
+        const Ivar encoder = class_getInstanceVariable(objc_getClass(kEncoder), "_pIGBlitEncoder");
+        if (encoder && !switchedOff("LEGACY_METAL_INTEL_COPIED_BITS")) driversEncoder = ivar_getOffset(encoder);
     }
     bufferToTexture = sel_registerName(BUFFER_TO_TEXTURE "options:");
     textureToBuffer = sel_registerName(TEXTURE_TO_BUFFER "options:");
