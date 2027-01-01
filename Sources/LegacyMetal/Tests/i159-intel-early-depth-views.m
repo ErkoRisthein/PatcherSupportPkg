@@ -1,7 +1,8 @@
 // i159-intel-early-depth-views: depth must survive a pass that loads it through a view made before the texture's first pass, or through the texture when
 // the first pass went through such a view. The Intel drivers prepare the coarse depth (HiZ) in a texture's first pass, but a view has a flag of its own
 // for that, from when it was made: on Ivy Bridge a pass over several slices through an early view prepared it again, and all depth was gone. Cubes from
-// heaps are such views there from the start (s111). Fix: LegacyMetalCompat (IntelTextures.m), prepareOnce. Checks: 2D textures, arrays and cubes, their
+// heaps are such views there from the start (s111). On Haswell the second of texture and view prepared it again. Fix: LegacyMetalCompat (IntelTextures.m),
+// prepareOnce and lendNeedForHiZ. Checks: 2D textures, arrays and cubes, their
 // own and from heaps; cleared slice by slice, some after a pass over all slices, then loaded by a pass over all; in both orders of texture and view, in one
 // command buffer or two. Argument: GPU name.
 #import "repro.h"

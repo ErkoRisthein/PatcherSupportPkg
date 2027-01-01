@@ -1,4 +1,4 @@
-// i160-intel-buffer-resolves: a pass that resolves into a texture on a buffer must write where the texture starts. Ivy Bridge's driver wrote to the
+// i160-intel-buffer-resolves: a pass that resolves into a texture on a buffer must write where the texture starts. The Intel drivers wrote to the
 // start of the buffer instead: the texture kept its old picture, or got one moved by some rows, and what the app had before it in the buffer was
 // overwritten. Fix: LegacyMetalCompat (IntelColorTargets.m), startsInsideBuffer. Checks: five formats, 4 and 8 samples, several sizes and offsets,
 // resolved in the pass that draws, in a later empty one, through a view and with a store action that comes last; every texel and every byte before the
