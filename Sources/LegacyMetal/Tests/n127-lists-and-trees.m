@@ -29,6 +29,7 @@ static NSString *const source = @"#include <metal_stdlib>\nusing namespace metal
 int main(int argc, char **argv) { @autoreleasepool {
     id<MTLDevice> dev = reproDevice(argc, argv, "NVIDIA");
     if (!dev) return SKIP(bug, "no such GPU");
+    if ([dev.name containsString:@"Intel"] && dev.argumentBuffersSupport == MTLArgumentBuffersTier1) return SKIP(bug, "%s: following pointers from struct to struct needs argument buffers of tier 2", dev.name.UTF8String);
     const char *const name = dev.name.UTF8String;
     NSError *error = nil;
     id<MTLLibrary> library = [dev newLibraryWithSource:[reproUniqueComment() stringByAppendingString:source] options:nil error:&error];
