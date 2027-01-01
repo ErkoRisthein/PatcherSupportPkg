@@ -4,7 +4,8 @@
 // named the vertex and the fragment stage together, it did nothing at all.
 // Checks: written by a fragment and a vertex function; barriers by scope and by resource, naming the stage that writes or both; 16 rounds in each pass, in
 // which a draw writes new numbers over those that the last one has read, after a barrier of its own. Arguments: GPU name, and rounds in a pass if not 16.
-// Known limits, which are only reported: Haswell collects constants and Kepler reads the arguments of draws ahead of the draws, before the barrier.
+// On Kepler the arguments of draws were fetched ahead of the draws, before the barrier (n123 is about that).
+// Known limit, which is only reported: Haswell collects constants ahead of the draws, before the barrier.
 #import "writtennumbers.h"
 
 enum { kPasses = 10 };
@@ -16,7 +17,6 @@ static void encodeBarrier(id<MTLRenderCommandEncoder> encoder, Barrier barrier, 
     else [encoder memoryBarrierWithResources:&numbers count:1 afterStages:after beforeStages:before];
 }
 static BOOL isKnownLimit(Reader reader) {
-    if ([dev.name containsString:@"NVIDIA"]) return reader == DrawArguments;
     const BOOL isHaswell = [dev.name containsString:@"Intel"] && ![dev.name hasSuffix:@"4000"];
     return isHaswell && (reader == ConstantsInFragment || reader == ConstantsInVertex);
 }
