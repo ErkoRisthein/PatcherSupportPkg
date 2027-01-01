@@ -73,6 +73,7 @@ static void giveBack(id<MTLBuffer> buffer) {
     os_unfair_lock_unlock(&idleLock);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ dropIdleBuffers(now); });
 }
+NAMED_FOR_DRIVER("IntelSharedRows")
 @interface IntelSharedRows : NSObject {
     @public
     id<MTLBuffer> buffer;
