@@ -21,6 +21,7 @@
 //  17. clears of multisample color textures (one step too dark, negative values in the wrong channels, or black squares)
 //  18. arrays of multisample textures read by shaders (samples of layers above the first show others')
 //  19. viewports beyond the target's left or top edge (drawn into its first pixels) and with fractions (their last pixels are lost)
+//  20. texels that the CPU writes into a texture on an IOSurface after the GPU has drawn into it (the GPU never gets them)
 // 1 and 2 come from riptidewave93's bronzefix, found and tested on Tahoe with a MacPro6,1's FirePro D700s.
 // AMD_BRONZE_COMPAT=0 turns everything off for a process, AMD_EXACT_TRILINEAR=0 only item 3,
 // AMD_BRONZE_SRGB_RESOLVE=0 only item 4, AMD_BRONZE_MEMORYLESS=0 only item 8, AMD_BRONZE_DEPTH_MIPS=0 only item 10,
@@ -28,10 +29,11 @@
 // AMD_BRONZE_STENCIL_DEPTH=0 only item 12 (AMD_BRONZE_STENCIL_DEPTH_STATE=0 only its depth/stencil state copies),
 // AMD_BRONZE_VIEWPORTS=0 only item 13, AMD_BRONZE_VIEW_UPLOADS=0 only item 14,
 // AMD_BRONZE_LOGIC_OPERATION=0 only item 15, AMD_BRONZE_FMASK=0 only item 16, AMD_BRONZE_CLEARS=0 only item 17,
-// AMD_BRONZE_FMASK_LAYERS=0 only item 18, AMD_BRONZE_VIEWPORT_EDGES=0 only item 19,
+// AMD_BRONZE_FMASK_LAYERS=0 only item 18, AMD_BRONZE_VIEWPORT_EDGES=0 only item 19, AMD_BRONZE_SURFACE_WRITES=0 only item 20,
 // AMD_BRONZE_PARALLEL=0 only the changes to parallel passes, AMD_BRONZE_HEAP_TEXTURES=0 only those to textures from heaps, AMD_BRONZE_HEAP_DEPTH=0 only that their depth stays uncompressed;
 // AMD_BRONZE_VERBOSE=1 logs.
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -1610,6 +1612,34 @@ static BOOL installViewportEdgesFix(const struct mach_header_64 *driver) {
     return YES;
 }
 
+// ---- 20. Writes by the CPU into textures on an IOSurface ---------------------------------------------------------------
+// Of a texture on an IOSurface, the CPU and the GPU have a copy each. Once the GPU has drawn into its copy, that is the valid one until someone
+// locks the surface, and the driver's replaceRegion: writes the CPU's copy without a lock: the GPU keeps the old texels, even if the app has
+// synchronized the texture before. Intel's GPUs have one copy only, so there the same program works. Test: a55.
+static void (*origReplaceRegion)(id, SEL, MTLRegion, NSUInteger, const void *, NSUInteger);
+static void (*origReplaceSliceRegion)(id, SEL, MTLRegion, NSUInteger, NSUInteger, const void *, NSUInteger, NSUInteger);
+
+static void whileLocked(IOSurfaceRef surface, void (^write)(void)) {
+    const BOOL isLocked = surface && IOSurfaceLock(surface, 0, NULL) == kIOReturnSuccess;
+    write();
+    if (isLocked) IOSurfaceUnlock(surface, 0, NULL);
+}
+static void replaceRegion(id<MTLTexture> texture, SEL selector, MTLRegion region, NSUInteger level, const void *texels, NSUInteger bytesPerRow) {
+    whileLocked(texture.iosurface, ^{ origReplaceRegion(texture, selector, region, level, texels, bytesPerRow); });
+}
+static void replaceSliceRegion(id<MTLTexture> texture, SEL selector, MTLRegion region, NSUInteger level, NSUInteger slice, const void *texels,
+                               NSUInteger bytesPerRow, NSUInteger bytesPerImage) {
+    whileLocked(texture.iosurface, ^{ origReplaceSliceRegion(texture, selector, region, level, slice, texels, bytesPerRow, bytesPerImage); });
+}
+static BOOL installSurfaceWriteFix(void) {
+    Class texture = objc_getClass("BronzeMtlTexture");
+    const SEL write = @selector(replaceRegion:mipmapLevel:withBytes:bytesPerRow:), writeSlice = @selector(replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:);
+    if (disabled("AMD_BRONZE_SURFACE_WRITES") || !definesMethod(texture, write) || !definesMethod(texture, writeSlice)) return NO;
+    origReplaceRegion = (void *)swizzle(texture, write, (IMP)replaceRegion);
+    origReplaceSliceRegion = (void *)swizzle(texture, writeSlice, (IMP)replaceSliceRegion);
+    return YES;
+}
+
 // This library is a dependency of the driver, so its initializer runs after the driver is mapped and its classes are
 // registered with the ObjC runtime, but before any driver code runs. No driver loaded: nothing to do.
 __attribute__((constructor)) static void init(void) {
@@ -1636,8 +1666,9 @@ __attribute__((constructor)) static void init(void) {
         BOOL clears = !disabled("AMD_BRONZE_CLEARS") && installClearFix(name);
         BOOL fmaskLayers = !disabled("AMD_BRONZE_FMASK_LAYERS") && installFmaskLayersFix((const struct mach_header_64 *)_dyld_get_image_header(i));
         BOOL viewportEdges = !disabled("AMD_BRONZE_VIEWPORT_EDGES") && installViewportEdgesFix((const struct mach_header_64 *)_dyld_get_image_header(i));
-        if (verbose()) fprintf(stderr, "[bronzecompat] logic operations %s, missing FMASK %s, multisample clears %s, FMASK layers %s, viewport edges %s\n",
-                               logicOperation ? "on" : "off", fmask ? "on" : "off", clears ? "on" : "off", fmaskLayers ? "on" : "off", viewportEdges ? "on" : "off");
+        BOOL surfaceWrites = installSurfaceWriteFix();
+        if (verbose()) fprintf(stderr, "[bronzecompat] logic operations %s, missing FMASK %s, multisample clears %s, FMASK layers %s, viewport edges %s, surface writes %s\n",
+                               logicOperation ? "on" : "off", fmask ? "on" : "off", clears ? "on" : "off", fmaskLayers ? "on" : "off", viewportEdges ? "on" : "off", surfaceWrites ? "on" : "off");
         if (verbose()) fprintf(stderr, "[bronzecompat] view fix %s, sRGB mipmaps %s, trilinear %s, sRGB resolve %s, copy pitch %s, memoryless %s, "
                                "device coherence %s, depth mips %s, default viewports %s\n",
                                origViewInit ? "on" : "off", origGenerateMipmaps ? "on" : "off", origSamplerInit ? "on" : "off",
