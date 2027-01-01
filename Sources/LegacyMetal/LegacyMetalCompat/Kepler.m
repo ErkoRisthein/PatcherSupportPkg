@@ -145,6 +145,7 @@ NAMED_FOR_DRIVER("KeplerEncoderState")
     const void *pipeline;             // the one set last, not kept (item 103)
     KeplerVisibilityState *visibility;
     BOOL tessellates;                 // the pipeline set last (item 114)
+    BOOL waited;                      // for the passes before, since a function of this one writes (item 121)
     uint32_t slots, kinds;            // of its vertex function (item 118)
     uint32_t constantsKnown[2];       // which of these the GPU has:
     NVConstants *constants[2];        // kNVConstants by the GPU's slot, without and with tessellation, which is for another stage
@@ -226,7 +227,7 @@ typedef id (*RenderEncoderIMP)(id, SEL, MTLRenderPassDescriptor *);
 // What of a pass the hooks on making its encoder have to do something about; nearly every pass has none of it. The outermost hook (nvSeenEncoder) looks
 // once, and what it saw holds for that call and descriptor only: apps change their descriptors and use them again, and a hook that changes the
 // pass hands on a copy, which is looked at again.
-enum { kPassHasRows = 1, kPassHasLevelResolve = 2, kPassHasDepthLevels = 4, kPassHasCounts = 8 };
+enum { kPassHasRows = 1, kPassHasLevelResolve = 2, kPassHasDepthLevels = 4, kPassHasCounts = 8, kPassHasReadDepth = 16 };
 typedef const void *NVRaw;  // an object without ARC's retains
 static __thread struct { NVRaw pass; uint32_t has; } nvSeen;
 static inline NVRaw nvGet(NVRaw object, SEL selector) { return ((NVRaw (*)(NVRaw, SEL))objc_msgSend)(object, selector); }
@@ -240,6 +241,10 @@ static BOOL nvHasLevelsOrLayers(NVRaw texture) {
     const NSUInteger type = nvNumber(root, @selector(textureType));
     return type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray || nvNumber(root, @selector(mipmapLevelCount)) > 1 || nvNumber(root, @selector(arrayLength)) > 1;
 }
+static BOOL nvIsReadByFunctions(NVRaw texture) {  // or may be, if the app doesn't say
+    const NSUInteger usage = nvNumber(texture, @selector(usage));
+    return usage == MTLTextureUsageUnknown || usage & MTLTextureUsageShaderRead;
+}
 static uint32_t nvLookAtPass(NVRaw pass) {
     NVRaw all[kPassAttachments];
     uint32_t has = 0;
@@ -252,16 +257,19 @@ static uint32_t nvLookAtPass(NVRaw pass) {
     }
     const NVRaw depth = all[kPassDepth] ? nvGet(all[kPassDepth], @selector(texture)) : NULL, stencil = all[kPassStencil] ? nvGet(all[kPassStencil], @selector(texture)) : NULL;
     if ((depth && nvHasLevelsOrLayers(depth)) || (stencil && stencil != depth && nvHasLevelsOrLayers(stencil))) has |= kPassHasDepthLevels;
+    if ((depth && nvIsReadByFunctions(depth)) || (stencil && stencil != depth && nvIsReadByFunctions(stencil))) has |= kPassHasReadDepth;
     return nvGet(pass, @selector(visibilityResultBuffer)) ? has | kPassHasCounts : has;
 }
 static inline uint32_t nvPassHas(__unsafe_unretained MTLRenderPassDescriptor *pass) {
     return nvSeen.pass == (__bridge NVRaw)pass ? nvSeen.has : nvLookAtPass((__bridge NVRaw)pass);
 }
 static RenderEncoderIMP origNVSeenEncoder, origNVSeenParallelEncoder;
+static void nvWaitForPasses(NVRaw commandBuffer);  // item 121
 typedef NVRaw (*NVRawEncoderIMP)(NVRaw, SEL, NVRaw);  // hands the autoreleased encoder on as it is
 static inline NVRaw nvSeenWith(RenderEncoderIMP make, NVRaw self, SEL _cmd, NVRaw pass) {
     nvSeen.has = nvLookAtPass(pass);
     nvSeen.pass = pass;
+    if (nvSeen.has & kPassHasReadDepth) nvWaitForPasses(self);
     const NVRaw encoder = ((NVRawEncoderIMP)(void *)make)(self, _cmd, pass);
     nvSeen.pass = NULL;
     return encoder;
@@ -2458,6 +2466,38 @@ static uint32_t nvChangedConstants(NVEncoderState state, char *renderer, const c
     *kindsNoted = state->kinds = kinds;
     return changed;
 }
+// 121. The driver lets a render pass begin while the one before still runs, and its kernel part only orders reads after writes. So functions
+// wrote new numbers into a buffer that functions of the pass before still read. Now a pass waits for the ones before (textureBarrier sends
+// WAIT_FOR_IDLE) when the app sets its first pipeline with a function that writes. The GPU's header of each function says that (DoesGlobalStore:
+// without it the GPU drops the writes), for buffers, textures and argument buffers alike. LEGACY_METAL_KEPLER_WAIT_BEFORE_WRITES=0: off. Test: a53.
+static BOOL nvWaitsBeforeWrites;
+static __attribute__((noinline)) void nvWaitBeforeWrites(__unsafe_unretained id encoder, NVEncoderState state, const char *const *stages) {
+    enum { kStageCount = 5, kHeader = 0x8a8, kDoesGlobalStore = 1 << 16 };
+    BOOL writes = NO;
+    for (int i = 0; i < kStageCount; i++) {
+        const uint32_t *header = stages[i] ? *(const uint32_t *const *)(stages[i] + kHeader) : NULL;
+        writes |= header && header[0] & kDoesGlobalStore;
+    }
+    if (!writes) return;
+    state->waited = YES;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    [(id<MTLRenderCommandEncoder>)encoder textureBarrier];
+#pragma clang diagnostic pop
+}
+// The GPU also writes depth and stencil before the pixels of earlier draws are done, so functions that read a depth texture got what the next pass drew into it
+// or cleared it to. The driver writes that clear when the encoder is made: here the wait goes into the commands before it, for targets that functions may read.
+static void (*nvMakeWaitRoom)(void *commands);
+static ptrdiff_t nvCommandsOfBuffer = -1;
+static void nvWaitForPasses(NVRaw commandBuffer) {
+    enum { kCommands = 0x130, kRoomStart = 0x80, kRoomEnd = 0x88, kWaitForIdle = 0x80000000 | 0x110 / 4 };
+    if (nvCommandsOfBuffer < 0) return;
+    const char *own = *(const char *const *)((const char *)commandBuffer + nvCommandsOfBuffer);
+    char *commands = own ? *(char *const *)(own + kCommands) : NULL;
+    if (!commands || *(char **)commands == *(char **)(commands + kRoomStart)) return;  // its first pass: the kernel part waits
+    if (*(char **)commands + 4 >= *(char **)(commands + kRoomEnd)) nvMakeWaitRoom(commands);
+    *(*(uint32_t **)commands)++ = (uint32_t)kWaitForIdle;
+}
 static void nvTessellationSetPipeline(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id pipeline) {
     enum { kStages = 0x38, kEvaluation = 4, kSlots = 0x8d8 };  // in the pipeline; in a stage's function
     char *renderer = *(char *const *)((const char *)(__bridge const void *)self + nvTessellationRenderer);
@@ -2469,6 +2509,7 @@ static void nvTessellationSetPipeline(__unsafe_unretained id self, SEL _cmd, __u
         if (stages[0] && nvKeepConstants) changed = nvChangedConstants(state, renderer, stages[0], tessellates);
         else if (stages[0] && tessellates != state->tessellates) *(uint32_t *)(renderer + kNVSlotsNoted) = ~*(const uint32_t *)(stages[0] + kSlots);
         state->tessellates = tessellates;
+        if (nvWaitsBeforeWrites && !state->waited) nvWaitBeforeWrites(self, state, stages);
     }
     NVO(nvOrigTessellationPipeline)(self, _cmd, pipeline);
     for (uint8_t to; changed; changed &= changed - 1) {  // after the pipeline's own commands, which say for which stage
@@ -2476,6 +2517,7 @@ static void nvTessellationSetPipeline(__unsafe_unretained id self, SEL _cmd, __u
         NVO(ktaOrigSetOffset[0])(self, @selector(setVertexBufferOffset:atIndex:), nvConstantsIn(renderer, slot, &to).at[3], slot);
     }
 }
+static void (*nvRoomFunction(const struct mach_header_64 *driver))(void *);
 static void keplerTessellationBindings(void) {
     static const char *const kRender = "NVMTLRenderCommandEncoder_KEPLER_A", *const kSet = "setRenderPipelineState:";
     static const char kSame[] = "\x47\x3b\x94\x3d\x5c\x16\x00\x00\x75";  // cmpl 0x165c(%r13,%r15), %r10d; jne: other slots than the last pipeline's
@@ -2493,6 +2535,9 @@ static void keplerTessellationBindings(void) {
     nvTessellationPipeline = ivar_getOffset(pipeline);
     nvKeepConstants = ktaOrigSetOffset[0] && !switchedOff("LEGACY_METAL_KEPLER_KEEP_CONSTANTS") &&
         driverCode((const struct mach_header_64 *)info.dli_fbase, kRecords, sizeof kRecords - 1);
+    nvWaitsBeforeWrites = !switchedOff("LEGACY_METAL_KEPLER_WAIT_BEFORE_WRITES") && definesMethod(kRender, "textureBarrier");
+    const Ivar commands = class_getInstanceVariable(objc_getClass("NVMTLCommandBuffer"), "_cmdbuf");
+    if (nvWaitsBeforeWrites && commands && (nvMakeWaitRoom = nvRoomFunction((const struct mach_header_64 *)info.dli_fbase))) nvCommandsOfBuffer = ivar_getOffset(commands);
     nvOrigTessellationPipeline = (ABSetPipelineIMP)keplerSwizzle(kRender, kSet, (IMP)nvTessellationSetPipeline);
     report(nvKeepConstants ? "Kepler: a new pipeline binds only the constant buffers that changed" : "Kepler tessellation: buffers are bound again when it starts and ends");
 }
@@ -2739,6 +2784,69 @@ static void keplerZeroBuffers(void) {
     if (definesMethod("NVMTLDevice", "newCounterSampleBufferWithDescriptor:error:"))
         origNVNewCounterBuffer = (NVNewCounterBufferIMP)replaceMethod("NVMTLDevice", "newCounterSampleBufferWithDescriptor:error:", (IMP)nvNewCounterBuffer);
     report("Kepler private buffers: zero-filled at creation");
+}
+// 122. A texture that isn't bound has number 0 in the driver's table of textures, and that entry is all zeros: a function that reads it reads at address 0,
+// and the GPU is lost. Now entry 0 is an empty texture, as in Mesa's nvk_device.c: it has no levels (the first is 1, the last 0), so nothing is fetched and
+// every read gives 0. Should the GPU fetch anyway, all channels are zero and the address is the table's own, which every command buffer has. A texture of
+// 1x1 lends the rest of its entry, and the driver's own function uploads it. LEGACY_METAL_KEPLER_EMPTY_TEXTURE=0: off. Test: n121.
+typedef struct { uint32_t words[8]; } NVTextureEntry;
+typedef NVTextureEntry (*NVMakeEntry)(const void *texture, uint32_t kind);              // the second function in the table of the driver's textures
+typedef void (*NVUploadEntry)(void *uploader, uint32_t number, const void *texture, uint32_t kind);
+static NVUploadEntry nvUploadEntry;
+typedef struct { const void *const *functions; NVTextureEntry entry; char zeros[0x400]; } NVEmptyTexture;  // the driver also copies 0x278 to 0x2c8
+static NVTextureEntry nvEmptyEntry(const void *texture, __unused uint32_t kind) { return ((const NVEmptyTexture *)texture)->entry; }
+static void nvSetEmptyTexture(id device) {
+    enum { kMakeEntry = 2, kAllocator = 0x2c8, kTable = 0xa00, kAddress = 0x10, kSources = 0xfff << 18, kHighAndKind = 0x3c0ff, k2DArray = 5 << 14 };
+    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:1 height:1 mipmapped:NO];
+    descriptor.storageMode = MTLStorageModePrivate;
+    descriptor.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> texture = [(id<MTLDevice>)device newTextureWithDescriptor:descriptor];
+    if (!texture) return;
+    const ptrdiff_t driverObject = ivar_getOffset(class_getInstanceVariable(objc_getClass("MTLIOAccelResource"), "_res"));
+    const char *lender = *(const char *const *)((const char *)(__bridge const void *)texture + driverObject);
+    char *allocator = *(char *const *)(lender + kAllocator), *uploader = allocator ? allocator + 8 : NULL;
+    const char *driverDevice = uploader ? *(const char *const *)uploader : NULL, *table = driverDevice ? *(const char *const *)(driverDevice + kTable) : NULL;
+    if (!table) return;
+    const uint64_t address = *(const uint64_t *)(*(const char *const *)(table + driverObject) + kAddress);
+    const void *const *functions = *(const void *const *const *)lender;
+    static const void *emptyFunctions[8];
+    emptyFunctions[kMakeEntry] = (const void *)nvEmptyEntry;
+    NVEmptyTexture empty = {.functions = emptyFunctions, .entry = ((NVMakeEntry)functions[kMakeEntry])(lender, 0)};
+    uint32_t *words = empty.entry.words;
+    if (!address || words[1] == 0) return;
+    words[0] &= ~(uint32_t)kSources;  // every channel: zero
+    words[1] = (uint32_t)address;
+    words[2] = (words[2] & ~(uint32_t)kHighAndKind) | (uint32_t)(address >> 32 & 0xff) | k2DArray;
+    words[7] = 1;  // the first level; the last one, 0, is in the next four bits
+    nvUploadEntry(uploader, 0, &empty, 0);
+}
+typedef NVRaw (*NVInitQueueIMP)(NVRaw, SEL, NVRaw, NSUInteger);  // hands the object on as it is
+static NVInitQueueIMP origNVInitQueue;
+static NVRaw nvInitQueue(NVRaw self, SEL _cmd, NVRaw device, NSUInteger count) {  // once per device, before anything can run on it
+    static const void *const kDoneKey = &kDoneKey;
+    const id theDevice = (__bridge id)device;
+    BOOL isFirst = NO;
+    if (theDevice) @synchronized(theDevice) {
+        isFirst = !objc_getAssociatedObject(theDevice, kDoneKey);
+        if (isFirst) objc_setAssociatedObject(theDevice, kDoneKey, @YES, OBJC_ASSOCIATION_RETAIN);
+    }
+    if (isFirst) nvSetEmptyTexture(theDevice);
+    return origNVInitQueue(self, _cmd, device, count);
+}
+static void keplerEmptyTexture(void) {
+    static const char kUpload[] = "\x55\x48\x89\xe5\x41\x57\x41\x56\x41\x55\x41\x54\x53\x48\x81\xec\x98\x00\x00\x00\x41\x89\xcd\x49\x89\xd7\x89\x75\xd4\x49\x89\xfc"
+        "\x41\x8d\x45\xfe\x83\xf8\x03\x73\x15";
+    static const char *const kQueue = "NVMTLCommandQueue", *const kInit = "initWithDevice:maxCommandBufferCount:";
+    static BOOL done;
+    Dl_info info;
+    if (done || switchedOff("LEGACY_METAL_KEPLER_EMPTY_TEXTURE") || !definesMethod(kQueue, kInit) || !class_getInstanceVariable(objc_getClass("MTLIOAccelResource"), "_res") ||
+        !dladdr((const void *)class_getMethodImplementation(objc_getClass(kQueue), sel_registerName(kInit)), &info))
+        return;
+    nvUploadEntry = (NVUploadEntry)(uintptr_t)driverCode((const struct mach_header_64 *)info.dli_fbase, kUpload, sizeof kUpload - 1);
+    if (!nvUploadEntry) return;
+    done = YES;
+    origNVInitQueue = (NVInitQueueIMP)replaceMethod(kQueue, kInit, (IMP)nvInitQueue);
+    report("Kepler: a texture that isn't bound reads as 0");
 }
 // 82. On the Kepler driver a managed buffer released after didModifyRange: (or a texture after replaceRegion:) and
 // before a commit uploaded it was freed under that commit, which then crashed (a nil _res in -[NVMTLCommandBuffer
@@ -3509,6 +3617,7 @@ void installKeplerFixes(void) {
         keplerParallelParts();
         keplerParallelSamplers();
         keplerZeroBuffers();
+        keplerEmptyTexture();
         keplerModifiedRetain();
         keplerArgumentAlignment();
     keplerArgumentReadFormats();
