@@ -11,7 +11,7 @@
 // each with the switch that turns it off and its test.
 //
 // Installed as AMDShared.bundle/Contents/MacOS/AMDTextureAtomics.dylib, a weak dependency of AMDShared. Tests compile
-// in-process with it from build/ (Tests/verify.sh, Tests/fuzz/gpu.sh BUILD=1: Tests/tools/localcc.dylib).
+// in-process with it from build/ (Tests/fuzz/gpu.sh BUILD=1: Tests/tools/localcc.dylib).
 //   TEXATOMIC_LOG=1             log each rewrite
 //   TEXATOMIC_DUMP_DIR=<dir>    each module (as received and after the fixes) and its IL; from MTLCompilerService
 //                               through __XPC_TEXATOMIC_DUMP_DIR, with __XPC_DYLD_LIBRARY_PATH naming a folder with

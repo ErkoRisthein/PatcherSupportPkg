@@ -23,6 +23,7 @@ void LLVMAddAggressiveDCEPass(LLVMPassManagerRef);
 void LLVMAddPromoteMemoryToRegisterPass(LLVMPassManagerRef);
 void LLVMAddCallSiteAttribute(LLVMValueRef, unsigned, LLVMAttributeRef);
 void LLVMAddAttributeAtIndex(LLVMValueRef, unsigned, LLVMAttributeRef);
+void LLVMRemoveCallSiteEnumAttribute(LLVMValueRef, unsigned, unsigned);
 LLVMValueRef LLVMAddFunction(LLVMModuleRef, const char *, LLVMTypeRef);
 LLVMValueRef LLVMAddGlobalInAddressSpace(LLVMModuleRef, LLVMTypeRef, const char *, unsigned);
 void LLVMAddIncoming(LLVMValueRef, LLVMValueRef *, LLVMBasicBlockRef *, unsigned);
