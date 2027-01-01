@@ -11,6 +11,7 @@ Only builds pipelines; nothing is drawn or run, so it can't hang a GPU. `GPU=iri
     bash sweep.sh render list.txt out            # all their vertex and fragment functions, with a vertex function made to fit
     grep -hv '	ok' out/*.tsv
     bash spirv-cross.sh ~/spirv-cross && bash many.sh ~/spirv-cross/list.txt out.txt; grep -v ': ok' out.txt    # what MoltenVK's translator writes for nearly every feature
+    bash tint.sh ~/tint && LIMIT=120 bash many.sh ~/tint/list.txt out.txt; tr ';' '\n' < out.txt | grep -v ': ok'    # what Chrome's translator writes for WebGPU
 
 Expected failures, on any GPU of this age: visible functions that aren't linked, bfloat ("Invalid value"), tile and imageblock functions and `llvm.agx*` (Apple GPUs only), kernels with
 `stage_in` but no descriptor, fragment functions that read the color attachment.

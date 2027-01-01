@@ -6,4 +6,4 @@ while ! tail -1 "$2" | grep -q '	END$'; do
   case "$last" in ''|*[!0-9]*) echo "stopped: no number in the last line (exit $r)"; exit 1;; esac
   [ $r = 3 ] || echo " (ended with $r)" >> "$2"; first=$((last + 1))
 done
-echo "$(grep -c '	main0: ok' "$2") of $(grep -cE '^[0-9]+	' "$2") built"
+echo "$(grep -oE ': ok( without rasterization| with 1s)?(;|$)' "$2" | wc -l | tr -d ' ') functions of $(grep -cE '^[0-9]+	' "$2") libraries built; in $(sed -E 's/: ok( without rasterization| with 1s)?(;|$)//g' "$2" | grep -cE '^[0-9]+	.*(: |NO LIBRARY)') something was refused"
