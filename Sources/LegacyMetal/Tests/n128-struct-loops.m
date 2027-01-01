@@ -2,13 +2,14 @@
 // makes each fill a loop that stores a byte a turn, and its back end takes time that grows with the cube of the struct's size when that is inside another loop: 1.5
 // seconds for 64 bytes, 14 for 128, and no end in sight for 188. Copies of less than 64 bytes, or of bytes and half-words, the same. WGSL's workgroup memory starts
 // as zeros, so Chrome puts such a loop in front of every WebGPU shader that uses some. Fix: GeForceAIRCompat, NVAIR_FILL_WORDS.
-// Each pipeline has 10 seconds to build. Then every byte is checked, in buffers, threadgroup memory and a thread's own array: the written ones and those between
+// Each pipeline has 10 seconds to build, 30 on Intel: kept2 (129 half-words by way of a thread's own array) keeps Haswell's register allocator busy for 14, as it does on
+// plain OCLP 3.0.0 (13). Then every byte is checked, in buffers, threadgroup memory and a thread's own array: the written ones and those between
 // them, which have to keep what they held. Argument: GPU name (default: NVIDIA).
 // Also twelve textures that change places between two arrays, one copied whole into the other now and then: their references have to stay in one piece.
 #import "repro.h"
 
 static const char *const bug = "n128-struct-loops";
-enum { Slots = 24, First = 3, End = 21, Guard = 12, Threads = 8, Limit = 10 };  // a slot: the struct, then bytes that no one may touch; slots 3..20 are filled
+enum { Slots = 24, First = 3, End = 21, Guard = 12, Threads = 8 };  // a slot: the struct, then bytes that no one may touch; slots 3..20 are filled
 static const struct { const char *type, *member; int bytes, align; } kTypes[] = {
     {"int", "int p[6]", 24, 4},    {"bytes", "uchar p[61]", 61, 1},  {"halves", "ushort p[129]", 258, 2}, {"ints", "int p[47]", 188, 4},
     {"vectors", "float4 p[8]", 128, 16}, {"many", "int p[300]", 1200, 4}, {"mixed", "float4 p[2]; packed_float3 q; float r[9]", 80, 16}, {"bytesof4", "uchar4 p[17]", 68, 4},
@@ -86,14 +87,15 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (!library) return FAIL(bug, "%s: %s", name, error.localizedDescription.UTF8String);
     NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines = [NSMutableDictionary dictionary];
     double slowest = 0;
+    const int limit = [dev.name containsString:@"Intel"] ? 30 : 10;
     for (NSString *function in [library.functionNames sortedArrayUsingSelector:@selector(compare:)]) {
         __block id<MTLComputePipelineState> made = nil;
         __block NSError *problem = nil;
         dispatch_semaphore_t ready = dispatch_semaphore_create(0);
         const CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
         [dev newComputePipelineStateWithFunction:[library newFunctionWithName:function] completionHandler:^(id<MTLComputePipelineState> p, NSError *e) { made = p; problem = e; dispatch_semaphore_signal(ready); }];
-        if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, Limit * NSEC_PER_SEC))) {
-            FAIL(bug, "%s: the function %s wasn't built after %d seconds", name, function.UTF8String, Limit);
+        if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, limit * NSEC_PER_SEC))) {
+            FAIL(bug, "%s: the function %s wasn't built after %d seconds", name, function.UTF8String, limit);
             fflush(NULL);
             _exit(1);  // without waiting for the compiler
         }

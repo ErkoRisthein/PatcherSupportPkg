@@ -1,5 +1,6 @@
 // i169: a shader's own small array or struct, walked as one flat list: `thread float *flat = &m[0][0]; flat[i]` over a float m[3][4], or
 // `((thread uchar *)&s)[i]` over a struct of bytes. The index goes past the first row or member on purpose, and stays inside the variable.
+// C++ only allows that for bytes: Apple's compiler for the M3 gets the others wrong as well (90 of 168). They're here because OCLP 3.0.0 alone gets them right in kernels.
 // Each shape is filled flat and read by its members, and the other way round, in kernels, vertex and fragment functions.
 #import "repro.h"
 static const char *const bug = "i169-flat-walks";
@@ -17,6 +18,10 @@ static const Shape kShapes[] = {
     {"many bytes", "uchar a[9]; uchar b[15]", "uchar", "(thread uchar *)&s", 24, "(k < 9 ? s.a[min(k, 8u)] : s.b[min(k - 9, 14u)])"},
     {"vectors", "float4 a[2]; float4 b[3]", "float4", "s.a", 5, "(k < 2 ? s.a[k & 1] : s.b[min(k - 2, 2u)])"},
     {"long arrays", "int a[6]; int b[20]", "int", "s.a", 26, "(k < 6 ? s.a[min(k, 5u)] : s.b[min(k - 6, 19u)])"},
+    {"numbers and a half3", "half a[4]; half3 b", "half", "s.a", 7, "(k < 4 ? s.a[k & 3] : s.b[min(k - 4, 2u)])"},
+    {"numbers and a float3", "float a[4]; float3 b", "float", "s.a", 7, "(k < 4 ? s.a[k & 3] : s.b[min(k - 4, 2u)])"},
+    {"the bytes of uint m[3]", "uint v[3]", "uchar", "(thread uchar *)&s", 12, "(k < 12 ? as_type<uchar4>(s.v[min(k / 4, 2u)])[k & 3] : uchar(0))"},
+    {"the bytes of float m[2][3]", "float v[2][3]", "uchar", "(thread uchar *)&s", 24, "(k < 24 ? as_type<uchar4>(s.v[k / 12 & 1][k / 4 % 3])[k & 3] : uchar(0))"},
 };
 enum { Shapes = sizeof kShapes / sizeof *kShapes, Threads = 32, Rounds = 4 };
 static const char *const kWays[] = {"filled by members, read flat", "filled flat, read by members", "filled flat in a loop from i on, read flat", "one place changed flat, read by members"};
