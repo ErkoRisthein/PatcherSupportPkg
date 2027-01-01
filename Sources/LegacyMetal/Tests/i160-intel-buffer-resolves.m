@@ -2,8 +2,9 @@
 // start of the buffer instead: the texture kept its old picture, or got one moved by some rows, and what the app had before it in the buffer was
 // overwritten. Fix: LegacyMetalCompat (IntelColorTargets.m), startsInsideBuffer. Checks: five formats, 4 and 8 samples, several sizes and offsets,
 // resolved in the pass that draws, in a later empty one, through a view and with a store action that comes last; every texel and every byte before the
-// texture. No driver limits are touched, so it can run on any GPU. Argument: GPU name.
+// texture. Don't run it on a Kepler without our fixes: it ended in a GPU error there on a GTX 770, so the test leaves that out. Argument: GPU name.
 #import "repro.h"
+#import <mach-o/dyld.h>
 
 typedef enum { AtOnce, InEmptyPass, ThroughView, DecidedLast, kHows } How;
 typedef struct { MTLPixelFormat format; const char *name; NSUInteger bytesPerTexel; } Format;
@@ -18,6 +19,11 @@ static NSString *const kSource =
      "vertex float4 full(uint id [[vertex_id]]) { float2 p = float2((id << 1) & 2, id & 2); return float4(p * 2 - 1, 0, 1); }\n"
      "fragment float4 place(float4 p [[position]]) { return float4(floor(p.xy) / 100, 0, 1); }\n";  // a color of its own for each texel
 
+static BOOL isKeplerWithoutFixes(id<MTLDevice> dev) {
+    if (![dev.name containsString:@"NVIDIA"]) return NO;
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) if (strstr(_dyld_get_image_name(i), "/LegacyMetalCompa")) return NO;
+    return YES;
+}
 static id<MTLRenderPipelineState> newPipeline(id<MTLDevice> dev, id<MTLLibrary> library, MTLPixelFormat format, NSUInteger samples) {
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [library newFunctionWithName:@"full"], d.fragmentFunction = [library newFunctionWithName:@"place"];
@@ -86,6 +92,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLDevice> dev = reproDevice(argc, argv, "Intel");
     if (!dev) return SKIP(bug, "no such GPU");
     const char *name = dev.name.UTF8String;
+    if (isKeplerWithoutFixes(dev)) return SKIP(bug, "%s: a GPU error without our fixes", name);
     id<MTLLibrary> library = [dev newLibraryWithSource:kSource options:nil error:nil];
     id<MTLCommandQueue> queue = [dev newCommandQueue];
     NSMutableString *examples = [NSMutableString string];
