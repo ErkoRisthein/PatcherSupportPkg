@@ -146,6 +146,7 @@ NAMED_FOR_DRIVER("KeplerEncoderState")
     KeplerVisibilityState *visibility;
     BOOL tessellates;                 // the pipeline set last (item 114)
     BOOL waited;                      // for the passes before, since a function of this one writes (item 121)
+    uint32_t share;                   // of the scratch memory, for the last pipeline that needs some (item 123)
     uint32_t slots, kinds;            // of its vertex function (item 118)
     uint32_t constantsKnown[2];       // which of these the GPU has:
     NVConstants *constants[2];        // kNVConstants by the GPU's slot, without and with tessellation, which is for another stage
@@ -2498,6 +2499,33 @@ static void nvWaitForPasses(NVRaw commandBuffer) {
     if (*(char **)commands + 4 >= *(char **)(commands + kRoomEnd)) nvMakeWaitRoom(commands);
     *(*(uint32_t **)commands)++ = (uint32_t)kWaitForIdle;
 }
+// 123. Functions with more values than registers, or an array with a variable index, get a share of the scratch memory for each group of threads. The driver
+// has room for all groups at 8 KB each; for a function that needs more the GPU holds groups back until a share is free. When draws with shares of
+// another size follow while the older ones still run, the GPU is lost now and then, with a read at address 0: Godot 4.7.2's Forward+ in 13 of 224 starts,
+// in its first scene pass. Now such a draw waits for the ones before it. The first in a pass does so, too, as the pass before may have had others, but all
+// this only once the app has used a function that needs more than 8 KB. LEGACY_METAL_KEPLER_SHARE_WAIT=0: off.
+enum { kNVRoomPerGroup = 0x2000 };
+static BOOL nvWaitsForShares, nvHasLargeShares;
+// the most that one of these functions needs for a group of threads; 0: no scratch memory
+static inline uint32_t nvShareNeeded(const char *const *stages) {
+    enum { kStageCount = 5, kNeed = 0x28, kHeader = 0x8a8, kBytes = 0xffffff };
+    uint32_t need = 0;
+    for (int i = 0; i < kStageCount; i++) {
+        const uint32_t *header = stages[i] ? *(const uint32_t *const *)(stages[i] + kHeader) : NULL;
+        if (header && ((header[1] | header[3]) & kBytes)) need = MAX(need, *(const uint32_t *)(stages[i] + kNeed));  // values, calls and returns
+    }
+    return need;
+}
+static __attribute__((noinline)) void nvNewShare(__unsafe_unretained id encoder, NVEncoderState state, uint32_t share) {
+    if (share > kNVRoomPerGroup) nvHasLargeShares = YES;
+    const BOOL waits = nvHasLargeShares && (!state->share || MAX(share, state->share) > kNVRoomPerGroup);
+    state->share = share;
+    if (!waits) return;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    [(id<MTLRenderCommandEncoder>)encoder textureBarrier];
+#pragma clang diagnostic pop
+}
 static void nvTessellationSetPipeline(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id pipeline) {
     enum { kStages = 0x38, kEvaluation = 4, kSlots = 0x8d8 };  // in the pipeline; in a stage's function
     char *renderer = *(char *const *)((const char *)(__bridge const void *)self + nvTessellationRenderer);
@@ -2510,6 +2538,8 @@ static void nvTessellationSetPipeline(__unsafe_unretained id self, SEL _cmd, __u
         else if (stages[0] && tessellates != state->tessellates) *(uint32_t *)(renderer + kNVSlotsNoted) = ~*(const uint32_t *)(stages[0] + kSlots);
         state->tessellates = tessellates;
         if (nvWaitsBeforeWrites && !state->waited) nvWaitBeforeWrites(self, state, stages);
+        const uint32_t share = nvWaitsForShares ? nvShareNeeded(stages) : 0;
+        if (share && share != state->share) nvNewShare(self, state, share);
     }
     NVO(nvOrigTessellationPipeline)(self, _cmd, pipeline);
     for (uint8_t to; changed; changed &= changed - 1) {  // after the pipeline's own commands, which say for which stage
@@ -2536,6 +2566,7 @@ static void keplerTessellationBindings(void) {
     nvKeepConstants = ktaOrigSetOffset[0] && !switchedOff("LEGACY_METAL_KEPLER_KEEP_CONSTANTS") &&
         driverCode((const struct mach_header_64 *)info.dli_fbase, kRecords, sizeof kRecords - 1);
     nvWaitsBeforeWrites = !switchedOff("LEGACY_METAL_KEPLER_WAIT_BEFORE_WRITES") && definesMethod(kRender, "textureBarrier");
+    nvWaitsForShares = !switchedOff("LEGACY_METAL_KEPLER_SHARE_WAIT") && definesMethod(kRender, "textureBarrier");
     const Ivar commands = class_getInstanceVariable(objc_getClass("NVMTLCommandBuffer"), "_cmdbuf");
     if (nvWaitsBeforeWrites && commands && (nvMakeWaitRoom = nvRoomFunction((const struct mach_header_64 *)info.dli_fbase))) nvCommandsOfBuffer = ivar_getOffset(commands);
     nvOrigTessellationPipeline = (ABSetPipelineIMP)keplerSwizzle(kRender, kSet, (IMP)nvTessellationSetPipeline);

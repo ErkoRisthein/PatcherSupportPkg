@@ -37,9 +37,8 @@ three of five bindings that no stage uses up. The function that binds it is call
 else; for those it now stops after two stages. The code for this is where the function that unbinds was.
 
 The first constant a function reads now and then came from an older binding: what was at its place in the driver's ring before, or nothing. It
-happens with tessellation (19 of 64 million slow draws) and to functions that need scratch memory, and as an address it ends in a GPU error. When
-the programs that bind the buffers (macro 0x4a for pixels, 0x51 for vertices) send their last command, the binding itself, twice, none is wrong.
-Why isn't known.
+happens with tessellation (19 of 64 million slow draws) and to functions that need scratch memory (9 of 153,600). When the programs that bind the
+buffers (macro 0x4a for pixels, 0x51 for vertices) send their last command, the binding itself, twice, none is wrong. Why isn't known.
 
 Done here rather than in memory: macOS may end a process that rewrites its code pages. Stops if not all places are there; sign the file
 afterwards.
