@@ -1,11 +1,22 @@
 // s88-intel-32-vertex-inputs: vertex functions with 32 inputs must build on Ivy Bridge; its input walk never ended and
 // Metal aborted (WebKit's WebGPU). Fix: MetalOldCompat item 85 MTLSHIM_IVB_VERTEX_INPUTS.
 // With 33 inputs, the most there can be, the last one was missing: the instance id, or the last attribute if the ids come first.
-// Checks: 30 and 31 attributes plus vertex and instance ids (both orders), and 31 plus the vertex id, in a child. Argument: GPU name.
+// On Haswell the first one was, and a draw with them hangs the GPU: without the fix (HaswellVertexInputs.m) the test leaves them out there.
+// Checks: 30 and 31 attributes plus vertex and instance ids (both orders), and 31 plus the vertex id, in a child.
+// S88_ASK=1 only says whether it would draw with 33. Argument: GPU name.
 #import "repro.h"
+#import <objc/runtime.h>
+#include <dlfcn.h>
 #include <spawn.h>
 #include <sys/wait.h>
 extern char **environ;
+
+static BOOL isHaswellWithoutFix(void) {  // whether its driver's own code prepares the inputs
+    Method prepare = class_getInstanceMethod(objc_getClass("MTLIGRenderPipelineState"), sel_registerName("generate3DStateVF:"));
+    Dl_info image;
+    if (!prepare || !dladdr((const void *)method_getImplementation(prepare), &image)) return YES;
+    return !strcmp(strrchr(image.dli_fname, '/') + 1, "AppleIntelHD5000GraphicsMTLDriver");
+}
 
 // returns NULL when right, or what was wrong
 static const char *draw(id<MTLDevice> dev, int attributes, BOOL instanceID, BOOL idsFirst, char *what, size_t whatSize) {
@@ -81,14 +92,16 @@ int main(int argc, char **argv) {
         id<MTLDevice> dev = reproDevice(argc, argv, "Intel");
         if (!dev) return SKIP(bug, "no such GPU");
         const char *name = dev.name.UTF8String;
+        if (getenv("S88_ASK")) return printf("%s\n", isHaswellWithoutFix() ? "would leave out the draws with 33 inputs" : "would draw with 33 inputs"), 0;
         if (getenv("S88_CHILD")) {
             char what[256];
             const char *wrong = draw(dev, 30, YES, NO, what, sizeof what);
             if (!wrong) wrong = draw(dev, 30, YES, YES, what, sizeof what);
             if (!wrong) wrong = draw(dev, 31, NO, NO, what, sizeof what);
-            if (!wrong) wrong = draw(dev, 31, YES, NO, what, sizeof what);
-            if (!wrong) wrong = draw(dev, 31, YES, YES, what, sizeof what);
-            printf("s88 child: %s\n", wrong ? wrong : "right");
+            const BOOL canTake33 = !isHaswellWithoutFix();
+            if (!wrong && canTake33) wrong = draw(dev, 31, YES, NO, what, sizeof what);
+            if (!wrong && canTake33) wrong = draw(dev, 31, YES, YES, what, sizeof what);
+            printf("s88 child: %s\n", wrong ? wrong : canTake33 ? "right" : "a draw with 33 would hang this GPU");
             return 0;
         }
         setenv("S88_CHILD", "1", 1);
