@@ -2,8 +2,9 @@
 // { z = a[0]; a[i] = y; } if (d) break; } use(first);`. Kepler's compiler put both reads into one register, so the kept value changed with the later read. It happened
 // in buffers, threadgroup memory and a function's own arrays, where the loop can end early; build 18 had cured only own arrays of one dimension (n26).
 // Fix: GeForceAIRCompat, NVAIR_EARLIER_READ_FIX.
-// Checks five kinds of arrays of uint, ushort and uchar in three kinds of memory and four forms of the loop, in kernels and (with ushort) in fragment functions: every
-// value of 64 threads against the same text compiled for the CPU. The arrays are filled at computed places: a compiler that knows what is in them reads nothing.
+// Checks five kinds of arrays of uint, ushort, uchar, uint4 and ushort4, and one of atomics, in three kinds of memory and four forms of the loop, in kernels and (with
+// ushort) in fragment functions: every value of 64 threads against the same text compiled for the CPU. The arrays are filled at computed places: a compiler that knows
+// what is in them reads nothing.
 // Arguments: GPU name (default: NVIDIA); SHOW=1 lists all that is wrong; BUILD=1 only builds.
 #import "repro.h"
 static const char *const bug = "n131-earlier-read-kept";
@@ -22,11 +23,15 @@ static const struct { const char *name, *members, *read, *write, *place; int pla
     {"[3][7], in one row", "T v[3][7];", "a.v[1][2]", "a.v[1][(e) % 7]", "a.v[(g) / 7][(g) % 7]", 21, 9, 7, 7, 1},
     {"[3][7], in one column", "T v[3][7];", "a.v[1][2]", "a.v[(e) % 3][2]", "a.v[(g) / 7][(g) % 7]", 21, 9, 2, 3, 7},
     {"of structs", "struct { T p, q; } s[5];", "a.s[1].p", "a.s[(e) % 4].p", "a.s[g].p", 5, 1, 0, 4, 1},
-    {"beside another", "T u[3]; T v[6];", "a.v[0]", "a.v[(e) % 4]", "a.v[g]", 6, 0, 0, 4, 1}};
+    {"beside another", "T u[3]; T v[6];", "a.v[0]", "a.v[(e) % 4]", "a.v[g]", 6, 0, 0, 4, 1},
+    {"of atomics", "atomic_uint v[6];", "atomic_load_explicit(&a.v[0], memory_order_relaxed)", "slot(&a.v[(e) % 4])", "slot(&a.v[g])", 6, 0, 0, 4, 1}};  // uint only
 static const struct { const char *name, *array; bool draws; } kMemories[] = {
-    {"a buffer", "device A &a = *(device A *)(memory + i * 256);", false}, {"threadgroup memory", "threadgroup A &a = *(threadgroup A *)(mine + l * 256);", false}, {"its own memory", "A a;", false},
-    {"a buffer, in a fragment function", "device A &a = *(device A *)(memory + i * 256);", true}, {"its own memory, in a fragment function", "A a;", true}};
-static const struct { const char *name; uint32_t mask; } kTypes[] = {{"uint", ~0u}, {"ushort", 0xffff}, {"uchar", 0xff}};
+    {"a buffer", "device A &a = *(device A *)(memory + i * 512);", false}, {"threadgroup memory", "threadgroup A &a = *(threadgroup A *)(mine + l * 512);", false}, {"its own memory", "A a;", false},
+    {"a buffer, in a fragment function", "device A &a = *(device A *)(memory + i * 512);", true}, {"its own memory, in a fragment function", "A a;", true}};
+// a vector holds one number in every component; its value takes all of them, which gives that number again
+#define VECTOR "static uint U(T v) { return v.x ^ v.y ^ v.z ^ v.w ^ v.x; }"
+static const struct { const char *name, *value; uint32_t mask; } kTypes[] = {{"uint", "#define U(v) uint(v)", ~0u}, {"ushort", "#define U(v) uint(v)", 0xffff}, {"uchar", "#define U(v) uint(v)", 0xff},
+    {"uint4", VECTOR, ~0u}, {"ushort4", VECTOR, 0xffff}};
 #define COUNT(list) ((int)(sizeof(list) / sizeof *(list)))
 enum { Threads = 64, Values = 6, Given = 512 };
 
@@ -51,7 +56,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     uint32_t state = 7920;
     for (int k = 0; k < Given; k++) { state = state * 1664525u + 1013904223u; in[k] = state ^ state >> 13; if ((state >> 20) % 3 == 0) in[k] %= 200; }
     id<MTLCommandQueue> queue = [dev newCommandQueue];
-    id<MTLBuffer> given = [dev newBufferWithBytes:in length:sizeof in options:0], out = [dev newBufferWithLength:Threads * Values * 4 options:0], memory = [dev newBufferWithLength:Threads * 256 options:0];
+    id<MTLBuffer> given = [dev newBufferWithBytes:in length:sizeof in options:0], out = [dev newBufferWithLength:Threads * Values * 4 options:0], memory = [dev newBufferWithLength:Threads * 512 options:0];
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:Threads height:1 mipmapped:NO];
     td.usage = MTLTextureUsageRenderTarget;
     td.storageMode = MTLStorageModePrivate;
@@ -60,10 +65,13 @@ int main(int argc, char **argv) { @autoreleasepool {
     int cases = 0, wrong = 0;
     NSMutableString *first = [NSMutableString string];
     for (int t = 0; t < COUNT(kTypes); t++) for (int s = 0; s < COUNT(kArrays); s++) {
+        const bool atomics = s == COUNT(kArrays) - 1;
+        if (atomics && t) continue;
         // one library for each type and array: R, W, P and T are macros in it
-        NSMutableString *text = [NSMutableString stringWithFormat:@"%@#include <metal_stdlib>\nusing namespace metal;\n#define T %s\n#define U(v) uint(v)\n#define R %s\n#define W(e) %s\n#define P(g) %s\n"
-            "struct A { %s };\nvertex float4 corner(uint n [[vertex_id]]) { return float4(n == 1 ? 3 : -1, n == 2 ? 3 : -1, 0, 1); }\n", reproUniqueComment(), kTypes[t].name, kArrays[s].read, kArrays[s].write, kArrays[s].place, kArrays[s].members];
-        for (int m = 0; m < COUNT(kMemories); m++) for (int w = 0; w < COUNT(kWays); w++) {
+        NSMutableString *text = [NSMutableString stringWithFormat:@"%@#include <metal_stdlib>\nusing namespace metal;\n#define T %s\n%s\n#define R %s\n#define W(e) %s\n#define P(g) %s\n"
+            "template <typename P> struct Slot { P p; void operator=(uint v) { atomic_store_explicit(p, v, memory_order_relaxed); } };\ntemplate <typename P> static Slot<P> slot(P p) { return {p}; }\n"
+            "struct A { %s };\nvertex float4 corner(uint n [[vertex_id]]) { return float4(n == 1 ? 3 : -1, n == 2 ? 3 : -1, 0, 1); }\n", reproUniqueComment(), kTypes[t].name, kTypes[t].value, kArrays[s].read, kArrays[s].write, kArrays[s].place, kArrays[s].members];
+        for (int m = 0; m < (atomics ? 2 : COUNT(kMemories)); m++) for (int w = 0; w < COUNT(kWays); w++) {  // atomics: a buffer and threadgroup memory
             [text appendFormat:kMemories[m].draws ? @"fragment void f%d_%d(float4 at [[position]], " : @"kernel void f%d_%d(uint i [[thread_position_in_grid]], uint l [[thread_position_in_threadgroup]], threadgroup uchar *mine [[threadgroup(0)]], ", m, w];
             [text appendFormat:@"const device uint *in [[buffer(0)]], device uint *out [[buffer(1)]], device uchar *memory [[buffer(2)]]) { %s %s uint x = in[i], y = in[i + 64], z = in[i * 3 + 100];\n"
                 "for (uint g = 0; g < %d; g++) { const uint h = (g + y %% 1000) %% %d; P(h) = T(in[(i * 13 + g) %% %d]); }\n%s\nconst uint values[%d] = {first, x, y, z, U(R), q}; for (uint v = 0; v < %d; v++) out[i * %d + v] = values[v]; }\n",
@@ -73,7 +81,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         if (!library) return FAIL(bug, "%s: %s", name, error.localizedDescription.UTF8String);
         for (int m = 0; m < COUNT(kMemories); m++) for (int w = 0; w < COUNT(kWays); w++) {
             const bool draws = kMemories[m].draws;
-            if (draws && t != 1) continue;
+            if ((draws && t != 1) || (atomics && m > 1)) continue;
             NSString *const what = [NSString stringWithFormat:@"%s %s in %s, %s", kTypes[t].name, kArrays[s].name, kMemories[m].name, kWays[w].name];
             id<MTLFunction> function = [library newFunctionWithName:[NSString stringWithFormat:@"f%d_%d", m, w]];
             id<MTLComputePipelineState> kernel = nil;
@@ -104,7 +112,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             } else {
                 id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
                 [e setComputePipelineState:kernel];
-                [e setBuffer:given offset:0 atIndex:0]; [e setBuffer:out offset:0 atIndex:1]; [e setBuffer:memory offset:0 atIndex:2]; [e setThreadgroupMemoryLength:16 * 256 atIndex:0];
+                [e setBuffer:given offset:0 atIndex:0]; [e setBuffer:out offset:0 atIndex:1]; [e setBuffer:memory offset:0 atIndex:2]; [e setThreadgroupMemoryLength:16 * 512 atIndex:0];
                 [e dispatchThreadgroups:MTLSizeMake(Threads / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
                 [e endEncoding];
             }
