@@ -5747,7 +5747,7 @@ static unsigned splitUnalignedWords(LLVMModuleRef module, Gen &g) {
 }
 
 // The back end keeps the value of a read and a later read of the same place, in a loop that also writes, in one register, although the write can be to that place:
-// the earlier value then changes with the later read. It happens where the loop can end early, in a buffer, in threadgroup memory and in a thread's own arrays. A
+// the earlier value then changes with the later read. Mostly where the loop can end early; in a buffer, in threadgroup memory and in a thread's own arrays. A
 // volatile read gets a register of its own and is the same instruction, so the earlier read, which the loop doesn't repeat, is made volatile. In an own array only if
 // the loop writes that array at a computed place: a volatile read keeps an array out of registers, and so does such a write. (fixPrivateConstantLoads has done the
 // one-dimensional arrays of functions that know their position.) NVAIR_EARLIER_READ_FIX. (n131)
