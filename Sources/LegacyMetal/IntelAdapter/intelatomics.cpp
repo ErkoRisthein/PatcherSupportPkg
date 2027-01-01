@@ -9092,44 +9092,65 @@ static unsigned splitBufferChoices(LLVMModuleRef module) {
 // ---- buffer pointers compared ---------------------------------------------------------------------------------------
 // In vertex and fragment functions every buffer has the address 0 for the plugin: it crashed where a shader asks if a pointer is null, and took any two buffers
 // for the same one (i167). The buffers' numbers are compared, and where in them the pointers are. Whether the app has set a buffer can't be known there:
-// one that the function takes counts as set.
-static bool comparesBuffers(LLVMValueRef inst) {
-    if (!LLVMIsAICmpInst(inst) || !choices::isBufferPointer(LLVMGetOperand(inst, 0))) return false;
-    if (LLVMGetICmpPredicate(inst) != kICmpEQ && LLVMGetICmpPredicate(inst) != kICmpNE) return false;
-    std::set<LLVMValueRef> buffers;
-    bool hasNull = false;
-    for (int k = 0; k < 2; k++) {
-        const std::vector<LLVMValueRef> found = choices::buffersOf(LLVMGetOperand(inst, k));
-        hasNull = hasNull || LLVMIsNull(LLVMGetOperand(inst, k));
-        if (found.empty() && !LLVMIsNull(LLVMGetOperand(inst, k))) return false;
-        buffers.insert(found.begin(), found.end());
+// one that the function takes counts as set. Kernels have the addresses, but a null that was chosen wasn't null for them: there the chosen buffer is asked.
+class BufferCompares {
+public:
+    BufferCompares(LLVMBuilderRef builder, LLVMTargetDataRef layout, LLVMValueRef function, bool hasAddresses)
+        : b(builder), function(builder, function), offsets(builder, layout, LLVMGetTypeContext(LLVMTypeOf(function))), hasAddresses(hasAddresses) {}
+    bool isWrong(LLVMValueRef inst) const {
+        if (!LLVMIsAICmpInst(inst) || !choices::isBufferPointer(LLVMGetOperand(inst, 0))) return false;
+        if (LLVMGetICmpPredicate(inst) != kICmpEQ && LLVMGetICmpPredicate(inst) != kICmpNE) return false;
+        LLVMValueRef first = LLVMGetOperand(inst, 0), second = LLVMGetOperand(inst, 1);
+        if (LLVMIsNull(first)) std::swap(first, second);
+        std::vector<LLVMValueRef> buffers = choices::buffersOf(first), others = choices::buffersOf(second);
+        if (buffers.empty() || (others.empty() && !LLVMIsNull(second))) return false;
+        if (hasAddresses) return LLVMIsNull(second) && choices::canBeNull(first);
+        return LLVMIsNull(second) || buffers.size() > 1 || buffers != others;
     }
-    return hasNull || buffers.size() > 1;
-}
+    void correct(LLVMValueRef compare) {
+        LLVMValueRef first = LLVMGetOperand(compare, 0), second = LLVMGetOperand(compare, 1);
+        if (LLVMIsNull(first)) std::swap(first, second);
+        LLVMValueRef isSame = LLVMIsNull(second) ? isNull(compare, first) : isSamePlace(compare, first, second);
+        LLVMReplaceAllUsesWith(compare, LLVMGetICmpPredicate(compare) == kICmpEQ ? isSame : LLVMBuildNot(b, isSame, ""));
+        LLVMInstructionEraseFromParent(compare);
+    }
+
+private:
+    LLVMBuilderRef b;
+    choices::Function function;
+    choices::Offsets offsets;
+    bool hasAddresses;
+
+    LLVMValueRef isNull(LLVMValueRef compare, LLVMValueRef pointer) {
+        LLVMValueRef number = function.chosen(pointer), nowhere = function.chosen(LLVMConstNull(LLVMTypeOf(pointer)));
+        LLVMPositionBuilderBefore(b, compare);
+        LLVMValueRef result = LLVMBuildICmp(b, kICmpEQ, number, nowhere, "");
+        if (!hasAddresses) return result;
+        for (LLVMValueRef buffer : choices::buffersOf(pointer)) {
+            LLVMValueRef isMissing = LLVMBuildICmp(b, kICmpEQ, buffer, LLVMConstNull(LLVMTypeOf(buffer)), "");
+            result = LLVMBuildOr(b, result, LLVMBuildAnd(b, LLVMBuildICmp(b, kICmpEQ, number, function.chosen(buffer), ""), isMissing, ""), "");
+        }
+        return result;
+    }
+    LLVMValueRef isSamePlace(LLVMValueRef compare, LLVMValueRef first, LLVMValueRef second) {
+        LLVMValueRef numbers[2] = {function.chosen(first), function.chosen(second)}, places[2] = {offsets.bytesInto(first), offsets.bytesInto(second)};
+        LLVMPositionBuilderBefore(b, compare);
+        return LLVMBuildAnd(b, LLVMBuildICmp(b, kICmpEQ, numbers[0], numbers[1], ""), LLVMBuildICmp(b, kICmpEQ, places[0], places[1], ""), "");
+    }
+};
 static unsigned compareBufferNumbers(LLVMModuleRef module) {
     const char *dataLayout = LLVMGetDataLayoutStr(module);
     if (disabled("INTEL_BUFFER_COMPARE_FIX") || !dataLayout) return 0;
-    LLVMContextRef context = LLVMGetModuleContext(module);
-    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
     LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
     unsigned fixed = 0;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
-        if (!LLVMGetFirstBasicBlock(f) || kernelOnly(module, f)) continue;
-        std::vector<LLVMValueRef> compares;
-        eachInstruction(f, [&](LLVMValueRef inst) { if (comparesBuffers(inst)) compares.push_back(inst); });
-        choices::Function function(b, f);
-        choices::Offsets offsets(b, layout, context);
-        for (LLVMValueRef compare : compares) {
-            LLVMValueRef numbers[2], places[2];
-            for (int k = 0; k < 2; k++) numbers[k] = function.chosen(LLVMGetOperand(compare, k)), places[k] = offsets.bytesInto(LLVMGetOperand(compare, k));
-            LLVMPositionBuilderBefore(b, compare);
-            LLVMValueRef isSame = LLVMBuildICmp(b, kICmpEQ, numbers[0], numbers[1], "");
-            const bool hasNull = LLVMIsNull(LLVMGetOperand(compare, 0)) || LLVMIsNull(LLVMGetOperand(compare, 1));
-            if (!hasNull) isSame = LLVMBuildAnd(b, isSame, LLVMBuildICmp(b, kICmpEQ, places[0], places[1], ""), "");
-            LLVMReplaceAllUsesWith(compare, LLVMGetICmpPredicate(compare) == kICmpEQ ? isSame : LLVMBuildNot(b, isSame, ""));
-            LLVMInstructionEraseFromParent(compare);
-            fixed++;
-        }
+        if (!LLVMGetFirstBasicBlock(f)) continue;
+        BufferCompares compares(b, layout, f, kernelOnly(module, f));
+        std::vector<LLVMValueRef> wrong;
+        eachInstruction(f, [&](LLVMValueRef inst) { if (compares.isWrong(inst)) wrong.push_back(inst); });
+        for (LLVMValueRef compare : wrong) compares.correct(compare);
+        fixed += wrong.size();
     }
     LLVMDisposeTargetData(layout);
     LLVMDisposeBuilder(b);
@@ -12095,7 +12116,7 @@ static const ModuleFix kModuleFixes[] = {
     {inlineBufferCallees, "%u function(s) that are passed different buffers inlined"},  // before the next, for the branches this brings together
     {flattenBranchChains, "%u short branch(es) folded into selects"},
     {selectBufferIndices, "%u select(s) of pointers into one buffer turned into a selected index or loads of both fields"},  // after flattenBranchChains, whose selects can pick pointers
-    {compareBufferNumbers, "%u compare(s) of buffer pointers in a vertex/fragment function done with the buffers' numbers"},  // before the split, as the choices are still there
+    {compareBufferNumbers, "%u compare(s) of buffer pointers done with the buffers' numbers"},  // before the split, as the choices are still there
     {splitBufferChoices, "%u access(es) through a pointer chosen between buffers done per buffer"},  // after the two rewrites above, which make and remove such selects
     {chooseBufferOffsets, "%u access(es) in a kernel through a pointer selected within a buffer done at a selected offset"},  // after the split, which leaves such pointers
     {accessesToPickedElements, "%u call(s) with a writable, multisampled or patch texture or a sampler that a variable picks from an array done with a branch for each"},  // after the loads at a chosen index
