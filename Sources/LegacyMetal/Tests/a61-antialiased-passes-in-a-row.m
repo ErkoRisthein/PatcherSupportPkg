@@ -3,7 +3,7 @@
 // drew over a part of a tile, the tile's other samples went back to the color of the last clear. With OCLP 3.0.0 alone only on macOS 13 and 14:
 // on 15 and 26 its driver doesn't compress such textures. Cured by BronzeCompat.m (item 24); AMD_BRONZE_RESOLVES=0 shows the fault.
 // Each case clears or draws a texture in a first pass, loads and draws it in a second one, and reads the samples or the resolved texture.
-// Runs on AMD only, ANY_GPU=1 runs it elsewhere too. ALL=1 lists every wrong case, SHOW=1 each one beforehand.
+// Runs on AMD and NVIDIA, ANY_GPU=1 runs it elsewhere too. ALL=1 lists every wrong case, SHOW=1 each one beforehand.
 // ONLY_RESOLVED=1 leaves out the shaders that read samples: with OCLP 3.0.0's own files they can hang GCN 1 GPUs.
 // Argument: GPU name (default: AMD).
 #import "repro.h"
@@ -12,6 +12,9 @@ static const struct { MTLPixelFormat format; const char *name; int channels; flo
     {MTLPixelFormatR8Unorm, "R8Unorm", 1, 0.006f}, {MTLPixelFormatRGBA8Unorm, "RGBA8Unorm", 4, 0.006f}, {MTLPixelFormatRGBA8Unorm_sRGB, "RGBA8Unorm_sRGB", 4, 0.006f},
     {MTLPixelFormatRGB10A2Unorm, "RGB10A2Unorm", 3, 0.0015f}, {MTLPixelFormatRGBA16Float, "RGBA16Float", 4, 0.0005f}, {MTLPixelFormatRG32Float, "RG32Float", 2, 0.0005f},
     {MTLPixelFormatRGBA32Float, "RGBA32Float", 4, 0.0005f}, {MTLPixelFormatDepth32Float, "Depth32Float", 1, 0}};
+// NVIDIA's driver resolves 8 samples with filtered reads at coordinates that round: two of a pixel's samples can count 1/512 too little each, and two of its
+// neighbors' 1/512 instead of nothing. With colors from 0 to 1 that's up to 1/256 (a known limit in FIXES.md); 2 and 4 samples are averaged exactly.
+static const float kRoundedAverage = 0.004f;
 static const struct { uint32_t width, height; } kSizes[] = {{9, 11}, {4, 188}, {100, 70}};
 typedef enum { kSamplesInFragment, kSamplesInKernel, kResolvedInFragment, kResolvedInKernel, kResolvedCopied, kReaders } Reader;
 static const char *const kReaderNames[] = {"samples in a fragment function", "samples in a kernel", "resolved texture in a fragment function", "resolved texture in a kernel", "copy of the resolved texture"};
@@ -150,6 +153,8 @@ static int wrongIn(Way way, NSString **first) {
 
     int wrong = 0;
     const float (*found)[4] = out.contents;
+    const BOOL isRounded = n == 8 && !readsSamples && !isDepth && [device.name containsString:@"NVIDIA"];
+    const float tolerance = isRounded ? kRoundedAverage : kFormats[way.format].tolerance;
     for (uint32_t y = 0; y < h; y++) for (uint32_t x = 0; x < across; x++) {
         BOOL same = YES;
         float want[4] = {0, 0, 0, 1};
@@ -157,7 +162,7 @@ static int wrongIn(Way way, NSString **first) {
             if (readsSamples) want[c] = model[y * w * n + x][c];
             else if (isDepth) want[c] = model[(y * w + x) * n][c];  // the first sample, Metal's default
             else { want[c] = 0; for (uint32_t s = 0; s < n; s++) want[c] += model[(y * w + x) * n + s][c] / n; }
-            same &= fabsf(found[y * row + x][c] - want[c]) <= kFormats[way.format].tolerance;
+            same &= fabsf(found[y * row + x][c] - want[c]) <= tolerance;
         }
         if (same || wrong++) continue;
         const float *f = found[y * row + x];
@@ -178,7 +183,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     device = reproDevice(argc, argv, "AMD");
     if (!device) return SKIP(test, "no such GPU");
     const char *name = device.name.UTF8String;
-    if (![device.name containsString:@"AMD"] && !getenv("ANY_GPU")) return SKIP(test, "%s: only for AMD", name);
+    if (![device.name containsString:@"AMD"] && ![device.name containsString:@"NVIDIA"] && !getenv("ANY_GPU")) return SKIP(test, "%s: only for AMD and NVIDIA", name);
     NSError *error = nil;
     library = [device newLibraryWithSource:kShaders options:nil error:&error];
     if (!library) return FAIL(test, "%s: %s", name, error.localizedDescription.UTF8String);
