@@ -1,4 +1,4 @@
-"""fix_bronze_driver.py <AMDMTLBronzeDriver>: four fixes to the 12.5 Bronze driver, in place.
+"""fix_bronze_driver.py <AMDMTLBronzeDriver>: five fixes to the 12.5 Bronze driver, in place.
 
 1. Reversed viewport depth ranges (n21). amdMtlBronzeSetViewports (BronzeRenderCmdEncoderMembersRec *, const MTLViewport *,
 unsigned) sets the depth scale to zfar - znear and the offset to znear, which also works for a reversed range (znear >
@@ -59,9 +59,23 @@ shaders that read a view of layer 2 looked the samples up in layer 0. Now it tak
     movl     $0x3ffe000, %eax                      movl     $0x3ffffff, %eax
     andl     0x14(%r15), %eax                      andl     0x14(%r15), %eax
 
-Each function is found through the symbol table and its old bytes must appear exactly once inside it; a file that already
-has the new bytes is refused. Run before signing (build.sh signs the driver afterwards).
+5. Constants of the command buffer before (a52). The GPU reads constants through a cache of their own, and a render pass doesn't clear it, neither at its
+start nor at its end. When a command buffer began right after the one before had finished, its fragment functions got that one's constants from the
+same address, 1 in about 1,000 (compute and blit passes do clear it). amdMtlSurfSyncMgrNotifyBeginRenderEncoder sends a command that clears other
+caches (SURFACE_SYNC), and amdMtlSurfSyncMgrNotifyEndRenderEncoder makes that and the event after it one NOP if the pass didn't need them. Now the
+command clears the constants, too (bit 27, SH_KCACHE_ACTION_ENA), and if nothing else is needed, it stays for them alone and only the event becomes a
+NOP. The room comes from the code that made the NOP longer for the markers of a GPU trace; with a trace running, the command now stays as it is:
+
+    cmpq     $0, (%r14); je <end>                  movq     (%r14), %rax; testq %rax, %rax; je <end>
+    movq     0x70(%rbx), %rax                      cmpl     $0xc0034300, (%rax); jne 1f
+    movl     $0xc0051000, %ebx                     movl     $0x88000000, 4(%rax)
+    testq    %rax, %rax; je ...                    movl     $0xc0001000, 0x14(%rax)
+    ...                                            1: movq  $0, (%r14); jmp <end>
+
+Each function is found through the symbol table and its old bytes must appear exactly once inside it ("??": any byte, for addresses); a file that
+already has the new bytes is refused. Run before signing (build.sh signs the driver afterwards).
 """
+import re
 import struct
 import sys
 
@@ -69,6 +83,8 @@ SET_VIEWPORTS = b"__ZL24amdMtlBronzeSetViewportsP32BronzeRenderCmdEncoderMembers
 INIT_HW_CTX = b"__Z38amdMtlBronzeInitRenderEncoderHwCtxRegsP31BronzeRenderEncoderHwCtxRegsRecjjPK21Bronze_DeviceSettingsPK15BronzeHwInfoRec"
 BASE_ARRAY_MODE = b"__ZL35amdBronzeMtlAddrLibGetBaseArrayModePK18ati_si_format_infoPK27MTLTextureDescriptorPrivatePK15BronzeHwInfoRec"
 TEXTURE_POST_INIT = b"__ZL33amdMtlBronzeTextureCommonPostInitP16BronzeMtlTexturey"
+BEGIN_RENDER_ENCODER = b"__Z41amdMtlSurfSyncMgrNotifyBeginRenderEncoderP20BronzeSurfSyncMgrRecbP19BronzeCmdBufInfoRec"
+END_RENDER_ENCODER = b"__Z39amdMtlSurfSyncMgrNotifyEndRenderEncoderP20BronzeSurfSyncMgrRecP19BronzeCmdBufInfoRec"
 FIXES = [  # function, old bytes, new bytes, what
     (SET_VIEWPORTS,
      "0f57e4 f20f5a640620 f3420f11a4e3f0030000 0f57c9 f20f5a4c0628 f3420f118ce3f4030000",
@@ -87,8 +103,18 @@ FIXES = [  # function, old bytes, new bytes, what
      "a8c0 756e 89c1 c1e90e 80e107 4c8b4610 4c8b4e18 49d3e8 89c1 c1e911 80e107 49d3e9",
      "depth and stencil 2D tiled at every size"),
     (TEXTURE_POST_INIT, "b800e0ff03 41234714", "b8ffffff03 41234714", "FMASK of views starts at their first layer"),
+    (BEGIN_RENDER_ENCODER, "c703004303c0 c1e012 0dc07f8086", "c703004303c0 c1e012 0dc07f808e", "render passes clear the constant cache"),
+    (END_RENDER_ENCODER,
+     "49833e00 7472 488b4370 bb001005c0 4885c0 744f 488d0d???????? 488b09 488b7c0120 e8????????",
+     "498b06 4885c0 7470 8138004303c0 750e c7400400000088 c74014001000c0 49c70600000000 eb51 90",
+     "and do so when they need nothing else"),
 ]
 LC_SEGMENT_64, LC_SYMTAB, MH_MAGIC_64, CPU_TYPE_X86_64 = 0x19, 0x2, 0xFEEDFACF, 0x01000007
+
+
+def pattern_of(code):  # "??" stands for any byte
+    pairs = re.findall("..", code.replace(" ", ""))
+    return len(pairs), re.compile(b"".join(b"." if pair == "??" else re.escape(bytes.fromhex(pair)) for pair in pairs), re.DOTALL)
 
 
 def main():
@@ -112,20 +138,22 @@ def main():
     syms = [(data[stroff + s[0]:data.index(b"\0", stroff + s[0])], s[4]) for s in syms if s[1] & 0x0E == 0x0E]
     starts = sorted(value for _, value in syms)
     for symbol, old, new, what in FIXES:
-        old, new = bytes.fromhex(old.replace(" ", "")), bytes.fromhex(new.replace(" ", ""))
-        assert len(old) == len(new)
+        size, old = pattern_of(old)
+        new = bytes.fromhex(new.replace(" ", ""))
+        assert size == len(new)
         func = next((value for name, value in syms if name == symbol), None)
         if func is None:
             sys.exit("%s not in the symbol table" % symbol.decode())
         end = next((s for s in starts if s > func), func + 0x1000)
         lo, hi = func - text[0] + text[2], end - text[0] + text[2]
         body = bytes(data[lo:hi])
-        if body.count(new) and not body.count(old):
+        places = [found.start() for found in old.finditer(body)]
+        if body.count(new) and not places:
             sys.exit("already patched (%s)" % what)
-        if body.count(old) != 1:
-            sys.exit("%s: expected the old bytes once in %s, found %d" % (what, symbol.decode(), body.count(old)))
-        at = lo + body.index(old)
-        data[at:at + len(old)] = new
+        if len(places) != 1:
+            sys.exit("%s: expected the old bytes once in %s, found %d" % (what, symbol.decode(), len(places)))
+        at = lo + places[0]
+        data[at:at + size] = new
         print("AMDMTLBronzeDriver: %s at %#x" % (what, text[0] + at - text[2]))
     open(path, "wb").write(data)
 
