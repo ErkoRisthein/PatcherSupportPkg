@@ -1,6 +1,8 @@
 // colorfuzz <first seed> <last seed> [GPU name]: random clears, drawings, uploads, copies, shader writes, resolves and reads of two color
 // textures, checked against a model kept by the CPU. Prints a line for each check: seed.number, texture | how it was read: right, or what is
 // wrong. Compare two builds with depthfuzz-compare.py, which lists what only the second gets wrong. Seeds always give the same steps.
+// An app has to synchronize a managed texture that the GPU has changed before the CPU writes a part of it: otherwise the drivers for AMD and Kepler
+// upload the CPU's old copy of the whole texture. UNSYNCED=1 leaves that out.
 // SHOW=1 prints the steps, ONLY=<text> keeps to seeds whose textures' descriptions contain it. Covered: 45 formats; 2D, arrays, cubes, 3D and 4x and 8x
 // antialiased; memory of their own, of heaps, IOSurfaces and buffers; passes with two targets, with several layers, with only some channels
 // written, through views and with resolves; copies of parts, of several slices and levels; reads and sampling, directly and through views.
@@ -79,7 +81,7 @@ static id<MTLCommandQueue> queue;
 static id<MTLCommandBuffer> commands;
 static NSMutableArray<id<MTLCommandBuffer>> *committed;
 static NSMutableArray<Check *> *checks;
-static BOOL showsSteps;
+static BOOL showsSteps, skipsSync;
 static NSMutableDictionary *made;  // libraries and pipelines by key
 
 static uint32_t below(uint32_t n) { randomState = randomState * 1664525u + 1013904223u; return (randomState >> 8) % n; }
@@ -414,6 +416,11 @@ static NSData *someTexels(Texture *t, Region r, NSUInteger bytesPerRow, NSUInteg
 }
 static MTLOrigin originOf(const Texture *t, Region r) { return MTLOriginMake(r.x, r.y, t->shape == k3D ? r.slice : 0); }
 static NSUInteger arraySliceOf(const Texture *t, Region r) { return t->shape == k3D ? 0 : r.slice; }
+static void synchronizeWithCPU(id<MTLTexture> managed) {
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    [blit synchronizeResource:managed];
+    [blit endEncoding];
+}
 static void upload(Texture *t) {
     if (t->shape == kMultisampled) return;
     Region r = somePart(t, chance(40));
@@ -424,6 +431,7 @@ static void upload(Texture *t) {
     NSData *texels = someTexels(t, r, row, image);
     step(@"%s %@, %lu bytes per row", byCPU ? "replaceRegion" : "upload", describe(t, r), row);
     if (byCPU) {
+        if (!skipsSync) synchronizeWithCPU(t->texture);
         commit(YES);
         [t->texture replaceRegion:(MTLRegion){originOf(t, r), MTLSizeMake(r.w, r.h, r.slices)} mipmapLevel:r.level slice:arraySliceOf(t, r) withBytes:texels.bytes bytesPerRow:row
                     bytesPerImage:t->shape == k3D ? image : 0];
@@ -677,7 +685,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     device = reproDevice(argc - 2, argv + 2, "Intel");
     if (!device) return printf("no such GPU\n"), 77;
     setvbuf(stdout, NULL, _IOLBF, 0);
-    queue = [device newCommandQueue], made = [NSMutableDictionary dictionary], showsSteps = getenv("SHOW") != NULL;
+    queue = [device newCommandQueue], made = [NSMutableDictionary dictionary], showsSteps = getenv("SHOW") != NULL, skipsSync = getenv("UNSYNCED") != NULL;
     for (uint32_t seed = strtoul(argv[1], NULL, 10); seed <= strtoul(argv[2], NULL, 10); seed++) @autoreleasepool { run(seed); }
     return 0;
 }}
