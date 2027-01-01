@@ -4096,7 +4096,7 @@ static unsigned ivbArgumentBufferOffsets(LLVMModuleRef module) {
 // stores; a handle loaded through a pointer that was stored to memory and loaded back at a run-time index (ANGLE's
 // sampler arrays in loops) crashed the compiler service (a05). Such a load becomes `load &a[idx]`, idx a select over the
 // candidate addresses: only integers are selected, never a handle (the pass gives each value one binding).
-enum { kTypeKindStruct = 10, kTypeKindArray = 11, kTypeKindPointer = 12, kByValAttribute = 1 << 7, kICmpEQ = 32 };
+enum { kTypeKindStruct = 10, kTypeKindArray = 11, kTypeKindPointer = 12, kByValAttribute = 1 << 7, kICmpEQ = 32, kICmpNE = 33 };
 
 static bool isHandleType(LLVMTypeRef type) {
     if (LLVMGetTypeKind(type) != kTypeKindPointer) return false;
@@ -8791,6 +8791,22 @@ public:
         else splitAccess(access, operand, buffers);
     }
     LLVMValueRef number(LLVMValueRef buffer) { return LLVMConstInt(i32, numbers.emplace(buffer, (unsigned)numbers.size()).first->second, false); }
+    // The number of the buffer `pointer` points into
+    LLVMValueRef chosen(LLVMValueRef pointer) {
+        if (LLVMIsUndef(pointer)) return LLVMGetUndef(i32);
+        if (LLVMIsNull(pointer)) return LLVMConstInt(i32, ~0u, false);
+        if (isStep(pointer)) return chosen(LLVMGetOperand(pointer, 0));
+        if (!isChoice(pointer)) return number(pointer);
+        auto known = chosenOf.find(pointer);
+        if (known != chosenOf.end()) return known->second;
+        if (LLVMIsASelectInst(pointer)) {
+            LLVMValueRef first = chosen(LLVMGetOperand(pointer, 1)), second = chosen(LLVMGetOperand(pointer, 2));
+            return chosenOf[pointer] = selectLike(pointer, first, second);
+        }
+        LLVMValueRef phi = chosenOf[pointer] = phiLike(pointer, i32);  // known before its sources: a loop's lead back here
+        fillLike(pointer, phi, [&](LLVMValueRef source) { return chosen(source); });
+        return phi;
+    }
     // Does `access` once for each buffer, with the pointer that pointerFor(buffer) gives, where `which` is that buffer's number
     template <typename PointerFor>
     void splitAmong(LLVMValueRef access, unsigned operand, LLVMValueRef which, const std::vector<LLVMValueRef> &buffers, PointerFor pointerFor) {
@@ -8842,21 +8858,6 @@ private:
     LLVMValueRef selectLike(LLVMValueRef select, LLVMValueRef first, LLVMValueRef second) {
         LLVMPositionBuilderBefore(b, select);
         return LLVMBuildSelect(b, LLVMGetOperand(select, 0), first, second, "");
-    }
-    // The number of the buffer `pointer` points into
-    LLVMValueRef chosen(LLVMValueRef pointer) {
-        if (pointsNowhere(pointer)) return LLVMGetUndef(i32);
-        if (isStep(pointer)) return chosen(LLVMGetOperand(pointer, 0));
-        if (!isChoice(pointer)) return number(pointer);
-        auto known = chosenOf.find(pointer);
-        if (known != chosenOf.end()) return known->second;
-        if (LLVMIsASelectInst(pointer)) {
-            LLVMValueRef first = chosen(LLVMGetOperand(pointer, 1)), second = chosen(LLVMGetOperand(pointer, 2));
-            return chosenOf[pointer] = selectLike(pointer, first, second);
-        }
-        LLVMValueRef phi = chosenOf[pointer] = phiLike(pointer, i32);  // known before its sources: a loop's lead back here
-        fillLike(pointer, phi, [&](LLVMValueRef source) { return chosen(source); });
-        return phi;
     }
     LLVMValueRef startOf(LLVMValueRef buffer, LLVMTypeRef type) {
         if (LLVMTypeOf(buffer) == type) return buffer;
@@ -9034,13 +9035,25 @@ static void eachAccess(LLVMValueRef f, Visit visit) {
             }
         }
 }
-// f's accesses through pointers chosen between buffers; of a call with several such pointers only the first
-static std::vector<Access> accessesOf(LLVMValueRef f) {
+static bool canBeNull(LLVMValueRef pointer) {
+    std::vector<LLVMValueRef> open = {pointer};
+    std::set<LLVMValueRef> seen;
+    while (!open.empty()) {
+        LLVMValueRef v = open.back();
+        open.pop_back();
+        if (LLVMIsNull(v)) return true;
+        if (seen.insert(v).second && (isChoice(v) || isStep(v))) eachSource(v, [&](LLVMValueRef source) { open.push_back(source); });
+    }
+    return false;
+}
+// f's accesses through pointers chosen between buffers, or between one and null where the plugin has no addresses; of a call with several such pointers
+// only the first
+static std::vector<Access> accessesOf(LLVMValueRef f, bool hasAddresses) {
     std::vector<Access> accesses;
     eachAccess(f, [&](LLVMValueRef inst, unsigned operand, LLVMValueRef pointer) {
         if (!accesses.empty() && accesses.back().inst == inst) return;
         std::vector<LLVMValueRef> buffers = buffersOf(pointer);
-        if (buffers.size() > 1) accesses.push_back({inst, operand, buffers});
+        if (buffers.size() > 1 || (buffers.size() == 1 && !hasAddresses && canBeNull(pointer))) accesses.push_back({inst, operand, buffers});
     });
     return accesses;
 }
@@ -9068,10 +9081,58 @@ static unsigned splitBufferChoices(LLVMModuleRef module) {
         if (!LLVMGetFirstBasicBlock(f) || !choices::choosesPointers(f)) continue;
         if (!b) b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
         choices::Function function(b, f);
-        for (auto accesses = choices::accessesOf(f); !accesses.empty(); accesses = choices::accessesOf(f))
+        const bool hasAddresses = kernelOnly(module, f);
+        for (auto accesses = choices::accessesOf(f, hasAddresses); !accesses.empty(); accesses = choices::accessesOf(f, hasAddresses))
             for (const choices::Access &access : accesses) function.split(access.inst, access.operand, access.buffers), fixed++;
     }
     if (b) LLVMDisposeBuilder(b);
+    return fixed;
+}
+
+// ---- buffer pointers compared ---------------------------------------------------------------------------------------
+// In vertex and fragment functions every buffer has the address 0 for the plugin: it crashed where a shader asks if a pointer is null, and took any two buffers
+// for the same one (i167). The buffers' numbers are compared, and where in them the pointers are. Whether the app has set a buffer can't be known there:
+// one that the function takes counts as set.
+static bool comparesBuffers(LLVMValueRef inst) {
+    if (!LLVMIsAICmpInst(inst) || !choices::isBufferPointer(LLVMGetOperand(inst, 0))) return false;
+    if (LLVMGetICmpPredicate(inst) != kICmpEQ && LLVMGetICmpPredicate(inst) != kICmpNE) return false;
+    std::set<LLVMValueRef> buffers;
+    bool hasNull = false;
+    for (int k = 0; k < 2; k++) {
+        const std::vector<LLVMValueRef> found = choices::buffersOf(LLVMGetOperand(inst, k));
+        hasNull = hasNull || LLVMIsNull(LLVMGetOperand(inst, k));
+        if (found.empty() && !LLVMIsNull(LLVMGetOperand(inst, k))) return false;
+        buffers.insert(found.begin(), found.end());
+    }
+    return hasNull || buffers.size() > 1;
+}
+static unsigned compareBufferNumbers(LLVMModuleRef module) {
+    const char *dataLayout = LLVMGetDataLayoutStr(module);
+    if (disabled("INTEL_BUFFER_COMPARE_FIX") || !dataLayout) return 0;
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
+    unsigned fixed = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        if (!LLVMGetFirstBasicBlock(f) || kernelOnly(module, f)) continue;
+        std::vector<LLVMValueRef> compares;
+        eachInstruction(f, [&](LLVMValueRef inst) { if (comparesBuffers(inst)) compares.push_back(inst); });
+        choices::Function function(b, f);
+        choices::Offsets offsets(b, layout, context);
+        for (LLVMValueRef compare : compares) {
+            LLVMValueRef numbers[2], places[2];
+            for (int k = 0; k < 2; k++) numbers[k] = function.chosen(LLVMGetOperand(compare, k)), places[k] = offsets.bytesInto(LLVMGetOperand(compare, k));
+            LLVMPositionBuilderBefore(b, compare);
+            LLVMValueRef isSame = LLVMBuildICmp(b, kICmpEQ, numbers[0], numbers[1], "");
+            const bool hasNull = LLVMIsNull(LLVMGetOperand(compare, 0)) || LLVMIsNull(LLVMGetOperand(compare, 1));
+            if (!hasNull) isSame = LLVMBuildAnd(b, isSame, LLVMBuildICmp(b, kICmpEQ, places[0], places[1], ""), "");
+            LLVMReplaceAllUsesWith(compare, LLVMGetICmpPredicate(compare) == kICmpEQ ? isSame : LLVMBuildNot(b, isSame, ""));
+            LLVMInstructionEraseFromParent(compare);
+            fixed++;
+        }
+    }
+    LLVMDisposeTargetData(layout);
+    LLVMDisposeBuilder(b);
     return fixed;
 }
 
@@ -12027,6 +12088,7 @@ static const ModuleFix kModuleFixes[] = {
     {inlineBufferCallees, "%u function(s) that are passed different buffers inlined"},  // before the next, for the branches this brings together
     {flattenBranchChains, "%u short branch(es) folded into selects"},
     {selectBufferIndices, "%u select(s) of pointers into one buffer turned into a selected index or loads of both fields"},  // after flattenBranchChains, whose selects can pick pointers
+    {compareBufferNumbers, "%u compare(s) of buffer pointers in a vertex/fragment function done with the buffers' numbers"},  // before the split, as the choices are still there
     {splitBufferChoices, "%u access(es) through a pointer chosen between buffers done per buffer"},  // after the two rewrites above, which make and remove such selects
     {chooseBufferOffsets, "%u access(es) in a kernel through a pointer selected within a buffer done at a selected offset"},  // after the split, which leaves such pointers
     {accessesToPickedElements, "%u call(s) with a writable, multisampled or patch texture or a sampler that a variable picks from an array done with a branch for each"},  // after the loads at a chosen index
