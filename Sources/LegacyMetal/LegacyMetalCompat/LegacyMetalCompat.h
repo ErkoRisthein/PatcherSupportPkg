@@ -28,6 +28,7 @@ void installIntelCopies(void);               // IntelCopies.m
 void installIntelSwizzledViews(void);        // IntelSwizzledViews.m
 void installIntelCommandBuffers(void);       // IntelCommandBuffers.m
 void installIntelFrameworks(void);           // IntelFrameworks.m
+void installLevelQueries(void);              // LevelQueries.m
 void installIvyBridgeDraws(void);            // IvyBridgeDraws.m
 void installIvyBridgeWaits(void);            // IvyBridgeWaits.m
 void installIntelViewports(void);            // IntelViewports.m

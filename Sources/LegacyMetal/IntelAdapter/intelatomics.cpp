@@ -8579,112 +8579,159 @@ static LLVMBasicBlockRef splitAt(LLVMBuilderRef b, LLVMContextRef context, LLVMV
 // ---- tables of buffers ----------------------------------------------------------------------------------------------
 // A variable may pick from a table of buffers, as in `constant Light *lights[] = {first, second}; lights[i]->color`, which MoltenVK writes for Vulkan's arrays
 // of buffers. In vertex and fragment functions the plugin read the shader's first buffer whatever was picked, and it refused tables of constant buffers
-// (i166). A pick becomes a choice between the table's entries, which splitBufferChoices knows, and the entries become values.
-class BufferTable {
+// (i166). A pick becomes a choice between the places it can be at, and LLVM makes values of the table's entries: splitBufferChoices knows such choices.
+// The table can be any private variable with buffers in it: an array of structs, a struct with an array, arrays of arrays.
+extern "C" void *createSROAPass() asm("__ZN4llvm14createSROAPassEv");
+class BuffersInVariable {
 public:
-    BufferTable(LLVMBuilderRef builder, LLVMValueRef table) : b(builder), table(table) {}
-    bool isPickedByVariable() {  // and only filled and picked from
-        LLVMTypeRef type = LLVMGetAllocatedType(table);
-        if (LLVMGetTypeKind(type) != kTypeKindArray || LLVMGetArrayLength(type) < 2 || LLVMGetArrayLength(type) > kMostEntries || !isBufferAddress(LLVMGetElementType(type))) return false;
-        length = LLVMGetArrayLength(type);
-        bool isPicked = false;
-        for (LLVMUseRef use = LLVMGetFirstUse(table); use; use = LLVMGetNextUse(use)) {
-            LLVMValueRef user = LLVMGetUser(use);
-            if (marksLifetime(user)) continue;
-            if (!isPlace(user) || !isOnlyLoadedAndStored(user)) return false;
-            isPicked = isPicked || !LLVMIsAConstantInt(indexOf(user));
-        }
-        return isPicked;
+    BuffersInVariable(LLVMBuilderRef builder, LLVMValueRef variable) : b(builder), variable(variable) {}
+    static bool isOne(LLVMValueRef value) { return LLVMIsAAllocaInst(value) && holdsBuffers(LLVMGetAllocatedType(value)); }
+    bool arePickedByVariable() {
+        return isOne(variable) && findAccesses(variable, {}) && std::any_of(accesses.begin(), accesses.end(), [](const Access &access) { return isPicked(access.place); });
     }
-    void makeValues() {
-        LLVMPositionBuilderBefore(b, table);
-        for (unsigned k = 0; k < length; k++) entries.push_back(LLVMBuildAlloca(b, LLVMGetElementType(LLVMGetAllocatedType(table)), ""));
-        for (LLVMValueRef user : usersOf(table)) {
-            if (!isPlace(user)) {  // marks the table's lifetime
-                for (LLVMValueRef mark : usersOf(user)) LLVMInstructionEraseFromParent(mark);
-            } else {
-                for (LLVMValueRef access : usersOf(user)) replace(access, indexOf(user));
-            }
-            LLVMInstructionEraseFromParent(user);
+    void pickByChoice() {
+        for (Access &access : accesses) {
+            if (!isPicked(access.place)) continue;
+            LLVMPositionBuilderBefore(b, access.instruction);
+            if (LLVMIsALoadInst(access.instruction)) LLVMReplaceAllUsesWith(access.instruction, chosen(access.place, 0));
+            else store(LLVMGetOperand(access.instruction, 0), access.place, 0, nullptr);
+            LLVMInstructionEraseFromParent(access.instruction);
         }
-        LLVMInstructionEraseFromParent(table);
     }
 
 private:
-    enum { kMostEntries = 32 };
+    enum { kMostWays = 64 };
+    using Place = std::vector<LLVMValueRef>;  // the indices of a part of the variable
+    struct Access { LLVMValueRef instruction; Place place; };
     LLVMBuilderRef b;
-    LLVMValueRef table;
-    unsigned length = 0;
-    std::vector<LLVMValueRef> entries;
+    LLVMValueRef variable;
+    std::vector<Access> accesses;
 
-    static bool isBufferAddress(LLVMTypeRef type) {
-        return LLVMGetTypeKind(type) == kTypeKindPointer && (LLVMGetPointerAddressSpace(type) == 1 || LLVMGetPointerAddressSpace(type) == 2) &&
-               !isHandleType(type);
+    static bool holdsBuffers(LLVMTypeRef type) {
+        switch (LLVMGetTypeKind(type)) {
+            case kTypeKindPointer: return (LLVMGetPointerAddressSpace(type) == 1 || LLVMGetPointerAddressSpace(type) == 2) && !isHandleType(type);
+            case kTypeKindArray: return holdsBuffers(LLVMGetElementType(type));
+            case kTypeKindStruct:
+                for (unsigned k = 0; k < LLVMCountStructElementTypes(type); k++)
+                    if (holdsBuffers(LLVMStructGetTypeAtIndex(type, k))) return true;
+                return false;
+            default: return false;
+        }
     }
     static std::vector<LLVMValueRef> usersOf(LLVMValueRef value) {
         std::vector<LLVMValueRef> users;
         for (LLVMUseRef use = LLVMGetFirstUse(value); use; use = LLVMGetNextUse(use)) users.push_back(LLVMGetUser(use));
         return users;
     }
-    static bool marksLifetime(LLVMValueRef cast) {
-        if (!LLVMIsABitCastInst(cast)) return false;
-        for (LLVMValueRef user : usersOf(cast))
-            if (!LLVMIsACallInst(user) || strncmp(LLVMGetValueName(LLVMGetCalledValue(user)), "llvm.lifetime.", 14)) return false;
-        return true;
+    static bool isPicked(const Place &place) {
+        return std::any_of(place.begin(), place.end(), [](LLVMValueRef index) { return !LLVMIsAConstantInt(index); });
     }
-    static LLVMValueRef indexOf(LLVMValueRef place) { return LLVMGetOperand(place, 2); }
-    bool isPlace(LLVMValueRef user) const {
-        if (!LLVMIsAGetElementPtrInst(user) || LLVMGetNumOperands(user) != 3 || LLVMGetOperand(user, 0) != table) return false;
-        LLVMValueRef start = LLVMGetOperand(user, 1), index = indexOf(user);
-        return LLVMIsAConstantInt(start) && !LLVMConstIntGetZExtValue(start) && (!LLVMIsAConstantInt(index) || LLVMConstIntGetZExtValue(index) < length);
-    }
-    static bool isOnlyLoadedAndStored(LLVMValueRef place) {
-        for (LLVMValueRef user : usersOf(place))
-            if (!LLVMIsALoadInst(user) && !(LLVMIsAStoreInst(user) && LLVMGetOperand(user, 0) != place)) return false;
-        return true;
-    }
-    LLVMValueRef isAt(LLVMValueRef index, unsigned entry) { return LLVMBuildICmp(b, kICmpEQ, index, LLVMConstInt(LLVMTypeOf(index), entry, false), ""); }
-    void replace(LLVMValueRef access, LLVMValueRef index) {
-        LLVMPositionBuilderBefore(b, access);
-        if (LLVMIsALoadInst(access)) {
-            LLVMReplaceAllUsesWith(access, picked(index));
-        } else {
-            for (unsigned k = 0; k < length; k++) store(LLVMGetOperand(access, 0), index, k);
+    bool findAccesses(LLVMValueRef pointer, const Place &place) {  // false: something is done with a part of it that isn't known here
+        for (LLVMValueRef user : usersOf(pointer)) {
+            if (LLVMIsALoadInst(user) || (LLVMIsAStoreInst(user) && LLVMGetOperand(user, 0) != pointer)) {
+                if (waysTo(place) > kMostWays) return false;
+                accesses.push_back({user, place});
+            } else if (LLVMIsAGetElementPtrInst(user) && isZero(LLVMGetOperand(user, 1))) {
+                Place part = place;
+                for (unsigned k = 2; k < (unsigned)LLVMGetNumOperands(user); k++) part.push_back(LLVMGetOperand(user, k));
+                if (!findAccesses(user, part)) return false;
+            } else if (!LLVMIsABitCastInst(user) || isPicked(place)) {  // a cast of a known part is for a copy, or marks its lifetime
+                return false;
+            }
         }
-        LLVMInstructionEraseFromParent(access);
+        return true;
     }
-    LLVMValueRef picked(LLVMValueRef index) {
-        if (LLVMIsAConstantInt(index)) return LLVMBuildLoad(b, entries[LLVMConstIntGetZExtValue(index)], "");
-        LLVMValueRef entry = LLVMBuildLoad(b, entries[0], "");
-        for (unsigned k = 1; k < length; k++) entry = LLVMBuildSelect(b, isAt(index, k), LLVMBuildLoad(b, entries[k], ""), entry, "");
-        return entry;
+    static bool isZero(LLVMValueRef index) { return LLVMIsAConstantInt(index) && !LLVMConstIntGetZExtValue(index); }
+    LLVMTypeRef typeAt(const Place &place, size_t depth) const {
+        LLVMTypeRef type = LLVMGetAllocatedType(variable);
+        for (size_t k = 0; k < depth; k++)
+            type = LLVMGetTypeKind(type) == kTypeKindStruct ? LLVMStructGetTypeAtIndex(type, (unsigned)LLVMConstIntGetZExtValue(place[k])) : LLVMGetElementType(type);
+        return type;
     }
-    void store(LLVMValueRef buffer, LLVMValueRef index, unsigned entry) {
-        if (LLVMIsAConstantInt(index)) {
-            if (LLVMConstIntGetZExtValue(index) == entry) LLVMBuildStore(b, buffer, entries[entry]);
-        } else {
-            LLVMBuildStore(b, LLVMBuildSelect(b, isAt(index, entry), buffer, LLVMBuildLoad(b, entries[entry], ""), ""), entries[entry]);
+    unsigned lengthAt(const Place &place, size_t depth) const {
+        LLVMTypeRef type = typeAt(place, depth);
+        return LLVMGetTypeKind(type) == kTypeKindArray ? LLVMGetArrayLength(type) : lanes(type);
+    }
+    unsigned long long waysTo(const Place &place) const {
+        unsigned long long ways = 1;
+        for (size_t k = 0; k < place.size(); k++)
+            if (!LLVMIsAConstantInt(place[k])) ways *= lengthAt(place, k);
+        return ways;
+    }
+    static size_t firstPicked(const Place &place, size_t from) {
+        return std::find_if(place.begin() + from, place.end(), [](LLVMValueRef index) { return !LLVMIsAConstantInt(index); }) - place.begin();
+    }
+    LLVMValueRef addressOf(const Place &place) {
+        Place indices = {LLVMConstInt(LLVMInt32TypeInContext(LLVMGetTypeContext(LLVMTypeOf(variable))), 0, false)};
+        indices.insert(indices.end(), place.begin(), place.end());
+        return LLVMBuildInBoundsGEP(b, variable, indices.data(), (unsigned)indices.size(), "");
+    }
+    LLVMValueRef chosen(Place place, size_t from) {
+        const size_t picked = firstPicked(place, from);
+        if (picked == place.size()) return LLVMBuildLoad(b, addressOf(place), "");
+        LLVMValueRef index = place[picked], value = nullptr;
+        for (unsigned k = 0, length = lengthAt(place, picked); k < length; k++) {
+            place[picked] = LLVMConstInt(LLVMTypeOf(index), k, false);
+            LLVMValueRef here = chosen(place, picked + 1);
+            value = value ? LLVMBuildSelect(b, LLVMBuildICmp(b, kICmpEQ, index, place[picked], ""), here, value, "") : here;
+        }
+        return value;
+    }
+    void store(LLVMValueRef value, Place place, size_t from, LLVMValueRef isHere) {
+        const size_t picked = firstPicked(place, from);
+        if (picked == place.size()) {
+            LLVMValueRef address = addressOf(place);
+            LLVMBuildStore(b, LLVMBuildSelect(b, isHere, value, LLVMBuildLoad(b, address, ""), ""), address);
+            return;
+        }
+        LLVMValueRef index = place[picked];
+        for (unsigned k = 0, length = lengthAt(place, picked); k < length; k++) {
+            place[picked] = LLVMConstInt(LLVMTypeOf(index), k, false);
+            LLVMValueRef isThis = LLVMBuildICmp(b, kICmpEQ, index, place[picked], "");
+            store(value, place, picked + 1, isHere ? LLVMBuildAnd(b, isHere, isThis, "") : isThis);
         }
     }
 };
-static std::vector<BufferTable> bufferTablesOf(LLVMBuilderRef b, LLVMValueRef f) {
-    std::vector<BufferTable> tables;
+template <typename Visit>
+static void eachInstruction(LLVMValueRef f, Visit visit) {
     for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(f); block; block = LLVMGetNextBasicBlock(block))
-        for (LLVMValueRef i = LLVMGetFirstInstruction(block); i; i = LLVMGetNextInstruction(i))
-            if (LLVMIsAAllocaInst(i))
-                if (BufferTable table(b, i); table.isPickedByVariable()) tables.push_back(table);
+        for (LLVMValueRef i = LLVMGetFirstInstruction(block); i; i = LLVMGetNextInstruction(i)) visit(i);
+}
+static bool passesBuffersInVariable(LLVMValueRef call) {
+    if (!LLVMIsACallInst(call) || !LLVMIsAFunction(LLVMGetCalledValue(call)) || LLVMIsDeclaration(LLVMGetCalledValue(call))) return false;
+    const std::vector<LLVMValueRef> arguments = argumentsOf(call);
+    return std::any_of(arguments.begin(), arguments.end(), [](LLVMValueRef argument) {
+        LLVMValueRef variable = LLVMGetTypeKind(LLVMTypeOf(argument)) == kTypeKindPointer ? allocaBase(argument) : nullptr;
+        return variable && BuffersInVariable::isOne(variable);
+    });
+}
+static void inlineCalleesWithTables(LLVMModuleRef module) {
+    std::vector<LLVMValueRef> callers;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        bool passes = false;
+        eachInstruction(f, [&](LLVMValueRef i) { passes = passes || passesBuffersInVariable(i); });
+        if (passes) callers.push_back(f);
+    }
+    if (!callers.empty()) inlineCallees(module, callers);
+}
+static std::vector<BuffersInVariable> pickedTables(LLVMBuilderRef b, LLVMValueRef f) {
+    std::vector<BuffersInVariable> tables;
+    eachInstruction(f, [&](LLVMValueRef i) {
+        if (BuffersInVariable table(b, i); table.arePickedByVariable()) tables.push_back(table);
+    });
     return tables;
 }
 static unsigned choicesFromBufferTables(LLVMModuleRef module) {
     if (disabled("INTEL_BUFFER_TABLE_FIX")) return 0;
+    inlineCalleesWithTables(module);
     LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
     LLVMPassManagerRef passes = LLVMCreateFunctionPassManagerForModule(module);
-    LLVMAddPromoteMemoryToRegisterPass(passes);
+    functionPassManagerAdd(passes, createSROAPass());
     LLVMInitializeFunctionPassManager(passes);
     unsigned fixed = 0;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
-        std::vector<BufferTable> tables = bufferTablesOf(b, f);
-        for (BufferTable &table : tables) table.makeValues();
+        std::vector<BuffersInVariable> tables = pickedTables(b, f);
+        for (BuffersInVariable &table : tables) table.pickByChoice();
         if (!tables.empty()) LLVMRunFunctionPassManager(passes, f);
         fixed += tables.size();
     }
