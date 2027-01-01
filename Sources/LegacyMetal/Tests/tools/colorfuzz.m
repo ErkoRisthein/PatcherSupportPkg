@@ -1,10 +1,13 @@
 // colorfuzz <first seed> <last seed> [GPU name]: random clears, drawings, uploads, copies, shader writes, resolves and reads of two color
 // textures, checked against a model kept by the CPU. Prints a line for each check: seed.number, texture | how it was read: right, or what is
 // wrong. Compare two builds with depthfuzz-compare.py, which lists what only the second gets wrong. Seeds always give the same steps.
-// SHOW=1 prints the steps, ONLY=<text> keeps to seeds whose textures' descriptions contain it, EARLY=1 makes all views with their texture. Covered: 45 formats; 2D, arrays, cubes, 3D and 4x and 8x
+// SHOW=1 prints the steps, ONLY=<text> keeps to seeds whose textures' descriptions contain it, EARLY=1 makes all views with their texture,
+// NEIGHBORS=1 also checks that the memory around textures from heaps and on buffers never changes,
+// MEMORY=own|heap|surface|buffer puts all textures there that can be there (surfaces and buffers: 2D ones). Covered: 45 formats; 2D, arrays, cubes, 3D and 4x and 8x
 // antialiased; memory of their own, of heaps, IOSurfaces and buffers; passes with two targets, with several layers, with only some channels
 // written, through views and with resolves; copies of parts, of several slices and levels; reads and sampling, directly and through views.
 #import "../repro.h"
+#import "neighbors.h"
 #import <IOSurface/IOSurface.h>
 
 typedef enum { k2D, kArray, kCube, k3D, kMultisampled, kShapes } Shape;
@@ -191,6 +194,7 @@ static void commit(BOOL wait) {
 
 static BOOL isFlat(const Texture *t) { return t->shape != k3D && t->shape != kMultisampled; }
 static id<MTLTexture> textureInMemory(MTLTextureDescriptor *d, const Format *f, Memory memory) {
+    if (memory == kInHeap && hasNeighbors()) return newTextureBetweenNeighbors(device, d);
     if (memory == kInHeap) {
         MTLHeapDescriptor *heap = [MTLHeapDescriptor new];
         d.hazardTrackingMode = heap.hazardTrackingMode = MTLHazardTrackingModeTracked;  // heaps leave the order of passes to the app otherwise
@@ -208,7 +212,9 @@ static id<MTLTexture> textureInMemory(MTLTextureDescriptor *d, const Format *f, 
     if (memory == kOnBuffer) {
         const NSUInteger alignment = [device minimumLinearTextureAlignmentForPixelFormat:d.pixelFormat], row = (d.width * bytesOf(f) + alignment - 1) / alignment * alignment;
         id<MTLBuffer> buffer = [device newBufferWithLength:row * (d.height + 1) options:d.resourceOptions];
-        return [buffer newTextureWithDescriptor:d offset:alignment * below(2) bytesPerRow:row];
+        const NSUInteger offset = alignment * below(2);
+        if (hasNeighbors()) hasBytesAround(buffer, (Used){offset, offset + row * d.height});
+        return [buffer newTextureWithDescriptor:d offset:offset bytesPerRow:row];
     }
     return [device newTextureWithDescriptor:d];
 }
@@ -232,6 +238,12 @@ static void makeViewsEarly(Texture *t) {  // all that placeOf can ask for
         }
     t->earlyViews = views;
 }
+static Memory memoryAskedFor(Memory otherwise, Shape shape) {
+    static const char *const kNames[] = {[kOwnMemory] = "own", [kInHeap] = "heap", [kOnSurface] = "surface", [kOnBuffer] = "buffer"};
+    const char *name = getenv("MEMORY");
+    for (Memory m = kOwnMemory; name && m <= kOnBuffer; m++) if (!strcmp(name, kNames[m])) return m <= kInHeap || shape == k2D ? m : otherwise;
+    return otherwise;
+}
 static Texture *newTexture(const Format *format, const Texture *like) {
     Texture *t = [Texture new];
     t->format = format;
@@ -243,6 +255,7 @@ static Texture *newTexture(const Format *format, const Texture *like) {
     t->slices = t->shape == kArray || t->shape == k3D ? 2 + below(5) : t->shape == kCube ? 6 : 1;
     t->samples = t->shape != kMultisampled ? 1 : chance(70) ? 4 : 8;
     t->memory = t->shape == k2D && chance(35) ? (chance(70) ? kOnSurface : kOnBuffer) : chance(25) ? kInHeap : kOwnMemory;
+    t->memory = memoryAskedFor(t->memory, t->shape);
     const BOOL isLinear = t->memory == kOnSurface || t->memory == kOnBuffer;
     const uint32_t most = t->shape == kMultisampled || isLinear ? 1 : 32 - __builtin_clz(MAX(t->w, t->h));
     t->levels = chance(50) ? 1 : 1 + below(most);
@@ -666,6 +679,7 @@ static void run(uint32_t seed) {
     (void)below(2);
     checks = [NSMutableArray array], committed = [NSMutableArray array];
     commands = [queue commandBuffer];
+    forgetNeighbors();
     enum { kFormatCount = sizeof kFormats / sizeof *kFormats };
     const Format *format = &kFormats[below(kFormatCount)];
     Texture *textures[2];
@@ -674,6 +688,7 @@ static void run(uint32_t seed) {
     const char *only = getenv("ONLY");
     if (only && !strstr(textures[0]->name.UTF8String, only) && !strstr(textures[1]->name.UTF8String, only)) return;
     if (!textures[0]->texture || !textures[1]->texture) return (void)printf("%u | no texture %s, %s\n", seed, textures[0]->name.UTF8String, textures[1]->name.UTF8String);
+    fillNeighbors(commands);
     for (uint32_t n = 6 + below(20); n; n--) {
         const uint32_t which = below(2), kind = below(100);
         Texture *t = textures[which], *other = textures[!which];
@@ -690,6 +705,8 @@ static void run(uint32_t seed) {
     commit(YES);
     for (id<MTLCommandBuffer> each in committed) if (each.error) printf("%u | GPU error: %s\n", seed, each.error.localizedDescription.UTF8String);
     [checks enumerateObjectsUsingBlock:^(Check *c, NSUInteger i, BOOL *stop) { printf("%u.%lu %s: %s\n", seed, i, c->how.UTF8String, resultOf(c).UTF8String); }];
+    NSString *changed = changedNeighbors(queue);
+    if (changed) printf("%u.n %s, %s | around them: changed%s\n", seed, textures[0]->name.UTF8String, textures[1]->name.UTF8String, changed.UTF8String);
 }
 
 int main(int argc, char **argv) { @autoreleasepool {

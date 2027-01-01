@@ -2,9 +2,11 @@
 // model kept by the CPU. Prints a line for each check: seed.number, texture | how it was read: right, or what is wrong. Many are wrong with
 // any driver, so compare two builds with depthfuzz-compare.py, which lists what only the second gets wrong. Seeds always give the same steps.
 // SHOW=1 prints the steps, ONLY=<text> keeps to seeds whose textures' descriptions contain it, ARGUMENTS=1 reads through argument buffers too
-// (plain OCLP 3.0.0 aborts on those), EARLY=1 makes all views with their texture, not when they're used, and the first passes use them, too. Passes have one or several layers, all planes of the format or one, may draw through a view, beside a color
+// (plain OCLP 3.0.0 aborts on those), EARLY=1 makes all views with their texture, not when they're used, and the first passes use them, too, NEIGHBORS=1 also checks
+// that the textures beside one from a heap never change. Passes have one or several layers, all planes of the format or one, may draw through a view, beside a color
 // target, or in parts (a parallel encoder).
 #import "../repro.h"
+#import "neighbors.h"
 
 typedef enum { k2D, kArray, kCube, kMultisampled } Shape;
 typedef enum { kDrawnAndRead, kOnlyDrawn, kOnlyRead } Use;
@@ -131,14 +133,14 @@ static Texture *newTexture(void) {
     if (t->shape == kArray) d.arrayLength = t->slices;
     d.usage = usages[t->use] | (t->viewable ? MTLTextureUsagePixelFormatView : 0);
     d.storageMode = MTLStorageModePrivate;
-    if (inHeap) {
+    if (inHeap && !hasNeighbors()) {
         MTLHeapDescriptor *h = [MTLHeapDescriptor new];
         h.storageMode = MTLStorageModePrivate;
         h.hazardTrackingMode = MTLHazardTrackingModeTracked;  // untracked by default: then the app has to keep passes and shaders in order
         h.size = [device heapTextureSizeAndAlignWithDescriptor:d].size + 65536;
         t->heap = orDie([device newHeapWithDescriptor:h], nil);
     }
-    t->texture = orDie(inHeap ? [t->heap newTextureWithDescriptor:d] : [device newTextureWithDescriptor:d], nil);
+    t->texture = orDie(!inHeap ? [device newTextureWithDescriptor:d] : hasNeighbors() ? newTextureBetweenNeighbors(device, d) : [t->heap newTextureWithDescriptor:d], nil);
     static const char *const uses[] = {"", " only drawn", " only read"};
     t->name = [NSString stringWithFormat:@"%s %s%s %ux%u levels %u slices %u%s%s%s", formatName, kShapeNames[t->shape], samples == 8 ? " 8x" : "", t->w, t->h, t->levels, t->slices,
                                          uses[t->use], inHeap ? " in a heap" : "", t->viewable ? " viewable" : ""];
@@ -548,10 +550,12 @@ static void run(uint32_t seed) {
     failedOnGPU = NO;
     checks = [NSMutableArray new];
     steps = [NSMutableString new];
+    forgetNeighbors();
     NSArray<Texture *> *textures = @[newTexture(), newTexture()];
     const char *only = getenv("ONLY");
     if (only && !strstr(textures[0]->name.UTF8String, only) && !strstr(textures[1]->name.UTF8String, only)) return;
     commands = [queue commandBuffer];
+    fillNeighbors(commands);
     for (Texture *t in textures)
         for (uint32_t level = 0; level < t->levels; level++)
             for (uint32_t slice = 0; slice < t->slices; slice++) {
@@ -577,6 +581,8 @@ static void run(uint32_t seed) {
     commit(YES);
     if (getenv("SHOW")) printf("%s", steps.UTF8String);
     for (NSUInteger i = 0; i < checks.count; i++) printf("%u.%lu %s: %s\n", seed, (unsigned long)i, checks[i]->how.UTF8String, resultOf(checks[i]).UTF8String);
+    NSString *changed = changedNeighbors(queue);
+    if (changed) printf("%u.n %s, %s | around them: changed%s\n", seed, textures[0]->name.UTF8String, textures[1]->name.UTF8String, changed.UTF8String);
     if (failedOnGPU) printf("%u GPU error\n", seed);
 }
 
