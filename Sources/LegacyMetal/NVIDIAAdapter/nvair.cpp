@@ -20,6 +20,7 @@
 #include <cmath>
 #include <functional>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <set>
 #include <string>
@@ -5745,6 +5746,120 @@ static unsigned splitUnalignedWords(LLVMModuleRef module, Gen &g) {
     return split;
 }
 
+// The back end keeps the value of a read and a later read of the same place, in a loop that also writes, in one register, although the write can be to that place:
+// the earlier value then changes with the later read. It happens where the loop can end early, in a buffer, in threadgroup memory and in a thread's own arrays. A
+// volatile read gets a register of its own and is the same instruction, so the earlier read, which the loop doesn't repeat, is made volatile. In an own array only if
+// the loop writes that array at a computed place: a volatile read keeps an array out of registers, and so does such a write. (fixPrivateConstantLoads has done the
+// one-dimensional arrays of functions that know their position.) NVAIR_EARLIER_READ_FIX. (n131)
+namespace {
+struct Blocks {  // a function's blocks by number, and where each can go
+    std::map<LLVMBasicBlockRef, unsigned> number;
+    std::vector<std::vector<unsigned>> next;
+    explicit Blocks(LLVMValueRef f) {
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb)) number.emplace(bb, (unsigned)number.size());
+        next.resize(number.size());
+        for (auto &one : number) {
+            LLVMValueRef end = LLVMGetBasicBlockTerminator(one.first);
+            for (unsigned i = 0, n = end ? LLVMGetNumSuccessors(end) : 0; i < n; i++) next[one.second].push_back(number[LLVMGetSuccessor(end, i)]);
+        }
+    }
+    // what can be reached from a block in one step or more without going through another one
+    std::vector<bool> after(unsigned from, unsigned without) const {
+        std::vector<bool> seen(next.size());
+        std::vector<unsigned> open{from};
+        while (!open.empty()) {
+            const unsigned at = open.back();
+            open.pop_back();
+            for (unsigned to : next[at])
+                if (to != without && !seen[to]) seen[to] = true, open.push_back(to);
+        }
+        return seen;
+    }
+};
+}  // namespace
+static LLVMValueRef ownArray(LLVMValueRef p, bool *computed = nullptr) {  // the variable of the thread's own that a pointer points into
+    for (; LLVMIsAGetElementPtrInst(p) || LLVMIsABitCastInst(p); p = LLVMGetOperand(p, 0))
+        for (int i = 1, n = LLVMGetNumOperands(p); computed && i < n; i++)
+            if (!LLVMIsAConstantInt(LLVMGetOperand(p, i))) *computed = true;
+    return LLVMIsAAllocaInst(p) ? p : nullptr;
+}
+static bool canWrite(LLVMValueRef inst, unsigned space) {
+    if (LLVMIsAStoreInst(inst)) return LLVMGetPointerAddressSpace(LLVMTypeOf(LLVMGetOperand(inst, 1))) == space;
+    if (!LLVMIsACallInst(inst)) return false;
+    const char *name = LLVMGetValueName(LLVMGetCalledValue(inst));
+    if (!strstr(name, "atomic") && strncmp(name, "llvm.mem", 8) && (!strncmp(name, "air.", 4) || !strncmp(name, "llvm.", 5))) return false;
+    for (int i = 0, n = LLVMGetNumOperands(inst) - 1; i < n; i++) {
+        LLVMTypeRef t = LLVMTypeOf(LLVMGetOperand(inst, i));
+        if (LLVMGetTypeKind(t) == LLVMPointerTypeKind && LLVMGetPointerAddressSpace(t) == space) return true;
+    }
+    return false;
+}
+static unsigned keepEarlierReads(LLVMModuleRef module, Gen &) {
+    unsigned kept = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        LLVMBasicBlockRef first = LLVMGetFirstBasicBlock(f);
+        if (!first || !LLVMGetNextBasicBlock(first)) continue;
+        for (unsigned space : {0u, 1u, 3u}) {  // own, device, threadgroup
+            // the reads by place: a place is a pointer, or the same step from the same place
+            std::map<std::vector<const void *>, unsigned> places;
+            std::function<unsigned(LLVMValueRef, int)> place = [&](LLVMValueRef p, int depth) {
+                std::vector<const void *> key{p};
+                if (depth && (LLVMIsAGetElementPtrInst(p) || LLVMIsABitCastInst(p))) {
+                    key = {LLVMTypeOf(p), (const void *)(uintptr_t)place(LLVMGetOperand(p, 0), depth - 1)};
+                    for (int i = 1, n = LLVMGetNumOperands(p); i < n; i++) key.push_back(LLVMGetOperand(p, i));
+                }
+                return places.emplace(key, (unsigned)places.size()).first->second;
+            };
+            std::map<unsigned, std::vector<LLVMValueRef>> reads;
+            std::map<LLVMValueRef, std::set<LLVMBasicBlockRef>> writing;  // by the own array, or null for the other two
+            for (LLVMBasicBlockRef bb = first; bb; bb = LLVMGetNextBasicBlock(bb))
+                for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                    if (LLVMIsALoadInst(inst) && LLVMGetPointerAddressSpace(LLVMTypeOf(LLVMGetOperand(inst, 0))) == space) {
+                        if (space || ownArray(LLVMGetOperand(inst, 0))) reads[place(LLVMGetOperand(inst, 0), 8)].push_back(inst);
+                    } else if (space) {
+                        if (canWrite(inst, space)) writing[nullptr].insert(bb);
+                    } else if (LLVMIsAStoreInst(inst)) {
+                        bool computed = false;
+                        LLVMValueRef array = ownArray(LLVMGetOperand(inst, 1), &computed);
+                        if (array && computed) writing[array].insert(bb);
+                    }
+                }
+            if (writing.empty()) continue;
+            std::unique_ptr<Blocks> blocks;
+            std::map<std::pair<unsigned, unsigned>, bool> known;
+            for (auto &group : reads) {
+                if (group.second.size() < 2) continue;
+                auto writes = writing.find(space ? nullptr : ownArray(LLVMGetOperand(group.second[0], 0)));
+                if (writes == writing.end()) continue;
+                if (!space) known.clear();  // another array, other writes
+                if (!blocks) blocks.reset(new Blocks(f));
+                for (LLVMValueRef early : group.second) {
+                    if (LLVMGetVolatile(early)) continue;
+                    const unsigned from = blocks->number[LLVMGetInstructionParent(early)];
+                    for (LLVMValueRef late : group.second) {
+                        const unsigned in = blocks->number[LLVMGetInstructionParent(late)];
+                        if (in == from) continue;
+                        auto found = known.emplace(std::make_pair(from, in), false);
+                        if (found.second && blocks->after(from, ~0u)[in]) {
+                            const std::vector<bool> turn = blocks->after(in, from);  // the loop around the later read that leaves the earlier one out
+                            if (turn[in])
+                                for (LLVMBasicBlockRef bb : writes->second) {
+                                    const unsigned w = blocks->number[bb];
+                                    if (turn[w] && blocks->after(w, from)[in]) { found.first->second = true; break; }
+                                }
+                        }
+                        if (!found.first->second) continue;
+                        LLVMSetVolatile(early, 1);
+                        kept++;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return kept;
+}
+
 // OCLP's wrapper looks the plugin's entry points up by name
 static void *hookedSymbol(void *handle, const char *name) {
     void *symbol = dlsym(handle, name);
@@ -5812,6 +5927,7 @@ static const ModuleFix kModuleFixes[] = {
     {"NVAIR_LARGE_COPY_LOOP", loopLargeCopies, "[nvair] %u large copy(ies) made word loops\n", true},
     {"NVAIR_FILL_WORDS", fillAndCopyByWords, "[nvair] %u fill(s) and copy(ies) done in words\n", true},  // after the one before
     {"NVAIR_UNALIGNED_WORDS", splitUnalignedWords, "[nvair] %u 64-bit read(s) and write(s) at any place made two\n", false},
+    {"NVAIR_EARLIER_READ_FIX", keepEarlierReads, "[nvair] %u read(s) kept apart from a later one in a loop\n", false},
     {"NVAIR_NARROW_PRIVATE_ARRAY_FIX", widenNarrowPrivateArrays, "[nvair] %u private byte / halfword array(s) with masked loads (or on 32-bit words)\n", false},
     {"NVAIR_COUNT_ZERO_FIX", defineCountOfZero, "[nvair] %u clz/ctz call(s) made defined for 0\n", false},
     {"NVAIR_COMPARE_AT_LEVEL", compareAtLevels, "[nvair] %u depth comparison(s) at a level given a sampler that compares there\n", false},  // before the next two, for the rest
