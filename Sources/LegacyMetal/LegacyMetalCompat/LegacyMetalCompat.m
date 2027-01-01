@@ -55,7 +55,6 @@ static void installIntelFixes(void) {
     installIvyBridgeDraws();
     installIvyBridgeWaits();
     installIntelViewports();
-    installLevelQueries();
 }
 
 __attribute__((visibility("default"))) void installLegacyMetalFixes(void) {
@@ -68,6 +67,7 @@ __attribute__((visibility("default"))) void installLegacyMetalFixes(void) {
     installKeplerFixes();               // over the changed pipelines too
     installPlacementHeaps();
     installNewerEncoderCalls();
+    installLevelQueries();
     installShaderCacheKey();
     installCoherentTextures();
     installZeroedTextures();  // over every other change of new textures
