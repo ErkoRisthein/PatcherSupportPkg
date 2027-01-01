@@ -11541,8 +11541,8 @@ static unsigned keepForkingLoopsRolled(LLVMModuleRef module) {
 }
 
 // ---- SIMD groups and quad groups --------------------------------------------------------------------------------------
-// Of these functions the plugin builds only simd_shuffle with its _up, _down and _xor forms and simd_broadcast. It crashes on the
-// others, on all quad-group functions and on the quad-group attributes. Its back end can tell which lanes of the SIMD group are
+// Of these functions the plugin builds only simd_shuffle with its _up, _down and _xor forms and simd_broadcast, and refuses _down in
+// fragment functions (i168). It crashes on the others, on all quad-group functions and on the quad-group attributes. Its back end can tell which lanes of the SIMD group are
 // active, though, and the rest is made of that mask and of shuffles. A quad is four lanes, 4k to 4k + 3: in a fragment function 2 x 2
 // pixels in Metal's order. Helper threads are the ones whose pixel isn't covered. (i94, i112)
 namespace groups {
@@ -11552,7 +11552,7 @@ struct Group {
     LLVMBuilderRef b;
     LLVMModuleRef module;
     LLVMValueRef body;  // the function that is being built
-    bool isQuad;
+    bool isQuad, isOnlyInKernels = true;
     LLVMContextRef context = LLVMGetModuleContext(module);
     LLVMTypeRef i32 = LLVMInt32TypeInContext(context), f32 = LLVMFloatTypeInContext(context);
 
@@ -11687,11 +11687,18 @@ static LLVMValueRef reduced(const Group &g, LLVMValueRef x, LLVMValueRef active,
 }
 
 enum Way { kPick, kPickXor, kShift, kRotate, kFill };
-struct Move { const char *name; Way way; bool isUp = false, isForQuadsOnly = true; };  // the plugin has the SIMD-group form of the others
+enum Missing { kForQuads, kForQuadsAndPixels, kForAll };  // the plugin has the other forms for SIMD groups
+struct Move {
+    const char *name;
+    Way way;
+    bool isUp = false;
+    Missing missing = kForQuads;
+    bool isMissingIn(const Group &g) const { return g.isQuad || missing == kForAll || (missing == kForQuadsAndPixels && !g.isOnlyInKernels); }
+};
 static const Move kMoves[] = {
-    {"broadcast.", kPick}, {"shuffle.", kPick}, {"shuffle_xor.", kPickXor}, {"shuffle_up.", kShift, true}, {"shuffle_down.", kShift},
-    {"shuffle_rotate_up.", kRotate, true, false}, {"shuffle_rotate_down.", kRotate, false, false},
-    {"shuffle_and_fill_up.", kFill, true, false}, {"shuffle_and_fill_down.", kFill, false, false},
+    {"broadcast.", kPick}, {"shuffle.", kPick}, {"shuffle_xor.", kPickXor}, {"shuffle_up.", kShift, true}, {"shuffle_down.", kShift, false, kForQuadsAndPixels},
+    {"shuffle_rotate_up.", kRotate, true, kForAll}, {"shuffle_rotate_down.", kRotate, false, kForAll},
+    {"shuffle_and_fill_up.", kFill, true, kForAll}, {"shuffle_and_fill_down.", kFill, false, kForAll},
 };
 
 // The arguments: data, [filling,] number or distance[, modulo]
@@ -11762,7 +11769,7 @@ static LLVMValueRef answer(const Group &g, const std::string &name, const std::v
         return forEachLane(g, arguments, [&](const std::vector<LLVMValueRef> &of) { return reduced(g, of[0], everyone, reduction, isSigned); });
     }
     for (const Move &move : kMoves)
-        if (is(move.name) && (g.isQuad || !move.isForQuadsOnly) && arguments.size() == (move.way == kFill ? 4 : 2))
+        if (is(move.name) && move.isMissingIn(g) && arguments.size() == (move.way == kFill ? 4 : 2))
             return forEachLane(g, arguments, [&](const std::vector<LLVMValueRef> &of) { return fromWord(g, moved(g, move, of), LLVMTypeOf(of[0])); });
     return nullptr;
 }
@@ -11781,14 +11788,14 @@ static unsigned answerCalls(LLVMModuleRef module) {
         for (LLVMValueRef call : coherent::callsOf(f)) {
             LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(f));
             LLVMValueRef body = LLVMAddFunction(module, "inteltex.group", type);
-            Group g = {LLVMCreateBuilderInContext(context), module, body, coherent::hasPrefix(LLVMGetValueName(f), "air.quad_")};
+            Group g = {LLVMCreateBuilderInContext(context), module, body, coherent::hasPrefix(LLVMGetValueName(f), "air.quad_"), kernelOnly(module, callerOf(call))};
             LLVMPositionBuilderAtEnd(g.b, g.block());
             std::vector<LLVMValueRef> arguments;
             for (unsigned k = 0; k < LLVMCountParams(body); k++) arguments.push_back(LLVMGetParam(body, k));
             LLVMValueRef result = answer(g, LLVMGetValueName(f) + strlen("air.simd_"), arguments, LLVMGetReturnType(type));
             if (result) LLVMBuildRet(g.b, result);
             LLVMDisposeBuilder(g.b);
-            if (!result) { LLVMDeleteFunction(body); break; }
+            if (!result) { LLVMDeleteFunction(body); continue; }
             LLVMAddAttributeAtIndex(body, ~0u, inlined);
             LLVMSetOperand(call, LLVMGetNumOperands(call) - 1, body);
             bodies.push_back(body);
