@@ -146,6 +146,7 @@ NAMED_FOR_DRIVER("KeplerEncoderState")
     KeplerVisibilityState *visibility;
     BOOL tessellates;                 // the pipeline set last (item 114)
     BOOL waited;                      // for the passes before, since a function of this one writes (item 121)
+    BOOL hadBarrier;                  // and no indirect draw since (item 124)
     uint32_t share;                   // of the scratch memory, for the last pipeline that needs some (item 123)
     uint32_t slots, kinds;            // of its vertex function (item 118)
     uint32_t constantsKnown[2];       // which of these the GPU has:
@@ -3275,6 +3276,88 @@ static void keplerVisibilitySums(void) {
     visOrigParallelEncoder = (RenderEncoderIMP)replaceMethod(kBuffer, kMake, (IMP)visParallelEncoder);
 }
 
+// 124. The GPU's front end reads the command stream ahead of the draws, and the driver puts the arguments of an indirect draw into the stream as an entry that points into the
+// app's buffer. So after a memory barrier inside a render pass, a draw still got the arguments from before an earlier draw had written them. Now the first indirect
+// draw after a barrier sends SET_REFERENCE, which makes the front end wait until the GPU is idle, and sets the sync bit in the entry for its arguments: they
+// are fetched once all before them is done. NVIDIA's kernel part does the same between passes (nvFermiHAL::GpCallSync), and Mesa with NO_PREFETCH.
+// LEGACY_METAL_KEPLER_LATE_ARGUMENTS=0: off. Tests: a54, n123.
+static ptrdiff_t nvLateRenderer, nvLateResource;
+static void (*nvLateRoom)(void *commands);
+static inline char *nvCommandsOf(__unsafe_unretained id encoder) {
+    enum { kCommands = 0x20 };
+    const char *renderer = *(const char *const *)((const char *)(__bridge const void *)encoder + nvLateRenderer);
+    return renderer ? *(char *const *)(renderer + kCommands) : NULL;
+}
+static inline char *nvWaitForArguments(__unsafe_unretained id encoder) {  // the commands, if the next arguments have to be fetched late
+    enum { kRoomEnd = 0x88, kSetReference = 0x20010000 | 0x50 / 4 };
+    NVEncoderState state = nvState(encoder);
+    if (!state->hadBarrier) return NULL;
+    state->hadBarrier = NO;
+    char *commands = nvCommandsOf(encoder);
+    if (!commands) return NULL;
+    if (*(char **)commands + 8 >= *(char **)(commands + kRoomEnd)) nvLateRoom(commands);
+    uint32_t **at = (uint32_t **)commands;
+    *(*at)++ = kSetReference;
+    *(*at)++ = 0;
+    return commands;
+}
+static void nvFetchLate(const char *commands, __unsafe_unretained id<MTLBuffer> arguments, NSUInteger offset) {  // the entry written last is the arguments'
+    enum { kEntriesEnd = 0x60, kAddress = 8, kSync = 1u << 31 };
+    const uint64_t address = *(const uint64_t *)((const char *)(__bridge const void *)arguments + nvLateResource + kAddress) + offset;
+    uint32_t *entry = *(uint32_t *const *)(commands + kEntriesEnd) - 2;
+    if (entry[0] == ((uint32_t)address & ~3u) && (entry[1] & 0xff) == (address >> 32 & 0xff)) entry[1] |= kSync;
+}
+#define NV_INDIRECT_DRAW(name, params, args)                                                                             \
+    static VisDraw##name##IMP nvOrigLate##name;                                                                          \
+    static void nvLate##name params {                                                                                    \
+        const char *commands = nvWaitForArguments(self);                                                                 \
+        NVO(nvOrigLate##name) args;                                                                                      \
+        if (commands) nvFetchLate(commands, NV_INDIRECT_BUFFER, o);                                                      \
+    }
+#define NV_INDIRECT_BUFFER ib
+NV_INDIRECT_DRAW(PInd, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, __unsafe_unretained id ib, NSUInteger o), (self, _cmd, t, ib, o))
+#undef NV_INDIRECT_BUFFER
+#define NV_INDIRECT_BUFFER indirect
+NV_INDIRECT_DRAW(XInd, (__unsafe_unretained id self, SEL _cmd, NSUInteger t, NSUInteger it, __unsafe_unretained id ib, NSUInteger io, __unsafe_unretained id indirect, NSUInteger o), (self, _cmd, t, it, ib, io, indirect, o))
+NV_INDIRECT_DRAW(PaInd, (__unsafe_unretained id self, SEL _cmd, NSUInteger n, __unsafe_unretained id pb, NSUInteger po, __unsafe_unretained id indirect, NSUInteger o), (self, _cmd, n, pb, po, indirect, o))
+NV_INDIRECT_DRAW(XPaInd, (__unsafe_unretained id self, SEL _cmd, NSUInteger n, __unsafe_unretained id pb, NSUInteger po, __unsafe_unretained id ib, NSUInteger io, __unsafe_unretained id indirect, NSUInteger o),
+                 (self, _cmd, n, pb, po, ib, io, indirect, o))
+#undef NV_INDIRECT_BUFFER
+typedef void (*NVScopeBarrierIMP)(id, SEL, MTLBarrierScope, MTLRenderStages, MTLRenderStages);
+typedef void (*NVResourceBarrierIMP)(id, SEL, const id<MTLResource> *, NSUInteger, MTLRenderStages, MTLRenderStages);
+static NVScopeBarrierIMP nvOrigScopeBarrier;
+static NVResourceBarrierIMP nvOrigResourceBarrier;
+static void nvScopeBarrier(__unsafe_unretained id self, SEL _cmd, MTLBarrierScope scope, MTLRenderStages after, MTLRenderStages before) {
+    NVO(nvOrigScopeBarrier)(self, _cmd, scope, after, before);
+    if (scope & MTLBarrierScopeBuffers) nvState(self)->hadBarrier = YES;
+}
+static void nvResourceBarrier(__unsafe_unretained id self, SEL _cmd, const id<MTLResource> *resources, NSUInteger count, MTLRenderStages after, MTLRenderStages before) {
+    NVO(nvOrigResourceBarrier)(self, _cmd, resources, count, after, before);
+    nvState(self)->hadBarrier = YES;
+}
+static void keplerLateArguments(void) {
+    static const char *const kRender = "NVMTLRenderCommandEncoder_KEPLER_A", *const kScope = "memoryBarrierWithScope:afterStages:beforeStages:",
+                      *const kResources = "memoryBarrierWithResources:count:afterStages:beforeStages:";
+    // an entry as the driver writes it: movzbl %r14b, %esi; shll $8, %r13d; andl $0x7ffffc00, %r13d; addl %r13d, %esi; addl $0x200, %esi; movl %esi, 4(%rax)
+    static const char kEntry[] = "\x41\x0f\xb6\xf6\x41\xc1\xe5\x08\x41\x81\xe5\x00\xfc\xff\x7f\x44\x01\xee\x81\xc6\x00\x02\x00\x00\x89\x70\x04";
+    Dl_info info;
+    const Ivar renderer = class_getInstanceVariable(objc_getClass(kRender), "m_renderer"), resource = class_getInstanceVariable(objc_getClass("MTLIOAccelResource"), "_res");
+    if (nvOrigScopeBarrier || !renderer || !resource || switchedOff("LEGACY_METAL_KEPLER_LATE_ARGUMENTS") || !definesMethod(kRender, kScope) || !definesMethod(kRender, kResources) ||
+        !dladdr((__bridge const void *)objc_getClass(kRender), &info))
+        return;
+    const struct mach_header_64 *driver = (const struct mach_header_64 *)info.dli_fbase;
+    if (!driverCode(driver, kEntry, sizeof kEntry - 1) || !(nvLateRoom = nvRoomFunction(driver))) return;
+    nvLateRenderer = ivar_getOffset(renderer);
+    nvLateResource = ivar_getOffset(resource);
+    nvOrigLatePInd = (VisDrawPIndIMP)keplerSwizzle(kRender, "drawPrimitives:indirectBuffer:indirectBufferOffset:", (IMP)nvLatePInd);
+    nvOrigLateXInd = (VisDrawXIndIMP)keplerSwizzle(kRender, "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:", (IMP)nvLateXInd);
+    nvOrigLatePaInd = (VisDrawPaIndIMP)keplerSwizzle(kRender, kDrawPatchesIndirect, (IMP)nvLatePaInd);
+    nvOrigLateXPaInd = (VisDrawXPaIndIMP)keplerSwizzle(kRender, kDrawIndexedPatchesIndirect, (IMP)nvLateXPaInd);
+    nvOrigResourceBarrier = (NVResourceBarrierIMP)keplerSwizzle(kRender, kResources, (IMP)nvResourceBarrier);
+    nvOrigScopeBarrier = (NVScopeBarrierIMP)keplerSwizzle(kRender, kScope, (IMP)nvScopeBarrier);
+    report("Kepler: draws after a barrier get the arguments written before it");
+}
+
 // 90. Kepler's driver keeps one ZCULL region (the GPU's coarse depth test) for a depth texture with all its levels and
 // views, so a pass that loads a level depth was drawn into before another level, or a layer before another one through a
 // view, is tested against the other's values: pixels drawn or missing where they shouldn't be. The driver's texture object
@@ -3649,6 +3732,7 @@ void installKeplerFixes(void) {
         keplerParallelSamplers();
         keplerZeroBuffers();
         keplerEmptyTexture();
+        keplerLateArguments();
         keplerModifiedRetain();
         keplerArgumentAlignment();
     keplerArgumentReadFormats();
