@@ -5,7 +5,7 @@
 //
 // Loaded as a weak dependency of libMTLIntelCompilerPlugin.dylib from AppleIntelHD5000GraphicsMTLDriver.bundle (Haswell,
 // 12.5 payload) and AppleIntelHD4000GraphicsMTLDriver.bundle (Ivy Bridge, 11.7.10 payloads: an older plugin build whose
-// entry points have other names). Tests load it from build/ (Tests/verify.sh, Tests/fuzz/gpu.sh BUILD=1).
+// entry points have other names). Tests load it from build/ (Tests/fuzz/gpu.sh BUILD=1).
 //   INTELTEX_LOG=1 | <file>        log each rewrite (to a file, e.g. from MTLCompilerService through __XPC_INTELTEX_LOG)
 //   INTELTEX_DUMP=<dir>            the lowered modules, and the IGIL text before and after its fixes
 //   INTELTEX_DUMP_INPUT=<dir>      every module as it reaches the pass manager
@@ -34,8 +34,10 @@
 #include <exception>
 #include <functional>
 #include <algorithm>
+#include <mutex>
 #include <atomic>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include "gen7eu.h"
 #include "LLVM38.h"
@@ -849,7 +851,10 @@ static unsigned readsOfWritableTextures(std::string &s) {
         if (carryLevels) emit("AND " + texel + ".x, " + given + ".x, 0xFFFF");
         const std::string value = temporary();
         auto emitPortRead = [&] { emit("LD_UAV_TYPED " + value + ", " + texel + "," + texture); };
-        auto emitSamplerRead = [&] {
+        // The back end moves this read out of loops, as nothing writes what it knows as a texture that is only read. It then also runs where the port reads, and its
+        // late answer puts old numbers into the cache that the port's reads and writes share (n132): there it reads outside the texture, which takes no memory.
+        auto emitSamplerRead = [&](const std::string &portReadsIfZero) {
+            if (!portReadsIfZero.empty()) emit("MOV_CND.nz " + texel + ".x, " + portReadsIfZero + ", " + texel + ".x, 0xFFFFFFFF");
             if (twin.takesDirection) emitDirection(texel);
             emit("MOV " + texel + ".w, " + level);
             std::string readable = twin.name;
@@ -861,7 +866,7 @@ static unsigned readsOfWritableTextures(std::string &s) {
             emit(twin.name.empty() ? "LD_UAV_TYPED_SAMPLER " + value + ", " + texel + "," + texture : "LOAD " + value + ", " + texel + ", " + readable + ", " + twin.shape);
         };
         const bool canHangPort = twin.marker.empty() && ivyBridgePlugin;
-        if (!twin.name.empty() && (!twin.isPortNeeded || canHangPort)) emitSamplerRead();
+        if (!twin.name.empty() && (!twin.isPortNeeded || canHangPort)) emitSamplerRead("");
         else {
             std::string isPortWrong = level;
             if (!twin.marker.empty()) {
@@ -875,7 +880,7 @@ static unsigned readsOfWritableTextures(std::string &s) {
             emit("IF_CND.z " + isPortWrong);
             emitPortRead();
             out.push_back("\tELSE;");
-            emitSamplerRead();
+            emitSamplerRead(isPortWrong);
             out.push_back("\tENDIF;");
         }
         emit("MOV " + result + ", " + value);
@@ -2909,6 +2914,7 @@ static void hookSamplerLists(void *igil) {
 }
 
 // The back-end hooks, once libIGIL-Metal is loaded (the plugin loads it on demand).
+static void hookTextureOrder(void *igil);
 static bool installIntoBackEnd(void *igil) {
     unsigned char *valueUsed = (unsigned char *)dlsym(igil, "_ZN19IGILHelperFunctions11isValueUsedERNSt3__13setIPN4llvm5ValueENS0_4lessIS4_EENS0_9allocatorIS4_EEEEPKS3_SC_NS3_17use_iterator_implIKNS2_3UseEEESG_");
     if (valueUsed && fnv1a(valueUsed, kIsValueUsedSizeIVB) == kIsValueUsedHashIVB && !disabled("INTEL_VALUE_USED_FIX"))
@@ -2923,6 +2929,7 @@ static bool installIntoBackEnd(void *igil) {
     hookPhisAtJoin(igil);
     hookRecoverEndifBlock(igil);
     hookMergeLoads(igil);
+    hookTextureOrder(igil);
     unsigned char *lower = (unsigned char *)dlsym(igil, "_ZNK4llvm18IGILTargetLowering16LowerImageAtomicEjNS_7SDValueERNS_12SelectionDAGE");
     unsigned char *print = (unsigned char *)dlsym(igil, "_ZN4llvm14IGILUAVSurface12PrintOperandERNS_11raw_ostreamEjPNS_16IGILRegisterInfoE");
     constantValue = (uint64_t(*)(const void *, const SDValue &, void *, bool &))dlsym(
@@ -8513,6 +8520,132 @@ static LLVMBasicBlockRef splitAt(LLVMBuilderRef b, LLVMContextRef context, LLVMV
 }
 }  // namespace int64
 
+// ---- the order of reads and writes of a texture (libIGIL-Metal) -----------------------------------------------------------
+// Intel's library declares that reading a texture depends on no memory, which is wrong for one that the shader also writes: in `a = t.read(p); t.write(v, p);
+// t.fence(); b = t.read(p);` instruction selection, which goes block by block, made one read of the two, and may move others past a write (n132). So where a
+// function reads and writes textures, its writes and syncs get blocks of their own before that. LLVM's own passes believe the declaration as well: the one for
+// loops' counters moved a read from before a loop that writes to behind it. They get the truth, and instruction selection, which needs it, the old declaration.
+namespace textureOrder {
+static bool (*originalLowerIntrinsics)(void *pass, LLVMValueRef f);
+static bool isCallOf(LLVMValueRef inst, const char *start) {
+    LLVMValueRef callee = LLVMIsACallInst(inst) ? LLVMGetCalledValue(inst) : nullptr;
+    return callee && LLVMIsAFunction(callee) && !strncmp(LLVMGetValueName(callee), start, strlen(start));
+}
+static const long kAnyTexture = -1;
+static long textureOf(LLVMValueRef readOrWrite) {  // a number for each texture, the last argument; an array's may not be known here
+    LLVMValueRef last = LLVMGetOperand(readOrWrite, LLVMGetNumOperands(readOrWrite) - 2);  // the last operand is the function
+    return LLVMIsAConstantInt(last) ? (long)LLVMConstIntGetZExtValue(last) : kAnyTexture;
+}
+static bool isWriteOrSync(LLVMValueRef inst) {
+    if (isCallOf(inst, "llvm.igil.sync")) return true;
+    if (!isCallOf(inst, "llvm.igil.") || flatten::hasAttribute(inst, LLVMGetCalledValue(inst), "readnone") || flatten::hasAttribute(inst, LLVMGetCalledValue(inst), "readonly")) return false;
+    for (int i = 0; i < LLVMGetNumOperands(inst) - 1; i++)
+        if (isHandleType(LLVMTypeOf(LLVMGetOperand(inst, i)))) return true;
+    return false;
+}
+static unsigned separateWrites(LLVMValueRef f) {
+    std::vector<LLVMValueRef> firstOfBlocks;  // where a run of writes and syncs begins or is over
+    std::set<long> read, written;
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb)) {
+        LLVMValueRef before = nullptr;
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; before = inst, inst = LLVMGetNextInstruction(inst)) {
+            if (isCallOf(inst, "llvm.igil.read.")) read.insert(textureOf(inst));
+            else if (isCallOf(inst, "llvm.igil.write.")) written.insert(textureOf(inst));
+            else if (isWriteOrSync(inst) && !isCallOf(inst, "llvm.igil.sync")) written.insert(kAnyTexture);  // an atomic
+            const bool isBorder = before && !LLVMIsAPHINode(before) && isWriteOrSync(before) != isWriteOrSync(inst);
+            if (isBorder && inst != LLVMGetBasicBlockTerminator(bb)) firstOfBlocks.push_back(inst);
+        }
+    }
+    const bool readsWritten = !read.empty() && !written.empty() && (read.count(kAnyTexture) || written.count(kAnyTexture) ||
+        std::any_of(read.begin(), read.end(), [&](long texture) { return written.count(texture) != 0; }));
+    if (!readsWritten || firstOfBlocks.empty()) return 0;
+    LLVMContextRef context = LLVMGetModuleContext(LLVMGetGlobalParent(f));
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    for (LLVMValueRef first : firstOfBlocks) {
+        LLVMBasicBlockRef before = LLVMGetInstructionParent(first), after = int64::splitAt(b, context, first);
+        LLVMPositionBuilderAtEnd(b, before);
+        LLVMBuildBr(b, after);
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)firstOfBlocks.size();
+}
+static const char kDependsOnNothing[] = "readnone", kDependsOnMemory[] = "readonly";
+static unsigned kindOf(const char *attribute) { return LLVMGetEnumAttributeKindForName(attribute, strlen(attribute)); }
+static LLVMAttributeRef made(LLVMValueRef function, const char *attribute) {
+    return LLVMCreateEnumAttribute(LLVMGetModuleContext(LLVMGetGlobalParent(function)), kindOf(attribute), 0);
+}
+static bool isReadOfWritable(LLVMValueRef read) {
+    enum { kAccess = 3, kReadWrite = 3 };  // until the lowering, the last argument's low bits are the texture's access
+    const long last = textureOf(read);
+    return last == kAnyTexture || (last & kAccess) == kReadWrite;
+}
+static void redeclare(LLVMValueRef function, const char *from, const char *to) {
+    LLVMRemoveEnumAttributeAtIndex(function, flatten::kFunctionIndex, kindOf(from));
+    LLVMAddAttributeAtIndex(function, flatten::kFunctionIndex, made(function, to));
+}
+static std::vector<LLVMValueRef> readsDeclaredAs(LLVMModuleRef m, const char *attribute) {
+    std::vector<LLVMValueRef> declarations;
+    for (LLVMValueRef f = LLVMGetFirstFunction(m); f; f = LLVMGetNextFunction(f)) {
+        const bool isRead = !strncmp(LLVMGetValueName(f), "llvm.igil.read.", strlen("llvm.igil.read."));
+        if (isRead && LLVMGetEnumAttributeAtIndex(f, flatten::kFunctionIndex, kindOf(attribute))) declarations.push_back(f);
+    }
+    return declarations;
+}
+static unsigned tellWhatReadsDependOn(LLVMModuleRef m) {
+    unsigned told = 0;
+    for (LLVMValueRef declaration : readsDeclaredAs(m, kDependsOnNothing)) {
+        std::vector<LLVMValueRef> ofWritable, others;
+        for (LLVMUseRef use = LLVMGetFirstUse(declaration); use; use = LLVMGetNextUse(use))
+            if (LLVMValueRef call = LLVMIsACallInst(LLVMGetUser(use))) (isReadOfWritable(call) ? ofWritable : others).push_back(call);
+        if (ofWritable.empty()) continue;
+        redeclare(declaration, kDependsOnNothing, kDependsOnMemory);
+        for (LLVMValueRef call : ofWritable) LLVMRemoveCallSiteEnumAttribute(call, flatten::kFunctionIndex, kindOf(kDependsOnNothing));
+        for (LLVMValueRef call : others) LLVMAddCallSiteAttribute(call, flatten::kFunctionIndex, made(declaration, kDependsOnNothing));
+        told += (unsigned)ofWritable.size();
+    }
+    return told;
+}
+static bool (*originalInlineBuiltIns)(void *pass, LLVMModuleRef m);
+static bool inlineBuiltIns(void *pass, LLVMModuleRef m) {  // the first pass after which all reads are there
+    const bool changed = originalInlineBuiltIns(pass, m);
+    const unsigned told = tellWhatReadsDependOn(m);
+    if (told && logging()) fprintf(stderr, "[inteltex] %u read(s) of writable textures depend on memory\n", told);
+    return changed || told;
+}
+static void *(*originalMakeInliner)(const void *subtarget, void *blocks, const void *machine, bool flag);
+static void *makeInliner(const void *subtarget, void *blocks, const void *machine, bool flag) {  // needs the compiler's own objects, so the first real one is used
+    void *pass = originalMakeInliner(subtarget, blocks, machine, flag);
+    static std::once_flag once;
+    std::call_once(once, [pass] {
+        void **functions = *(void ***)pass;
+        originalInlineBuiltIns = (decltype(originalInlineBuiltIns))hookFunction((unsigned char *)functions[kRunOnFunction], (void *)inlineBuiltIns);
+        if (logging()) fprintf(stderr, "[inteltex] libIGIL-Metal: BiFInliner %s\n", originalInlineBuiltIns ? "hooked" : "NOT hooked");
+    });
+    return pass;
+}
+static bool lowerIntrinsics(void *pass, LLVMValueRef f) {
+    for (LLVMValueRef declaration : readsDeclaredAs(LLVMGetGlobalParent(f), kDependsOnMemory)) redeclare(declaration, kDependsOnMemory, kDependsOnNothing);
+    const bool changed = originalLowerIntrinsics(pass, f);
+    const unsigned borders = separateWrites(f);
+    if (borders && logging()) fprintf(stderr, "[inteltex] writes of textures kept in order with reads: %u border(s)\n", borders);
+    return changed || borders;
+}
+static void hook(void *igil) {
+    void *(*makePass)() = (void *(*)())dlsym(igil, "_Z31createIGILIntrinsicLoweringPassv");
+    if (makePass && !disabled("INTEL_TEXTURE_ORDER_FIX")) {
+        void *pass = makePass(), **functions = *(void ***)pass;
+        originalLowerIntrinsics = (decltype(originalLowerIntrinsics))hookFunction((unsigned char *)functions[kRunOnFunction], (void *)lowerIntrinsics);
+        ((void (*)(void *))functions[kDeletePass])(pass);
+        // push rbp; mov rbp, rsp; push r15, r14, r12, rbx; mov r14, rdx
+        static const unsigned char kMakeInliner[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x49, 0x89, 0xd6};
+        void *entry = dlsym(igil, "_Z20createBiFInlinerPassPKN4llvm13IGILSubtargetEPNS_19AnnotationBlockInfoEPKNS_17IGILTargetMachineEb");
+        if (entry && originalLowerIntrinsics) originalMakeInliner = (decltype(originalMakeInliner))hookFunction((unsigned char *)entry, (void *)makeInliner, kMakeInliner, sizeof kMakeInliner);
+    }
+    if (logging()) fprintf(stderr, "[inteltex] libIGIL-Metal: IGILIntrinsicLowering %s\n", originalLowerIntrinsics ? "hooked" : "NOT hooked");
+}
+}  // namespace textureOrder
+static void hookTextureOrder(void *igil) { textureOrder::hook(igil); }
+
 // ---- tables of buffers ----------------------------------------------------------------------------------------------
 // A variable may pick from a table of buffers, as in `constant Light *lights[] = {first, second}; lights[i]->color`, which MoltenVK writes for Vulkan's arrays
 // of buffers. In vertex and fragment functions the plugin read the shader's first buffer whatever was picked, and it refused tables of constant buffers
@@ -12368,7 +12501,7 @@ static int hookedRun(void *self, LLVMModuleRef module) {
 }
 
 __attribute__((constructor)) static void installFromConstructor() {
-    if (const char *log = getenv("INTELTEX_LOG"); log && log[0] == '/') freopen(log, "a", stderr);
+    if (const char *log = getenv("INTELTEX_LOG"); log && log[0] == '/' && freopen(log, "a", stderr)) setvbuf(stderr, nullptr, _IOLBF, 0);
     watchMemoryLimit();
     installIntoPlugin(true);
 }
