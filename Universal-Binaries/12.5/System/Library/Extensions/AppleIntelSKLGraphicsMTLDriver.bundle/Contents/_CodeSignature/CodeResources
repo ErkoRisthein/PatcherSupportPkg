@@ -227,10 +227,10 @@
 		<dict>
 			<key>cdhash</key>
 			<data>
-			ywxasvWon7a+PQxrUuX4QynC6X0=
+			epwYnOohh81kKEiHpM3sKvIVLow=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"cb0c5ab2f5a89fb6be3d0c6b52e5f84329c2e97d"</string>
+			<string>cdhash H"7a9c189cea2187cd64284887a4cdec2af2152e8c"</string>
 		</dict>
 		<key>MacOS/libigdmd.dylib</key>
 		<dict>

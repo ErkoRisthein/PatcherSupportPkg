@@ -288,10 +288,10 @@
 		<dict>
 			<key>cdhash</key>
 			<data>
-			F+bcsd26jEtYLiPvC1KpNGy6d9E=
+			GRtcV3JDCulXCTpEx4tthDE2Nhk=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"17e6dcb1ddba8c4b582e23ef0b52a9346cba77d1"</string>
+			<string>cdhash H"191b5c5772430ae957093a44c78b6d8431363619"</string>
 		</dict>
 		<key>MacOS/libigdmd.dylib</key>
 		<dict>
