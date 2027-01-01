@@ -1,0 +1,116 @@
+// n128-zeroing-loops: a loop that sets whole structs to zero (or bytes to one value): for (uint k = i; k < n; k++) w[k] = T{}. Kepler's compiler plugin makes each
+// fill a loop that stores a byte a turn, and its back end takes time that grows with the cube of the struct's size when that is inside another loop: 1.5 seconds
+// for 64 bytes, 14 for 128, and no end in sight for 188. WGSL's workgroup memory starts as zeros, so Chrome puts such a loop in front of every WebGPU shader that
+// uses some. Fix: GeForceAIRCompat, NVAIR_FILL_WORDS.
+// Each pipeline has 10 seconds to build. Then every byte is checked, in buffers, threadgroup memory and a thread's own array: the filled ones and those between
+// them, which have to keep what they held. Argument: GPU name (default: NVIDIA).
+#import "repro.h"
+
+static const char *const bug = "n128-zeroing-loops";
+enum { Slots = 24, First = 3, End = 21, Guard = 12, Threads = 8, Limit = 10 };  // a slot: the struct, then bytes that no one may touch; slots 3..20 are filled
+static const struct { const char *type, *member; int bytes, align; } kTypes[] = {
+    {"int", "int p[6]", 24, 4},    {"bytes", "uchar p[61]", 61, 1},  {"halves", "ushort p[129]", 258, 2}, {"ints", "int p[47]", 188, 4},
+    {"vectors", "float4 p[8]", 128, 16}, {"many", "int p[300]", 1200, 4}, {"mixed", "float4 p[2]; packed_float3 q; float r[9]", 80, 16}, {"bytesof4", "uchar4 p[17]", 68, 4},
+};
+enum { Types = sizeof kTypes / sizeof *kTypes };
+
+static NSString *sourceText(void) {
+    NSMutableString *s = [NSMutableString stringWithString:@"#include <metal_stdlib>\nusing namespace metal;\n"];
+    for (int t = 0; t < Types; t++) {
+        [s appendFormat:@"struct T%d { %s; }; struct S%d { T%d body; uchar guard[%d]; };\n", t, kTypes[t].member, t, t, Guard];
+        // thread i fills from slot 3 + i on, so most slots are set to zero by several threads. Plain loops: the compiler unrolls them, and only then it's slow
+        [s appendFormat:@"kernel void device%d(uint i [[thread_position_in_grid]], constant uint &n [[buffer(1)]], device S%d *w [[buffer(0)]]) {\n"
+                         "    for (uint k = i + 3; k < n; k++) w[k].body = T%d{};\n}\n", t, t, t];
+        [s appendFormat:@"kernel void shared%d(uint i [[thread_index_in_threadgroup]], constant uint &n [[buffer(1)]], device uchar *out [[buffer(0)]], threadgroup S%d *w [[threadgroup(0)]]) {\n"
+                         "    threadgroup uchar *b = (threadgroup uchar *)w; uint size = 24 * sizeof(S%d);\n"
+                         "    for (uint k = i; k < size; k += 8) b[k] = out[k];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+                         "    for (uint k = i + 3; k < n; k++) w[k].body = T%d{};\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+                         "    for (uint k = i; k < size; k += 8) out[k] = b[k];\n}\n", t, t, t, t];
+    }
+    // one thread's own array, zeroed again and again between uses; and bytes set to something else than zero
+    [s appendString:@"kernel void own(uint i [[thread_position_in_grid]], constant uint &n [[buffer(1)]], device int *out [[buffer(0)]]) {\n"
+                     "    T3 w[6]; for (uint k = 0; k < 6; k++) for (uint j = 0; j < 47; j++) w[k].p[j] = int(k * 47 + j + i);\n"
+                     "    for (uint t = 0; t < 3; t++) { for (uint k = i % 3; k < n; k++) w[k] = T3{}; w[(i + t) % 6].p[(i * 7 + t) % 47] += 5; }\n"
+                     "    for (uint j = 0; j < 282; j++) out[i * 282 + j] = w[j / 47].p[j % 47];\n}\n"
+                     "kernel void sevens(uint i [[thread_position_in_grid]], constant uint &n [[buffer(1)]], device S1 *w [[buffer(0)]]) {\n"
+                     "    for (uint k = i + 3; k < n; k++) for (uint j = 0; j < 61; j++) w[k].body.p[j] = 7;\n}\n"];
+    return s;
+}
+static uint8_t before(size_t i) { return (uint8_t)(i * 31 + 129) | 1; }  // never 0
+
+int main(int argc, char **argv) { @autoreleasepool {
+    id<MTLDevice> dev = reproDevice(argc, argv, "NVIDIA");
+    if (!dev) return SKIP(bug, "no such GPU");
+    const char *const name = dev.name.UTF8String;
+    NSError *error = nil;
+    id<MTLLibrary> library = [dev newLibraryWithSource:[reproUniqueComment() stringByAppendingString:sourceText()] options:nil error:&error];
+    if (!library) return FAIL(bug, "%s: %s", name, error.localizedDescription.UTF8String);
+    NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines = [NSMutableDictionary dictionary];
+    double slowest = 0;
+    for (NSString *function in [library.functionNames sortedArrayUsingSelector:@selector(compare:)]) {
+        __block id<MTLComputePipelineState> made = nil;
+        __block NSError *problem = nil;
+        dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+        const CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+        [dev newComputePipelineStateWithFunction:[library newFunctionWithName:function] completionHandler:^(id<MTLComputePipelineState> p, NSError *e) { made = p; problem = e; dispatch_semaphore_signal(ready); }];
+        if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, Limit * NSEC_PER_SEC))) {
+            FAIL(bug, "%s: the function %s wasn't built after %d seconds", name, function.UTF8String, Limit);
+            fflush(NULL);
+            _exit(1);  // without waiting for the compiler
+        }
+        if (!made) return FAIL(bug, "%s: the function %s: %s", name, function.UTF8String, problem.localizedDescription.UTF8String);
+        slowest = MAX(slowest, CFAbsoluteTimeGetCurrent() - start);
+        pipelines[function] = made;
+    }
+    if (getenv("BUILD")) return SKIP(bug, "%s: %lu functions built, the slowest in %.1f s; nothing run (BUILD)", name, pipelines.count, slowest);
+
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    const uint32_t slots = End, few = 4;
+    size_t checked = 0;
+    BOOL (^run)(NSString *, id<MTLBuffer>, uint32_t, size_t) = ^(NSString *function, id<MTLBuffer> buffer, uint32_t count, size_t shared) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        [e setComputePipelineState:pipelines[function]];
+        [e setBuffer:buffer offset:0 atIndex:0];
+        [e setBytes:&count length:4 atIndex:1];
+        if (shared) [e setThreadgroupMemoryLength:(shared + 15) / 16 * 16 atIndex:0];
+        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(Threads, 1, 1)];
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        return (BOOL)(cb.status == MTLCommandBufferStatusCompleted);
+    };
+    for (int t = 0; t <= Types; t++)  // the last one: `sevens`, on the bytes' slots
+        for (int shared = 0; shared < (t < Types ? 2 : 1); shared++) {
+            const int type = t < Types ? t : 1, align = kTypes[type].align, body = kTypes[type].bytes;
+            const size_t stride = (body + Guard + align - 1) / align * align, size = stride * Slots;
+            if (shared && size > dev.maxThreadgroupMemoryLength) continue;
+            id<MTLBuffer> buffer = [dev newBufferWithLength:size + 64 options:MTLResourceStorageModeShared];
+            uint8_t *bytes = buffer.contents;
+            for (size_t i = 0; i < size + 64; i++) bytes[i] = before(i);
+            NSString *function = t == Types ? @"sevens" : [NSString stringWithFormat:shared ? @"shared%d" : @"device%d", t];
+            if (!run(function, buffer, slots, shared ? size : 0)) return FAIL(bug, "%s: GPU error in %s", name, function.UTF8String);
+            for (size_t i = 0; i < size + 64; i++, checked++) {
+                const size_t slot = i / stride;
+                const BOOL filled = i < size && i % stride < (size_t)body && slot >= First && slot < End;
+                const uint8_t want = filled ? (t == Types ? 7 : 0) : before(i);
+                if (bytes[i] != want)
+                    return FAIL(bug, "%s: %s (%d bytes of %s): byte %zu of slot %zu is %d instead of %d", name, function.UTF8String, body, kTypes[type].type, i % stride, slot, bytes[i], want);
+            }
+        }
+    id<MTLBuffer> out = [dev newBufferWithLength:Threads * 282 * 4 options:MTLResourceStorageModeShared];
+    memset(out.contents, 0xff, out.length);
+    if (!run(@"own", out, few, 0)) return FAIL(bug, "%s: GPU error in own", name);
+    for (int i = 0; i < Threads; i++) {
+        int w[282];
+        for (int j = 0; j < 282; j++) w[j] = j + i;
+        for (int turn = 0; turn < 3; turn++) {
+            for (uint32_t k = i % 3; k < few; k++) memset(w + k * 47, 0, 47 * 4);
+            w[(i + turn) % 6 * 47 + (i * 7 + turn) % 47] += 5;
+        }
+        for (int j = 0; j < 282; j++, checked += 4)
+            if (((const int *)out.contents)[i * 282 + j] != w[j])
+                return FAIL(bug, "%s: thread %d's own array holds %d instead of %d at %d", name, i, ((const int *)out.contents)[i * 282 + j], w[j], j);
+    }
+    return PASS(bug, "%s: %lu functions built, the slowest in %.1f s; %zu bytes as they should be", name, pipelines.count, slowest, checked);
+} }
