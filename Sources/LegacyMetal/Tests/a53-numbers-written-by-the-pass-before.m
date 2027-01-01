@@ -1,6 +1,7 @@
 // a53-numbers-written-by-the-pass-before: what a shader has written into a buffer must be there for the next pass of the same command buffer, whichever way
 // that reads it: as constants, as a device buffer, as vertex attributes, as indices or as the arguments of a draw. Each way goes through another cache.
 // On the R9 functions got two of three constants wrong that the render pass before had written: no render pass cleared the cache for constants.
+// On the GTX 770 some fragment functions got the numbers of the round after: the next pass's functions wrote before these had read (n120 is about that).
 // Checks: written by a fragment function, a vertex function and a kernel, in shared and private memory; 16 rounds in each command buffer, in which every
 // pass writes new numbers over those that the last one has read. The passes load their targets, since one that clears flushes caches anyway.
 // Argument: GPU name.
