@@ -31,19 +31,19 @@
 		<dict>
 			<key>cdhash</key>
 			<data>
-			GnJQfTReSFi4nI+TkL7FMZ0CwMI=
+			YFbV3IMR+agYCfA2Sp8G6xoY1UI=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"1a72507d345e4858b89c8f9390bec5319d02c0c2"</string>
+			<string>cdhash H"6056d5dc8311f9a81809f0364a9f06eb1a18d542"</string>
 		</dict>
 		<key>MacOS/LegacyMetalCompat.dylib</key>
 		<dict>
 			<key>cdhash</key>
 			<data>
-			zYm5XjpFJLCUIkEwAOQljAwCVAY=
+			OqOWVJcrFgAmtH62sgNDTcOlJSY=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"cd89b95e3a4524b09422413000e4258c0c025406"</string>
+			<string>cdhash H"3aa39654972b160026b47eb6b203434dc3a52526"</string>
 		</dict>
 		<key>Resources/BronzeStatistics-analysis.js</key>
 		<dict>

@@ -19,19 +19,19 @@
 		<dict>
 			<key>cdhash</key>
 			<data>
-			OvEiCIZuhic2a/68i+ZKtVUwUhs=
+			1/uUVcgbsGk5nM+k9Ho6cfBewjc=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"3af12208866e8627366bfebc8be64ab55530521b"</string>
+			<string>cdhash H"d7fb9455c81bb069399ccfa4f47a3a71f05ec237"</string>
 		</dict>
 		<key>PlugIns/libAMDIL902.dylib</key>
 		<dict>
 			<key>cdhash</key>
 			<data>
-			YOIAv9ENtAIcKg/kTuqnrkxhFC0=
+			FpL+CZPlKrftm8X8/xKnGvC39aY=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"60e200bfd10db4021c2a0fe44eeaa7ae4c61142d"</string>
+			<string>cdhash H"1692fe0993e52ab7ed9bc5fcff12a71af0b7f5a6"</string>
 		</dict>
 		<key>PlugIns/libGCNASM.dylib</key>
 		<dict>
