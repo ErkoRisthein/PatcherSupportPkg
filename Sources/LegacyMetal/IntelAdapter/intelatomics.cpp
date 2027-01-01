@@ -10772,6 +10772,58 @@ static unsigned kernelGradientSamples(LLVMModuleRef module) {
     return (unsigned)samples.size();
 }
 
+// ---- the level a sample would take ---------------------------------------------------------------------------------------
+// calculate_clamped_lod and calculate_unclamped_lod crash the compiler: the driver doesn't support them and says so, but MoltenVK writes them on every GPU for
+// Vulkan's textureQueryLod (i165). Fragment functions work the level out from the change of the coordinates between pixels. The clamped one stays
+// within the texture's levels and the limits of a sampler written in the shader; those of an app's sampler can't be known here.
+static float halfAt(uint64_t word, unsigned bit) {
+    const uint16_t bits = (uint16_t)(word >> bit);
+    _Float16 number;
+    memcpy(&number, &bits, sizeof number);
+    return number;
+}
+static LLVMValueRef limitedLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef call, const std::string &type, LLVMValueRef level) {
+    enum { kLowestLevel = 24, kHighestLevel = 40 };  // where the sampler's state has lod_clamp
+    LLVMValueRef texture = LLVMGetOperand(call, 0);
+    LLVMTypeRef f32 = LLVMTypeOf(level), i32 = LLVMInt32TypeInContext(LLVMGetModuleContext(module));
+    auto larger = [&](LLVMValueRef x, LLVMValueRef y) { return LLVMBuildSelect(b, LLVMBuildFCmp(b, kRealOGT, x, y, ""), x, y, ""); };
+    auto smaller = [&](LLVMValueRef x, LLVMValueRef y) { return LLVMBuildSelect(b, LLVMBuildFCmp(b, kRealOLT, x, y, ""), x, y, ""); };
+    LLVMValueRef levels = callNamed(b, module, "air.get_num_mip_levels_" + type, i32, {texture});
+    LLVMValueRef last = LLVMBuildUIToFP(b, LLVMBuildSub(b, levels, LLVMConstInt(i32, 1, false), ""), f32, "");
+    const uint64_t state = writtenState(LLVMGetOperand(call, 1));
+    LLVMValueRef lowest = LLVMConstReal(f32, state ? halfAt(state, kLowestLevel) : 0), highest = state ? smaller(last, LLVMConstReal(f32, halfAt(state, kHighestLevel))) : last;
+    return smaller(larger(level, lowest), highest);  // NaN: the lowest
+}
+static unsigned levelQueries(LLVMModuleRef module) {
+    if (disabled("INTEL_LEVEL_QUERY_FIX") || runtimeNamesBound(module)) return 0;
+    enum { kTexture = 0, kCoordinates = 2 };
+    static const std::string kForms[] = {"air.calculate_unclamped_lod_", "air.calculate_clamped_lod_"};
+    std::vector<LLVMValueRef> queries;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+        for (const std::string &form : kForms)
+            if (!strncmp(LLVMGetValueName(f), form.c_str(), form.size()))
+                for (LLVMValueRef call : coherent::callsOf(f))
+                    if (onlyIn(module, "air.fragment", callerOf(call))) queries.push_back(call);
+    if (queries.empty()) return 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
+    for (LLVMValueRef call : queries) {
+        LLVMPositionBuilderBefore(b, call);
+        const std::string name = calledName(call);
+        const bool isClamped = !name.compare(0, kForms[1].size(), kForms[1]);
+        const std::string type = name.substr(kForms[isClamped].size());
+        LLVMValueRef texture = LLVMGetOperand(call, kTexture), coord = LLVMGetOperand(call, kCoordinates), gradients[2];
+        const unsigned dimensions = lanes(LLVMTypeOf(coord));
+        for (unsigned k = 0; k < 2; k++)
+            gradients[k] = callNamed(b, module, (k ? "air.dfdy.v" : "air.dfdx.v") + std::to_string(dimensions) + "f32", LLVMTypeOf(coord), {coord});
+        LLVMValueRef level = type.find("_cube") != std::string::npos ? exactCubeLevel(b, module, texture, type.c_str(), coord, gradients[0], gradients[1])
+                                                                     : exactLevel(b, module, texture, type.c_str(), dimensions, gradients[0], gradients[1]);
+        LLVMReplaceAllUsesWith(call, isClamped ? limitedLevel(b, module, call, type, level) : level);
+        LLVMInstructionEraseFromParent(call);
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)queries.size();
+}
+
 // ---- sample_compare with a bias ------------------------------------------------------------------------------------
 // The back end can't select a depth comparison with an LOD bias ("Cannot select" aborts MTLCompilerService, taking the
 // page's WebGL context). Fragment functions compare at a level instead, which they work out from the change of the
@@ -11740,6 +11792,7 @@ static const ModuleFix kModuleFixes[] = {
     {fixVertexSignedSubwords, "%u signed i8/i16 conversion(s) in a vertex function done on the 32-bit word"},
     {fixGradientCompares, "%u depth comparison(s) with gradients done at level 0"},
     {foldHalfVectorBitcasts, "%u constant(s) with half vectors spelled as bitcasts rewritten"},
+    {levelQueries, "%u question(s) for a sample's level answered"},
     {levelsOfBiasedCompares, "%u depth comparison(s) with an LOD bias made at a level"},
     {clampSampleBias, "%u sample bias(es) clamped to [-16, 15.99]"},  // after levelsOfBiasedCompares, whose biases are gone
     {lowerIntegerGradients, "%u integer gradient sample(s) done at the level the gradients select"},
