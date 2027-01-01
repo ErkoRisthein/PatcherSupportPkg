@@ -22,6 +22,7 @@
 //  18. arrays of multisample textures read by shaders (samples of layers above the first show others')
 //  19. viewports beyond the target's left or top edge (drawn into its first pixels) and with fractions (their last pixels are lost)
 //  20. texels that the CPU writes into a texture on an IOSurface after the GPU has drawn into it (the GPU never gets them)
+//  21. copies of multisample color textures (the next render pass reads wrong samples, unless it clears its target)
 // 1 and 2 come from riptidewave93's bronzefix, found and tested on Tahoe with a MacPro6,1's FirePro D700s.
 // AMD_BRONZE_COMPAT=0 turns everything off for a process, AMD_EXACT_TRILINEAR=0 only item 3,
 // AMD_BRONZE_SRGB_RESOLVE=0 only item 4, AMD_BRONZE_MEMORYLESS=0 only item 8, AMD_BRONZE_DEPTH_MIPS=0 only item 10,
@@ -30,6 +31,7 @@
 // AMD_BRONZE_VIEWPORTS=0 only item 13, AMD_BRONZE_VIEW_UPLOADS=0 only item 14,
 // AMD_BRONZE_LOGIC_OPERATION=0 only item 15, AMD_BRONZE_FMASK=0 only item 16, AMD_BRONZE_CLEARS=0 only item 17,
 // AMD_BRONZE_FMASK_LAYERS=0 only item 18, AMD_BRONZE_VIEWPORT_EDGES=0 only item 19, AMD_BRONZE_SURFACE_WRITES=0 only item 20,
+// AMD_BRONZE_SAMPLE_COPIES=0 only item 21,
 // AMD_BRONZE_PARALLEL=0 only the changes to parallel passes, AMD_BRONZE_HEAP_TEXTURES=0 only those to textures from heaps, AMD_BRONZE_HEAP_DEPTH=0 only that their depth stays uncompressed;
 // AMD_BRONZE_VERBOSE=1 logs.
 #import <Foundation/Foundation.h>
@@ -1642,6 +1644,41 @@ static BOOL installSurfaceWriteFix(void) {
 
 // This library is a dependency of the driver, so its initializer runs after the driver is mapped and its classes are
 // registered with the ObjC runtime, but before any driver code runs. No driver loaded: nothing to do.
+// ---- 21. Copies of multisample color textures -------------------------------------------------------------------------
+// The driver draws these copies, so the GPU writes new compression tables for the target, and like after a drawn clear (item 17) nothing flushes
+// them: a render pass right after the copy looked up the samples in the old tables. A pass that clears its target flushes them by chance. Test: a56.
+static void (*origCopyRegion)(id, SEL, id<MTLTexture>, NSUInteger, NSUInteger, MTLOrigin, MTLSize, id<MTLTexture>, NSUInteger, NSUInteger, MTLOrigin);
+static void (*origCopySlices)(id, SEL, id<MTLTexture>, NSUInteger, NSUInteger, id<MTLTexture>, NSUInteger, NSUInteger, NSUInteger, NSUInteger);
+static ptrdiff_t blitMembers, deviceMembers;
+
+static void flushIfMultisample(id<MTLBlitCommandEncoder> blit, id<MTLTexture> target) {
+    enum { kCommands = 0x20 };
+    if (target.sampleCount < 2) return;
+    void *commands = *(void **)((char *)(__bridge void *)blit + blitMembers + kCommands);
+    flushCompressionTables((const char *)(__bridge void *)target.device + deviceMembers, commands);
+}
+static void copyRegion(id blit, SEL selector, id<MTLTexture> from, NSUInteger fromSlice, NSUInteger fromLevel, MTLOrigin fromOrigin, MTLSize size,
+                       id<MTLTexture> to, NSUInteger toSlice, NSUInteger toLevel, MTLOrigin toOrigin) {
+    origCopyRegion(blit, selector, from, fromSlice, fromLevel, fromOrigin, size, to, toSlice, toLevel, toOrigin);
+    flushIfMultisample(blit, to);
+}
+static void copySlices(id blit, SEL selector, id<MTLTexture> from, NSUInteger fromSlice, NSUInteger fromLevel, id<MTLTexture> to, NSUInteger toSlice,
+                       NSUInteger toLevel, NSUInteger slices, NSUInteger levels) {
+    origCopySlices(blit, selector, from, fromSlice, fromLevel, to, toSlice, toLevel, slices, levels);
+    flushIfMultisample(blit, to);
+}
+static BOOL installSampleCopyFix(void) {  // after item 17, whose flush it uses
+    Class blit = objc_getClass("BronzeMtlBlitCmdEncoder"), device = objc_getClass("BronzeMtlDevice");
+    Ivar ofBlit = blit ? class_getInstanceVariable(blit, "m_members") : NULL, ofDevice = device ? class_getInstanceVariable(device, "m_members") : NULL;
+    const SEL region = @selector(copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:);
+    const SEL slices = @selector(copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:);
+    if (disabled("AMD_BRONZE_SAMPLE_COPIES") || !ofBlit || !ofDevice || !beginCommands || !endCommands || !definesMethod(blit, region) || !definesMethod(blit, slices)) return NO;
+    blitMembers = ivar_getOffset(ofBlit), deviceMembers = ivar_getOffset(ofDevice);
+    origCopyRegion = (void *)swizzle(blit, region, (IMP)copyRegion);
+    origCopySlices = (void *)swizzle(blit, slices, (IMP)copySlices);
+    return YES;
+}
+
 __attribute__((constructor)) static void init(void) {
     if (disabled("AMD_BRONZE_COMPAT")) return;
     static const char kSuffix[] = "/AMDMTLBronzeDriver";
@@ -1666,9 +1703,9 @@ __attribute__((constructor)) static void init(void) {
         BOOL clears = !disabled("AMD_BRONZE_CLEARS") && installClearFix(name);
         BOOL fmaskLayers = !disabled("AMD_BRONZE_FMASK_LAYERS") && installFmaskLayersFix((const struct mach_header_64 *)_dyld_get_image_header(i));
         BOOL viewportEdges = !disabled("AMD_BRONZE_VIEWPORT_EDGES") && installViewportEdgesFix((const struct mach_header_64 *)_dyld_get_image_header(i));
-        BOOL surfaceWrites = installSurfaceWriteFix();
-        if (verbose()) fprintf(stderr, "[bronzecompat] logic operations %s, missing FMASK %s, multisample clears %s, FMASK layers %s, viewport edges %s, surface writes %s\n",
-                               logicOperation ? "on" : "off", fmask ? "on" : "off", clears ? "on" : "off", fmaskLayers ? "on" : "off", viewportEdges ? "on" : "off", surfaceWrites ? "on" : "off");
+        BOOL surfaceWrites = installSurfaceWriteFix(), sampleCopies = installSampleCopyFix();
+        if (verbose()) fprintf(stderr, "[bronzecompat] logic operations %s, missing FMASK %s, multisample clears %s, FMASK layers %s, viewport edges %s, surface writes %s, sample copies %s\n",
+                               logicOperation ? "on" : "off", fmask ? "on" : "off", clears ? "on" : "off", fmaskLayers ? "on" : "off", viewportEdges ? "on" : "off", surfaceWrites ? "on" : "off", sampleCopies ? "on" : "off");
         if (verbose()) fprintf(stderr, "[bronzecompat] view fix %s, sRGB mipmaps %s, trilinear %s, sRGB resolve %s, copy pitch %s, memoryless %s, "
                                "device coherence %s, depth mips %s, default viewports %s\n",
                                origViewInit ? "on" : "off", origGenerateMipmaps ? "on" : "off", origSamplerInit ? "on" : "off",
