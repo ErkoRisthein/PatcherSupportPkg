@@ -5750,7 +5750,7 @@ static unsigned splitUnalignedWords(LLVMModuleRef module, Gen &g) {
 // the earlier value then changes with the later read. Mostly where the loop can end early; in a buffer, in threadgroup memory and in a thread's own arrays. A
 // volatile read gets a register of its own and is the same instruction, so the earlier read, which the loop doesn't repeat, is made volatile. In an own array only if
 // the loop writes that array at a computed place: a volatile read keeps an array out of registers, and so does such a write. (fixPrivateConstantLoads has done the
-// one-dimensional arrays of functions that know their position.) NVAIR_EARLIER_READ_FIX. (n131)
+// one-dimensional arrays of functions that know their position.) NVAIR_EARLIER_READ_FIX. (n131, n132)
 namespace {
 struct Blocks {  // a function's blocks by number, and where each can go
     std::map<LLVMBasicBlockRef, unsigned> number;
@@ -5794,11 +5794,91 @@ static bool canWrite(LLVMValueRef inst, unsigned space) {
     }
     return false;
 }
-static unsigned keepEarlierReads(LLVMModuleRef module, Gen &) {
+// A read of a texture can't be volatile: its value goes through one of the plugin's own operations that leave it as it is, another one for each read, since two that
+// do the same with the same place would be one value again.
+static bool opaqueCopyOf(LLVMValueRef user) {
+    if (!LLVMIsACallInst(user) || LLVMGetNumOperands(user) != 3 || !LLVMIsAConstantInt(LLVMGetOperand(user, 1))) return false;
+    const char *name = LLVMGetValueName(LLVMGetCalledValue(user));
+    return !strncmp(name, "llvm.nvvm.min.", 14) || !strncmp(name, "llvm.nvvm.max.", 14);
+}
+static bool valueKept(LLVMValueRef read) {
+    for (LLVMUseRef u = LLVMGetFirstUse(read); u; u = LLVMGetNextUse(u)) {
+        LLVMValueRef user = LLVMGetUser(u);
+        if (opaqueCopyOf(user)) continue;
+        if (!LLVMIsAExtractElementInst(user)) return false;
+        for (LLVMUseRef v = LLVMGetFirstUse(user); v; v = LLVMGetNextUse(v)) {
+            LLVMValueRef copy = LLVMGetUser(v);
+            if (LLVMIsABitCastInst(copy)) copy = LLVMGetFirstUse(copy) ? LLVMGetUser(LLVMGetFirstUse(copy)) : copy;
+            if (!opaqueCopyOf(copy)) return false;
+        }
+    }
+    return true;
+}
+static void keepValue(LLVMValueRef read, unsigned number, Gen &g) {
+    static const struct { const char *name; unsigned bound; } copies[] = {
+        {"llvm.nvvm.min.u.i32", ~0u}, {"llvm.nvvm.max.u.i32", 0}, {"llvm.nvvm.min.s.i32", 0x7fffffff}, {"llvm.nvvm.max.s.i32", 0x80000000}};
+    const auto &copy = copies[number % 4];
+    std::vector<std::pair<LLVMValueRef, unsigned>> users;
+    for (LLVMUseRef u = LLVMGetFirstUse(read); u; u = LLVMGetNextUse(u))
+        for (unsigned i = 0, n = LLVMGetNumOperands(LLVMGetUser(u)); i < n; i++)
+            if (LLVMGetOperand(LLVMGetUser(u), i) == read) users.emplace_back(LLVMGetUser(u), i);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    LLVMPositionBuilderBefore(b, LLVMGetNextInstruction(read));
+    LLVMTypeRef t = LLVMTypeOf(read), params[2] = {g.i32, g.i32};
+    LLVMValueRef function = g.intrinsic(copy.name, g.i32, params, 2);
+    auto one = [&](LLVMValueRef v) {
+        LLVMTypeRef own = LLVMTypeOf(v);
+        LLVMValueRef args[2] = {own == g.i32 ? v : LLVMBuildBitCast(b, v, g.i32, ""), g.c32(copy.bound)};
+        LLVMValueRef c = LLVMBuildCall(b, function, args, 2, "");
+        return own == g.i32 ? c : LLVMBuildBitCast(b, c, own, "");
+    };
+    LLVMValueRef value = read;
+    if (LLVMGetTypeKind(t) != LLVMVectorTypeKind) value = one(read);
+    else for (unsigned i = 0; i < LLVMGetVectorSize(t); i++) value = LLVMBuildInsertElement(b, value, one(LLVMBuildExtractElement(b, read, g.c32(i), "")), g.c32(i), "");
+    for (auto &user : users) LLVMSetOperand(user.first, user.second, value);
+    LLVMDisposeBuilder(b);
+}
+// a texture read at a place, as the plugin's library does it: of a read_write texture as it lies in memory, or through the texture unit (the null sampler is a buffer's)
+static bool readsTexel(LLVMValueRef inst) {
+    if (!LLVMIsACallInst(inst)) return false;
+    const char *name = LLVMGetValueName(LLVMGetCalledValue(inst));
+    LLVMTypeRef t = LLVMTypeOf(inst);
+    if (LLVMGetTypeKind(t) == LLVMVectorTypeKind) t = LLVMGetElementType(t);
+    if (!isInt(t, 32) && LLVMGetTypeKind(t) != LLVMFloatTypeKind) return false;
+    return !strncmp(name, "llvm.nvvm.surface.load.", 23) || (!strncmp(name, "llvm.nvvm.sample.tex.", 21) && strstr(name, ".intcoord.") && !LLVMIsNull(LLVMGetOperand(inst, 1)));
+}
+static bool writesTexel(LLVMValueRef inst) { return LLVMIsACallInst(inst) && !strncmp(LLVMGetValueName(LLVMGetCalledValue(inst)), "llvm.nvvm.store.surface.", 24); }
+static unsigned keepEarlierReads(LLVMModuleRef module, Gen &g) {
     unsigned kept = 0;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
         LLVMBasicBlockRef first = LLVMGetFirstBasicBlock(f);
         if (!first || !LLVMGetNextBasicBlock(first)) continue;
+        std::unique_ptr<Blocks> blocks;
+        // of reads of one place, those that one in a later loop repeats, where the loop leaves the earlier one out and has one of the writes
+        auto earlier = [&](const std::vector<LLVMValueRef> &same, const std::set<LLVMBasicBlockRef> &writes) {
+            std::vector<LLVMValueRef> result;
+            if (same.size() < 2) return result;
+            if (!blocks) blocks.reset(new Blocks(f));
+            std::map<std::pair<unsigned, unsigned>, bool> known;
+            for (LLVMValueRef early : same) {
+                const unsigned from = blocks->number[LLVMGetInstructionParent(early)];
+                for (LLVMValueRef late : same) {
+                    const unsigned in = blocks->number[LLVMGetInstructionParent(late)];
+                    if (in == from) continue;
+                    auto found = known.emplace(std::make_pair(from, in), false);
+                    if (found.second && blocks->after(from, ~0u)[in]) {
+                        const std::vector<bool> turn = blocks->after(in, from);  // the loop around the later read that leaves the earlier one out
+                        if (turn[in])
+                            for (LLVMBasicBlockRef bb : writes) {
+                                const unsigned w = blocks->number[bb];
+                                if (turn[w] && blocks->after(w, from)[in]) { found.first->second = true; break; }
+                            }
+                    }
+                    if (found.first->second) { result.push_back(early); break; }
+                }
+            }
+            return result;
+        };
         for (unsigned space : {0u, 1u, 3u}) {  // own, device, threadgroup
             // the reads by place: a place is a pointer, or the same step from the same place
             std::map<std::vector<const void *>, unsigned> places;
@@ -5825,37 +5905,28 @@ static unsigned keepEarlierReads(LLVMModuleRef module, Gen &) {
                     }
                 }
             if (writing.empty()) continue;
-            std::unique_ptr<Blocks> blocks;
-            std::map<std::pair<unsigned, unsigned>, bool> known;
             for (auto &group : reads) {
-                if (group.second.size() < 2) continue;
                 auto writes = writing.find(space ? nullptr : ownArray(LLVMGetOperand(group.second[0], 0)));
                 if (writes == writing.end()) continue;
-                if (!space) known.clear();  // another array, other writes
-                if (!blocks) blocks.reset(new Blocks(f));
-                for (LLVMValueRef early : group.second) {
-                    if (LLVMGetVolatile(early)) continue;
-                    const unsigned from = blocks->number[LLVMGetInstructionParent(early)];
-                    for (LLVMValueRef late : group.second) {
-                        const unsigned in = blocks->number[LLVMGetInstructionParent(late)];
-                        if (in == from) continue;
-                        auto found = known.emplace(std::make_pair(from, in), false);
-                        if (found.second && blocks->after(from, ~0u)[in]) {
-                            const std::vector<bool> turn = blocks->after(in, from);  // the loop around the later read that leaves the earlier one out
-                            if (turn[in])
-                                for (LLVMBasicBlockRef bb : writes->second) {
-                                    const unsigned w = blocks->number[bb];
-                                    if (turn[w] && blocks->after(w, from)[in]) { found.first->second = true; break; }
-                                }
-                        }
-                        if (!found.first->second) continue;
-                        LLVMSetVolatile(early, 1);
-                        kept++;
-                        break;
-                    }
-                }
+                for (LLVMValueRef early : earlier(group.second, writes->second)) if (!LLVMGetVolatile(early)) LLVMSetVolatile(early, 1), kept++;
             }
         }
+        // textures: reads at the same place, of one texture or of two, since a handle that is loaded twice doesn't tell
+        std::map<std::vector<const void *>, std::vector<LLVMValueRef>> texels;
+        std::set<LLVMBasicBlockRef> writing;
+        for (LLVMBasicBlockRef bb = first; bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+                if (writesTexel(inst)) writing.insert(bb);
+                if (!readsTexel(inst)) continue;
+                std::vector<const void *> key{LLVMGetCalledValue(inst)};
+                for (int i = 0, n = LLVMGetNumOperands(inst) - 1; i < n; i++)
+                    if (LLVMGetTypeKind(LLVMTypeOf(LLVMGetOperand(inst, i))) != LLVMPointerTypeKind) key.push_back(LLVMGetOperand(inst, i));
+                texels[key].push_back(inst);
+            }
+        unsigned number = 0;
+        if (!writing.empty())
+            for (auto &group : texels)
+                for (LLVMValueRef early : earlier(group.second, writing)) if (!valueKept(early)) keepValue(early, number++, g), kept++;
     }
     return kept;
 }
