@@ -422,6 +422,39 @@ static void emitMemoryBarrier(LLVMModuleRef module, LLVMBuilderRef builder, LLVM
     LLVMBuildCall(builder, barrier, nullptr, 0, "");
 }
 
+// ---- LLVM's own functions of numbers ---------------------------------------------------------------------------------
+// macOS's front end turns x < 0 ? -x : x and x > 0 ? x : -x into llvm.fabs with fast math, the default, and leaves the likes of
+// __builtin_sqrtf as they are. The plugin knows none of these and refused the whole shader ("Unhandled atom in intrinsic:
+// llvm.fabs.f32"). Metal's own functions take their place, before the clone for the same reason as above. fabs gets the fast
+// one, which float has: it is only made with fast math. NVAIR_LLVM_MATH. (i163, n125)
+static unsigned callMetalsMath(LLVMModuleRef module) {
+    static const struct { const char *name, *metals; } kFunctions[] = {
+        {"fabs", "fabs"}, {"sqrt", "sqrt"}, {"fma", "fma"}, {"floor", "floor"}, {"ceil", "ceil"}, {"trunc", "trunc"}, {"rint", "rint"},
+        {"nearbyint", "rint"}, {"roundeven", "rint"}, {"round", "round"}, {"pow", "pow"}, {"exp", "exp"}, {"exp2", "exp2"}, {"log", "log"},
+        {"log2", "log2"}, {"log10", "log10"}, {"sin", "sin"}, {"cos", "cos"},
+    };
+    unsigned replaced = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        const std::string name = LLVMGetValueName(f);  // llvm.fabs.v4f32
+        const size_t end = name.rfind('.');
+        if (!startsWith(name.c_str(), "llvm.") || end < 6 || !LLVMGetFirstUse(f)) continue;
+        const std::string function = name.substr(5, end - 5), type = name.substr(end);
+        for (const auto &known : kFunctions) {
+            if (function != known.name) continue;
+            const bool isFast = function == "fabs" && type.find("f32") != std::string::npos;
+            const std::string metals = std::string(isFast ? "air.fast_" : "air.") + known.metals + type;
+            LLVMTypeRef functionType = LLVMGetElementType(LLVMTypeOf(f));
+            LLVMValueRef replacement = LLVMGetNamedFunction(module, metals.c_str());
+            if (!replacement) replacement = LLVMAddFunction(module, metals.c_str(), functionType);
+            if (LLVMGetElementType(LLVMTypeOf(replacement)) != functionType) break;
+            LLVMReplaceAllUsesWith(f, replacement);
+            replaced++;
+            break;
+        }
+    }
+    return replaced;
+}
+
 // ---- 16-bit texture coordinates -------------------------------------------------------------------------------------
 // read(ushort...) and write(..., ushort...) are functions of their own in AIR (.i16.). The plugin turns them into the 32-bit
 // ones for every kind of texture but texture buffers and multisampled integer textures: with such a read the pipeline didn't
@@ -5282,6 +5315,8 @@ static void *hookedClone(void *result, LLVMModuleRef module) {
     if (module && !disabled("NVAIR_COHERENT_FIX"))
         if (unsigned count = coherent::lowerAccesses(module, emitMemoryBarrier); count && logging())
             fprintf(stderr, "[nvair] %u coherent access(es) and fence(s) lowered\n", count);
+    if (module && !disabled("NVAIR_LLVM_MATH"))
+        if (unsigned count = callMetalsMath(module); count && logging()) fprintf(stderr, "[nvair] %u of LLVM's functions of numbers made Metal's\n", count);
     if (module && !disabled("NVAIR_SHORT_COORDINATES"))
         if (unsigned count = widenShortCoordinates(module); count && logging())
             fprintf(stderr, "[nvair] %u texture read(s) and write(s) with 16-bit coordinates widened\n", count);
