@@ -16,9 +16,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <functional>
 #include <map>
+#include <numeric>
 #include <set>
 #include <string>
 #include <vector>
@@ -3967,62 +3969,191 @@ static bool readsNeighbors(LLVMValueRef function) {
         if (startsWith(name, kind)) return true;
     return false;
 }
-struct ArrayValue { std::vector<unsigned> path; LLVMTypeRef type; LLVMValueRef variable; };  // a scalar or vector somewhere in the array
-struct ArrayIndex { LLVMValueRef gep; unsigned operand; };  // looked up when it's needed: it can be a load of the same array, replaced by then
-struct ArrayAccess { LLVMValueRef inst; std::vector<ArrayIndex> path; };
+// An access is at a place in the array: start + each variable index times its stride. An index can go past its own row or member, when a shader walks the
+// array as one flat list (&m[0][0])[i], which the compiler makes m[0][i]: unless its range is known, the access can mean any value at such a place. (n129)
+struct ArrayValue { unsigned at; LLVMTypeRef type; LLVMValueRef variable; };  // a scalar or vector somewhere in the array
+struct ArrayIndex { LLVMValueRef gep; unsigned operand, stride, length; };  // looked up when it's needed: it can be a load of the same array, replaced by then
+struct ArrayAccess { LLVMValueRef inst; long long start; std::vector<ArrayIndex> path; };
 struct ArrayUses { std::vector<ArrayAccess> accesses; std::vector<LLVMValueRef> clears, dead; bool variable = false; };
+struct ArrayPart { int value, lane; };  // lane: -1 for the whole value; value: -1 if nothing is there
+struct ArrayPick { long long at; std::vector<ArrayPart> parts; };  // one for all of it, or one for each lane of a vector
 
-// Adds the type's values; its size in bytes, or 0 if it holds something else or too much
-static unsigned arrayValues(LLVMTypeRef type, std::vector<unsigned> &path, std::vector<ArrayValue> &values, unsigned &align) {
+struct IndexRange { long long low, high; };
+enum { kOpAdd = 8, kOpSub = 10, kOpMul = 12, kOpAnd = 23, kOpXor = 25, kOpSelect = 46 };  // LLVM-C's
+// The values an integer can have, signed
+static IndexRange rangeOf(LLVMValueRef v, int depth = 0) {
+    const unsigned width = LLVMGetIntTypeWidth(LLVMTypeOf(v));
+    if (width > 64) return {LLONG_MIN, LLONG_MAX};
+    const IndexRange any = {LLONG_MIN >> (64 - width), LLONG_MAX >> (64 - width)};
+    if (LLVMIsAConstantInt(v)) return {LLVMConstIntGetSExtValue(v), LLVMConstIntGetSExtValue(v)};
+    if (!LLVMIsAInstruction(v) || depth > 4) return any;
+    auto fits = [&](__int128 low, __int128 high) { return low >= any.low && high <= any.high ? IndexRange{(long long)low, (long long)high} : any; };
+    auto of = [&](unsigned n) { return rangeOf(LLVMGetOperand(v, n), depth + 1); };
+    if (LLVMIsACallInst(v)) {
+        const char *name = LLVMGetValueName(LLVMGetCalledValue(v));
+        const bool least = startsWith(name, "air.min."), most = startsWith(name, "air.max."), clamp = startsWith(name, "air.clamp.");
+        if (!least && !most && !clamp) return any;
+        IndexRange x = of(0), y = of(1);
+        if (strstr(name, ".u.")) {  // the same as signed if none is negative; the lower one of two is at most the one that isn't
+            if (clamp) { const IndexRange z = of(2); return z.low >= 0 ? IndexRange{0, z.high} : any; }
+            if (least && (x.low >= 0 || y.low >= 0)) return {0, x.low < 0 ? y.high : y.low < 0 ? x.high : std::min(x.high, y.high)};
+            if (x.low < 0 || y.low < 0) return any;
+        }
+        if (most || clamp) x = {std::max(x.low, y.low), std::max(x.high, y.high)};
+        if (clamp) y = of(2);
+        return most ? x : IndexRange{std::min(x.low, y.low), std::min(x.high, y.high)};
+    }
+    if (LLVMIsAPHINode(v)) {
+        const unsigned count = LLVMCountIncoming(v);
+        for (unsigned n = 0; count == 2 && width >= 32 && n < 2; n++) {  // a loop's counter: it goes on from the last block with next = v + step, if next (or v) passes a test against a constant
+            LLVMValueRef next = LLVMGetIncomingValue(v, n), end = LLVMGetBasicBlockTerminator(LLVMGetIncomingBlock(v, n));
+            if (!LLVMIsAInstruction(next) || LLVMGetInstructionOpcode(next) != kOpAdd || LLVMGetOperand(next, 0) != v || !LLVMIsAConstantInt(LLVMGetOperand(next, 1))) continue;
+            if (!end || LLVMGetInstructionOpcode(end) != kOpBr || !LLVMIsConditional(end) || LLVMGetSuccessor(end, 0) == LLVMGetSuccessor(end, 1)) return any;
+            LLVMValueRef test = LLVMGetCondition(end);
+            if (!LLVMIsAICmpInst(test) || !LLVMIsAConstantInt(LLVMGetOperand(test, 1)) || (LLVMGetOperand(test, 0) != next && LLVMGetOperand(test, 0) != v)) return any;
+            const bool onTrue = LLVMGetSuccessor(end, 0) == LLVMGetInstructionParent(v);
+            const long long step = LLVMConstIntGetSExtValue(LLVMGetOperand(next, 1)), limit = LLVMConstIntGetSExtValue(LLVMGetOperand(test, 1));
+            const long long late = LLVMGetOperand(test, 0) == v ? step : 0;  // v passed the test, next is a step further
+            const IndexRange start = rangeOf(LLVMGetIncomingValue(v, 1 - n), depth + 1);
+            if (llabs(step) > 1 << 20 || llabs(limit) > 1 << 20 || llabs(start.low) > 1 << 20 || llabs(start.high) > 1 << 20) return any;
+            int p = LLVMGetICmpPredicate(test);
+            if (!onTrue) p = p == LLVMIntEQ ? LLVMIntNE : p == LLVMIntNE ? LLVMIntEQ : p == LLVMIntUGT ? LLVMIntULE : p == LLVMIntUGE ? LLVMIntULT : p == LLVMIntULT ? LLVMIntUGE :
+                             p == LLVMIntULE ? LLVMIntUGT : p == LLVMIntSGT ? LLVMIntSLE : p == LLVMIntSGE ? LLVMIntSLT : p == LLVMIntSLT ? LLVMIntSGE : LLVMIntSGT;
+            if (step > 0) {
+                if (p == LLVMIntNE && step == 1 && start.high + (late ? 0 : 1) <= limit) return fits(start.low, late ? limit : limit - 1);
+                const bool isUnsigned = p == LLVMIntULT || p == LLVMIntULE;
+                if ((p == LLVMIntSLT || p == LLVMIntSLE || isUnsigned) && !(isUnsigned && (limit < 0 || start.low < 0)))
+                    return fits(start.low, std::max(start.high, limit - (p == LLVMIntSLT || p == LLVMIntULT) + late));
+            } else if (step < 0) {
+                if (p == LLVMIntNE && step == -1 && start.low - (late ? 0 : 1) >= limit) return fits(late ? limit : limit + 1, start.high);
+                if (p == LLVMIntSGT || p == LLVMIntSGE) return fits(std::min(start.low, limit + (p == LLVMIntSGT) + late), start.high);
+            }
+            return any;
+        }
+        IndexRange all = {LLONG_MAX, LLONG_MIN};
+        for (unsigned n = 0; n < count && n < 4; n++) {
+            const IndexRange one = rangeOf(LLVMGetIncomingValue(v, n), depth + 1);
+            all = {std::min(all.low, one.low), std::max(all.high, one.high)};
+        }
+        return count <= 4 ? all : any;
+    }
+    const int op = LLVMGetInstructionOpcode(v);
+    if (op == kOpSelect) {
+        IndexRange x = of(1);
+        const IndexRange y = of(2);
+        LLVMValueRef test = LLVMGetOperand(v, 0);
+        if (LLVMIsAICmpInst(test) && LLVMGetOperand(test, 0) == LLVMGetOperand(v, 1) && LLVMGetICmpPredicate(test) == LLVMIntULT) {  // x < limit ? x : y
+            const IndexRange limit = rangeOf(LLVMGetOperand(test, 1), depth + 1);
+            if (limit.low > 0) x = {std::max(x.low, 0LL), std::min(x.high, limit.high - 1)};
+        }
+        return {std::min(x.low, y.low), std::max(x.high, y.high)};
+    }
+    if (op != LLVMTrunc && op != LLVMZExt && op != LLVMSExt && !(op >= kOpAdd && op <= kOpXor)) return any;
+    const IndexRange x = of(0), y = op >= LLVMTrunc ? x : of(1);
+    const long long by = y.low == y.high ? y.low : 0;  // a constant, or 0
+    switch (op) {
+        case LLVMTrunc: return fits(x.low, x.high);
+        case LLVMSExt: return x;
+        case LLVMZExt: return x.low >= 0 ? x : fits(0, ((__int128)1 << LLVMGetIntTypeWidth(LLVMTypeOf(LLVMGetOperand(v, 0)))) - 1);
+        case kOpAdd: return fits((__int128)x.low + y.low, (__int128)x.high + y.high);
+        case kOpSub: return fits((__int128)x.low - y.high, (__int128)x.high - y.low);
+        case kOpMul: return by > 0 ? fits((__int128)x.low * by, (__int128)x.high * by) : any;
+        case LLVMShl: return by > 0 && by < 32 ? fits((__int128)x.low * (1LL << by), (__int128)x.high * (1LL << by)) : any;
+        case LLVMUDiv: case LLVMSDiv: return by > 0 && x.low >= 0 ? IndexRange{x.low / by, x.high / by} : any;
+        case LLVMURem: return by > 0 ? IndexRange{0, x.low >= 0 ? std::min(x.high, by - 1) : by - 1} : any;
+        case LLVMSRem: return by > 0 ? IndexRange{x.low >= 0 ? 0 : 1 - by, std::min(std::max(x.high, 0LL), by - 1)} : any;
+        case LLVMLShr: return by > 0 && by < width ? x.low >= 0 ? IndexRange{x.low >> by, x.high >> by} : IndexRange{0, (long long)(~0ull >> (64 - width) >> by)} : any;
+        case LLVMAShr: return by > 0 && by < width ? IndexRange{x.low >> by, x.high >> by} : any;
+        case kOpAnd: return x.low >= 0 || y.low >= 0 ? IndexRange{0, x.low < 0 ? y.high : y.low < 0 ? x.high : std::min(x.high, y.high)} : any;
+        default: return any;
+    }
+}
+
+// A type's size and alignment in bytes; 0 if it holds something else than numbers
+static unsigned bytesOfType(LLVMTypeRef type, unsigned &align) {
     int kind = LLVMGetTypeKind(type);
-    unsigned size = 0;
     align = 1;
-    if (kind == LLVMStructTypeKind || kind == LLVMArrayTypeKind) {
-        unsigned count = kind == LLVMArrayTypeKind ? LLVMGetArrayLength(type) : LLVMCountStructElementTypes(type), own;
-        if (!count || count > kMostValues || (kind == LLVMStructTypeKind && LLVMIsPackedStruct(type))) return 0;
-        for (unsigned n = 0; n < count; n++) {
-            path.push_back(n);
-            unsigned bytes = arrayValues(kind == LLVMArrayTypeKind ? LLVMGetElementType(type) : LLVMStructGetTypeAtIndex(type, n), path, values, own);
-            path.pop_back();
+    if (kind == LLVMArrayTypeKind) return LLVMGetArrayLength(type) * bytesOfType(LLVMGetElementType(type), align);
+    if (kind == LLVMStructTypeKind) {
+        unsigned size = 0, own;
+        if (LLVMIsPackedStruct(type)) return 0;
+        for (unsigned n = 0; n < LLVMCountStructElementTypes(type); n++) {
+            const unsigned bytes = bytesOfType(LLVMStructGetTypeAtIndex(type, n), own);
             if (!bytes) return 0;
-            size = (size + own - 1) / own * own + bytes;
-            align = std::max(align, own);
+            size = (size + own - 1) / own * own + bytes, align = std::max(align, own);
         }
         return (size + align - 1) / align * align;
     }
-    unsigned lanes = kind == LLVMVectorTypeKind ? LLVMGetVectorSize(type) : 1;
+    const unsigned lanes = kind == LLVMVectorTypeKind ? LLVMGetVectorSize(type) : 1;
     LLVMTypeRef scalar = kind == LLVMVectorTypeKind ? LLVMGetElementType(type) : type;
     kind = LLVMGetTypeKind(scalar);
-    size = kind == LLVMFloatTypeKind || isInt(scalar, 32) ? 4 : kind == LLVMHalfTypeKind || isInt(scalar, 16) ? 2 : isInt(scalar, 8) ? 1 : isInt(scalar, 64) ? 8 : 0;
-    if (!size || lanes > 4 || values.size() >= kMostValues) return 0;
-    values.push_back({path, type, nullptr});
+    const unsigned size = kind == LLVMFloatTypeKind || isInt(scalar, 32) ? 4 : kind == LLVMHalfTypeKind || isInt(scalar, 16) ? 2 : isInt(scalar, 8) ? 1 : isInt(scalar, 64) ? 8 : 0;
+    if (!size || lanes > 4) return 0;
     return align = size * (lanes == 3 ? 4 : lanes);
 }
+// Where a struct's member n is
+static unsigned memberAt(LLVMTypeRef type, unsigned n) {
+    unsigned at = 0, align;
+    for (unsigned k = 0;; k++) {
+        const unsigned bytes = bytesOfType(LLVMStructGetTypeAtIndex(type, k), align);
+        at = (at + align - 1) / align * align;
+        if (k == n) return at;
+        at += bytes;
+    }
+}
+// Adds the type's values; false if there are too many. bytesOfType is known not to be 0
+static bool arrayValues(LLVMTypeRef type, unsigned at, std::vector<ArrayValue> &values) {
+    const int kind = LLVMGetTypeKind(type);
+    if (kind != LLVMStructTypeKind && kind != LLVMArrayTypeKind) {
+        values.push_back({at, type, nullptr});
+        return values.size() <= kMostValues;
+    }
+    const unsigned count = kind == LLVMArrayTypeKind ? LLVMGetArrayLength(type) : LLVMCountStructElementTypes(type);
+    unsigned align;
+    for (unsigned n = 0; n < count; n++)
+        if (kind == LLVMArrayTypeKind ? !arrayValues(LLVMGetElementType(type), at + n * bytesOfType(LLVMGetElementType(type), align), values)
+                                      : !arrayValues(LLVMStructGetTypeAtIndex(type, n), at + memberAt(type, n), values)) return false;
+    return true;
+}
 // Every use of a pointer into the array; false if one is something else than an access to one value, its lifetime or clearing it all
-static bool arrayUses(LLVMValueRef pointer, const std::vector<ArrayIndex> &path, unsigned bytes, ArrayUses &uses) {
+static bool arrayUses(LLVMValueRef pointer, long long start, const std::vector<ArrayIndex> &path, unsigned bytes, ArrayUses &uses) {
     for (LLVMUseRef u = LLVMGetFirstUse(pointer); u; u = LLVMGetNextUse(u)) {
         LLVMValueRef user = LLVMGetUser(u);
         if (LLVMIsAGetElementPtrInst(user)) {
             LLVMValueRef first = LLVMGetOperand(user, 1);
             if (LLVMGetOperand(user, 0) != pointer || !LLVMIsAConstantInt(first) || LLVMConstIntGetZExtValue(first)) return false;
             std::vector<ArrayIndex> longer = path;
+            long long at = start;
+            LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(pointer));
             for (int n = 2; n < LLVMGetNumOperands(user); n++) {
-                if (LLVMGetTypeKind(LLVMTypeOf(LLVMGetOperand(user, n))) != LLVMIntegerTypeKind) return false;
-                longer.push_back({user, (unsigned)n});
-                uses.variable |= !LLVMIsAConstantInt(LLVMGetOperand(user, n));
+                LLVMValueRef index = LLVMGetOperand(user, n);
+                const bool isConstant = LLVMIsAConstantInt(index);
+                const int kind = LLVMGetTypeKind(type);
+                if (LLVMGetTypeKind(LLVMTypeOf(index)) != LLVMIntegerTypeKind || (!isConstant && kind != LLVMArrayTypeKind)) return false;
+                if (kind == LLVMStructTypeKind) {
+                    const unsigned member = (unsigned)LLVMConstIntGetZExtValue(index);
+                    at += memberAt(type, member), type = LLVMStructGetTypeAtIndex(type, member);
+                    continue;
+                }
+                const unsigned length = kind == LLVMArrayTypeKind ? LLVMGetArrayLength(type) : 0;
+                unsigned align;
+                type = LLVMGetElementType(type);
+                const unsigned stride = bytesOfType(type, align);
+                if (isConstant) at += LLVMConstIntGetSExtValue(index) * stride;
+                else longer.push_back({user, (unsigned)n, stride, length}), uses.variable = true;
             }
-            if (!arrayUses(user, longer, bytes, uses)) return false;
+            if (!arrayUses(user, at, longer, bytes, uses)) return false;
             uses.dead.push_back(user);
         } else if (LLVMIsALoadInst(user) || (LLVMIsAStoreInst(user) && LLVMGetOperand(user, 1) == pointer && LLVMGetOperand(user, 0) != pointer)) {
             if (LLVMGetVolatile(user)) return false;
-            uses.accesses.push_back({user, path});
+            uses.accesses.push_back({user, start, path});
         } else if (LLVMIsABitCastInst(user)) {
             for (LLVMUseRef v = LLVMGetFirstUse(user); v; v = LLVMGetNextUse(v)) {
                 LLVMValueRef call = LLVMIsACallInst(LLVMGetUser(v));
                 const char *name = call ? LLVMGetValueName(LLVMGetCalledValue(call)) : "";
                 if (startsWith(name, "llvm.memset.")) {
                     LLVMValueRef value = LLVMGetOperand(call, 1), size = LLVMGetOperand(call, 2);
-                    if (!path.empty() || !LLVMIsAConstantInt(value) || LLVMConstIntGetZExtValue(value) || !LLVMIsAConstantInt(size) || LLVMConstIntGetZExtValue(size) != bytes) return false;
+                    if (start || !path.empty() || !LLVMIsAConstantInt(value) || LLVMConstIntGetZExtValue(value) || !LLVMIsAConstantInt(size) || LLVMConstIntGetZExtValue(size) != bytes) return false;
                     uses.clears.push_back(call);
                 } else if (!startsWith(name, "llvm.lifetime.")) {
                     return false;
@@ -4036,54 +4167,97 @@ static bool arrayUses(LLVMValueRef pointer, const std::vector<ArrayIndex> &path,
     }
     return true;
 }
-// The values an access can mean (those its constant indices allow); false if it isn't an access to a whole value or a constant lane of one
-static bool meantValues(const ArrayAccess &a, const std::vector<ArrayValue> &values, std::vector<unsigned> &meant) {
-    for (unsigned n = 0; n < values.size(); n++) {
-        const std::vector<unsigned> &path = values[n].path;
-        bool fits = true;
-        for (size_t d = 0; d < path.size() && d < a.path.size(); d++) {
-            LLVMValueRef index = LLVMGetOperand(a.path[d].gep, a.path[d].operand);
-            fits &= !LLVMIsAConstantInt(index) || LLVMConstIntGetZExtValue(index) == path[d];
-        }
-        if (!fits) continue;
-        if (a.path.size() < path.size() || a.path.size() > path.size() + 1) return false;
-        if (a.path.size() > path.size() && !LLVMIsAConstantInt(LLVMGetOperand(a.path.back().gep, a.path.back().operand))) return false;
-        meant.push_back(n);
+// The values an access can mean; false if its own rows have too many, or if bytes can be at part of a larger number. Other types may not look at numbers of
+// another size, so a walk doesn't mean those
+static bool meantValues(const ArrayAccess &a, const std::vector<ArrayValue> &values, unsigned bytes, std::vector<ArrayPick> &meant) {
+    LLVMTypeRef type = LLVMTypeOf(LLVMIsALoadInst(a.inst) ? a.inst : LLVMGetOperand(a.inst, 0));
+    const int kind = LLVMGetTypeKind(type);
+    if (kind == LLVMStructTypeKind || kind == LLVMArrayTypeKind) return false;
+    unsigned align, step = 0;  // step: of the indices whose range isn't known
+    const unsigned size = bytesOfType(type, align), lanes = kind == LLVMVectorTypeKind ? LLVMGetVectorSize(type) : 1;
+    std::set<long long> starts = {a.start};
+    size_t own = 1;
+    if (!size) return false;
+    for (const ArrayIndex &index : a.path) {
+        own *= index.length;
+        const IndexRange range = rangeOf(LLVMGetOperand(index.gep, index.operand));
+        if (range.low < -kMostValues || range.high > kMostValues || starts.size() * (range.high - range.low + 1) > 4 * kMostValues) { step = std::gcd(step, index.stride); continue; }
+        std::set<long long> all;
+        for (long long at : starts) for (long long n = range.low; n <= range.high; n++) all.insert(at + n * index.stride);
+        starts.swap(all);
     }
-    return !meant.empty() && meant.size() <= kMostPerAccess;
-}
-static void replaceAccess(LLVMBuilderRef b, Gen &g, const ArrayAccess &a, const std::vector<ArrayValue> &values, const std::vector<unsigned> &meant) {
-    LLVMPositionBuilderBefore(b, a.inst);
-    size_t depth = values[meant[0]].path.size();
-    std::vector<LLVMValueRef> index(depth);  // the variable ones, as i32
-    for (size_t d = 0; d < depth; d++) {
-        LLVMValueRef i = LLVMGetOperand(a.path[d].gep, a.path[d].operand);
-        if (LLVMIsAConstantInt(i)) continue;
-        unsigned width = LLVMGetIntTypeWidth(LLVMTypeOf(i));
-        index[d] = width > 32 ? LLVMBuildTrunc(b, i, g.i32, "") : width < 32 ? LLVMBuildSExt(b, i, g.i32, "") : i;
+    std::set<long long> places;
+    for (long long at : starts) {
+        if (!step) places.insert(at);
+        else for (long long place = (at % step + step) % step; place < bytes; place += step) places.insert(place);
     }
-    auto isIt = [&](const ArrayValue &v) {  // null: no doubt
-        LLVMValueRef all = nullptr;
-        for (size_t d = 0; d < depth; d++) {
-            if (!index[d]) continue;
-            LLVMValueRef same = LLVMBuildICmp(b, LLVMIntEQ, index[d], g.c32(v.path[d]), "");
-            all = all ? LLVMBuildAnd(b, all, same, "") : same;
+    bool partOfOne = false;
+    auto partAt = [&](long long at, unsigned bytes, unsigned theLanes) {  // a value, or a lane of one
+        for (unsigned n = 0; n < values.size(); n++) {
+            const ArrayValue &v = values[n];
+            const unsigned all = bytesOfType(v.type, align), theirs = LLVMGetTypeKind(v.type) == LLVMVectorTypeKind ? LLVMGetVectorSize(v.type) : 1;
+            const unsigned lane = all / (theirs == 3 ? 4 : theirs), inside = (unsigned)(at - v.at);
+            if (at < v.at || at >= v.at + all) continue;
+            if (!inside && bytes == all && theLanes == theirs) return ArrayPart{(int)n, -1};
+            if (bytes == lane && theLanes == 1 && !(inside % lane) && inside / lane < theirs) return ArrayPart{(int)n, (int)(inside / lane)};
+            partOfOne |= bytes < lane;
         }
-        return all;
+        return ArrayPart{-1, -1};
     };
-    LLVMValueRef lane = a.path.size() > depth ? LLVMGetOperand(a.path.back().gep, a.path.back().operand) : nullptr;
+    for (long long at : places) {
+        ArrayPick pick = {at, {partAt(at, size, lanes)}};
+        if (pick.parts[0].value < 0 && lanes > 1) {
+            const unsigned lane = size / (lanes == 3 ? 4 : lanes);
+            pick.parts.clear();
+            for (unsigned n = 0; n < lanes; n++) pick.parts.push_back(partAt(at + n * lane, lane, 1));
+        }
+        for (const ArrayPart &part : pick.parts)
+            if (part.value >= 0) { meant.push_back(pick); break; }
+    }
+    if (partOfOne && size / (lanes == 3 ? 4 : lanes) == 1) return false;
+    return !meant.empty() && own <= kMostPerAccess;
+}
+static void replaceAccess(LLVMBuilderRef b, Gen &g, const ArrayAccess &a, const std::vector<ArrayValue> &values, const std::vector<ArrayPick> &meant) {
+    LLVMPositionBuilderBefore(b, a.inst);
+    unsigned unit = 0;
+    for (const ArrayIndex &index : a.path) unit = std::gcd(unit, index.stride);
+    LLVMValueRef place = nullptr;  // from start on, in units
+    for (const ArrayIndex &index : a.path) {
+        LLVMValueRef i = LLVMGetOperand(index.gep, index.operand);
+        const unsigned width = LLVMGetIntTypeWidth(LLVMTypeOf(i));
+        i = width > 32 ? LLVMBuildTrunc(b, i, g.i32, "") : width < 32 ? LLVMBuildSExt(b, i, g.i32, "") : i;
+        if (index.stride != unit) i = LLVMBuildMul(b, i, g.c32(index.stride / unit), "");
+        place = place ? LLVMBuildAdd(b, place, i, "") : i;
+    }
+    auto isIt = [&](const ArrayPick &pick) { return LLVMBuildICmp(b, LLVMIntEQ, place, g.c32((unsigned)((pick.at - a.start) / (long long)unit)), ""); };
+    auto as = [&](LLVMValueRef value, LLVMTypeRef type) { return LLVMTypeOf(value) == type ? value : LLVMBuildBitCast(b, value, type, ""); };
+    LLVMTypeRef type = LLVMTypeOf(LLVMIsALoadInst(a.inst) ? a.inst : LLVMGetOperand(a.inst, 0));
     if (LLVMIsALoadInst(a.inst)) {
         LLVMValueRef value = nullptr;
-        for (unsigned n : meant) {
-            LLVMValueRef other = LLVMBuildLoad(b, values[n].variable, "");
-            value = value ? LLVMBuildSelect(b, isIt(values[n]), other, value, "") : other;
+        for (const ArrayPick &pick : meant) {
+            LLVMValueRef other = LLVMGetUndef(type);
+            for (unsigned n = 0; n < pick.parts.size(); n++) {
+                const ArrayPart &part = pick.parts[n];
+                if (part.value < 0) continue;
+                LLVMValueRef one = LLVMBuildLoad(b, values[part.value].variable, "");
+                if (part.lane >= 0) one = LLVMBuildExtractElement(b, one, g.c32((unsigned)part.lane), "");
+                other = pick.parts.size() == 1 ? as(one, type) : LLVMBuildInsertElement(b, other, as(one, LLVMGetElementType(type)), g.c32(n), "");
+            }
+            value = value ? LLVMBuildSelect(b, isIt(pick), other, value, "") : other;
         }
-        LLVMReplaceAllUsesWith(a.inst, lane ? LLVMBuildExtractElement(b, value, lane, "") : value);
+        LLVMReplaceAllUsesWith(a.inst, value);
     } else {
-        for (unsigned n : meant) {
-            LLVMValueRef old = LLVMBuildLoad(b, values[n].variable, ""), value = LLVMGetOperand(a.inst, 0), it = isIt(values[n]);
-            if (lane) value = LLVMBuildInsertElement(b, old, value, lane, "");
-            LLVMBuildStore(b, it ? LLVMBuildSelect(b, it, value, old, "") : value, values[n].variable);
+        for (const ArrayPick &pick : meant) {
+            LLVMValueRef it = place ? isIt(pick) : nullptr;
+            for (unsigned n = 0; n < pick.parts.size(); n++) {
+                const ArrayPart &part = pick.parts[n];
+                if (part.value < 0) continue;
+                const ArrayValue &v = values[part.value];
+                LLVMValueRef old = LLVMBuildLoad(b, v.variable, ""), value = LLVMGetOperand(a.inst, 0);
+                if (pick.parts.size() > 1) value = LLVMBuildExtractElement(b, value, g.c32(n), "");
+                value = part.lane < 0 ? as(value, v.type) : LLVMBuildInsertElement(b, old, as(value, LLVMGetElementType(v.type)), g.c32((unsigned)part.lane), "");
+                LLVMBuildStore(b, it ? LLVMBuildSelect(b, it, value, old, "") : value, v.variable);
+            }
         }
     }
     LLVMInstructionEraseFromParent(a.inst);
@@ -4143,14 +4317,13 @@ static unsigned keepArraysInRegisters(LLVMModuleRef module, Gen &g) {
             LLVMTypeRef type = LLVMGetAllocatedType(array);
             int kind = LLVMGetTypeKind(type);
             std::vector<ArrayValue> values;
-            std::vector<unsigned> path;
             ArrayUses uses;
-            unsigned align, bytes = kind == LLVMArrayTypeKind || kind == LLVMStructTypeKind ? arrayValues(type, path, values, align) : 0;
-            if (!bytes || !arrayUses(array, {}, bytes, uses) || !uses.variable) continue;
-            std::vector<std::vector<unsigned>> meant(uses.accesses.size());
+            unsigned align, bytes = kind == LLVMArrayTypeKind || kind == LLVMStructTypeKind ? bytesOfType(type, align) : 0;
+            if (!bytes || !arrayValues(type, 0, values) || !arrayUses(array, 0, {}, bytes, uses) || !uses.variable) continue;
+            std::vector<std::vector<ArrayPick>> meant(uses.accesses.size());
             size_t picks = 0;
             bool fits = true;
-            for (size_t n = 0; fits && n < meant.size(); n++) fits = meantValues(uses.accesses[n], values, meant[n]), picks += meant[n].size();
+            for (size_t n = 0; fits && n < meant.size(); n++) fits = meantValues(uses.accesses[n], values, bytes, meant[n]), picks += meant[n].size();
             if (!fits || picks > (bytes <= kSmallArray ? kMostPicks : kMostPicksLarge) || !reachesNeighbors(f, uses)) continue;
             LLVMPositionBuilderBefore(b, array);
             for (ArrayValue &v : values) v.variable = LLVMBuildAlloca(b, v.type, "");
