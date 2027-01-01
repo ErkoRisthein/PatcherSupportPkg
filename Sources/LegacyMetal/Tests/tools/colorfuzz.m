@@ -1,7 +1,7 @@
 // colorfuzz <first seed> <last seed> [GPU name]: random clears, drawings, uploads, copies, shader writes, resolves and reads of two color
 // textures, checked against a model kept by the CPU. Prints a line for each check: seed.number, texture | how it was read: right, or what is
 // wrong. Compare two builds with depthfuzz-compare.py, which lists what only the second gets wrong. Seeds always give the same steps.
-// SHOW=1 prints the steps, ONLY=<text> keeps to seeds whose textures' descriptions contain it. Covered: 45 formats; 2D, arrays, cubes, 3D and 4x and 8x
+// SHOW=1 prints the steps, ONLY=<text> keeps to seeds whose textures' descriptions contain it, EARLY=1 makes all views with their texture. Covered: 45 formats; 2D, arrays, cubes, 3D and 4x and 8x
 // antialiased; memory of their own, of heaps, IOSurfaces and buffers; passes with two targets, with several layers, with only some channels
 // written, through views and with resolves; copies of parts, of several slices and levels; reads and sampling, directly and through views.
 #import "../repro.h"
@@ -53,6 +53,7 @@ static const double kValues[][4] = {[kNormalized] = {0, 1, 0.2, 0.6}, [kSignedNo
     uint32_t w, h, levels, slices, samples;  // slices of a 3D texture: its depth
     BOOL writable, viewable, managed;
     NSMutableDictionary<NSNumber *, NSMutableData *> *model;  // by part: a color for each sample
+    NSMutableDictionary<NSString *, id<MTLTexture>> *earlyViews;
     NSString *name;
 }
 @end
@@ -211,6 +212,26 @@ static id<MTLTexture> textureInMemory(MTLTextureDescriptor *d, const Format *f, 
     }
     return [device newTextureWithDescriptor:d];
 }
+static NSString *viewKey(BOOL raw, MTLTextureType type, NSRange levels, NSRange slices) {
+    return [NSString stringWithFormat:@"%d %lu %@ %@", raw, (unsigned long)type, NSStringFromRange(levels), NSStringFromRange(slices)];
+}
+static id<MTLTexture> viewOf(const Texture *t, BOOL raw, MTLTextureType type, NSRange levels, NSRange slices) {
+    return t->earlyViews[viewKey(raw, type, levels, slices)] ?: [t->texture newTextureViewWithPixelFormat:raw ? t->format->raw : t->format->format textureType:type levels:levels slices:slices];
+}
+static void makeViewsEarly(Texture *t) {  // all that placeOf can ask for
+    NSMutableDictionary *views = [NSMutableDictionary dictionary];
+    const uint32_t layers = isFlat(t) ? t->slices : 1;
+    for (int raw = 0; raw < 2; raw++) for (uint32_t level = 0; level < t->levels; level++) for (uint32_t levels = 1; levels <= t->levels - level; levels++)
+        for (uint32_t slice = 0; slice < layers; slice++) for (uint32_t slices = 1; slices <= layers - slice; slices++) for (int alone = 0; alone < 2; alone++) {
+            if (alone && (slices > 1 || !isFlat(t))) continue;
+            const MTLTextureType type = !isFlat(t) ? t->texture.textureType : alone ? MTLTextureType2D : MTLTextureType2DArray;
+            const NSRange levelRange = NSMakeRange(level, levels), sliceRange = NSMakeRange(slice, slices);
+            id<MTLTexture> view = viewOf(t, raw, type, levelRange, sliceRange);
+            if (!view) printf("a view couldn't be made\n"), exit(2);
+            views[viewKey(raw, type, levelRange, sliceRange)] = view;
+        }
+    t->earlyViews = views;
+}
 static Texture *newTexture(const Format *format, const Texture *like) {
     Texture *t = [Texture new];
     t->format = format;
@@ -237,6 +258,7 @@ static Texture *newTexture(const Format *format, const Texture *like) {
     d.storageMode = t->managed ? MTLStorageModeManaged : MTLStorageModePrivate;
     d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | (t->writable ? MTLTextureUsageShaderWrite : 0) | (t->viewable ? MTLTextureUsagePixelFormatView : 0);
     t->texture = textureInMemory(d, format, t->memory);
+    if (t->viewable && getenv("EARLY")) makeViewsEarly(t);
     t->name = [NSString stringWithFormat:@"%s %s%s %ux%u levels %u slices %u%s%s%s%s", format->name, kShapeNames[t->shape], t->samples == 8 ? " 8x" : "", t->w, t->h, t->levels, t->slices,
                                          t->writable ? " writable" : "", t->viewable ? " viewable" : "", t->managed ? " managed" : "", kMemoryNames[t->memory]];
     return t;
@@ -275,14 +297,12 @@ static uint32_t someFirst(uint32_t at) { return chance(50) ? at : below(at + 1);
 static uint32_t someCount(uint32_t first, uint32_t at, uint32_t all) { return at - first + 1 + (chance(50) ? 0 : below(all - at)); }
 static Place placeOf(const Texture *t, View view, Region r) {  // a view may hold more levels and slices than the part's
     if (view == kNoView) return (Place){t->texture, t->shape, r.level, r.slice};
-    const MTLPixelFormat format = view == kRawView ? t->format->raw : t->format->format;
+    const BOOL raw = view == kRawView;
     const uint32_t level = someFirst(r.level), levels = someCount(level, r.level, t->levels);
-    if (!isFlat(t)) return (Place){[t->texture newTextureViewWithPixelFormat:format textureType:t->texture.textureType levels:NSMakeRange(level, levels) slices:NSMakeRange(0, 1)],
-                                   t->shape, r.level - level, r.slice};
+    if (!isFlat(t)) return (Place){viewOf(t, raw, t->texture.textureType, NSMakeRange(level, levels), NSMakeRange(0, 1)), t->shape, r.level - level, r.slice};
     const uint32_t slice = someFirst(r.slice), slices = someCount(slice, r.slice, t->slices);
     const Shape shape = slices > 1 || chance(30) ? kArray : k2D;
-    return (Place){[t->texture newTextureViewWithPixelFormat:format textureType:shape == kArray ? MTLTextureType2DArray : MTLTextureType2D levels:NSMakeRange(level, levels)
-                                                      slices:NSMakeRange(slice, slices)], shape, r.level - level, r.slice - slice};
+    return (Place){viewOf(t, raw, shape == kArray ? MTLTextureType2DArray : MTLTextureType2D, NSMakeRange(level, levels), NSMakeRange(slice, slices)), shape, r.level - level, r.slice - slice};
 }
 static View someView(const Texture *t) { return t->viewable ? below(kViews) : kNoView; }
 static View someViewOfSameFormat(const Texture *t) { return t->viewable && chance(50) ? kView : kNoView; }
