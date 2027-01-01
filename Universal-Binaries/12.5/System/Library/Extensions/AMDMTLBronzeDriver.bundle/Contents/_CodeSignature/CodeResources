@@ -40,10 +40,10 @@
 		<dict>
 			<key>cdhash</key>
 			<data>
-			M0N7pPONpvy8EbkhZ8GwC9eWC84=
+			R70aNibXWaoZ0hGyNJljAlmGyB8=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"33437ba4f38da6fcbc11b92167c1b00bd7960bce"</string>
+			<string>cdhash H"47bd1a3626d759aa19d211b2349963025986c81f"</string>
 		</dict>
 		<key>Resources/BronzeStatistics-analysis.js</key>
 		<dict>
