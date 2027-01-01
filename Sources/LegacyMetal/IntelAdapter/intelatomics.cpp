@@ -8576,6 +8576,124 @@ static LLVMBasicBlockRef splitAt(LLVMBuilderRef b, LLVMContextRef context, LLVMV
 }
 }  // namespace int64
 
+// ---- tables of buffers ----------------------------------------------------------------------------------------------
+// A variable may pick from a table of buffers, as in `constant Light *lights[] = {first, second}; lights[i]->color`, which MoltenVK writes for Vulkan's arrays
+// of buffers. In vertex and fragment functions the plugin read the shader's first buffer whatever was picked, and it refused tables of constant buffers
+// (i166). A pick becomes a choice between the table's entries, which splitBufferChoices knows, and the entries become values.
+class BufferTable {
+public:
+    BufferTable(LLVMBuilderRef builder, LLVMValueRef table) : b(builder), table(table) {}
+    bool isPickedByVariable() {  // and only filled and picked from
+        LLVMTypeRef type = LLVMGetAllocatedType(table);
+        if (LLVMGetTypeKind(type) != kTypeKindArray || LLVMGetArrayLength(type) < 2 || LLVMGetArrayLength(type) > kMostEntries || !isBufferAddress(LLVMGetElementType(type))) return false;
+        length = LLVMGetArrayLength(type);
+        bool isPicked = false;
+        for (LLVMUseRef use = LLVMGetFirstUse(table); use; use = LLVMGetNextUse(use)) {
+            LLVMValueRef user = LLVMGetUser(use);
+            if (marksLifetime(user)) continue;
+            if (!isPlace(user) || !isOnlyLoadedAndStored(user)) return false;
+            isPicked = isPicked || !LLVMIsAConstantInt(indexOf(user));
+        }
+        return isPicked;
+    }
+    void makeValues() {
+        LLVMPositionBuilderBefore(b, table);
+        for (unsigned k = 0; k < length; k++) entries.push_back(LLVMBuildAlloca(b, LLVMGetElementType(LLVMGetAllocatedType(table)), ""));
+        for (LLVMValueRef user : usersOf(table)) {
+            if (!isPlace(user)) {  // marks the table's lifetime
+                for (LLVMValueRef mark : usersOf(user)) LLVMInstructionEraseFromParent(mark);
+            } else {
+                for (LLVMValueRef access : usersOf(user)) replace(access, indexOf(user));
+            }
+            LLVMInstructionEraseFromParent(user);
+        }
+        LLVMInstructionEraseFromParent(table);
+    }
+
+private:
+    enum { kMostEntries = 32 };
+    LLVMBuilderRef b;
+    LLVMValueRef table;
+    unsigned length = 0;
+    std::vector<LLVMValueRef> entries;
+
+    static bool isBufferAddress(LLVMTypeRef type) {
+        return LLVMGetTypeKind(type) == kTypeKindPointer && (LLVMGetPointerAddressSpace(type) == 1 || LLVMGetPointerAddressSpace(type) == 2) &&
+               !isHandleType(type);
+    }
+    static std::vector<LLVMValueRef> usersOf(LLVMValueRef value) {
+        std::vector<LLVMValueRef> users;
+        for (LLVMUseRef use = LLVMGetFirstUse(value); use; use = LLVMGetNextUse(use)) users.push_back(LLVMGetUser(use));
+        return users;
+    }
+    static bool marksLifetime(LLVMValueRef cast) {
+        if (!LLVMIsABitCastInst(cast)) return false;
+        for (LLVMValueRef user : usersOf(cast))
+            if (!LLVMIsACallInst(user) || strncmp(LLVMGetValueName(LLVMGetCalledValue(user)), "llvm.lifetime.", 14)) return false;
+        return true;
+    }
+    static LLVMValueRef indexOf(LLVMValueRef place) { return LLVMGetOperand(place, 2); }
+    bool isPlace(LLVMValueRef user) const {
+        if (!LLVMIsAGetElementPtrInst(user) || LLVMGetNumOperands(user) != 3 || LLVMGetOperand(user, 0) != table) return false;
+        LLVMValueRef start = LLVMGetOperand(user, 1), index = indexOf(user);
+        return LLVMIsAConstantInt(start) && !LLVMConstIntGetZExtValue(start) && (!LLVMIsAConstantInt(index) || LLVMConstIntGetZExtValue(index) < length);
+    }
+    static bool isOnlyLoadedAndStored(LLVMValueRef place) {
+        for (LLVMValueRef user : usersOf(place))
+            if (!LLVMIsALoadInst(user) && !(LLVMIsAStoreInst(user) && LLVMGetOperand(user, 0) != place)) return false;
+        return true;
+    }
+    LLVMValueRef isAt(LLVMValueRef index, unsigned entry) { return LLVMBuildICmp(b, kICmpEQ, index, LLVMConstInt(LLVMTypeOf(index), entry, false), ""); }
+    void replace(LLVMValueRef access, LLVMValueRef index) {
+        LLVMPositionBuilderBefore(b, access);
+        if (LLVMIsALoadInst(access)) {
+            LLVMReplaceAllUsesWith(access, picked(index));
+        } else {
+            for (unsigned k = 0; k < length; k++) store(LLVMGetOperand(access, 0), index, k);
+        }
+        LLVMInstructionEraseFromParent(access);
+    }
+    LLVMValueRef picked(LLVMValueRef index) {
+        if (LLVMIsAConstantInt(index)) return LLVMBuildLoad(b, entries[LLVMConstIntGetZExtValue(index)], "");
+        LLVMValueRef entry = LLVMBuildLoad(b, entries[0], "");
+        for (unsigned k = 1; k < length; k++) entry = LLVMBuildSelect(b, isAt(index, k), LLVMBuildLoad(b, entries[k], ""), entry, "");
+        return entry;
+    }
+    void store(LLVMValueRef buffer, LLVMValueRef index, unsigned entry) {
+        if (LLVMIsAConstantInt(index)) {
+            if (LLVMConstIntGetZExtValue(index) == entry) LLVMBuildStore(b, buffer, entries[entry]);
+        } else {
+            LLVMBuildStore(b, LLVMBuildSelect(b, isAt(index, entry), buffer, LLVMBuildLoad(b, entries[entry], ""), ""), entries[entry]);
+        }
+    }
+};
+static std::vector<BufferTable> bufferTablesOf(LLVMBuilderRef b, LLVMValueRef f) {
+    std::vector<BufferTable> tables;
+    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(f); block; block = LLVMGetNextBasicBlock(block))
+        for (LLVMValueRef i = LLVMGetFirstInstruction(block); i; i = LLVMGetNextInstruction(i))
+            if (LLVMIsAAllocaInst(i))
+                if (BufferTable table(b, i); table.isPickedByVariable()) tables.push_back(table);
+    return tables;
+}
+static unsigned choicesFromBufferTables(LLVMModuleRef module) {
+    if (disabled("INTEL_BUFFER_TABLE_FIX")) return 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
+    LLVMPassManagerRef passes = LLVMCreateFunctionPassManagerForModule(module);
+    LLVMAddPromoteMemoryToRegisterPass(passes);
+    LLVMInitializeFunctionPassManager(passes);
+    unsigned fixed = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        std::vector<BufferTable> tables = bufferTablesOf(b, f);
+        for (BufferTable &table : tables) table.makeValues();
+        if (!tables.empty()) LLVMRunFunctionPassManager(passes, f);
+        fixed += tables.size();
+    }
+    LLVMFinalizeFunctionPassManager(passes);
+    LLVMDisposePassManager(passes);
+    LLVMDisposeBuilder(b);
+    return fixed;
+}
+
 // ---- pointers chosen between buffers -------------------------------------------------------------------------------
 // The front end makes one load of `c ? a[i] : b[j]`, through a pointer that a phi or select picks. In vertex and fragment
 // functions the plugin names an access's buffer when it compiles the shader, and it named the first one: b[j] read a[j].
@@ -11851,6 +11969,7 @@ static const ModuleFix kModuleFixes[] = {
     {fixFloat3Inputs, "%u float3 vertex/fragment input(s) read through fmax"},
     {foldNumSamples, "%u get_num_samples() call(s) replaced by the pipeline's sample count"},
     {splitPrivatePointerSelects, "%u load(s)/store(s) through a select of private pointers split per pointer"},
+    {choicesFromBufferTables, "%u table(s) of buffers that a variable picks from made choices between buffers"},  // before the rewrites of private arrays, which pad such tables
     {widenNarrowPrivateArrays, "%u private array(s) of bytes / halfwords done on 32-bit words"},  // before selectPrivateArrayIndices, which then rewrites the i32 arrays
     {selectPrivateArrayIndices, "%u variable-index private array access(es) done at constant indices"},
     {padUnevenArrays, "%u private array(s) padded to a multiple of 16 bytes"},
