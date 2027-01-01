@@ -1086,6 +1086,10 @@ struct FloatGen {
     LLVMValueRef sq(LLVMValueRef x) { return mul(x, x); }
     LLVMValueRef lane(LLVMValueRef v, unsigned i) { return LLVMBuildExtractElement(b, v, g.c32(i), ""); }
     LLVMValueRef sel(LLVMValueRef c, LLVMValueRef x, LLVMValueRef y) { return LLVMBuildSelect(b, c, x, y, ""); }
+    LLVMValueRef number(LLVMValueRef v) {  // of an unsigned integer
+        LLVMTypeRef p[1] = {g.i32};
+        return LLVMBuildCall(b, g.intrinsic("llvm.nvvm.cvt.f.f32.u.i32.rte", f32, p, 1), &v, 1, "");
+    }
     // log2 of the length whose square is m (m kept above 0, so zero gradients give a very negative level: level 0)
     LLVMValueRef lodOfSquare(LLVMValueRef m) { return mul(c(0.5), call1("llvm.nvvm.lg2.approx.f32", max(m, c(1e-30)))); }
 };
@@ -1102,14 +1106,29 @@ static LLVMValueRef textureSize(FloatGen &fg, const char *what, const char *kind
     LLVMTypeRef params[2];
     LLVMGetParamTypes(LLVMGetElementType(LLVMTypeOf(f)), params);
     LLVMValueRef args[2] = {LLVMBuildPointerCast(fg.b, texture, params[0], ""), fg.g.c32(0)};
-    LLVMValueRef size = LLVMBuildCall(fg.b, f, args, 2, "");
-    LLVMTypeRef p1[1] = {fg.g.i32};
-    LLVMValueRef cvtArgs[1] = {size};
-    return LLVMBuildCall(fg.b, fg.g.intrinsic("llvm.nvvm.cvt.f.f32.u.i32.rte", fg.f32, p1, 1), cvtArgs, 1, "");
+    return fg.number(LLVMBuildCall(fg.b, f, args, 2, ""));
 }
 
-// The level for gradients dx, dy at coordinate p of a cube face size w: on the major axis' face coordinates.
-static LLVMValueRef cubeLod(FloatGen &fg, LLVMValueRef p, LLVMValueRef dx, LLVMValueRef dy, LLVMValueRef w) {
+// The level that Kepler takes for the steps x and y (2 or 3 axes, in texels), measured with n126: it looks for the long axis of the
+// pixel's ellipse in four directions, x, y and 11/16 of x + y and x - y, and a length is the longest part + 11/32 of the middle one + 1/4
+// of the shortest. So a turned step gets up to 0.3 more than Vulkan's formula says.
+static LLVMValueRef sampledLevel(FloatGen &fg, const LLVMValueRef *x, const LLVMValueRef *y, unsigned axes) {
+    auto length = [&](auto part) {
+        LLVMValueRef sum = nullptr, most = nullptr, least = nullptr;  // least: negative
+        for (unsigned axis = 0; axis < axes; axis++) {
+            LLVMValueRef size = fg.abs(part(axis)), negative = LLVMBuildFNeg(fg.b, size, "");
+            sum = sum ? fg.add(sum, size) : size, most = most ? fg.max(most, size) : size, least = least ? fg.max(least, negative) : negative;
+        }
+        LLVMValueRef all = fg.add(fg.mul(sum, fg.c(11 / 32.0)), fg.mul(most, fg.c(21 / 32.0)));
+        return axes == 3 ? fg.add(all, fg.mul(least, fg.c(3 / 32.0))) : all;
+    };
+    LLVMValueRef straight = fg.max(length([&](unsigned axis) { return x[axis]; }), length([&](unsigned axis) { return y[axis]; }));
+    LLVMValueRef turned = fg.max(length([&](unsigned axis) { return fg.add(x[axis], y[axis]); }), length([&](unsigned axis) { return fg.sub(x[axis], y[axis]); }));
+    return fg.call1("llvm.nvvm.lg2.approx.f32", fg.max(fg.max(straight, fg.mul(turned, fg.c(11 / 16.0))), fg.c(1e-30)));
+}
+
+// The level for gradients dx, dy at coordinate p of a cube face size w: on the major axis' face coordinates. asSampled: as sampledLevel, not by Vulkan's formula
+static LLVMValueRef cubeLod(FloatGen &fg, LLVMValueRef p, LLVMValueRef dx, LLVMValueRef dy, LLVMValueRef w, bool asSampled = false) {
     LLVMValueRef x = fg.lane(p, 0), y = fg.lane(p, 1), z = fg.lane(p, 2);
     LLVMValueRef ax = fg.abs(x), ay = fg.abs(y), az = fg.abs(z);
     LLVMBuilderRef b = fg.b;
@@ -1119,13 +1138,21 @@ static LLVMValueRef cubeLod(FloatGen &fg, LLVMValueRef p, LLVMValueRef dx, LLVMV
     auto pick = [&](LLVMValueRef vx, LLVMValueRef vy, LLVMValueRef vz) { return fg.sel(isX, vx, fg.sel(isY, vy, vz)); };
     LLVMValueRef pa = pick(x, y, z), pu = pick(y, x, x), pv = pick(z, z, y), ma = fg.abs(pa);
     LLVMValueRef negative = LLVMBuildFCmp(b, LLVMRealOLT, pa, fg.c(0), "");
-    auto spread = [&](LLVMValueRef d) {  // (du * ma - u * dma)^2 + (dv * ma - v * dma)^2
+    auto onFace = [&](LLVMValueRef d, LLVMValueRef *step) {  // du * ma - u * dma, dv * ma - v * dma
         LLVMValueRef dx_ = fg.lane(d, 0), dy_ = fg.lane(d, 1), dz_ = fg.lane(d, 2);
         LLVMValueRef da = pick(dx_, dy_, dz_), du = pick(dy_, dx_, dx_), dv = pick(dz_, dz_, dy_);
         LLVMValueRef dma = fg.sel(negative, LLVMBuildFNeg(b, da, ""), da);
-        return fg.add(fg.sq(fg.sub(fg.mul(du, ma), fg.mul(pu, dma))), fg.sq(fg.sub(fg.mul(dv, ma), fg.mul(pv, dma))));
+        step[0] = fg.sub(fg.mul(du, ma), fg.mul(pu, dma)), step[1] = fg.sub(fg.mul(dv, ma), fg.mul(pv, dma));
     };
-    LLVMValueRef ma2 = fg.sq(ma), scale = fg.mul(fg.c(0.25), fg.sq(w));
+    LLVMValueRef ma2 = fg.sq(ma);
+    if (asSampled) {
+        LLVMValueRef x2[2], y2[2], scale = LLVMBuildFDiv(b, fg.mul(fg.c(0.5), w), fg.max(ma2, fg.c(1e-30)), "");
+        onFace(dx, x2), onFace(dy, y2);
+        for (LLVMValueRef *step : {x2, y2}) for (unsigned i = 0; i < 2; i++) step[i] = fg.mul(step[i], scale);
+        return sampledLevel(fg, x2, y2, 2);
+    }
+    auto spread = [&](LLVMValueRef d) { LLVMValueRef step[2]; onFace(d, step); return fg.add(fg.sq(step[0]), fg.sq(step[1])); };
+    LLVMValueRef scale = fg.mul(fg.c(0.25), fg.sq(w));
     LLVMValueRef m = LLVMBuildFDiv(b, fg.mul(scale, fg.max(spread(dx), spread(dy))), fg.max(fg.sq(ma2), fg.c(1e-30)), "");
     return fg.lodOfSquare(m);
 }
@@ -1257,6 +1284,189 @@ static unsigned fixDepthCompareLevels(LLVMModuleRef module, Gen &g) {
     }
     if (b) LLVMDisposeBuilder(b);
     return fixed;
+}
+
+// ---- structs that lead back to themselves ----------------------------------------------------------------------------
+// A list or a tree, struct Node { ...; const device Node *next; }: an argument's metadata describes what its pointers lead to, here the
+// struct itself again, and the plugin follows that until its stack is full. The description that leads back is made an empty one, which
+// it doesn't follow. It follows the types of pointers, too (to turn the constant address space into the device one), so the pointer that
+// leads back becomes one to bytes in the struct's type, and what is read through it gets its own type again. Before the clone; the nodes
+// and the types are the module's own. NVAIR_ENDLESS_STRUCTS. (n127)
+static LLVMValueRef structDescription(const std::vector<LLVMValueRef> &argument, unsigned &index) {
+    for (index = 1; index < argument.size(); index++)
+        if (argument[index] && isString(argument[index - 1], "air.struct_type_info")) return argument[index];
+    return nullptr;
+}
+static unsigned endStructDescription(LLVMValueRef description, LLVMValueRef empty, std::set<LLVMValueRef> &open, std::set<LLVMValueRef> &done) {
+    unsigned ended = 0;
+    open.insert(description);
+    const std::vector<LLVMValueRef> fields = metadataOperands(description);
+    for (size_t i = 1; i < fields.size(); i++) {
+        if (!fields[i] || !isString(fields[i - 1], "air.indirect_argument")) continue;
+        unsigned index;
+        LLVMValueRef inner = structDescription(metadataOperands(fields[i]), index);
+        if (!inner || done.count(inner)) continue;
+        if (!open.count(inner)) ended += endStructDescription(inner, empty, open, done);
+        else mdNodeReplaceOperand(metadataOf(fields[i]), index, metadataOf(empty)), ended++;
+    }
+    open.erase(description);
+    done.insert(description);
+    return ended;
+}
+static unsigned endStructDescriptions(LLVMModuleRef module) {
+    LLVMValueRef empty = LLVMMDNodeInContext(LLVMGetModuleContext(module), nullptr, 0);
+    std::set<LLVMValueRef> open, done;
+    unsigned ended = 0, index;
+    for (const char *list : {"air.kernel", "air.fragment", "air.vertex"})
+        for (const EntryPoint &entry : entryPoints(module, list))
+            for (LLVMValueRef argument : entry.args)
+                if (LLVMValueRef description = structDescription(metadataOperands(argument), index); description && !done.count(description))
+                    ended += endStructDescription(description, empty, open, done);
+    return ended;
+}
+
+extern "C" void LLVMStructSetBody(LLVMTypeRef, LLVMTypeRef *, unsigned, int);
+extern "C" int LLVMIsOpaqueStruct(LLVMTypeRef);
+extern "C" int LLVMIsInBounds(LLVMValueRef);
+struct EndlessField { LLVMTypeRef type; unsigned index; };
+// What the pointers and arrays of a type lead to in the end, and whether there is a pointer on the way
+static LLVMTypeRef innermostType(LLVMTypeRef type, bool &byPointer) {
+    for (byPointer = false;; type = LLVMGetElementType(type)) {
+        const auto kind = LLVMGetTypeKind(type);
+        if (kind == LLVMPointerTypeKind) byPointer = true;
+        else if (kind != LLVMArrayTypeKind) return type;
+    }
+}
+static void findEndlessFields(LLVMTypeRef type, std::vector<EndlessField> &fields, std::set<LLVMTypeRef> &open, std::set<LLVMTypeRef> &done) {
+    bool byPointer;
+    type = innermostType(type, byPointer);
+    if (LLVMGetTypeKind(type) != LLVMStructTypeKind || LLVMIsOpaqueStruct(type) || done.count(type)) return;
+    open.insert(type);
+    for (unsigned i = 0; i < LLVMCountStructElementTypes(type); i++) {
+        LLVMTypeRef field = LLVMStructGetTypeAtIndex(type, i);
+        if (open.count(innermostType(field, byPointer))) fields.push_back({type, i});
+        else findEndlessFields(field, fields, open, done);
+    }
+    open.erase(type);
+    done.insert(type);
+}
+static LLVMTypeRef bytePointers(LLVMTypeRef type) {
+    if (LLVMGetTypeKind(type) == LLVMArrayTypeKind) return LLVMArrayType(bytePointers(LLVMGetElementType(type)), LLVMGetArrayLength(type));
+    return LLVMPointerType(LLVMInt8TypeInContext(LLVMGetTypeContext(type)), LLVMGetPointerAddressSpace(type));
+}
+static bool holdsEndlessField(LLVMTypeRef type, const std::vector<EndlessField> &fields) {
+    while (LLVMGetTypeKind(type) == LLVMArrayTypeKind) type = LLVMGetElementType(type);
+    if (LLVMGetTypeKind(type) != LLVMStructTypeKind) return false;
+    for (const EndlessField &field : fields) if (field.type == type) return true;
+    for (unsigned i = 0; i < LLVMCountStructElementTypes(type); i++) if (holdsEndlessField(LLVMStructGetTypeAtIndex(type, i), fields)) return true;
+    return false;
+}
+static unsigned endStructTypes(LLVMModuleRef module) {
+    std::vector<EndlessField> fields;
+    std::vector<LLVMValueRef> places;  // the instructions that work out a field's address
+    std::set<LLVMTypeRef> open, done, wholes;  // wholes: what is taken apart or put together as a value
+    for (LLVMValueRef v = LLVMGetFirstGlobal(module); v; v = LLVMGetNextGlobal(v)) {
+        findEndlessFields(LLVMTypeOf(v), fields, open, done);
+        wholes.insert(LLVMGetElementType(LLVMTypeOf(v)));
+    }
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        LLVMTypeRef type = LLVMGetElementType(LLVMTypeOf(f));
+        std::vector<LLVMTypeRef> params(LLVMCountParamTypes(type));
+        LLVMGetParamTypes(type, params.data());
+        for (LLVMTypeRef param : params) findEndlessFields(param, fields, open, done);
+        for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(f); block; block = LLVMGetNextBasicBlock(block))
+            for (LLVMValueRef i = LLVMGetFirstInstruction(block); i; i = LLVMGetNextInstruction(i)) {
+                findEndlessFields(LLVMTypeOf(i), fields, open, done);
+                if (LLVMIsAGetElementPtrInst(i)) places.push_back(i);
+                else if (LLVMIsAExtractValueInst(i) || LLVMIsAInsertValueInst(i)) wholes.insert(LLVMTypeOf(LLVMGetOperand(i, 0)));
+            }
+    }
+    // a value would need its field converted, a constant table its contents: clang makes neither of a shader's own structs, so they're left as they are
+    for (LLVMTypeRef whole : wholes) if (holdsEndlessField(whole, fields)) return 0;
+    if (fields.empty()) return 0;
+    for (const EndlessField &field : fields) {
+        std::vector<LLVMTypeRef> types(LLVMCountStructElementTypes(field.type));
+        LLVMGetStructElementTypes(field.type, types.data());
+        types[field.index] = bytePointers(types[field.index]);
+        LLVMStructSetBody(field.type, types.data(), (unsigned)types.size(), LLVMIsPackedStruct(field.type));
+    }
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
+    for (LLVMValueRef place : places) {
+        std::vector<LLVMValueRef> at;
+        for (int i = 1; i < LLVMGetNumOperands(place); i++) at.push_back(LLVMGetOperand(place, i));
+        LLVMPositionBuilderBefore(b, place);
+        LLVMValueRef base = LLVMGetOperand(place, 0), now = LLVMIsInBounds(place) ? LLVMBuildInBoundsGEP(b, base, at.data(), (unsigned)at.size(), "")
+                                                                                  : LLVMBuildGEP(b, base, at.data(), (unsigned)at.size(), "");
+        if (LLVMTypeOf(now) != LLVMTypeOf(place)) LLVMReplaceAllUsesWith(place, LLVMBuildBitCast(b, now, LLVMTypeOf(place), "")), LLVMInstructionEraseFromParent(place);
+        else if (LLVMIsAInstruction(now)) LLVMInstructionEraseFromParent(now);
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)fields.size();
+}
+
+// ---- the level that a sample would take ------------------------------------------------------------------------------
+// calculate_clamped_lod and calculate_unclamped_lod: the plugin doesn't know them and refuses the function. The GPU has an
+// instruction for it (TMML), but nothing in LLVM leads there, so the level comes from the coordinates' derivatives (no anisotropy).
+// The clamped one stays within the texture's levels and the limits of a sampler written in the shader; those of a sampler that the
+// app sets aren't known here. Before the clone, because it uses functions of Metal's. NVAIR_LEVEL_QUERIES. (n126)
+static double halfValue(unsigned bits) {
+    const int exponent = bits >> 10 & 31, fraction = bits & 1023;
+    return (bits & 0x8000 ? -1 : 1) * (exponent ? ldexp(1024 + fraction, exponent - 25) : ldexp(fraction, -24));
+}
+// The level limits in the state of a sampler written in the shader: two half floats from bit 24 on
+static bool limitsOfSampler(LLVMValueRef sampler, double &least, double &most) {
+    while (LLVMIsAConstantExpr(sampler)) sampler = LLVMGetOperand(sampler, 0);
+    LLVMValueRef global = LLVMIsAGlobalVariable(sampler), state = global ? LLVMGetInitializer(global) : nullptr;
+    if (state && LLVMIsAConstantDataArray(state)) state = LLVMGetElementAsConstant(state, 0);
+    if (!state || !LLVMIsAConstantInt(state)) return false;
+    const unsigned long long bits = LLVMConstIntGetZExtValue(state);
+    least = halfValue(bits >> 24 & 0xffff), most = halfValue(bits >> 40 & 0xffff);
+    return true;
+}
+static unsigned answerLevelQueries(LLVMModuleRef module, Gen &g) {
+    static const struct { const char *name, *shape; unsigned axes; } kKinds[] = {
+        {"texture_2d", "2d", 2}, {"texture_2d_array", "2d.array", 2}, {"depth_2d", "2d", 2}, {"depth_2d_array", "2d.array", 2}, {"texture_3d", "3d", 3},
+        {"texture_cube", "cube", 0}, {"texture_cube_array", "cube.array", 0}, {"depth_cube", "cube", 0}, {"depth_cube_array", "cube.array", 0},
+    };
+    static const char *const kAxes[] = {"width", "height", "depth"};
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    FloatGen fg{g, b, LLVMFloatTypeInContext(g.context)};
+    unsigned answered = 0;
+    for (const auto &kind : kKinds) for (const bool isClamped : {true, false}) {
+        LLVMValueRef f = LLVMGetNamedFunction(module, (std::string("air.calculate_") + (isClamped ? "" : "un") + "clamped_lod_" + kind.name).c_str());
+        if (!f || !LLVMIsDeclaration(f)) continue;
+        for (LLVMValueRef call : callsTo(f, 4)) {  // texture, sampler, coordinates, access
+            LLVMPositionBuilderBefore(b, call);
+            LLVMValueRef texture = LLVMGetOperand(call, 0), at = LLVMGetOperand(call, 2);
+            LLVMTypeRef type = LLVMTypeOf(at), query[] = {LLVMTypeOf(texture)};
+            const std::string suffix = ".v" + std::to_string(LLVMGetVectorSize(type)) + "f32";
+            LLVMValueRef dx = LLVMBuildCall(b, g.intrinsic(("air.dfdx" + suffix).c_str(), type, &type, 1), &at, 1, "");
+            LLVMValueRef dy = LLVMBuildCall(b, g.intrinsic(("air.dfdy" + suffix).c_str(), type, &type, 1), &at, 1, ""), level;
+            if (!kind.axes) {
+                level = cubeLod(fg, at, dx, dy, textureSize(fg, "width", kind.shape, texture), true);
+            } else {
+                LLVMValueRef x[3], y[3];
+                for (unsigned axis = 0; axis < kind.axes; axis++) {
+                    LLVMValueRef size = textureSize(fg, kAxes[axis], kind.shape, texture);
+                    x[axis] = fg.mul(fg.lane(dx, axis), size), y[axis] = fg.mul(fg.lane(dy, axis), size);
+                }
+                level = sampledLevel(fg, x, y, kind.axes);
+            }
+            if (isClamped) {
+                LLVMValueRef levels = LLVMBuildCall(b, g.intrinsic((std::string("air.get_num_mip_levels_") + kind.name).c_str(), g.i32, query, 1), &texture, 1, "");
+                LLVMValueRef last = fg.number(LLVMBuildSub(b, levels, g.c32(1), ""));
+                auto atMost = [&](LLVMValueRef limit) { return fg.sel(LLVMBuildFCmp(b, LLVMRealOLT, level, limit, ""), level, limit); };
+                double least, most;
+                if (limitsOfSampler(LLVMGetOperand(call, 1), least, most)) level = fg.max(fg.c(least), level), level = atMost(fg.c(most));
+                level = fg.max(fg.c(0), atMost(last));
+            }
+            LLVMReplaceAllUsesWith(call, level);
+            LLVMInstructionEraseFromParent(call);
+            answered++;
+        }
+    }
+    LLVMDisposeBuilder(b);
+    return answered;
 }
 
 // ---- depth comparisons with gradients (no body in the plugin) -------------------------------------------------------
@@ -3300,6 +3510,93 @@ static LLVMValueRef copyHelper(Gen &g, unsigned dstSpace, unsigned srcSpace) {
     LLVMDisposeBuilder(b);
     return f;
 }
+// A fill (llvm.memset) is worse: the plugin makes it a loop that stores a byte a turn, which is slow to run, and inside another loop the
+// back end takes time that grows with the cube of its size: `for (k...) w[k] = T{}` with 128 bytes a T took 14 seconds, and WGSL's zeroed
+// workgroup memory is just that. So fills are done in words, short ones one after the other, longer ones in turns of eight, whose number the
+// back end can't know. Copies that loopLargeCopies leaves, short or badly aligned ones, go the same way: 48 bytes in a loop took 3.5 seconds,
+// 64 single bytes more than 8 (but not a thread's own variables, which mostly go into registers). Fills appear again when the plugin merges
+// stores of zeros, so this runs before each of its pass managers. NVAIR_FILL_WORDS. (n128)
+enum { kFillAtOnce = 32, kFillTurn = 8 };
+static void moveUnit(Gen &g, LLVMBuilderRef b, LLVMValueRef to, LLVMValueRef from, LLVMValueRef at, unsigned unit) {  // to[at] = from[at], or = from if it's a value
+    LLVMValueRef value = from;
+    if (LLVMGetTypeKind(LLVMTypeOf(from)) == LLVMPointerTypeKind) LLVMSetAlignment(value = LLVMBuildLoad(b, LLVMBuildGEP(b, from, &at, 1, ""), ""), unit);
+    LLVMSetAlignment(LLVMBuildStore(b, value, LLVMBuildGEP(b, to, &at, 1, "")), unit);
+}
+static LLVMValueRef turnsHelper(Gen &g, unsigned space, unsigned unit, int from) {  // from: the address space copied from, or -1 to fill with a value
+    char name[64];
+    snprintf(name, sizeof name, from < 0 ? "nvair.fill.%u.%u" : "nvair.copies.%u.%u.%d", space, unit, from);
+    if (LLVMValueRef f = LLVMGetNamedFunction(g.module, name)) return f;
+    LLVMTypeRef type = LLVMIntTypeInContext(g.context, unit * 8), params[3] = {LLVMPointerType(type, space), from < 0 ? type : LLVMPointerType(type, from), g.i32};  // the last: turns, 1 or more
+    LLVMValueRef f = LLVMAddFunction(g.module, name, LLVMFunctionType(LLVMVoidTypeInContext(g.context), params, 3, 0));
+    markInline(g.context, f);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(g.context, f, ""), loop = LLVMAppendBasicBlockInContext(g.context, f, ""), done = LLVMAppendBasicBlockInContext(g.context, f, "");
+    LLVMPositionBuilderAtEnd(b, entry);
+    // plus the lane's number / 256, which is 0: the back end sees through opaqueMin, and would unroll 16 turns or more with the same cost as before
+    LLVMValueRef lane = LLVMBuildCall(b, g.intrinsic("llvm.nvvm.read.sreg.lane.id", g.i32, nullptr, 0), nullptr, 0, "");
+    LLVMValueRef turns = LLVMBuildAdd(b, LLVMGetParam(f, 2), LLVMBuildLShr(b, lane, g.c32(8), ""), ""), zero = g.c32(0);
+    LLVMBuildBr(b, loop);
+    LLVMPositionBuilderAtEnd(b, loop);
+    LLVMValueRef turn = LLVMBuildPhi(b, g.i32, ""), first = LLVMBuildMul(b, turn, g.c32(kFillTurn), "");
+    for (unsigned i = 0; i < kFillTurn; i++) moveUnit(g, b, LLVMGetParam(f, 0), LLVMGetParam(f, 1), LLVMBuildAdd(b, first, g.c32(i), ""), unit);
+    LLVMValueRef next = LLVMBuildAdd(b, turn, g.c32(1), "");
+    LLVMAddIncoming(turn, &zero, &entry, 1);
+    LLVMAddIncoming(turn, &next, &loop, 1);
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, LLVMIntULT, next, turns, ""), loop, done);
+    LLVMPositionBuilderAtEnd(b, done);
+    LLVMBuildRetVoid(b);
+    LLVMDisposeBuilder(b);
+    return f;
+}
+static unsigned fillAndCopyByWords(LLVMModuleRef module, Gen &g) {
+    std::vector<LLVMValueRef> calls;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        const bool isFill = startsWith(LLVMGetValueName(f), "llvm.memset.");
+        if (!LLVMIsDeclaration(f) || (!isFill && !startsWith(LLVMGetValueName(f), "llvm.memcpy."))) continue;
+        for (LLVMValueRef call : callsTo(f, 5)) {  // to, value or from, length, alignment, whether it's volatile
+            LLVMValueRef length = LLVMGetOperand(call, 2), align = LLVMGetOperand(call, 3), isVolatile = LLVMGetOperand(call, 4);
+            if (!LLVMIsAConstantInt(length) || !LLVMIsAConstantInt(align) || !LLVMIsAConstantInt(isVolatile) || LLVMConstIntGetZExtValue(isVolatile)) continue;
+            const unsigned long long bytes = LLVMConstIntGetZExtValue(length);
+            if (!bytes || bytes >= 1u << 30 || (!isFill && bytes < 16)) continue;
+            auto isPrivate = [&](unsigned i) { return !LLVMGetPointerAddressSpace(LLVMTypeOf(LLVMGetOperand(call, i))); };
+            if (!isFill && (isPrivate(0) || isPrivate(1) || (bytes >= 64 && !(bytes % 4) && LLVMConstIntGetZExtValue(align) >= 4))) continue;  // the last: loopLargeCopies
+            // a thread's own variable may still go into registers, until the entry point has given up its arguments
+            if (isFill && isPrivate(0) && LLVMCountParams(LLVMGetBasicBlockParent(LLVMGetInstructionParent(call)))) continue;
+            calls.push_back(call);
+        }
+    }
+    if (calls.empty()) return 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    for (LLVMValueRef call : calls) {
+        LLVMPositionBuilderBefore(b, call);
+        LLVMValueRef to = LLVMGetOperand(call, 0), from = LLVMGetOperand(call, 1);
+        const bool isFill = LLVMGetTypeKind(LLVMTypeOf(from)) != LLVMPointerTypeKind;
+        const unsigned bytes = (unsigned)LLVMConstIntGetZExtValue(LLVMGetOperand(call, 2)), align = (unsigned)LLVMConstIntGetZExtValue(LLVMGetOperand(call, 3));
+        const unsigned unit = align >= 4 && !(align % 4) ? 4 : align == 2 ? 2 : 1, units = bytes / unit;
+        auto pointer = [&](LLVMValueRef p, unsigned size) { return LLVMBuildBitCast(b, p, LLVMPointerType(LLVMIntTypeInContext(g.context, size * 8), LLVMGetPointerAddressSpace(LLVMTypeOf(p))), ""); };
+        auto source = [&](unsigned size) {
+            if (!isFill) return pointer(from, size);
+            if (size == 1) return from;
+            LLVMTypeRef type = LLVMIntTypeInContext(g.context, size * 8);
+            return LLVMBuildMul(b, LLVMBuildZExt(b, from, type, ""), LLVMConstInt(type, 0x01010101u >> (32 - size * 8), 0), "");
+        };
+        auto move = [&](unsigned size, unsigned first, unsigned end) {  // the values number first..<end of that size
+            LLVMValueRef t = pointer(to, size), f = source(size);
+            for (unsigned i = first; i < end; i++) moveUnit(g, b, t, f, g.c32(i), size);
+        };
+        unsigned done = 0;
+        if (units > kFillAtOnce) {
+            LLVMValueRef args[3] = {pointer(to, unit), source(unit), g.c32(units / kFillTurn)};
+            LLVMBuildCall(b, turnsHelper(g, LLVMGetPointerAddressSpace(LLVMTypeOf(to)), unit, isFill ? -1 : (int)LLVMGetPointerAddressSpace(LLVMTypeOf(from))), args, 3, "");
+            done = units / kFillTurn * kFillTurn;
+        }
+        move(unit, done, units);
+        if (bytes % unit) move(1, units * unit, bytes);
+        LLVMInstructionEraseFromParent(call);
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)calls.size();
+}
 static unsigned loopLargeCopies(LLVMModuleRef module, Gen &g) {
     std::vector<LLVMValueRef> copies;
     for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
@@ -5263,6 +5560,7 @@ static const ModuleFix kModuleFixes[] = {
     {"NVAIR_DEMOTE_DISCARD", demoteDiscards, nullptr, true},
     {"NVAIR_HALF_CONSTANT_FIX", foldHalfVectorBitcasts, "[nvair] %u constant(s) with half vectors spelled as bitcasts rewritten\n", false},
     {"NVAIR_LARGE_COPY_LOOP", loopLargeCopies, "[nvair] %u large copy(ies) made word loops\n", true},
+    {"NVAIR_FILL_WORDS", fillAndCopyByWords, "[nvair] %u fill(s) and copy(ies) done in words\n", true},  // after the one before
     {"NVAIR_NARROW_PRIVATE_ARRAY_FIX", widenNarrowPrivateArrays, "[nvair] %u private byte / halfword array(s) with masked loads (or on 32-bit words)\n", false},
     {"NVAIR_COUNT_ZERO_FIX", defineCountOfZero, "[nvair] %u clz/ctz call(s) made defined for 0\n", false},
     {"NVAIR_COMPARE_AT_LEVEL", compareAtLevels, "[nvair] %u depth comparison(s) at a level given a sampler that compares there\n", false},  // before the next two, for the rest
@@ -5317,6 +5615,14 @@ static void *hookedClone(void *result, LLVMModuleRef module) {
             fprintf(stderr, "[nvair] %u coherent access(es) and fence(s) lowered\n", count);
     if (module && !disabled("NVAIR_LLVM_MATH"))
         if (unsigned count = callMetalsMath(module); count && logging()) fprintf(stderr, "[nvair] %u of LLVM's functions of numbers made Metal's\n", count);
+    if (module && !disabled("NVAIR_ENDLESS_STRUCTS")) {
+        const unsigned descriptions = endStructDescriptions(module), types = endStructTypes(module);
+        if ((descriptions || types) && logging()) fprintf(stderr, "[nvair] structs that lead back to themselves: %u description(s), %u type(s) ended\n", descriptions, types);
+    }
+    if (module && !disabled("NVAIR_LEVEL_QUERIES")) {
+        Gen g = makeGen(module);
+        if (unsigned count = answerLevelQueries(module, g); count && logging()) fprintf(stderr, "[nvair] %u question(s) for a sample's level answered\n", count);
+    }
     if (module && !disabled("NVAIR_SHORT_COORDINATES"))
         if (unsigned count = widenShortCoordinates(module); count && logging())
             fprintf(stderr, "[nvair] %u texture read(s) and write(s) with 16-bit coordinates widened\n", count);
