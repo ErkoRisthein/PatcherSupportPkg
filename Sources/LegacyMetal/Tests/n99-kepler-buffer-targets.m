@@ -36,6 +36,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     const char *const bug = "n99-kepler-buffer-targets";
     device = reproDevice(argc, argv, "NVIDIA");
     if (!device) return SKIP(bug, "no such GPU");
+    if (reproIsKeplerWithoutFixes(device)) return SKIP(bug, "%s: a GPU error without our fixes", device.name.UTF8String);
     NSError *error = nil;
     library = [device newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
         "struct Two { float4 a [[color(0)]], b [[color(1)]]; }; struct One { float4 a [[color(0)]]; };\n"

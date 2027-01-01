@@ -119,6 +119,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     device = reproDevice(argc, argv, "NVIDIA");
     if (!device) return SKIP(kBug, "no such GPU");
     const char *gpu = device.name.UTF8String;
+    if (reproIsKeplerWithoutFixes(device)) return SKIP(kBug, "%s: a GPU error without our fixes", gpu);
     NSError *error = nil;
     id<MTLLibrary> library = [device newLibraryWithSource:kSource options:nil error:&error];
     if (!library) return FAIL(kBug, "%s: %s", gpu, error.localizedDescription.UTF8String);

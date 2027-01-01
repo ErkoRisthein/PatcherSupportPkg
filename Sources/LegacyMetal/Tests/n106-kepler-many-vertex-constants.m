@@ -242,6 +242,7 @@ int main(int argc, char **argv) {
         id<MTLDevice> dev = reproDevice(argc, argv, "NVIDIA");
         if (!dev) return SKIP(bug, "no such GPU");
         const char *name = dev.name.UTF8String;
+        if (reproIsKeplerWithoutFixes(dev)) return SKIP(bug, "%s: a GPU error without our fixes", name);
         NSString *what = nil;
         NSString *failed = randomWalk(dev, &what) ? [@"random pipelines: " stringByAppendingString:what] : nil;
         for (int tessellating = 0; tessellating < 2; tessellating++)

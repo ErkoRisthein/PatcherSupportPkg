@@ -7,6 +7,8 @@
 // copy of the program (argv: ... --child <mode>), so the parent can still print FAIL with the signal.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
 #include <spawn.h>
 #include <stdarg.h>
 #include <sys/wait.h>
@@ -46,6 +48,30 @@ __attribute__((unused)) static id<MTLDevice> reproDevice(int argc, char **argv, 
             if (!first) first = d;
         }
     return first;
+}
+
+// Whether the GPU is a Kepler and its driver doesn't have our fixes, or nobody can tell: some tests end in a GPU error there, and must SKIP. It looks at
+// what is loaded, so it's the same for an installed build, one loaded from another folder and one that is injected: every GeForceMTLDriver in the process
+// has to have the code that tools/fix_kepler_driver.py puts there for n112 (AT_START; it makes all its changes or none), and LegacyMetalCompat has to
+// be there, too. REPRO_ASK=1 only prints the answer and ends the program, before it makes anything for the GPU.
+__attribute__((unused)) static BOOL reproIsKeplerWithoutFixes(id<MTLDevice> device) {
+    static const uint8_t kFixed[] = {0x53, 0x4c, 0x8b, 0x66, 0x08, 0xbb, 0x14, 0, 0, 0, 0x49, 0x39, 0xff, 0x75, 0x05, 0xbb, 0x08, 0, 0, 0};
+    int drivers = 0, fixedDrivers = 0, libraries = 0;
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *path = _dyld_get_image_name(i), *slash = path ? strrchr(path, '/') : NULL, *file = slash ? slash + 1 : path;
+        if (!file) continue;
+        libraries += !strncmp(file, "LegacyMetalCompat", strlen("LegacyMetalCompat"));
+        if (strcmp(file, "GeForceMTLDriver")) continue;
+        unsigned long size = 0;
+        const uint8_t *code = getsectiondata((const struct mach_header_64 *)_dyld_get_image_header(i), "__TEXT", "__text", &size);
+        drivers++, fixedDrivers += code && memmem(code, size, kFixed, sizeof kFixed) != NULL;
+    }
+    const BOOL isWithout = [device.name containsString:@"NVIDIA"] && !(drivers && fixedDrivers == drivers && libraries);
+    if (getenv("REPRO_ASK")) {
+        printf("%s: %s (%d of %d Kepler drivers fixed, %d LegacyMetalCompat)\n", device.name.UTF8String, isWithout ? "would SKIP" : "would run", fixedDrivers, drivers, libraries);
+        exit(0);
+    }
+    return isWithout;
 }
 
 // OCLP's legacy Metal (MetalOld behind the Metal.framework wrapper), the only place MetalOldCompat loads. Tests of the

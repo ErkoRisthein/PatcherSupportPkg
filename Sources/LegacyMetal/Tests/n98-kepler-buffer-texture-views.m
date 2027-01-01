@@ -26,6 +26,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     device = reproDevice(argc, argv, "NVIDIA");
     const char *const bug = "n98-kepler-buffer-texture-views";
     if (!device) return SKIP(bug, "no such GPU");
+    if (reproIsKeplerWithoutFixes(device)) return SKIP(bug, "%s: a GPU error without our fixes", device.name.UTF8String);
     NSError *error = nil;
     library = [device newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
         "constexpr sampler nearest(filter::nearest);\n"

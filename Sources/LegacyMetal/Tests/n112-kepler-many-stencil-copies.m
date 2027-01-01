@@ -121,6 +121,7 @@ int main(int argc, char **argv) {
         id<MTLDevice> dev = reproDevice(argc, argv, "NVIDIA");
         if (!dev) return SKIP(bug, "no such GPU");
         const char *name = dev.name.UTF8String;
+        if (reproIsKeplerWithoutFixes(dev)) return SKIP(bug, "%s: a GPU error without our fixes", name);
         id<MTLCommandQueue> queue = [dev newCommandQueue];
         NSString *between = drawsAndCopies(dev, queue);
         if (between) return FAIL(bug, "%s: draws and copies by turns: %s", name, between.UTF8String);

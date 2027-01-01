@@ -2,7 +2,7 @@
 // off for a store in it and doesn't turn them on again: derivatives after it, and the level a sample picks by them, are wrong along every edge of a
 // triangle, and next to all discarded pixels. Fix: AMDTextureAtomics, AMD_HELPER_PIXEL_FIX. Checks, for kinds of stores in kinds of branches, with
 // and without a discard before them: the derivatives in all drawn pixels, the level of a sample, and that those pixels stored, and no others.
-// Kepler is right with its own fix for discards (n10), Intel without any. Don't run it on a Kepler with plain OCLP 3.0.0: its driver can stop at loops
+// Kepler is right with its own fix for discards (n10), Intel without any. It leaves out a Kepler with plain OCLP 3.0.0, whose driver can stop at loops
 // in a fragment function that use a device buffer. Argument: GPU name (default: AMD).
 #import "repro.h"
 
@@ -63,6 +63,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLDevice> dev = reproDevice(argc, argv, "AMD");
     if (!dev) return SKIP(bug, "no such GPU");
     const char *name = dev.name.UTF8String;
+    if (reproIsKeplerWithoutFixes(dev)) return SKIP(bug, "%s: a GPU error without our fixes", name);
     if (dev.readWriteTextureSupport == MTLReadWriteTextureTierNone) return SKIP(bug, "%s: no read_write textures", name);
     id<MTLCommandQueue> queue = [dev newCommandQueue];
     const float numbers[9] = {1, 2, 3, 3, 5, 6, 7, 8, 9};
