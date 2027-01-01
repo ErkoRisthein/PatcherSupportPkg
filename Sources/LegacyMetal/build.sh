@@ -122,7 +122,7 @@ clang -arch x86_64 -mmacosx-version-min=13.0 -dynamiclib -O2 -Wall -Wl,-no_warn_
     "$HERE/AMDAdapter/sihazard.c" "$HERE/AMDAdapter/SCLib.tbd" "$HERE/AMDAdapter/libAMDIL902.tbd" -lc++ -o "$B/AMDTextureAtomics.dylib" &
 clang -arch x86_64 -mmacosx-version-min=13.0 -dynamiclib -fobjc-arc -O2 -Wall -Wl,-no_warn_inits -I"$HERE/Common" \
     -install_name /System/Library/Extensions/AMDMTLBronzeDriver.bundle/Contents/MacOS/AMDBronzeCompat.dylib \
-    -framework Foundation -framework Metal "$HERE/BronzeCompat/BronzeCompat.m" -o "$B/AMDBronzeCompat.dylib" &
+    -framework Foundation -framework IOSurface -framework Metal "$HERE/BronzeCompat/BronzeCompat.m" -o "$B/AMDBronzeCompat.dylib" &
 for job in $(jobs -p); do wait "$job"; done
 
 weak() {  # <stock file> <dylib beside it>
