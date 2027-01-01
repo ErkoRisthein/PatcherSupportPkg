@@ -1,7 +1,7 @@
 // n112-kepler-many-stencil-copies: copies from stencil textures draw, and for each the driver binds its table of constants for all five shader
 // stages, though a copy has two. The GPU doesn't wait for pixels that still need constants once some hundred bindings for the other stages came
 // after them (as in n106), so under load a copy now and then read another level or slice, or memory that isn't the texture's. Fix: the driver
-// file (tools/fix_kepler_driver.py) binds it for the two stages in copies.
+// file (tools/fix_kepler_driver.py) binds it for the two stages in copies, and a copy waits for the work before it.
 // Checks: first, before anything else in the process, a copy and then a tessellated draw, whose stages need that table; ordinary and tessellated
 // draws and copies in many orders after that, in one command buffer, with buffers, constants and textures of their own. Then 15 seconds of copies of
 // random levels and slices of 13 depth and stencil textures, large and tiny ones in turns, three command buffers at once. That fault is rare:
