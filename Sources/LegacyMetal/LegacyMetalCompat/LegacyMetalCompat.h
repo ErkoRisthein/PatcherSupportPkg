@@ -20,6 +20,7 @@ void installIntelTextures(void);             // IntelTextures.m
 void installHaswellCubeViews(void);          // HaswellCubeViews.m
 void installHaswellPatchArguments(void);     // HaswellPatchArguments.m
 void installIntelPatchBindings(void);      // IntelPatchBindings.m
+void installHaswellVertexInputs(void);     // HaswellVertexInputs.m
 void installIntelSampleCopies(void);         // IntelSampleCopies.m
 void installIntelSamplers(void);             // IntelSamplers.m
 void installIntelReadWriteTextures(void);    // IntelReadWriteTextures.m
