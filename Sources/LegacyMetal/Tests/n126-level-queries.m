@@ -1,8 +1,9 @@
 // n126-level-queries: calculate_clamped_lod and calculate_unclamped_lod, which Vulkan's textureQueryLod becomes in MoltenVK. Kepler's compiler plugin refused
 // every function that uses them ("The Kepler backend does not support air.calculate_clamped_lod_texture_2d"). Fix: GeForceAIRCompat, NVAIR_LEVEL_QUERIES.
 // Every level of the textures holds its own number, so a sample with a linear mip filter returns the level that the GPU took. The clamped query has to say the
-// same, also with a sampler that has limits of its own; the unclamped one has to be the level from Vulkan's formula. For nine kinds of textures, with steps
-// that are straight, turned and different in x and y. Argument: GPU name (default: NVIDIA).
+// same, also with a sampler that has limits of its own. So does the unclamped one where that level lies within the texture's; outside of them it has to be near
+// the level from Vulkan's formula, which GPUs approximate for turned steps (an M3 is up to 0.28 off). For nine kinds of textures, with steps that are straight,
+// turned and different in x and y. Argument: GPU name (default: NVIDIA).
 #import "repro.h"
 #include <math.h>
 
@@ -67,7 +68,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModePrivate;
     id<MTLTexture> targets[2] = {[dev newTextureWithDescriptor:td], [dev newTextureWithDescriptor:td]};
     id<MTLBuffer> out = [dev newBufferWithLength:2 * Side * Side * 16 options:0];
-    double worst[3] = {0, 0, 0};  // how far the clamped one is from the sample, without and with a sampler's limits, and the unclamped one from the formula
+    double worst[4] = {0, 0, 0, 0};  // how far from the sample's: the clamped one, without and with a sampler's limits, the unclamped one; and that one from the formula
     NSUInteger compared = 0;
     for (int k = 0; k < (int)(sizeof kKinds / sizeof *kKinds); k++) @autoreleasepool {
         NSError *error = nil;
@@ -106,16 +107,19 @@ int main(int argc, char **argv) { @autoreleasepool {
                 if (o[3] != 1) return FAIL(bug, "%s: %s: pixel %d,%d wasn't drawn", name, kKinds[k].type, px, py);
                 // a cube's other faces come into reach at the coarse levels: there only the face's middle counts
                 if (!kKinds[k].axes && (fabs((px - Side / 2 + 0.5) * s.x[1] + (py - Side / 2 + 0.5) * s.y[1]) > 0.8 || fabs((px - Side / 2 + 0.5) * s.x[2] + (py - Side / 2 + 0.5) * s.y[2]) > 0.8)) continue;
-                const double taken = kKinds[k].isDepth ? o[0] * 8 : o[0], far = fabs(o[1] - taken), farther = kKinds[k].axes ? fabs(o[2] - formula(k, &s)) : 0;
+                const float *const free = (const float *)out.contents + (p % (Side * Side)) * 4;  // the same pixel without a sampler's limits
+                const double taken = kKinds[k].isDepth ? o[0] * 8 : o[0], far = fabs(o[1] - taken), all = kKinds[k].isDepth ? free[0] * 8 : free[0];
+                const BOOL isWithin = all > 0.02 && all < Levels - 1.02;
+                const double farther = isWithin ? fabs(o[2] - all) : kKinds[k].axes ? fabs(o[2] - formula(k, &s)) : 0;
                 compared++;
                 if (getenv("SHOW") && px == 7 && py == 7) printf("%-26s %s step %2d: taken %7.4f clamped %7.4f unclamped %7.4f formula %7.4f\n", kKinds[k].type, isLimited ? "limited" : "       ", i, taken, o[1], o[2], kKinds[k].axes ? formula(k, &s) : NAN);
                 if (!(far <= worst[isLimited])) worst[isLimited] = far;
-                if (!(farther <= worst[2])) worst[2] = farther;
+                if (!(farther <= worst[isWithin ? 2 : 3])) worst[isWithin ? 2 : 3] = farther;
             }
         }
     }
     const double limit = 0.05;
-    if (!(worst[0] <= limit && worst[1] <= limit && worst[2] <= limit))
-        return FAIL(bug, "%s: the clamped level is up to %.4f from the one that the sample took, %.4f with a sampler's limits, the unclamped one up to %.4f from the formula", name, worst[0], worst[1], worst[2]);
-    return PASS(bug, "%s: %lu levels right (within %.4f, %.4f with a sampler's limits, %.4f of the formula)", name, (unsigned long)compared, worst[0], worst[1], worst[2]);
+    if (!(worst[0] <= limit && worst[1] <= limit && worst[2] <= limit && worst[3] <= 0.5))
+        return FAIL(bug, "%s: the clamped level is up to %.4f from the one that the sample took, %.4f with a sampler's limits; the unclamped one %.4f, and %.4f from the formula outside of the texture's levels", name, worst[0], worst[1], worst[2], worst[3]);
+    return PASS(bug, "%s: %lu levels right (within %.4f, %.4f with a sampler's limits, the unclamped ones %.4f; outside of the texture's levels %.4f from the formula)", name, (unsigned long)compared, worst[0], worst[1], worst[2], worst[3]);
 } }
