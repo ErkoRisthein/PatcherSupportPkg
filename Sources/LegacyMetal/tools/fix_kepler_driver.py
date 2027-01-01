@@ -14,8 +14,6 @@ its clip mode into the value; those bits don't overlap, so XOR gives the same an
 The programs the driver loads into the GPU's command processor (MME) select a constant buffer and, when it's another one than before, send
 PIPE_NOP (method 0x1a2c) three times. While fragments run a loop and read a `device` buffer, that ends in an MMU fault at address 0 and the
 GPU is lost. The driver's second set of these programs, for other chips, has no PIPE_NOP there. The 13 groups of three become r0 = 0.
-The driver also sends one right after STORE_ZCULL (method 0x1464), when a pass with a depth texture ends, and after INVALIDATE_ZCULL (0x1958),
-when a pass starts with an empty region of the coarse depth test. Pixels of the pass before may still run then, so these 3 become NO_OPERATION.
 
 Shaders write to a texture, and read a read_write one, through a record with the last layer they may use. The driver multiplies the layers by 6
 for cubes (texture type 5) and for cube arrays (6), whose count has the faces in it already: a cube array of 8 gets 287 instead of 47, and
@@ -63,9 +61,6 @@ CUBE_LAYERS = (bytes.fromhex("4883f8028d04760f43c2ffc8"), bytes.fromhex("4883f80
 # "method 0x1a2c, send 0" and "r0 = 0"; bit 7 ends the program after the next word and stays
 PIPE_NOP, NOTHING, LAST = 0x01A2C071, 0x00000011, 0x80
 GROUPS = 13
-# The commands for it in front of "PIPE_NOP 0" and what follows it from now on, "NO_OPERATION 0"
-ZCULL = ((0x20010656, 1), (0x20010519, 2))  # INVALIDATE_ZCULL, STORE_ZCULL and in how many places
-SEND_PIPE_NOP, SEND_NOTHING = 0x2001068B, 0x20010040
 
 # The function (the commands %rdi, a stage's shader or NULL %rsi, the stage %edx) that unbinds: its first bytes. After: cmpl $2, %edx; jne to
 # the end; movq 8(%rdi), %rax; movl $0x20010d7f, (%rax); xorl %ecx, %ecx; testq %rsi, %rsi; setne %cl; shll $4, %ecx; movl %ecx, 4(%rax);
@@ -150,12 +145,6 @@ if len(groups) != GROUPS:
     sys.exit(f"{path}: {len(groups)} groups of three PIPE_NOP, want {GROUPS}: not a driver build this knows")
 for i in groups:
     words[i : i + 3] = [NOTHING | w & LAST for w in words[i : i + 3]]
-for method, places in ZCULL:
-    found = [i for i in range(len(words) - 3) if words[i : i + 4] == [method, 0, SEND_PIPE_NOP, 0]]
-    if len(found) != places:
-        sys.exit(f"{path}: {len(found)} times PIPE_NOP after {method:#x}, want {places}: not a driver build this knows")
-    for i in found:
-        words[i + 2] = SEND_NOTHING
 for length, digest, edits in BINDERS:
     ends = [i + 6 for i in range(len(words)) if words[i] == BIND]
     found = [i - length for i in ends if hashlib.sha256(struct.pack(f"<{length}I", *words[i - length : i])).hexdigest()[:16] == digest]
@@ -171,5 +160,5 @@ words[found[0] : found[0] + length] = edited(words[found[0] : found[0] + length]
 data = struct.pack(f"<{len(words)}I", *words) + data[len(words) * 4 :]
 
 open(path, "wb").write(data)
-print(f"{path}: viewport clip control changed at {EACH * len(CLIP)} places, PIPE_NOP taken out at {GROUPS + sum(places for _, places in ZCULL)}, layers of cube arrays corrected, "
+print(f"{path}: viewport clip control changed at {EACH * len(CLIP)} places, PIPE_NOP taken out at {GROUPS}, layers of cube arrays corrected, "
       f"buffers bound for one stage, base instance kept after textures at {EACH}, constants of copies bound for two stages, those of pixels twice")
