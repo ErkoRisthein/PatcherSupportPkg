@@ -252,8 +252,9 @@ static Region somePart(const Texture *t, BOOL whole) {
     r.w = 1 + below(w - r.x), r.h = 1 + below(h - r.y);
     return r;
 }
+static const Texture *secondTexture;
 static NSString *describe(const Texture *t, Region r) {
-    return [NSString stringWithFormat:@"%@ level %u slice %u to %u (%u,%u %ux%u)", t->name, r.level, r.slice, r.slice + r.slices - 1, r.x, r.y, r.w, r.h];
+    return [NSString stringWithFormat:@"%c: %@ level %u slice %u to %u (%u,%u %ux%u)", t == secondTexture ? 'B' : 'A', t->name, r.level, r.slice, r.slice + r.slices - 1, r.x, r.y, r.w, r.h];
 }
 static Color mixed(Color old, Color color, MTLColorWriteMask channels) {  // what a drawing leaves that writes these channels
     if (channels == kAllChannels || color == kUnknown) return color;
@@ -659,6 +660,7 @@ static void run(uint32_t seed) {
     Texture *textures[2];
     textures[0] = newTexture(format, nil);
     textures[1] = newTexture(chance(75) ? format : &kFormats[below(kFormatCount)], textures[0]);
+    secondTexture = textures[1];
     const char *only = getenv("ONLY");
     if (only && !strstr(textures[0]->name.UTF8String, only) && !strstr(textures[1]->name.UTF8String, only)) return;
     if (!textures[0]->texture || !textures[1]->texture) return (void)printf("%u | no texture %s, %s\n", seed, textures[0]->name.UTF8String, textures[1]->name.UTF8String);
