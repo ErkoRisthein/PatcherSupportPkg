@@ -34,7 +34,8 @@ Now it does; a shorter end of its loop over the two stages makes the room.
 
 The driver's own draws for copies bind its table of constants for all five stages, too, though they have a vertex and a fragment function only:
 three of five bindings that no stage uses up. The function that binds it is called with its object in r15 by the ten copy routines and by nobody
-else; for those it now stops after two stages. The code for this is where the function that unbinds was.
+else; for those it now stops after two stages. The code for this is where the function that unbinds was. Even so a copy's pixels very rarely read
+their first constant, the level, too early (one of some 13 million copies, and a GPU error). So a copy first waits for the work before it.
 
 The first constant a function reads now and then came from an older binding: what was at its place in the driver's ring before, or nothing. It
 happens with tessellation (19 of 64 million slow draws) and to functions that need scratch memory (9 of 153,600). When the programs that bind the
@@ -70,12 +71,13 @@ UNBIND = (bytes.fromhex("554889e54885f6747383bed808000000746a4531c049c7c2e1fffff
 
 # The function that binds the driver's table for five stages (4 bytes of a table each): its start, where its loop starts and where it ends. After
 # (r11: 4 bytes a stage): at 0x0a a jump to AT_START, at 0x78 one to AT_LOOP, at 0xeb cmpq %r11, %rcx. The two pieces do what the jumps
-# replaced, and end with a jump back.
+# replaced, and end with a jump back; the second one adds the command to wait (method 0x110) for copies.
 TABLE = ((0x00, bytes.fromhex("554889e5415741564154534c8b66084c8b7620")), (0x78, bytes.fromhex("49b86e0e03a000000100")),
          (0xe4, bytes.fromhex("83c2e04883c1044883f91475a64829d04989")))
 # pushq %rbx; movq 8(%rsi), %r12; movl $0x14, %ebx; cmpq %rdi, %r15; jne over the next; movl $8, %ebx
 AT_START = bytes.fromhex("534c8b6608bb140000004939ff7505bb08000000")
-AT_LOOP = bytes.fromhex("49b86e0e03a0000001004989db")  # movabsq $0x10000a0030e6e, %r8; movq %rbx, %r11
+# movabsq $0x10000a0030e6e, %r8; movq %rbx, %r11; cmpl $8, %ebx; jne to the end; movq $0x20010044, (%rax); addq $8, %rax
+AT_LOOP = bytes.fromhex("49b86e0e03a0000001004989db83fb08750b48c700440001204883c008")
 COMPARE = bytes.fromhex("4c39d990")
 
 
@@ -160,4 +162,4 @@ data = struct.pack(f"<{len(words)}I", *words) + data[len(words) * 4 :]
 
 open(path, "wb").write(data)
 print(f"{path}: viewport clip control changed at {EACH * len(CLIP)} places, PIPE_NOP taken out at {GROUPS}, layers of cube arrays corrected, "
-      f"buffers bound for one stage, base instance kept after textures at {EACH}, constants of copies bound for two stages, those of draws twice")
+      f"buffers bound for one stage, base instance kept after textures at {EACH}, constants of copies bound for two stages, those of draws twice, copies wait")
