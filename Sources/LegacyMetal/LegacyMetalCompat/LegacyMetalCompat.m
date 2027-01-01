@@ -55,6 +55,7 @@ static void installIntelFixes(void) {
     installIvyBridgeDraws();
     installIvyBridgeWaits();
     installIntelViewports();
+    installLevelQueries();
 }
 
 __attribute__((visibility("default"))) void installLegacyMetalFixes(void) {

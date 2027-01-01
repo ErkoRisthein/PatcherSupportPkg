@@ -47,10 +47,10 @@ exports:
                    _LLVMIsAConstantExpr, _LLVMGetConstOpcode, '__ZN4llvm10BasicBlock10insertIntoEPNS_8FunctionEPS0_',
                    _LLVMCreateFunctionPassManagerForModule, _LLVMInitializeFunctionPassManager, _LLVMRunFunctionPassManager,
                    _LLVMFinalizeFunctionPassManager, '__ZN4llvm6legacy19FunctionPassManager3addEPNS_4PassE',
-                   '__ZN4llvm32createUnifyFunctionExitNodesPassEv', '__ZN4llvm21createLowerSwitchPassEv',
+                   '__ZN4llvm32createUnifyFunctionExitNodesPassEv', '__ZN4llvm21createLowerSwitchPassEv', '__ZN4llvm14createSROAPassEv',
                    '__ZN4llvm24createStructurizeCFGPassEb',
                    '__ZN4llvm33initializeLoopInfoWrapperPassPassERNS_12PassRegistryE',
                    '_LLVMGetGlobalPassRegistry', _LLVMGetTypeContext, _LLVMVoidTypeInContext,
-                   _LLVMIsUndef, _LLVMInstructionClone, _LLVMSetIsInBounds, _LLVMAddCFGSimplificationPass, _LLVMAddInstructionCombiningPass,
+                   _LLVMIsUndef, _LLVMIsAICmpInst, _LLVMInstructionClone, _LLVMSetIsInBounds, _LLVMAddCFGSimplificationPass, _LLVMAddInstructionCombiningPass,
                    _LLVMIsAIntToPtrInst, _LLVMIsAPtrToIntInst, _LLVMAddAggressiveDCEPass ]
 ...

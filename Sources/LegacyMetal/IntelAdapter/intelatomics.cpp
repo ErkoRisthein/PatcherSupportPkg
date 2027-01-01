@@ -2158,6 +2158,51 @@ static unsigned storedConstantVectors(std::string &s) {
     return (unsigned)vectors.size();
 }
 
+// ---- shifts by vectors in vertex functions --------------------------------------------------------------------------------
+// `x << y` of a uint2 is a shift by y & (31, 31, 0, 0) here. In vertex functions iCBE checks if a mask changes the amount or leaves nothing of it, but it
+// makes such a vector with a write for each of its numbers, and takes the last one for all lanes: it shifted by 0, and by all of y with (0, 31, 31, 31)
+// (i164). The smaller of the amount and 31 is the same amount, and hides the mask. One number for all lanes is right as it is, and so are constants.
+static bool isRightAmount(const std::vector<std::string> &lines, size_t before, const std::string &amount) {
+    const std::string reg = operandRegister(amount);
+    const size_t dot = amount.find('.');
+    const bool isOneLane = dot != std::string::npos && amount.size() == dot + 2;
+    if (reg.empty() || isOneLane || constantVector(lines, before, reg) >= 0) return true;
+    std::string opcode;
+    std::vector<std::string> operands;
+    const long at = definition(lines, before, reg, opcode, operands);
+    if (at < 0 || opcode != "AND") return false;
+    return std::any_of(operands.begin() + 1, operands.end(), [&](const std::string &mask) {
+        const long vector = constantVector(lines, (size_t)at, operandRegister(mask));
+        if (vector < 0) return false;
+        const std::vector<std::string> lanes = instructionOperands(lines[(size_t)vector], nullptr);  // the target and four lanes
+        return std::all_of(lanes.begin() + 2, lanes.end(), [&](const std::string &lane) { return lane == lanes[1]; });
+    });
+}
+static unsigned shiftsByVectors(std::string &s) {
+    const size_t temporaries = s.find("\tDCL_TEMPS r0..r");
+    if ((s.find("\tVERTEXSHADER ") == std::string::npos && s.find("\tDOMAINSHADER ") == std::string::npos) || temporaries == std::string::npos || disabled("INTEL_VECTOR_SHIFT_FIX"))
+        return 0;
+    std::vector<std::string> lines = splitLines(s);
+    unsigned long last = strtoul(s.c_str() + temporaries + 16, nullptr, 10);
+    unsigned fixed = 0;
+    for (size_t at = 0; at < lines.size(); at++) {
+        std::string opcode;
+        const std::vector<std::string> operands = instructionOperands(lines[at], &opcode);
+        if ((opcode != "SHL" && opcode != "SHR" && opcode != "SAR") || operands.size() != 3) continue;
+        if (isRightAmount(lines, at, operands[2])) continue;
+        const std::string amount = operandRegister(operands[2]);
+        const std::string same = "r" + std::to_string(++last);
+        std::string &line = lines[at];
+        line.replace(line.rfind(amount), amount.size(), same);
+        line = "\tUMIN " + same + ", " + amount + ", 31;\n" + line;
+        fixed++;
+    }
+    if (!fixed) return 0;
+    s = joinLines(lines);
+    declareTemporariesUpTo(s, last);
+    return fixed;
+}
+
 // ---- textures with a fixed number ---------------------------------------------------------------------------------------
 // The plugin names an array's fixed element by a register, u[r69.x], that holds a constant. iCBE keeps equal constants in one register, and if a loop starts with
 // the same one (`uint u = 0, v = 1; for (...) swap(u, v)`), it takes the element for one that differs between lanes. Then it reads the number at the place of the
@@ -2269,6 +2314,7 @@ static const IGILTextFix kIGILTextFixes[] = {
     {vertexBufferWrites, "%u buffer texture(s) written in a vertex function declared as 1D"},
     {separateBufferPlaces, "%u read(s) of a buffer texture of an array given a place of their own"},
     {storedConstantVectors, "%u vector(s) of constants that a vertex function stores given a lane that isn't one"},
+    {shiftsByVectors, "%u shift(s) by a vector in a vertex function given amounts whose mask iCBE can't see"},
     {highHalvesOfSmallProducts, "%u product(s) with a small constant given their high half"},
     {privateMemoryByAddress, "%u access(es) to private memory done by byte address"},
     {fixedElementsByNumber, "%u fixed element(s) of arrays of textures named by their number"},  // last: others look for elements
@@ -4050,7 +4096,7 @@ static unsigned ivbArgumentBufferOffsets(LLVMModuleRef module) {
 // stores; a handle loaded through a pointer that was stored to memory and loaded back at a run-time index (ANGLE's
 // sampler arrays in loops) crashed the compiler service (a05). Such a load becomes `load &a[idx]`, idx a select over the
 // candidate addresses: only integers are selected, never a handle (the pass gives each value one binding).
-enum { kTypeKindStruct = 10, kTypeKindArray = 11, kTypeKindPointer = 12, kByValAttribute = 1 << 7, kICmpEQ = 32 };
+enum { kTypeKindStruct = 10, kTypeKindArray = 11, kTypeKindPointer = 12, kByValAttribute = 1 << 7, kICmpEQ = 32, kICmpNE = 33 };
 
 static bool isHandleType(LLVMTypeRef type) {
     if (LLVMGetTypeKind(type) != kTypeKindPointer) return false;
@@ -4436,18 +4482,34 @@ static LLVMValueRef levelOfLonger(LLVMBuilderRef b, LLVMModuleRef module, LLVMVa
     LLVMValueRef log = LLVMBuildCall(b, declared(module, "air.fast_log2.f32", f32, f32), &longer, 1, "");
     return LLVMBuildFMul(b, log, LLVMConstReal(f32, 0.5), "");
 }
-// The level between two mip levels that gradients dPdx and dPdy (normalized coordinates) select: 0.5 * log2(max(|dPdx * size|^2,
-// |dPdy * size|^2)), the size level 0's; a float
+// How long the GPU takes a step through a 3D texture to be, from its three parts in texels: the longest part, 3/8 of the middle one and 1/4 of the shortest
+static LLVMValueRef lengthOfStep(LLVMBuilderRef b, const LLVMValueRef parts[3]) {
+    LLVMValueRef zero = LLVMConstReal(LLVMTypeOf(parts[0]), 0.0), longest = zero, shortest = nullptr, sum = zero;
+    for (unsigned d = 0; d < 3; d++) {
+        LLVMValueRef part = LLVMBuildSelect(b, LLVMBuildFCmp(b, 4 /* OLT */, parts[d], zero, ""), LLVMBuildFSub(b, zero, parts[d], ""), parts[d], "");
+        longest = LLVMBuildSelect(b, LLVMBuildFCmp(b, 2 /* OGT */, part, longest, ""), part, longest, "");
+        shortest = shortest ? LLVMBuildSelect(b, LLVMBuildFCmp(b, 4 /* OLT */, part, shortest, ""), part, shortest, "") : part;
+        sum = LLVMBuildFAdd(b, sum, part, "");
+    }
+    LLVMValueRef middle = LLVMBuildFSub(b, LLVMBuildFSub(b, sum, longest, ""), shortest, "");
+    auto share = [&](LLVMValueRef part, double factor) { return LLVMBuildFMul(b, part, LLVMConstReal(LLVMTypeOf(part), factor), ""); };
+    return LLVMBuildFAdd(b, longest, LLVMBuildFAdd(b, share(middle, 0.375), share(shortest, 0.25), ""), "");
+}
+// The level between two mip levels that gradients dPdx and dPdy (normalized coordinates) select: log2 of the longer one in texels of level 0, a float
 static LLVMValueRef exactLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef texture, const char *type, unsigned dims, LLVMValueRef dPdx, LLVMValueRef dPdy) {
     LLVMContextRef context = LLVMGetModuleContext(module);
     LLVMTypeRef i32 = LLVMInt32TypeInContext(context), f32 = LLVMFloatTypeInContext(context);
-    LLVMValueRef rho[2] = {LLVMConstReal(f32, 0.0), LLVMConstReal(f32, 0.0)};
+    LLVMValueRef rho[2] = {LLVMConstReal(f32, 0.0), LLVMConstReal(f32, 0.0)}, texels[2][3];
     for (unsigned d = 0; d < dims; d++) {
         LLVMValueRef size = textureSize(b, module, texture, type, d, LLVMConstInt(i32, 0, false));
         for (int k = 0; k < 2; k++) {
-            LLVMValueRef texels = LLVMBuildFMul(b, LLVMBuildExtractElement(b, k ? dPdy : dPdx, LLVMConstInt(i32, d, false), ""), size, "");
-            rho[k] = LLVMBuildFAdd(b, rho[k], LLVMBuildFMul(b, texels, texels, ""), "");
+            texels[k][d] = LLVMBuildFMul(b, LLVMBuildExtractElement(b, k ? dPdy : dPdx, LLVMConstInt(i32, d, false), ""), size, "");
+            rho[k] = LLVMBuildFAdd(b, rho[k], LLVMBuildFMul(b, texels[k][d], texels[k][d], ""), "");
         }
+    }
+    for (int k = 0; k < 2 && dims == 3; k++) {
+        LLVMValueRef length = lengthOfStep(b, texels[k]);
+        rho[k] = LLVMBuildFMul(b, length, length, "");
     }
     return levelOfLonger(b, module, rho);
 }
@@ -8514,6 +8576,171 @@ static LLVMBasicBlockRef splitAt(LLVMBuilderRef b, LLVMContextRef context, LLVMV
 }
 }  // namespace int64
 
+// ---- tables of buffers ----------------------------------------------------------------------------------------------
+// A variable may pick from a table of buffers, as in `constant Light *lights[] = {first, second}; lights[i]->color`, which MoltenVK writes for Vulkan's arrays
+// of buffers. In vertex and fragment functions the plugin read the shader's first buffer whatever was picked, and it refused tables of constant buffers
+// (i166). A pick becomes a choice between the places it can be at, and LLVM makes values of the table's entries: splitBufferChoices knows such choices.
+// The table can be any private variable with buffers in it: an array of structs, a struct with an array, arrays of arrays.
+extern "C" void *createSROAPass() asm("__ZN4llvm14createSROAPassEv");
+class BuffersInVariable {
+public:
+    BuffersInVariable(LLVMBuilderRef builder, LLVMValueRef variable) : b(builder), variable(variable) {}
+    static bool isOne(LLVMValueRef value) { return LLVMIsAAllocaInst(value) && holdsBuffers(LLVMGetAllocatedType(value)); }
+    bool arePickedByVariable() {
+        return isOne(variable) && findAccesses(variable, {}) && std::any_of(accesses.begin(), accesses.end(), [](const Access &access) { return isPicked(access.place); });
+    }
+    void pickByChoice() {
+        for (Access &access : accesses) {
+            if (!isPicked(access.place)) continue;
+            LLVMPositionBuilderBefore(b, access.instruction);
+            if (LLVMIsALoadInst(access.instruction)) LLVMReplaceAllUsesWith(access.instruction, chosen(access.place, 0));
+            else store(LLVMGetOperand(access.instruction, 0), access.place, 0, nullptr);
+            LLVMInstructionEraseFromParent(access.instruction);
+        }
+    }
+
+private:
+    enum { kMostWays = 64 };
+    using Place = std::vector<LLVMValueRef>;  // the indices of a part of the variable
+    struct Access { LLVMValueRef instruction; Place place; };
+    LLVMBuilderRef b;
+    LLVMValueRef variable;
+    std::vector<Access> accesses;
+
+    static bool holdsBuffers(LLVMTypeRef type) {
+        switch (LLVMGetTypeKind(type)) {
+            case kTypeKindPointer: return (LLVMGetPointerAddressSpace(type) == 1 || LLVMGetPointerAddressSpace(type) == 2) && !isHandleType(type);
+            case kTypeKindArray: return holdsBuffers(LLVMGetElementType(type));
+            case kTypeKindStruct:
+                for (unsigned k = 0; k < LLVMCountStructElementTypes(type); k++)
+                    if (holdsBuffers(LLVMStructGetTypeAtIndex(type, k))) return true;
+                return false;
+            default: return false;
+        }
+    }
+    static std::vector<LLVMValueRef> usersOf(LLVMValueRef value) {
+        std::vector<LLVMValueRef> users;
+        for (LLVMUseRef use = LLVMGetFirstUse(value); use; use = LLVMGetNextUse(use)) users.push_back(LLVMGetUser(use));
+        return users;
+    }
+    static bool isPicked(const Place &place) {
+        return std::any_of(place.begin(), place.end(), [](LLVMValueRef index) { return !LLVMIsAConstantInt(index); });
+    }
+    bool findAccesses(LLVMValueRef pointer, const Place &place) {  // false: something is done with a part of it that isn't known here
+        for (LLVMValueRef user : usersOf(pointer)) {
+            if (LLVMIsALoadInst(user) || (LLVMIsAStoreInst(user) && LLVMGetOperand(user, 0) != pointer)) {
+                if (waysTo(place) > kMostWays) return false;
+                accesses.push_back({user, place});
+            } else if (LLVMIsAGetElementPtrInst(user) && isZero(LLVMGetOperand(user, 1))) {
+                Place part = place;
+                for (unsigned k = 2; k < (unsigned)LLVMGetNumOperands(user); k++) part.push_back(LLVMGetOperand(user, k));
+                if (!findAccesses(user, part)) return false;
+            } else if (!LLVMIsABitCastInst(user) || isPicked(place)) {  // a cast of a known part is for a copy, or marks its lifetime
+                return false;
+            }
+        }
+        return true;
+    }
+    static bool isZero(LLVMValueRef index) { return LLVMIsAConstantInt(index) && !LLVMConstIntGetZExtValue(index); }
+    LLVMTypeRef typeAt(const Place &place, size_t depth) const {
+        LLVMTypeRef type = LLVMGetAllocatedType(variable);
+        for (size_t k = 0; k < depth; k++)
+            type = LLVMGetTypeKind(type) == kTypeKindStruct ? LLVMStructGetTypeAtIndex(type, (unsigned)LLVMConstIntGetZExtValue(place[k])) : LLVMGetElementType(type);
+        return type;
+    }
+    unsigned lengthAt(const Place &place, size_t depth) const {
+        LLVMTypeRef type = typeAt(place, depth);
+        return LLVMGetTypeKind(type) == kTypeKindArray ? LLVMGetArrayLength(type) : lanes(type);
+    }
+    unsigned long long waysTo(const Place &place) const {
+        unsigned long long ways = 1;
+        for (size_t k = 0; k < place.size(); k++)
+            if (!LLVMIsAConstantInt(place[k])) ways *= lengthAt(place, k);
+        return ways;
+    }
+    static size_t firstPicked(const Place &place, size_t from) {
+        return std::find_if(place.begin() + from, place.end(), [](LLVMValueRef index) { return !LLVMIsAConstantInt(index); }) - place.begin();
+    }
+    LLVMValueRef addressOf(const Place &place) {
+        Place indices = {LLVMConstInt(LLVMInt32TypeInContext(LLVMGetTypeContext(LLVMTypeOf(variable))), 0, false)};
+        indices.insert(indices.end(), place.begin(), place.end());
+        return LLVMBuildInBoundsGEP(b, variable, indices.data(), (unsigned)indices.size(), "");
+    }
+    LLVMValueRef chosen(Place place, size_t from) {
+        const size_t picked = firstPicked(place, from);
+        if (picked == place.size()) return LLVMBuildLoad(b, addressOf(place), "");
+        LLVMValueRef index = place[picked], value = nullptr;
+        for (unsigned k = 0, length = lengthAt(place, picked); k < length; k++) {
+            place[picked] = LLVMConstInt(LLVMTypeOf(index), k, false);
+            LLVMValueRef here = chosen(place, picked + 1);
+            value = value ? LLVMBuildSelect(b, LLVMBuildICmp(b, kICmpEQ, index, place[picked], ""), here, value, "") : here;
+        }
+        return value;
+    }
+    void store(LLVMValueRef value, Place place, size_t from, LLVMValueRef isHere) {
+        const size_t picked = firstPicked(place, from);
+        if (picked == place.size()) {
+            LLVMValueRef address = addressOf(place);
+            LLVMBuildStore(b, LLVMBuildSelect(b, isHere, value, LLVMBuildLoad(b, address, ""), ""), address);
+            return;
+        }
+        LLVMValueRef index = place[picked];
+        for (unsigned k = 0, length = lengthAt(place, picked); k < length; k++) {
+            place[picked] = LLVMConstInt(LLVMTypeOf(index), k, false);
+            LLVMValueRef isThis = LLVMBuildICmp(b, kICmpEQ, index, place[picked], "");
+            store(value, place, picked + 1, isHere ? LLVMBuildAnd(b, isHere, isThis, "") : isThis);
+        }
+    }
+};
+template <typename Visit>
+static void eachInstruction(LLVMValueRef f, Visit visit) {
+    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(f); block; block = LLVMGetNextBasicBlock(block))
+        for (LLVMValueRef i = LLVMGetFirstInstruction(block); i; i = LLVMGetNextInstruction(i)) visit(i);
+}
+static bool passesBuffersInVariable(LLVMValueRef call) {
+    if (!LLVMIsACallInst(call) || !LLVMIsAFunction(LLVMGetCalledValue(call)) || LLVMIsDeclaration(LLVMGetCalledValue(call))) return false;
+    const std::vector<LLVMValueRef> arguments = argumentsOf(call);
+    return std::any_of(arguments.begin(), arguments.end(), [](LLVMValueRef argument) {
+        LLVMValueRef variable = LLVMGetTypeKind(LLVMTypeOf(argument)) == kTypeKindPointer ? allocaBase(argument) : nullptr;
+        return variable && BuffersInVariable::isOne(variable);
+    });
+}
+static void inlineCalleesWithTables(LLVMModuleRef module) {
+    std::vector<LLVMValueRef> callers;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        bool passes = false;
+        eachInstruction(f, [&](LLVMValueRef i) { passes = passes || passesBuffersInVariable(i); });
+        if (passes) callers.push_back(f);
+    }
+    if (!callers.empty()) inlineCallees(module, callers);
+}
+static std::vector<BuffersInVariable> pickedTables(LLVMBuilderRef b, LLVMValueRef f) {
+    std::vector<BuffersInVariable> tables;
+    eachInstruction(f, [&](LLVMValueRef i) {
+        if (BuffersInVariable table(b, i); table.arePickedByVariable()) tables.push_back(table);
+    });
+    return tables;
+}
+static unsigned choicesFromBufferTables(LLVMModuleRef module) {
+    if (disabled("INTEL_BUFFER_TABLE_FIX")) return 0;
+    inlineCalleesWithTables(module);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
+    LLVMPassManagerRef passes = LLVMCreateFunctionPassManagerForModule(module);
+    functionPassManagerAdd(passes, createSROAPass());
+    LLVMInitializeFunctionPassManager(passes);
+    unsigned fixed = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        std::vector<BuffersInVariable> tables = pickedTables(b, f);
+        for (BuffersInVariable &table : tables) table.pickByChoice();
+        if (!tables.empty()) LLVMRunFunctionPassManager(passes, f);
+        fixed += tables.size();
+    }
+    LLVMFinalizeFunctionPassManager(passes);
+    LLVMDisposePassManager(passes);
+    LLVMDisposeBuilder(b);
+    return fixed;
+}
+
 // ---- pointers chosen between buffers -------------------------------------------------------------------------------
 // The front end makes one load of `c ? a[i] : b[j]`, through a pointer that a phi or select picks. In vertex and fragment
 // functions the plugin names an access's buffer when it compiles the shader, and it named the first one: b[j] read a[j].
@@ -8564,6 +8791,22 @@ public:
         else splitAccess(access, operand, buffers);
     }
     LLVMValueRef number(LLVMValueRef buffer) { return LLVMConstInt(i32, numbers.emplace(buffer, (unsigned)numbers.size()).first->second, false); }
+    // The number of the buffer `pointer` points into
+    LLVMValueRef chosen(LLVMValueRef pointer) {
+        if (LLVMIsUndef(pointer)) return LLVMGetUndef(i32);
+        if (LLVMIsNull(pointer)) return LLVMConstInt(i32, ~0u, false);
+        if (isStep(pointer)) return chosen(LLVMGetOperand(pointer, 0));
+        if (!isChoice(pointer)) return number(pointer);
+        auto known = chosenOf.find(pointer);
+        if (known != chosenOf.end()) return known->second;
+        if (LLVMIsASelectInst(pointer)) {
+            LLVMValueRef first = chosen(LLVMGetOperand(pointer, 1)), second = chosen(LLVMGetOperand(pointer, 2));
+            return chosenOf[pointer] = selectLike(pointer, first, second);
+        }
+        LLVMValueRef phi = chosenOf[pointer] = phiLike(pointer, i32);  // known before its sources: a loop's lead back here
+        fillLike(pointer, phi, [&](LLVMValueRef source) { return chosen(source); });
+        return phi;
+    }
     // Does `access` once for each buffer, with the pointer that pointerFor(buffer) gives, where `which` is that buffer's number
     template <typename PointerFor>
     void splitAmong(LLVMValueRef access, unsigned operand, LLVMValueRef which, const std::vector<LLVMValueRef> &buffers, PointerFor pointerFor) {
@@ -8615,21 +8858,6 @@ private:
     LLVMValueRef selectLike(LLVMValueRef select, LLVMValueRef first, LLVMValueRef second) {
         LLVMPositionBuilderBefore(b, select);
         return LLVMBuildSelect(b, LLVMGetOperand(select, 0), first, second, "");
-    }
-    // The number of the buffer `pointer` points into
-    LLVMValueRef chosen(LLVMValueRef pointer) {
-        if (pointsNowhere(pointer)) return LLVMGetUndef(i32);
-        if (isStep(pointer)) return chosen(LLVMGetOperand(pointer, 0));
-        if (!isChoice(pointer)) return number(pointer);
-        auto known = chosenOf.find(pointer);
-        if (known != chosenOf.end()) return known->second;
-        if (LLVMIsASelectInst(pointer)) {
-            LLVMValueRef first = chosen(LLVMGetOperand(pointer, 1)), second = chosen(LLVMGetOperand(pointer, 2));
-            return chosenOf[pointer] = selectLike(pointer, first, second);
-        }
-        LLVMValueRef phi = chosenOf[pointer] = phiLike(pointer, i32);  // known before its sources: a loop's lead back here
-        fillLike(pointer, phi, [&](LLVMValueRef source) { return chosen(source); });
-        return phi;
     }
     LLVMValueRef startOf(LLVMValueRef buffer, LLVMTypeRef type) {
         if (LLVMTypeOf(buffer) == type) return buffer;
@@ -8807,13 +9035,25 @@ static void eachAccess(LLVMValueRef f, Visit visit) {
             }
         }
 }
-// f's accesses through pointers chosen between buffers; of a call with several such pointers only the first
-static std::vector<Access> accessesOf(LLVMValueRef f) {
+static bool canBeNull(LLVMValueRef pointer) {
+    std::vector<LLVMValueRef> open = {pointer};
+    std::set<LLVMValueRef> seen;
+    while (!open.empty()) {
+        LLVMValueRef v = open.back();
+        open.pop_back();
+        if (LLVMIsNull(v)) return true;
+        if (seen.insert(v).second && (isChoice(v) || isStep(v))) eachSource(v, [&](LLVMValueRef source) { open.push_back(source); });
+    }
+    return false;
+}
+// f's accesses through pointers chosen between buffers, or between one and null where the plugin has no addresses; of a call with several such pointers
+// only the first
+static std::vector<Access> accessesOf(LLVMValueRef f, bool hasAddresses) {
     std::vector<Access> accesses;
     eachAccess(f, [&](LLVMValueRef inst, unsigned operand, LLVMValueRef pointer) {
         if (!accesses.empty() && accesses.back().inst == inst) return;
         std::vector<LLVMValueRef> buffers = buffersOf(pointer);
-        if (buffers.size() > 1) accesses.push_back({inst, operand, buffers});
+        if (buffers.size() > 1 || (buffers.size() == 1 && !hasAddresses && canBeNull(pointer))) accesses.push_back({inst, operand, buffers});
     });
     return accesses;
 }
@@ -8841,10 +9081,58 @@ static unsigned splitBufferChoices(LLVMModuleRef module) {
         if (!LLVMGetFirstBasicBlock(f) || !choices::choosesPointers(f)) continue;
         if (!b) b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
         choices::Function function(b, f);
-        for (auto accesses = choices::accessesOf(f); !accesses.empty(); accesses = choices::accessesOf(f))
+        const bool hasAddresses = kernelOnly(module, f);
+        for (auto accesses = choices::accessesOf(f, hasAddresses); !accesses.empty(); accesses = choices::accessesOf(f, hasAddresses))
             for (const choices::Access &access : accesses) function.split(access.inst, access.operand, access.buffers), fixed++;
     }
     if (b) LLVMDisposeBuilder(b);
+    return fixed;
+}
+
+// ---- buffer pointers compared ---------------------------------------------------------------------------------------
+// In vertex and fragment functions every buffer has the address 0 for the plugin: it crashed where a shader asks if a pointer is null, and took any two buffers
+// for the same one (i167). The buffers' numbers are compared, and where in them the pointers are. Whether the app has set a buffer can't be known there:
+// one that the function takes counts as set.
+static bool comparesBuffers(LLVMValueRef inst) {
+    if (!LLVMIsAICmpInst(inst) || !choices::isBufferPointer(LLVMGetOperand(inst, 0))) return false;
+    if (LLVMGetICmpPredicate(inst) != kICmpEQ && LLVMGetICmpPredicate(inst) != kICmpNE) return false;
+    std::set<LLVMValueRef> buffers;
+    bool hasNull = false;
+    for (int k = 0; k < 2; k++) {
+        const std::vector<LLVMValueRef> found = choices::buffersOf(LLVMGetOperand(inst, k));
+        hasNull = hasNull || LLVMIsNull(LLVMGetOperand(inst, k));
+        if (found.empty() && !LLVMIsNull(LLVMGetOperand(inst, k))) return false;
+        buffers.insert(found.begin(), found.end());
+    }
+    return hasNull || buffers.size() > 1;
+}
+static unsigned compareBufferNumbers(LLVMModuleRef module) {
+    const char *dataLayout = LLVMGetDataLayoutStr(module);
+    if (disabled("INTEL_BUFFER_COMPARE_FIX") || !dataLayout) return 0;
+    LLVMContextRef context = LLVMGetModuleContext(module);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(context);
+    LLVMTargetDataRef layout = LLVMCreateTargetData(dataLayout);
+    unsigned fixed = 0;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        if (!LLVMGetFirstBasicBlock(f) || kernelOnly(module, f)) continue;
+        std::vector<LLVMValueRef> compares;
+        eachInstruction(f, [&](LLVMValueRef inst) { if (comparesBuffers(inst)) compares.push_back(inst); });
+        choices::Function function(b, f);
+        choices::Offsets offsets(b, layout, context);
+        for (LLVMValueRef compare : compares) {
+            LLVMValueRef numbers[2], places[2];
+            for (int k = 0; k < 2; k++) numbers[k] = function.chosen(LLVMGetOperand(compare, k)), places[k] = offsets.bytesInto(LLVMGetOperand(compare, k));
+            LLVMPositionBuilderBefore(b, compare);
+            LLVMValueRef isSame = LLVMBuildICmp(b, kICmpEQ, numbers[0], numbers[1], "");
+            const bool hasNull = LLVMIsNull(LLVMGetOperand(compare, 0)) || LLVMIsNull(LLVMGetOperand(compare, 1));
+            if (!hasNull) isSame = LLVMBuildAnd(b, isSame, LLVMBuildICmp(b, kICmpEQ, places[0], places[1], ""), "");
+            LLVMReplaceAllUsesWith(compare, LLVMGetICmpPredicate(compare) == kICmpEQ ? isSame : LLVMBuildNot(b, isSame, ""));
+            LLVMInstructionEraseFromParent(compare);
+            fixed++;
+        }
+    }
+    LLVMDisposeTargetData(layout);
+    LLVMDisposeBuilder(b);
     return fixed;
 }
 
@@ -10726,6 +11014,58 @@ static unsigned kernelGradientSamples(LLVMModuleRef module) {
     return (unsigned)samples.size();
 }
 
+// ---- the level a sample would take ---------------------------------------------------------------------------------------
+// calculate_clamped_lod and calculate_unclamped_lod crash the compiler: the driver doesn't support them and says so, but MoltenVK writes them on every GPU for
+// Vulkan's textureQueryLod (i165). Fragment functions work the level out from the change of the coordinates between pixels. The clamped one stays
+// within the texture's levels and the limits of a sampler written in the shader; those of an app's sampler can't be known here.
+static float halfAt(uint64_t word, unsigned bit) {
+    const uint16_t bits = (uint16_t)(word >> bit);
+    _Float16 number;
+    memcpy(&number, &bits, sizeof number);
+    return number;
+}
+static LLVMValueRef limitedLevel(LLVMBuilderRef b, LLVMModuleRef module, LLVMValueRef call, const std::string &type, LLVMValueRef level) {
+    enum { kLowestLevel = 24, kHighestLevel = 40 };  // where the sampler's state has lod_clamp
+    LLVMValueRef texture = LLVMGetOperand(call, 0);
+    LLVMTypeRef f32 = LLVMTypeOf(level), i32 = LLVMInt32TypeInContext(LLVMGetModuleContext(module));
+    auto larger = [&](LLVMValueRef x, LLVMValueRef y) { return LLVMBuildSelect(b, LLVMBuildFCmp(b, kRealOGT, x, y, ""), x, y, ""); };
+    auto smaller = [&](LLVMValueRef x, LLVMValueRef y) { return LLVMBuildSelect(b, LLVMBuildFCmp(b, kRealOLT, x, y, ""), x, y, ""); };
+    LLVMValueRef levels = callNamed(b, module, "air.get_num_mip_levels_" + type, i32, {texture});
+    LLVMValueRef last = LLVMBuildUIToFP(b, LLVMBuildSub(b, levels, LLVMConstInt(i32, 1, false), ""), f32, "");
+    const uint64_t state = writtenState(LLVMGetOperand(call, 1));
+    LLVMValueRef lowest = LLVMConstReal(f32, state ? halfAt(state, kLowestLevel) : 0), highest = state ? smaller(last, LLVMConstReal(f32, halfAt(state, kHighestLevel))) : last;
+    return smaller(larger(level, lowest), highest);  // NaN: the lowest
+}
+static unsigned levelQueries(LLVMModuleRef module) {
+    if (disabled("INTEL_LEVEL_QUERY_FIX") || runtimeNamesBound(module)) return 0;
+    enum { kTexture = 0, kCoordinates = 2 };
+    static const std::string kForms[] = {"air.calculate_unclamped_lod_", "air.calculate_clamped_lod_"};
+    std::vector<LLVMValueRef> queries;
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+        for (const std::string &form : kForms)
+            if (!strncmp(LLVMGetValueName(f), form.c_str(), form.size()))
+                for (LLVMValueRef call : coherent::callsOf(f))
+                    if (onlyIn(module, "air.fragment", callerOf(call))) queries.push_back(call);
+    if (queries.empty()) return 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
+    for (LLVMValueRef call : queries) {
+        LLVMPositionBuilderBefore(b, call);
+        const std::string name = calledName(call);
+        const bool isClamped = !name.compare(0, kForms[1].size(), kForms[1]);
+        const std::string type = name.substr(kForms[isClamped].size());
+        LLVMValueRef texture = LLVMGetOperand(call, kTexture), coord = LLVMGetOperand(call, kCoordinates), gradients[2];
+        const unsigned dimensions = lanes(LLVMTypeOf(coord));
+        for (unsigned k = 0; k < 2; k++)
+            gradients[k] = callNamed(b, module, (k ? "air.dfdy.v" : "air.dfdx.v") + std::to_string(dimensions) + "f32", LLVMTypeOf(coord), {coord});
+        LLVMValueRef level = type.find("_cube") != std::string::npos ? exactCubeLevel(b, module, texture, type.c_str(), coord, gradients[0], gradients[1])
+                                                                     : exactLevel(b, module, texture, type.c_str(), dimensions, gradients[0], gradients[1]);
+        LLVMReplaceAllUsesWith(call, isClamped ? limitedLevel(b, module, call, type, level) : level);
+        LLVMInstructionEraseFromParent(call);
+    }
+    LLVMDisposeBuilder(b);
+    return (unsigned)queries.size();
+}
+
 // ---- sample_compare with a bias ------------------------------------------------------------------------------------
 // The back end can't select a depth comparison with an LOD bias ("Cannot select" aborts MTLCompilerService, taking the
 // page's WebGL context). Fragment functions compare at a level instead, which they work out from the change of the
@@ -11694,6 +12034,7 @@ static const ModuleFix kModuleFixes[] = {
     {fixVertexSignedSubwords, "%u signed i8/i16 conversion(s) in a vertex function done on the 32-bit word"},
     {fixGradientCompares, "%u depth comparison(s) with gradients done at level 0"},
     {foldHalfVectorBitcasts, "%u constant(s) with half vectors spelled as bitcasts rewritten"},
+    {levelQueries, "%u question(s) for a sample's level answered"},
     {levelsOfBiasedCompares, "%u depth comparison(s) with an LOD bias made at a level"},
     {clampSampleBias, "%u sample bias(es) clamped to [-16, 15.99]"},  // after levelsOfBiasedCompares, whose biases are gone
     {lowerIntegerGradients, "%u integer gradient sample(s) done at the level the gradients select"},
@@ -11736,6 +12077,7 @@ static const ModuleFix kModuleFixes[] = {
     {fixFloat3Inputs, "%u float3 vertex/fragment input(s) read through fmax"},
     {foldNumSamples, "%u get_num_samples() call(s) replaced by the pipeline's sample count"},
     {splitPrivatePointerSelects, "%u load(s)/store(s) through a select of private pointers split per pointer"},
+    {choicesFromBufferTables, "%u table(s) of buffers that a variable picks from made choices between buffers"},  // before the rewrites of private arrays, which pad such tables
     {widenNarrowPrivateArrays, "%u private array(s) of bytes / halfwords done on 32-bit words"},  // before selectPrivateArrayIndices, which then rewrites the i32 arrays
     {selectPrivateArrayIndices, "%u variable-index private array access(es) done at constant indices"},
     {padUnevenArrays, "%u private array(s) padded to a multiple of 16 bytes"},
@@ -11746,6 +12088,7 @@ static const ModuleFix kModuleFixes[] = {
     {inlineBufferCallees, "%u function(s) that are passed different buffers inlined"},  // before the next, for the branches this brings together
     {flattenBranchChains, "%u short branch(es) folded into selects"},
     {selectBufferIndices, "%u select(s) of pointers into one buffer turned into a selected index or loads of both fields"},  // after flattenBranchChains, whose selects can pick pointers
+    {compareBufferNumbers, "%u compare(s) of buffer pointers in a vertex/fragment function done with the buffers' numbers"},  // before the split, as the choices are still there
     {splitBufferChoices, "%u access(es) through a pointer chosen between buffers done per buffer"},  // after the two rewrites above, which make and remove such selects
     {chooseBufferOffsets, "%u access(es) in a kernel through a pointer selected within a buffer done at a selected offset"},  // after the split, which leaves such pointers
     {accessesToPickedElements, "%u call(s) with a writable, multisampled or patch texture or a sampler that a variable picks from an array done with a branch for each"},  // after the loads at a chosen index

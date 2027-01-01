@@ -47,6 +47,8 @@ SQ_IMG_SAMP_WORD1.PERF_MIP to 6 + the anisotropy, as the driver does for the app
 Fix: PERF_MIP stays 0.
 9. Negative indices from a computed pointer (Tests/a44): where a pointer is chosen between two buffers or walks through one, a load, store or atomic takes
 its offset from the pointer as an unsigned 32-bit number, so p[-1] is 4 GB further on. Fix: such an offset is added to the pointer first.
+10. The bytes of a 64-bit number reversed by hand (Tests/a62): the optimizer makes one llvm.bswap.i64 of the shifts, for which there are no instructions, and
+the compiler service crashes. Fix: recognizeBSwapOrBitReverseIdiom leaves numbers wider than 63 bits alone, not only those wider than 128.
 
 The input is the stock 12.5 file or the 12.5-GCN-25 one (Tahoe), which is the stock file with OCLP's stub at the
 start of initializeIABArgTypeSet (0x7dbbc: return 0). The GCN-25 output keeps that stub and leaves out patch 1.
@@ -58,6 +60,7 @@ usage: python3 make_parser_fix.py <stock 12.5 or 12.5-GCN-25 libAMDIL902.dylib> 
        PARSERFIX_SKIP_COMPUTED_OFFSET=1: without patch 7 (the same for i115)
        PARSERFIX_SKIP_EXACT_TRILINEAR=1: without patch 8
        PARSERFIX_SKIP_NEGATIVE_INDEX=1: without patch 9 (the same for a44)
+       PARSERFIX_SKIP_WIDE_SWAP=1: without patch 10 (the same for a62)
 """
 
 import hashlib
@@ -332,6 +335,12 @@ if os.environ.get("PARSERFIX_SKIP_NEGATIVE_INDEX") != "1":
     assert data[CAVE9 - BASE : CAVE9 - BASE + len(split) + 16] == bytes(len(split) + 16), "cave 9 is not free"
     data[CAVE9 - BASE : CAVE9 - BASE + len(split)] = split
     data[off : off + 6] = b"\xe9" + struct.pack("<i", CAVE9 - (SPLIT_SITE + 5)) + b"\x90"
+# Patch 10: recognizeBSwapOrBitReverseIdiom: cmpl $0x80ff,%r13d, a type's width << 8 and its kind, before "too wide" -> cmpl $0x3fff,%r13d.
+SWAP_SITE, SWAP_SITE_BYTES, SWAP_FIXED_BYTES = 0x4FFA0DA6191F, bytes.fromhex("4181fd" "ff800000"), bytes.fromhex("4181fd" "ff3f0000")
+if os.environ.get("PARSERFIX_SKIP_WIDE_SWAP") != "1":
+    off = SWAP_SITE - BASE
+    assert data[off : off + len(SWAP_SITE_BYTES)] == SWAP_SITE_BYTES
+    data[off : off + len(SWAP_SITE_BYTES)] = SWAP_FIXED_BYTES
 open(sys.argv[2], "wb").write(data)
 patch1 = "OCLP's stub kept instead of patch 1" if gcn25 else f"cave {len(code)} bytes at {hex(cave)}"
 print(f"{patch1}; text pin {text_pin(data)[1]} (re-sign the output: its signature is stale)")
