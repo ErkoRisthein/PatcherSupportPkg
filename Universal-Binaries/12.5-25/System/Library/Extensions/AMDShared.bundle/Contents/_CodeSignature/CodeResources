@@ -23,10 +23,10 @@
 		<dict>
 			<key>cdhash</key>
 			<data>
-			OvEiCIZuhic2a/68i+ZKtVUwUhs=
+			0a/8ntDtFFSXmr6rylymPs8p8/4=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"3af12208866e8627366bfebc8be64ab55530521b"</string>
+			<string>cdhash H"d1affc9ed0ed1454979abeabca5ca63ecf29f3fe"</string>
 		</dict>
 		<key>PlugIns/libAMDIL902.dylib</key>
 		<dict>

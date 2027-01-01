@@ -40,10 +40,10 @@
 		<dict>
 			<key>cdhash</key>
 			<data>
-			M0I7OtNYVPJf92/Il7O00gf+HQI=
+			0aT4UmHsI4g6D6WpwrZBZH8yMA0=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"33423b3ad35854f25ff76fc897b3b4d207fe1d02"</string>
+			<string>cdhash H"d1a4f85261ec23883a0fa5a9c2b641647f32300d"</string>
 		</dict>
 		<key>Resources/GeForceStatistics-analysis.js</key>
 		<dict>
