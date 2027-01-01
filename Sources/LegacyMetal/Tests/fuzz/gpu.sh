@@ -2,7 +2,7 @@
 # gpu.sh <kernel.metal> <GPU substring> [input seed]: runs a kernel on a GPU with fuzzrun (built into build/ on first use)
 # and prints its output, compiled afresh every time. Gives up after 90 s (a GPU hang or a compiler loop): TIMEOUT.
 # By default the kernel compiles with the Metal stack the Mac has installed. BUILD=1 uses the payload built by
-# ../../build.sh instead, without installing it, as verify.sh's "with the fixes" column does: the compiler runs in the
+# ../../build.sh instead, without installing it: the compiler runs in the
 # fuzzrun process (../tools/localcc.dylib) and takes the adapters and patched compiler files from that build.
 # Other VAR=val settings in the environment reach the compiler too (an adapter's fix switch, e.g. INTEL_NARROW_SHIFT_FIX=0).
 # AIRMIN=<macOS version>: the kernel is compiled by Xcode's metal for that deployment target first (10.14: AIR 2.1, as
@@ -37,7 +37,7 @@ if [ -n "${BUILD:-}" ]; then
     for f in AMDTextureAtomics.dylib IntelTextureAtomics.dylib AMDBronzeCompat.dylib AMDShared libAMDIL902.dylib; do
         [ "$B/$f" -nt "$L/$f" ] && put "$B/$f" "$L/$f"
     done
-    # The Intel compiler plugin of this Mac's own driver, as in verify.sh: on Ivy Bridge (HD 4000) the one from OCLP's
+    # The Intel compiler plugin of this Mac's own driver: on Ivy Bridge (HD 4000) the one from OCLP's
     # 11.7.10 driver, which build.sh writes as libMTLIntelCompilerPlugin-IVB.dylib. With Haswell's, the adapter's Ivy
     # Bridge fixes stay off and the kernels test the wrong compiler.
     ivb=
@@ -45,7 +45,7 @@ if [ -n "${BUILD:-}" ]; then
     cmp -s "$B/libMTLIntelCompilerPlugin$ivb.dylib" "$L/libMTLIntelCompilerPlugin.dylib" ||
         put "$B/libMTLIntelCompilerPlugin$ivb.dylib" "$L/libMTLIntelCompilerPlugin.dylib"
     # Kepler: the patched GeForceAIRPlugin (weak load of GeForceAIRCompat.dylib) in a copy of its bundle, which it opens
-    # its built-in library from (as in verify.sh)
+    # its built-in library from
     K=$L/GeForceAIRPlugin.bundle/Contents S=/System/Library/Extensions/GeForceAIRPlugin.bundle/Contents
     if [ -d "$S" ]; then
         mkdir -p "$K/MacOS" "$K/Resources"
@@ -61,7 +61,7 @@ if [ -n "${BUILD:-}" ]; then
 fi
 # Metal's shader cache is keyed on the kernel, not on the compiler or its settings: without this, a kernel run again
 # with other settings (BUILD=1, a fix switch, another installed stack) gets the first run's binary back. This is the cache
-# of unbundled command-line tools, which run.sh and verify.sh drop too.
+# of unbundled command-line tools, which run.sh drops too.
 rm -rf "$(getconf DARWIN_USER_CACHE_DIR)com.apple.metal"
 out=$(perl -e 'alarm 90; exec @ARGV' "${run[@]}" 2>/dev/null)
 [ $? -eq 142 ] && out=TIMEOUT  # SIGALRM

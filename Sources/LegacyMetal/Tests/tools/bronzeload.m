@@ -1,5 +1,5 @@
 // bronzeload.dylib (tests only): loads AMDBronzeCompat.dylib (path in AMD_BRONZE_COMPAT_PATH) right after Metal has
-// loaded the drivers, so verify.sh can test it without installing anything. Installed, the driver's load command does
+// loaded the drivers, so a test run can have it without installing anything. Installed, the driver's load command does
 // this. Injected with DYLD_INSERT_LIBRARIES.
 #import <Metal/Metal.h>
 #include <dlfcn.h>

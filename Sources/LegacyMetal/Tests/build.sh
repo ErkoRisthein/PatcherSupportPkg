@@ -23,7 +23,7 @@ buildTest() {
 }
 export -f buildTest
 printf '%s\n' [a-z][0-9]*.m | xargs -n 1 -P "$(sysctl -n hw.ncpu)" bash -euc 'buildTest "$0"'
-[ tools/localcc.dylib -nt tools/localcc.cpp ] || clang++ -std=c++17 -fblocks -dynamiclib tools/localcc.cpp -o tools/localcc.dylib  # c04 and verify.sh
+[ tools/localcc.dylib -nt tools/localcc.cpp ] || clang++ -std=c++17 -fblocks -dynamiclib tools/localcc.cpp -o tools/localcc.dylib  # c04
 [ -f tools/angle-caller/libANGLE-shared.dylib ] || clang -fobjc-arc -dynamiclib -framework Foundation -framework Metal \
     tools/angle-caller/anglecaller.m -o tools/angle-caller/libANGLE-shared.dylib  # s63 with S63_METALLIB
 cp -R data build/

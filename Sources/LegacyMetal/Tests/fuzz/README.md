@@ -36,8 +36,7 @@ this folder:
 
 The first argument is a substring of the GPU's Metal name, matched without case: Intel, AMD or Radeon, NVIDIA, or
 "default". By default, kernels compile with the Metal stack the Mac has installed, such as OCLP's, with or without this
-PR's payload. `BUILD=1` uses the payload built by `../../build.sh` instead, without installing it. It works the same
-way as the "with the fixes" column of `../verify.sh`. Any other `VAR=val` reaches the compiler as well. For example,
+PR's payload. `BUILD=1` uses the payload built by `../../build.sh` instead, without installing it. Any other `VAR=val` reaches the compiler as well. For example,
 `INTEL_SIGNED_DIV_NEG_FIX=0` turns that one adapter fix off, which shows which kernels the fix is for. On the
 MacBookPro11,4, each kernel takes about 2 s, so 1000 take about 35 minutes.
 
@@ -72,7 +71,7 @@ run's binary back.
    writes its output after every step, so stopping it keeps what it has found. A reduction can drift onto another
    bug that gets the same words wrong, so check the result the same way as in step 3.
 5. **Make it a test.** Follow `../i61-intel-negated-dividend-fold.m`: the kernel inline, run on inputs 1-3, and the
-   output hash compared with the CPU's. Then register the test in `../verify.sh`.
+   output hash compared with the CPU's.
 
 ## Seeds
 

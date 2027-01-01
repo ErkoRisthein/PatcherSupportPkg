@@ -28,7 +28,7 @@ int main(int argc, char **argv) {
         const char *bug = "s64-firefox-angle-display";
         MTLCreateSystemDefaultDevice();  // the driver's classes get patched with the first device
         // libGLESv2 loads @rpath/libmozglue.dylib, which is next to it: run with DYLD_FALLBACK_LIBRARY_PATH set to Firefox's MacOS
-        // folder if this dlopen fails (verify.sh does)
+        // folder if this dlopen fails
         const char *app = getenv("S64_FIREFOX_APP") ?: "/Applications/Firefox.app";  // another Firefox: S64_FIREFOX_APP=/path/Firefox.app
         char path[1024];
         snprintf(path, sizeof path, "%s/Contents/MacOS/libGLESv2.dylib", app);

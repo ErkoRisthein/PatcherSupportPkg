@@ -1,1 +1,9 @@
+build/
+tools/localcc.dylib
+tools/bronzeload.dylib
+tools/angle-caller/libANGLE-shared.dylib
+fuzz/runs/
+fuzz/build/
+apps
+runs/
 pictures/windowid

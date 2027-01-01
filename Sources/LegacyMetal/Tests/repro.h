@@ -75,7 +75,7 @@ __attribute__((unused)) static BOOL reproIsKeplerWithoutFixes(id<MTLDevice> devi
 }
 
 // OCLP's legacy Metal (MetalOld behind the Metal.framework wrapper), the only place MetalOldCompat loads. Tests of the
-// shim's fixes that don't apply to the OS's own Metal (GCN-only Macs) skip without it, as verify.sh does.
+// shim's fixes that don't apply to the OS's own Metal (GCN-only Macs) skip without it.
 __attribute__((unused)) static bool reproOnMetalOld(void) {
     return access("/System/Library/Frameworks/Metal.framework/Versions/A/MetalOld.dylib", F_OK) == 0;
 }

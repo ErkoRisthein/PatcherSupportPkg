@@ -1,6 +1,6 @@
 // a44-amd-negative-index: from a pointer that is chosen between two buffers, or walks through one, AMD's compiler added the index as an unsigned 32-bit
 // number: with a negative one it read 0 from 4 GB further on, and writes were lost. OCLP's own files do the same, except in small loops, which they unroll.
-// Fix: libAMDIL902, patch 9 (tools/verify.sh without it: PARSERFIX_SKIP_NEGATIVE_INDEX=1).
+// Fix: libAMDIL902, patch 9 (a build without it: PARSERFIX_SKIP_NEGATIVE_INDEX=1).
 // Checks: every thread's value against the CPU's for loads, stores and atomics of several sizes at negative and positive indices. Argument: GPU name.
 #import "repro.h"
 

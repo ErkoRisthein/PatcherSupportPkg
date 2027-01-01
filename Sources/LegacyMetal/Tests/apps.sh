@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # apps.sh [seconds]: smoke test of the Chromium-based apps installed (Chrome, Edge, Brave, Chromium, and Electron apps such
 # as VS Code or OpenVPN Connect) on this build. Each app starts in a throwaway profile with the build's shim injected and
-# MTLCompilerService given the build's compiler libraries, as verify.sh's "with the fixes" column does; the browsers open
+# MTLCompilerService given the build's compiler libraries; the browsers open
 # apps-page.html, which makes their GPU process build ANGLE's pipelines (WebGL 2 with loops, texture reads, mipmaps, a copy
 # and a multisample resolve, 2D canvas blits, CSS blurs and shadows), and the Electron apps draw their own window. After
 # [seconds] (default 25) the app is quit. FAIL: MTLCompilerService or one of the app's processes wrote a crash report
