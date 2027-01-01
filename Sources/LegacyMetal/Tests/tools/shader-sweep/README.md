@@ -13,3 +13,14 @@ Only builds pipelines; nothing is drawn or run, so it can't hang a GPU. `GPU=iri
 
 Expected failures, on any GPU of this age: visible functions that aren't linked, bfloat ("Invalid value"), tile and imageblock functions and `llvm.agx*` (Apple GPUs only), kernels with
 `stage_in` but no descriptor, fragment functions that read the color attachment.
+
+## Do they calculate the right numbers?
+
+`values/` runs about 2,000 everyday expressions, for all types and lanes, each as a kernel, a vertex and a fragment function with 256 inputs, and compares the results with an M3's (`values/m3.tar.xz`).
+There are no loops in them, so they don't hang a GPU either. Needs python3 with numpy for the comparison.
+
+    bash values/build.sh
+    bash values/all.sh Intel out                 # prints what doesn't build; GPU by a part of its name
+    cd values && tar -xf m3.tar.xz && python3 compare.py out m3     # prints what differs, K V F by default
+
+Expected differences: `fmod` of exact multiples with halves (fast math), and `select(0, x - y, x > y)` of ints where the subtraction overflows, on AMD.
