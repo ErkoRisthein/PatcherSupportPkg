@@ -1,7 +1,8 @@
 // i166-tables-of-buffers.m: a shader on Haswell that picks from a table of buffers (`device Light *lights[] = {a, b, c, d}; lights[i]->color`) read the first one whatever
 // it picked, and was refused if the buffers were constant ("Compilation failed"). MoltenVK writes such tables for Vulkan's arrays of buffers. In vertex and fragment
 // functions all buffers have the address 0 for Intel's compiler, so their addresses in a table say nothing. OCLP 3.0.0 alone does it, too.
-// Fixed in IntelAdapter/intelatomics.cpp (choicesFromBufferTables; INTEL_BUFFER_TABLE_FIX=0 turns it off): a pick becomes a choice between the table's entries.
+// The table can also be in a struct, or have structs or other tables in it. Fixed in IntelAdapter/intelatomics.cpp (choicesFromBufferTables;
+// INTEL_BUFFER_TABLE_FIX=0 turns it off): a pick becomes a choice between the table's entries.
 // Each way is built for constant and device buffers, as a kernel, a vertex and a fragment function. SHOW=1 prints all that is wrong; BUILD=1 only builds.
 // RENDER=1 leaves the kernels out: without the fix, a kernel that chooses between buffers may never end on Haswell (i101), so there it's for a look at the others only.
 #import "repro.h"
@@ -15,6 +16,9 @@ static const char *const kStageNames[] = {"kernel", "vertex function", "fragment
 static uint32_t color(int buffer, int light, int k) { return (uint32_t)(buffer + 1) * 1000003u ^ (uint32_t)light * 7919u ^ (uint32_t)k * 104729u; }
 static uint32_t place(int buffer, int light, int k) { return ~color(buffer, light, k); }
 static uint32_t byReference(Picks n, int i, int k) { return color(n.p, i, k); }
+static uint32_t scaled(Picks n, int i, int k) { return color(n.p & 1, i, k) * (n.p & 1 ? 7 : 3); }
+static uint32_t twoAdded(Picks n, int i, int k) { return color(n.p, i, k) + color(n.q, i, k); }
+static uint32_t twoDimensions(Picks n, int i, int k) { return color((n.p & 1) * 2 + (n.q & 1), i, k); }
 static uint32_t first(Picks n, int i, int k) { return color(n.p, 0, k); }
 static uint32_t further(Picks n, int i, int k) { return color(n.p, i, k) + place(n.p, n.q, k); }
 static uint32_t twoPicks(Picks n, int i, int k) { return color(n.p, i, k) * 3 + color(n.q, i, k); }
@@ -36,12 +40,17 @@ static const Way kWays[] = {
     {TABLE "t[n.p] = a; return t[n.q][i].color;", refilled}, {TABLE "if (n.q & 1) t[2] = b; return t[n.p][i].color;", filledInBranch},
     {TABLE "uint4 sum = 0; for (uint j = 0; j < 4; j++) sum = sum * 5 + t[(n.p + j) % 4][j].color; return sum;", inLoop},
     {"SPACE uint4 *t[] = {&a->color, &b[1].place, &c[2].color}; return *t[n.p % 3];", members}, {TABLE "return in(t, n.p, i);", byReference},
+    {"Scaled s[] = {{a, 3}, {b, 7}}; return s[n.p & 1].light[i].color * s[n.p & 1].scale;", scaled}, {"Set s = {{a, b, c, d}, 4}; return s.lights[n.p % s.count][i].color;", byReference},
+    {"SPACE Light *t[2][2] = {{a, b}, {c, d}}; return t[n.p & 1][n.q & 1][i].color;", twoDimensions}, {"array<SPACE Light *, 4> t = {{a, b, c, d}}; return t[n.p][i].color;", byReference},
+    {TABLE "return apart(t, n.p, i) + apart(t, n.q, i);", twoAdded},
 };
 enum { kWayCount = sizeof kWays / sizeof *kWays };
 
 #define BUFFERS "constant Picks *picks [[buffer(0)]], device uint4 *out [[buffer(1)]], SPACE Light *a [[buffer(2)]], SPACE Light *b [[buffer(3)]], SPACE Light *c [[buffer(4)]], SPACE Light *d [[buffer(5)]]"
 static NSString *source(const Way *way, const char *space) {
     return [NSString stringWithFormat:@"%@#include <metal_stdlib>\nusing namespace metal;\n#define SPACE %s\nstruct Light { uint4 color, place; };\nstruct Picks { uint p, q; };\n"
+        "struct Scaled { SPACE Light *light; uint scale; };\nstruct Set { SPACE Light *lights[4]; uint count; };\n"
+        "__attribute__((noinline)) static uint4 apart(SPACE Light *thread (&t)[4], uint p, uint i) { return t[p][i].color; }\n"
         "static uint4 in(SPACE Light *thread (&t)[4], uint p, uint i) { return t[p][i].color; }\n"
         "static uint4 work(uint i, Picks n, SPACE Light *a, SPACE Light *b, SPACE Light *c, SPACE Light *d) { %s }\n"
         "kernel void inKernel(uint i [[thread_position_in_grid]], " BUFFERS ") { out[i] = work(i, picks[i], a, b, c, d); }\n"
