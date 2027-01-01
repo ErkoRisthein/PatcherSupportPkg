@@ -1,5 +1,6 @@
-// AMDTextureAtomics.dylib: fixes for the 12.7.6 AMD shader compiler (AMDShared + libAMDIL902 + ATIRadeonX4000SCLib) that
-// OCLP installs for GCN GPUs on macOS 14+. It works in three places:
+// AMDTextureAtomics.dylib: fixes for the 12.5 and 12.7.6 AMD shader compilers (AMDShared + libAMDIL902 + ATIRadeonX4000SCLib) that
+// OCLP installs for GCN GPUs on macOS 13+. It works in four places:
+//   - ILEntryFunc::initialize, before it reads the metadata of a function's inputs: the names of their types (a68);
 //   - ILPluginHelper::compileShader, on the LLVM 5 AIR module before libAMDIL902 lowers it: the module fixes
 //     (kModuleFixes), and texture atomics, which libAMDIL902 drops: each becomes a texture write whose lod operand
 //     carries a tag (0x7A7000xx) naming the operation;
@@ -10,7 +11,7 @@
 // each with the switch that turns it off and its test.
 //
 // Installed as AMDShared.bundle/Contents/MacOS/AMDTextureAtomics.dylib, a weak dependency of AMDShared. Tests compile
-// in-process with it from build/ (Tests/verify.sh, Tests/fuzz/gpu.sh BUILD=1: Tests/tools/localcc.dylib).
+// in-process with it from build/ (Tests/fuzz/gpu.sh BUILD=1: Tests/tools/localcc.dylib).
 //   TEXATOMIC_LOG=1             log each rewrite
 //   TEXATOMIC_DUMP_DIR=<dir>    each module (as received and after the fixes) and its IL; from MTLCompilerService
 //                               through __XPC_TEXATOMIC_DUMP_DIR, with __XPC_DYLD_LIBRARY_PATH naming a folder with
@@ -18,11 +19,14 @@
 //   TEXATOMIC_DUMP_MODULE=1, TEXATOMIC_DUMP=1   the module / the IL on stderr
 //   TEXATOMIC_LLVM_ARGS="..."   libAMDIL902's own LLVM options (e.g. -print-after-all)
 #include "sihazard.h"
+#include "../Common/MemoryLimit.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
+#include <mach-o/dyld.h>
+#include <mach/mach.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -34,6 +38,7 @@
 
 // ---- hooked functions -------------------------------------------------------------------------------------------
 // A static member: (Module&, std::string& il, char*&, uint64&, char*&, uint64&, std::string&).
+extern bool initializeEntry(void *entry, void *module, bool flag) asm("__ZN4llvm11ILEntryFunc10initializeEPNS_6ModuleEb");  // reads the metadata of the inputs
 extern bool compileShader(void *module, void *il, void *a, void *b, void *c, void *d, void *e)
     asm("__ZN4llvm12amdMtlPlugin14ILPluginHelper13compileShaderERNS_6ModuleERNSt3__112basic_stringIcNS4_11char_traitsIcEENS4_9allocatorIcEEEERPcRySD_SE_SB_");
 typedef void (*SCPrintFn)(void *userData, char *unused, char *format, va_list args);
@@ -53,23 +58,50 @@ static bool disabled(const char *setting) {
 }
 
 // ---- pinned LLVM 5 API inside libAMDIL902 -----------------------------------------------------------------------
-// OCLP 3.0.0's 12.7.6-GCN-Extended libAMDIL902, and the same file patched by libAMDIL902/make_parser_fix.py, which keeps symbols
-// and data layouts. Identified by the LC_UUID and the SHA-256 of the __TEXT segment's bytes after the load commands,
-// independent of the code signature (tools/textpin.py computes the same values).
-static const unsigned char kProviderUUID[16] = {
-    0xd1, 0xdd, 0x66, 0xb4, 0x1d, 0xe4, 0x36, 0x39, 0xad, 0x04, 0xa0, 0xfe, 0x2a, 0xc6, 0x8a, 0xae};
+// OCLP's 12.7.6-GCN-Extended and 12.5 libAMDIL902 (the same code, linked at three addresses), and the same files patched by
+// libAMDIL902/make_parser_fix.py, which keeps symbols and data layouts. Identified by the LC_UUID and the SHA-256 of the __TEXT
+// segment's bytes after the load commands, independent of the code signature (tools/textpin.py computes the same values).
+static const unsigned char kProviderUUIDs[][16] = {
+    {0xd1, 0xdd, 0x66, 0xb4, 0x1d, 0xe4, 0x36, 0x39, 0xad, 0x04, 0xa0, 0xfe, 0x2a, 0xc6, 0x8a, 0xae},   // 12.7.6-GCN-Extended
+    {0xd5, 0xcf, 0x00, 0x07, 0x89, 0x35, 0x31, 0x93, 0xb3, 0xf1, 0xd0, 0xb3, 0xdd, 0x0d, 0xcc, 0x91},   // 12.5 and 12.5-GCN-25
+    {0xd5, 0xce, 0x00, 0x0a, 0x89, 0x35, 0x31, 0x93, 0xb3, 0xf1, 0xd0, 0xb3, 0xdd, 0x0d, 0xcc, 0x91}};  // 12.5-25
 static const unsigned char kProviderTextHashes[][32] = {{
     0x50, 0x56, 0x8d, 0x67, 0x34, 0x16, 0xa4, 0xeb, 0x65, 0x13, 0xf5, 0x0d, 0xe0, 0x9c, 0x43, 0x2e,
     0x75, 0x3a, 0x0a, 0x00, 0xd0, 0x3c, 0x23, 0x75, 0x11, 0xf4, 0x28, 0x44, 0xab, 0x8f, 0x84, 0x74}, {
-    0x69, 0x50, 0x30, 0xb4, 0x21, 0xd0, 0xaf, 0x3e, 0x3a, 0x80, 0x7c, 0x78, 0xc9, 0x59, 0xdf, 0x1e,
-    0x66, 0x8a, 0xe6, 0xa5, 0x10, 0x7c, 0x75, 0xf4, 0x79, 0x31, 0x00, 0x2b, 0xaa, 0xe5, 0xa7, 0x1f}, {
-    0xa0, 0x33, 0xe8, 0x61, 0x1e, 0x7f, 0x45, 0x71, 0x85, 0x90, 0x2f, 0xc4, 0xf3, 0x43, 0x54, 0x2f,
-    0x2c, 0x53, 0xa4, 0x8e, 0xe4, 0x8a, 0x97, 0x95, 0x81, 0x80, 0xb7, 0x8b, 0xdf, 0xe9, 0xb6, 0xfa}, {
-    0x73, 0xed, 0x92, 0xba, 0xa3, 0x68, 0xd8, 0x12, 0x7c, 0x2d, 0x6d, 0x25, 0x31, 0x86, 0x76, 0x97,
-    0x64, 0x01, 0xa4, 0x6c, 0x92, 0x8c, 0xea, 0x1f, 0xa2, 0x47, 0xd6, 0x59, 0x83, 0x7f, 0x06, 0x3a}, {
-    0xaf, 0xd0, 0x59, 0x3b, 0x7b, 0x13, 0x91, 0xaa, 0x70, 0xdd, 0xa8, 0x6e, 0x4a, 0xb1, 0x62, 0x34,
-    0x8d, 0x17, 0xbd, 0xa9, 0x13, 0xe5, 0xa5, 0x1d, 0x00, 0x4e, 0xdb, 0x09, 0x91, 0x21, 0xad, 0x25}};
-// Stock; patches 1-6; and without patch 4, 5 or 6 (the tests' "without the fix").
+    0xa4, 0x57, 0x50, 0xbd, 0x63, 0x1a, 0xce, 0xad, 0xfc, 0xd0, 0x16, 0x6e, 0x19, 0xbe, 0xb4, 0x04,
+    0x6e, 0x98, 0xf6, 0xa3, 0xcf, 0xfd, 0x06, 0x3d, 0xbe, 0xa3, 0x86, 0xab, 0xc3, 0xe3, 0x55, 0xcb}, {
+    0xb4, 0xc4, 0x78, 0x40, 0x1b, 0x76, 0xb9, 0x61, 0xfe, 0xb9, 0x47, 0xc9, 0xb6, 0xa3, 0xae, 0x50,
+    0x88, 0x11, 0xcb, 0x38, 0xd9, 0x48, 0xcc, 0x7e, 0xde, 0x51, 0x53, 0x9d, 0x88, 0x3c, 0x74, 0xb4}, {
+    0x8d, 0x7b, 0x7a, 0xf3, 0x20, 0x12, 0xc6, 0xd6, 0xba, 0xa4, 0xa9, 0xaa, 0x68, 0x87, 0x46, 0x77,
+    0x6d, 0x14, 0xc4, 0xac, 0xf7, 0xb2, 0xa5, 0x58, 0xcb, 0xd7, 0xdb, 0xe7, 0x37, 0x76, 0x57, 0x48}, {
+    0x44, 0xa0, 0x43, 0x1f, 0x24, 0xc8, 0x38, 0x7f, 0xd4, 0x4d, 0x36, 0x9c, 0x86, 0x6a, 0x39, 0xfa,
+    0xd3, 0x30, 0x13, 0x3a, 0x95, 0x19, 0x70, 0x17, 0x7c, 0xfa, 0xfc, 0x9c, 0x04, 0x11, 0x25, 0x6a}, {
+    0xb9, 0xf5, 0x01, 0x72, 0x36, 0x65, 0x73, 0xf0, 0xb0, 0x59, 0xe8, 0x5e, 0x1f, 0xe1, 0x7b, 0xc1,
+    0x4a, 0x52, 0x80, 0xa2, 0x89, 0xa8, 0x90, 0x4b, 0x00, 0x50, 0xe4, 0x16, 0xcc, 0x67, 0xb0, 0xd3}, {
+    0x99, 0xc6, 0x3b, 0x9b, 0xf0, 0x35, 0xf7, 0x47, 0x4c, 0xfb, 0x54, 0x6e, 0x11, 0x85, 0x14, 0x4c,
+    0x83, 0x40, 0xa7, 0xe6, 0xde, 0xaf, 0x73, 0xb4, 0x05, 0xcf, 0x72, 0x4b, 0x16, 0xc1, 0xcc, 0x9b}, {
+    0x63, 0x4c, 0xdc, 0x72, 0xa5, 0xbe, 0xec, 0x0a, 0xa4, 0xd2, 0x66, 0x9a, 0x86, 0x94, 0x6e, 0x61,
+    0x4f, 0x53, 0x2f, 0xe3, 0xac, 0xb3, 0xfc, 0x1a, 0x53, 0x4d, 0xc7, 0x34, 0x19, 0x49, 0xb8, 0x69}, {
+    0x0b, 0xf5, 0x3e, 0x9f, 0x7e, 0x5b, 0xd6, 0x66, 0xaa, 0xdc, 0x12, 0xc6, 0x35, 0xbe, 0x83, 0x8e,
+    0x9c, 0x04, 0x63, 0xa8, 0xc1, 0x67, 0x12, 0x11, 0x85, 0xe9, 0x75, 0x25, 0x36, 0xd3, 0x90, 0x8e}, {
+    0x5c, 0xfc, 0xb3, 0xf7, 0xb7, 0xdf, 0xd5, 0x1b, 0xbd, 0x77, 0xa0, 0x8e, 0x27, 0x3e, 0x48, 0xac,
+    0x75, 0x46, 0xe1, 0x02, 0xfe, 0xd4, 0xb4, 0x62, 0x39, 0xa2, 0xe8, 0x6e, 0xfa, 0xfe, 0x34, 0x66}, {
+    0xe4, 0x38, 0x93, 0xcb, 0x0b, 0x79, 0xed, 0x81, 0x99, 0xad, 0x29, 0x80, 0x13, 0xb2, 0xe1, 0xcc,
+    0xc3, 0x7c, 0xa5, 0x51, 0x03, 0x46, 0x90, 0x06, 0x40, 0x6c, 0xbb, 0xb1, 0xa2, 0x76, 0x9c, 0x49}, {
+    0xcb, 0x32, 0x9d, 0x19, 0xd9, 0x19, 0x41, 0xd5, 0x2d, 0xa1, 0x39, 0x08, 0xe8, 0x0f, 0x7a, 0xc3,
+    0xb5, 0x15, 0x3b, 0xa1, 0x84, 0xcd, 0xc2, 0xf3, 0x06, 0x5b, 0xe0, 0x37, 0xc9, 0x5a, 0xf6, 0xa7}, {
+    0x56, 0xdf, 0x17, 0x9a, 0x64, 0x0a, 0x63, 0x55, 0xd7, 0x6f, 0xd8, 0x90, 0x65, 0xb5, 0x7e, 0x5e,
+    0x35, 0x19, 0xa7, 0x1e, 0x11, 0xd3, 0x46, 0x93, 0xf5, 0xdb, 0x32, 0x73, 0x5f, 0xfc, 0x36, 0x2a}, {
+    0xc8, 0x54, 0x90, 0xfc, 0xa1, 0x03, 0xe0, 0x52, 0x07, 0xa7, 0xf8, 0xd5, 0xfc, 0x3e, 0x5a, 0x9d,
+    0x2a, 0xb3, 0x0d, 0xb9, 0x14, 0x50, 0xe7, 0x07, 0xa0, 0xe2, 0x11, 0x6b, 0x14, 0xbd, 0xa0, 0xa8}};
+// 12.7.6-GCN-Extended: stock; patches 1-11; and without patch 4, 5, 6, 7, 8, 9, 10 or 11 (the tests' "without the fix"). 12.5: stock, patches 1-11.
+// 12.5-25 and 12.5-GCN-25: stock, patches 2-11 (OCLP's own stub stands in for patch 1).
+
+static bool isProviderUUID(const unsigned char *uuid) {
+    for (size_t k = 0; k < sizeof kProviderUUIDs / sizeof kProviderUUIDs[0]; k++)
+        if (!memcmp(uuid, kProviderUUIDs[k], sizeof kProviderUUIDs[k])) return true;
+    return false;
+}
 
 // True if `bytes` is one of the pinned libAMDIL902 builds.
 static bool isPinnedProvider(const char *bytes, size_t length) {
@@ -86,7 +118,7 @@ static bool isPinnedProvider(const char *bytes, size_t length) {
             textEnd = ((const struct segment_command_64 *)lc)->fileoff + ((const struct segment_command_64 *)lc)->filesize;
     }
     size_t start = sizeof *header + header->sizeofcmds;
-    if (!uuid || memcmp(uuid, kProviderUUID, 16) || textEnd <= start || textEnd > length) return false;
+    if (!uuid || !isProviderUUID(uuid) || textEnd <= start || textEnd > length) return false;
     unsigned char hash[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(bytes + start, (CC_LONG)(textEnd - start), hash);
     for (size_t k = 0; k < sizeof kProviderTextHashes / sizeof kProviderTextHashes[0]; k++)
@@ -140,6 +172,9 @@ static struct {
     void (*buildLazyArguments)(void *function);
     void (*addFnAttr)(void *function, const char *kind, size_t kindSize, const char *value, size_t valueSize);
     void (*eraseFunction)(void *function);  // optional, ldexpHalfAsFloat only
+    void (*addFunctionAttribute)(void *function, unsigned index, int kind);  // quadGroupsOfActiveThreads
+    StringRef (*getName)(const void *value);  // groupCallsApart
+    void *(*addCallAttribute)(const void *attributes, void *context, unsigned index, StringRef kind, StringRef value);  // same
     void *(*getFloatTy)(void *context);     // ldexpHalfAsFloat and shiftIntegerGatherCoords
     void *(*binaryCreate)(unsigned opcode, void *lhs, void *rhs, const void *name, void *insertBefore);  // shiftIntegerGatherCoords
     void *(*constantFP)(void *type, double value);  // same
@@ -166,7 +201,16 @@ static struct {
     void (*mdReplaceOperandWith)(void *node, unsigned index, void *metadata);
     void (*setMetadataNamed)(void *instruction, const char *kind, size_t length, void *node);
     void (*allocaInit)(void *self, void *type, unsigned addressSpace, const Twine *name, void *insertBefore);
+    void **structurizerVtable;  // the pass that turns branches into IL loops (keepLoopExits)
+    bool (*structurizeLoops)(void *pass, void *machineFunction);
+    void **constantTablesVtable;  // the pass that turns variables filled with constants into tables (tablesInOrder)
+    bool (*makeConstantTables)(void *pass, void *module);
+    const char *instructionDescriptions;
+    void *(*createMachineInstruction)(void *machineFunction, const void *description, void *const *debugLocation, bool noImplicit);
+    void *(*insertMachineInstruction)(void *machineBlock, void *before, void *instruction);
 } api;
+static void hookLoopStructurizer(void);
+static void hookConstantTables(void);
 
 static void *resolveIn(const char *bytes, size_t length, const struct symtab_command *table, uint64_t textAddress,
                        void *base, const char *name) {
@@ -243,6 +287,9 @@ static bool resolveAPI(void) {
         RESOLVE(structName, "__ZNK4llvm10StructType7getNameEv");
         RESOLVE(buildLazyArguments, "__ZNK4llvm8Function18BuildLazyArgumentsEv");
         RESOLVE(addFnAttr, "__ZN4llvm8Function9addFnAttrENS_9StringRefES1_");
+        RESOLVE(addFunctionAttribute, "__ZN4llvm8Function12addAttributeEjNS_9Attribute8AttrKindE");
+        RESOLVE(getName, "__ZNK4llvm5Value7getNameEv");
+        RESOLVE(addCallAttribute, "__ZNK4llvm13AttributeList12addAttributeERNS_11LLVMContextEjNS_9StringRefES3_");
         RESOLVE(eraseFunction, "__ZN4llvm8Function15eraseFromParentEv");
         RESOLVE(getFloatTy, "__ZN4llvm4Type10getFloatTyERNS_11LLVMContextE");
         RESOLVE(getInt1Ty, "__ZN4llvm4Type9getInt1TyERNS_11LLVMContextE");
@@ -266,6 +313,13 @@ static bool resolveAPI(void) {
         RESOLVE(setMetadataNamed, "__ZN4llvm11Instruction11setMetadataENS_9StringRefEPNS_6MDNodeE");
         RESOLVE(allocaInit, "__ZN4llvm10AllocaInstC2EPNS_4TypeEjRKNS_5TwineEPNS_11InstructionE");
         RESOLVE(extractValueCreate, "__ZN4llvm16ExtractValueInst6CreateEPNS_5ValueENS_8ArrayRefIjEERKNS_5TwineEPNS_11InstructionE");
+        RESOLVE(structurizerVtable, "__ZTVN4llvm12ILCFGPerformE");
+        RESOLVE(structurizeLoops, "__ZN4llvm12ILCFGPerform20runOnMachineFunctionERNS_15MachineFunctionE");
+        RESOLVE(constantTablesVtable, "__ZTVN12_GLOBAL__N_111ILStorePoolE");
+        RESOLVE(makeConstantTables, "__ZN12_GLOBAL__N_111ILStorePool11runOnModuleERN4llvm6ModuleE");
+        RESOLVE(instructionDescriptions, "__ZN4llvm7ILInstsE");
+        RESOLVE(createMachineInstruction, "__ZN4llvm15MachineFunction18CreateMachineInstrERKNS_11MCInstrDescERKNS_8DebugLocEb");
+        RESOLVE(insertMachineInstruction, "__ZN4llvm17MachineBasicBlock6insertENS_14ilist_iteratorINS_12ilist_detail12node_optionsINS_12MachineInstrELb1ELb1EvEELb0ELb0EEEPS4_");
 #undef RESOLVE
         api.valid = api.getFunction && api.getOrInsertFunction && api.functionTypeGet && api.constantIntGet &&
                     api.getInt32Ty && api.getVoidTy && api.getContext && api.getUser && api.replaceUsesOfWith &&
@@ -275,6 +329,7 @@ static bool resolveAPI(void) {
                     api.castCreate && api.vectorTypeGet && api.getInt16Ty;
     }
     free(bytes);
+    if (api.valid) hookLoopStructurizer(), hookConstantTables();
     state = api.valid ? 1 : -1;
     return api.valid;
 }
@@ -294,6 +349,7 @@ static unsigned numOperands(void *user) { return operandBits(user) & 0x0FFFFFFF;
 static bool hungOffUses(void *user) { return operandBits(user) & (1u << 30); }
 static void *operand(void *user, unsigned i) { return *(void **)((char *)user - (numOperands(user) - i) * kUseSize); }
 static void *returnType(void *functionType) { return (*(void ***)((char *)functionType + 16))[0]; }
+static void *firstParameterType(void *functionType) { return (*(void ***)((char *)functionType + 16))[1]; }
 static void *globalValueType(void *global) { return *(void **)((char *)global + 24); }
 static uint16_t subclassData(void *value) { return *(uint16_t *)((char *)value + 0x12); }
 static bool hasLazyArguments(void *function) { return *(unsigned char *)((char *)function + 0x12) & 1; }  // SubclassData bit 0
@@ -602,15 +658,16 @@ static unsigned lowerTextureAtomics(void *module) {
 enum { kModuleFunctions = 0x18, kFunctionValueType = 0x18, kFunctionParent = 0x28, kFunctionNode = 0x38, kFunctionBlocks = 0x48,
        kFunctionArgs = 0x58, kFunctionNumArgs = 0x60, kArgumentSize = 40, kBlockNode = 0x18, kBlockInstructions = 0x28,
        kBlockParent = 0x38, kInstructionNode = 0x18, kInstructionParent = 0x28 };
-enum { kTypeStruct = 13, kTypeArray = 14, kTypePointer = 15 };  // Type::TypeID @8
+enum { kTypeStruct = 13, kTypeArray = 14, kTypePointer = 15, kTypeVector = 16 };  // Type::TypeID @8
 enum { kValueArgument = 0, kValueFunction = 5, kValueGlobalVariable = 8, kValueInstruction = 24 };  // SubclassID; an instruction's is kValueInstruction + opcode
-enum { kOpcodeAlloca = 29, kOpcodeLoad = 30, kOpcodeGEP = 32, kOpcodeBitCast = 47, kOpcodeSelect = 55 };
-enum { kMaxHandleArrays = 8, kMaxHandleElements = 32, kMaxHandleLoads = 256, kMaxUsers = 64 };
+enum { kOpcodeAlloca = 29, kOpcodeLoad = 30, kOpcodeStore = 31, kOpcodeGEP = 32, kOpcodeIntToPtr = 46, kOpcodeBitCast = 47, kOpcodePHI = 53, kOpcodeSelect = 55 };
+enum { kMaxHandleVariables = 32, kMaxPointerSteps = 8, kMaxHandleArrays = 8, kMaxHandleElements = 32, kMaxHandleLoads = 256, kMaxUsers = 64, kMaxOrigins = 32 };
 
 static void *nextNode(void *node) { return *(void **)((char *)node + 8); }
 static void *prevNode(void *node) { return *(void **)node; }  // ilist_node_base: Prev @0, Next @8
 static unsigned typeID(void *type) { return *(unsigned char *)((char *)type + 8); }
 static void *elementType(void *type) { return (*(void ***)((char *)type + 16))[0]; }  // pointee / array element
+static unsigned numContainedTypes(void *type) { return *(unsigned *)((char *)type + 12); }  // Type::NumContainedTys
 static uint64_t arrayLength(void *type) { return *(uint64_t *)((char *)type + 32); }
 static uint32_t typeSubclassData(void *type) { return *(uint32_t *)((char *)type + 8) >> 8; }  // the bits above TypeID
 static bool isInstruction(void *value, unsigned opcode) { return subclassID(value) == kValueInstruction + opcode; }
@@ -675,6 +732,82 @@ static bool knownBase(void *pointer, int depth) {
 
 typedef struct { void *argument, *arrayType, *handleType; unsigned length; } HandleArray;
 
+// Where a shader picks between an array's element and a texture that is an argument of its own (`c ? t[i] : u`), the front end puts u into a variable and
+// picks between the addresses. libAMDIL902 can't load it from there: what was written to u got lost (i146).
+typedef struct { void *address, *argument; } HandleVariable;
+static bool isStoredThrough(void *pointer, int steps) {
+    for (void *use = firstUse(pointer); use; use = nextUse(use)) {
+        void *user = api.getUser(use);
+        if (isInstruction(user, kOpcodeStore)) return true;
+        const bool leadsOn = isInstruction(user, kOpcodeBitCast) || isInstruction(user, kOpcodeGEP) || isInstruction(user, kOpcodePHI) || isInstruction(user, kOpcodeSelect);
+        if (leadsOn && (!steps || isStoredThrough(user, steps - 1))) return true;
+    }
+    return false;
+}
+static void *onlyArgumentIn(void *variable) {  // or NULL if something else may be stored there
+    void *argument = NULL;
+    for (void *use = firstUse(variable); use; use = nextUse(use)) {
+        void *user = api.getUser(use);
+        if (isInstruction(user, kOpcodeStore)) {
+            if (argument || operand(user, 1) != variable || subclassID(operand(user, 0)) != kValueArgument) return NULL;
+            argument = operand(user, 0);
+        } else if (!isInstruction(user, kOpcodeLoad) && !isInstruction(user, kOpcodeCall) && isStoredThrough(user, kMaxPointerSteps)) {
+            return NULL;
+        }
+    }
+    return argument;
+}
+
+// Every variable and argument that a pointer can lead into, through all selects and phis on the way
+typedef struct { void *all[kMaxOrigins], *choices[kMaxOrigins]; unsigned count, numChoices; } Origins;
+static void *anyOperand(void *user, unsigned i);
+static bool findOrigins(void *pointer, Origins *origins) {  // false if one of them can't be named
+    while (isInstruction(pointer, kOpcodeGEP) || isInstruction(pointer, kOpcodeBitCast)) pointer = anyOperand(pointer, 0);
+    void **list = origins->all;
+    unsigned *count = &origins->count;
+    const bool isPhi = isInstruction(pointer, kOpcodePHI), isChoice = isPhi || isInstruction(pointer, kOpcodeSelect);
+    if (isChoice) list = origins->choices, count = &origins->numChoices;
+    else if (subclassID(pointer) != kValueArgument && !isInstruction(pointer, kOpcodeAlloca)) return false;
+    for (unsigned i = 0; i < *count; i++) if (list[i] == pointer) return true;
+    if (*count == kMaxOrigins) return false;
+    list[(*count)++] = pointer;
+    for (unsigned i = isPhi ? 0 : 1; isChoice && i < numOperands(pointer); i++) if (!findOrigins(anyOperand(pointer, i), origins)) return false;
+    return true;
+}
+// Between the address of a variable and one in an argument, libAMDIL902 can't tell which memory to load from.
+static bool isMixedChoice(void *pointer) {
+    Origins origins = {.count = 0};
+    bool hasVariable = false, hasArgument = false;
+    if (!findOrigins(pointer, &origins)) return false;
+    for (unsigned i = 0; i < origins.count; i++) *(subclassID(origins.all[i]) == kValueArgument ? &hasArgument : &hasVariable) = true;
+    return hasVariable && hasArgument;
+}
+
+// LLVM may load a handle as a number and turn that into the handle: what the function works with then is the inttoptr.
+static void *handleFrom(void *load, void *i64) {
+    if (typeOf(load) != i64) return load;
+    void *use = firstUse(load), *user = use ? api.getUser(use) : NULL;
+    return user && !nextUse(use) && isInstruction(user, kOpcodeIntToPtr) ? user : load;
+}
+
+// If the comparisons below go through everything that such a choice can lead to, the load through it isn't needed, and has to go: libAMDIL902 may load from a
+// memory that it never declares, which ends the compiler service. Returns the texture of one of the variables then, to compare the others against, or NULL.
+static void *variableIfAllAreKnown(void *pointer, void *handle, const HandleArray *arrays, unsigned numArrays, const HandleVariable *variables, unsigned numVariables) {
+    Origins origins = {.count = 0};
+    void *known = NULL;
+    if (!isMixedChoice(pointer) || !findOrigins(pointer, &origins)) return NULL;
+    for (unsigned i = 0; i < origins.count; i++) {
+        bool isListed = false;
+        for (unsigned a = 0; a < numArrays; a++) isListed |= origins.all[i] == arrays[a].argument && arrays[a].handleType == handle;
+        for (unsigned v = 0; v < numVariables; v++) {
+            if (origins.all[i] != variables[v].address || typeOf(variables[v].argument) != handle || typeOf(variables[v].address) != api.pointerTypeGet(handle, 0)) continue;
+            isListed = true, known = variables[v].argument;
+        }
+        if (!isListed) return NULL;
+    }
+    return known;
+}
+
 static unsigned fixFunctionHandleLoads(void *function, void *i64) {
     if (hasLazyArguments(function)) api.buildLazyArguments(function);
     char *args = *(char **)((char *)function + kFunctionArgs);
@@ -686,6 +819,7 @@ static unsigned fixFunctionHandleLoads(void *function, void *i64) {
         if (subclassID(arg) != kValueArgument || typeID(type) != kTypePointer) continue;
         void *array = elementType(type);
         if (typeID(array) != kTypeArray || !isHandleType(elementType(array)) || !api.hasByValAttr(arg)) continue;
+        if (!firstUse(arg)) continue;  // no pointer leads into an unused array, and libAMDIL902 can't compile loads from one (a49)
         uint64_t length = arrayLength(array);
         if (length < 1 || length > kMaxHandleElements) continue;
         arrays[numArrays++] = (HandleArray){arg, array, elementType(array), (unsigned)length};
@@ -693,7 +827,9 @@ static unsigned fixFunctionHandleLoads(void *function, void *i64) {
     if (!numArrays) return 0;
     // Collect first, rewrite after: the rewrite inserts instructions into the lists being walked.
     void *loads[kMaxHandleLoads];
-    unsigned numLoads = 0;
+    HandleVariable variables[kMaxHandleVariables];
+    unsigned numLoads = 0, numVariables = 0;
+    const bool findsVariables = !disabled("AMD_MIXED_CHOICE_FIX");
     char *blocks = (char *)function + kFunctionBlocks;
     for (char *bn = nextNode(blocks); bn != blocks; bn = nextNode(bn)) {
         char *block = bn - kBlockNode, *insts = block + kBlockInstructions;
@@ -701,21 +837,28 @@ static unsigned fixFunctionHandleLoads(void *function, void *i64) {
         for (char *in = nextNode(insts); in != insts; in = nextNode(in)) {
             char *inst = in - kInstructionNode;
             if (*(void **)(inst + kInstructionParent) != block) return 0;
+            if (findsVariables && isInstruction(inst, kOpcodeAlloca) && numVariables < kMaxHandleVariables) {
+                void *argument = onlyArgumentIn(inst);
+                if (argument) variables[numVariables++] = (HandleVariable){inst, argument};
+            }
             if (!isInstruction(inst, kOpcodeLoad) || hungOffUses(inst) || numOperands(inst) != 1) continue;
             bool matches = false;
-            for (unsigned a = 0; a < numArrays; a++) matches |= typeOf(inst) == arrays[a].handleType;
-            if (matches && !knownBase(operand(inst, 0), 0) && numLoads < kMaxHandleLoads) loads[numLoads++] = inst;
+            for (unsigned a = 0; a < numArrays; a++) matches |= typeOf(handleFrom(inst, i64)) == arrays[a].handleType;
+            if (!matches || numLoads == kMaxHandleLoads) continue;
+            const bool isMixed = findsVariables && isMixedChoice(operand(inst, 0));
+            if (isMixed || !knownBase(operand(inst, 0), 0)) loads[numLoads++] = inst;
         }
     }
     unsigned fixed = 0;
     for (unsigned l = 0; l < numLoads; l++) {
-        void *load = loads[l], *pointer = operand(load, 0), *handle = typeOf(load);
+        void *load = loads[l], *loaded = handleFrom(load, i64), *pointer = operand(load, 0), *handle = typeOf(loaded);
         void *pointerType = api.pointerTypeGet(handle, 0);
+        if (loaded != load && findsVariables && typeOf(pointer) == api.pointerTypeGet(i64, 0)) pointer = api.castCreate(kOpcodeBitCast, pointer, pointerType, &kNoName, load);
         if (typeOf(pointer) != pointerType) continue;  // only private (address space 0) pointers to the handle
         void *users[kMaxUsers];
         unsigned numUsers = 0;
         bool tooMany = false;
-        for (void *use = firstUse(load); use; use = nextUse(use)) {
+        for (void *use = firstUse(loaded); use; use = nextUse(use)) {
             if (numUsers == kMaxUsers) { tooMany = true; break; }
             void *user = api.getUser(use);
             bool seen = false;
@@ -723,7 +866,9 @@ static unsigned fixFunctionHandleLoads(void *function, void *i64) {
             if (!seen) users[numUsers++] = user;
         }
         if (tooMany || !numUsers) continue;
-        void *position = load, *value = load, *zero = api.constantIntGet(i64, 0, false);
+        void *position = loaded, *value = loaded, *zero = api.constantIntGet(i64, 0, false);
+        void *knownVariable = findsVariables ? variableIfAllAreKnown(pointer, handle, arrays, numArrays, variables, numVariables) : NULL;
+        if (knownVariable) value = knownVariable;
         for (unsigned a = 0; a < numArrays; a++) {
             if (arrays[a].handleType != handle) continue;
             for (unsigned k = 0; k < arrays[a].length; k++) {
@@ -742,7 +887,15 @@ static unsigned fixFunctionHandleLoads(void *function, void *i64) {
                 position = value;
             }
         }
-        for (unsigned u = 0; u < numUsers; u++) api.replaceUsesOfWith(users[u], load, value);
+        for (unsigned v = 0; v < numVariables; v++) {
+            if (typeOf(variables[v].address) != pointerType || typeOf(variables[v].argument) != handle) continue;
+            void *same = api.cmpCreate(kOpcodeICmp, kPredicateEQ, pointer, variables[v].address, &kNoName, NULL);
+            api.insertAfter(same, position);
+            void *selectOperands[3] = {same, variables[v].argument, value};
+            value = position = createInstruction(handle, kOpcodeSelect, selectOperands, 3, 96);
+            api.insertAfter(value, same);
+        }
+        for (unsigned u = 0; u < numUsers; u++) api.replaceUsesOfWith(users[u], loaded, value);
         fixed++;
     }
     return fixed;
@@ -877,7 +1030,8 @@ static unsigned shiftIntegerGatherCoords(void *module) {
 // nearest samples at level 0 at the footprint's texel centres, found in face space with Metal's face selection: a
 // centre past an edge moves onto the neighbouring face's edge row. Corners, where gather is undefined, give one of the
 // three texels.
-enum { kOpcodeFAdd = 12, kCubeFMul = 16, kOpcodeAndBits = 26, kOpcodeOrBits = 27, kOpcodeFCmp = 52, kOpcodeExtractValue = 62,
+enum { kOpcodeAdd = 11, kOpcodeSub = 13, kOpcodeMul2 = 15, kOpcodeShl = 23, kOpcodeLShr = 24, kOpcodeOr = 27, kOpcodeTrunc = 36, kValueConstantInt = 18 };  // binary operators, a cast and a value of LLVM 5
+enum { kOpcodeFAdd = 12, kCubeFMul = 16, kOpcodeAndBits = 26, kOpcodeOrBits = 27, kOpcodeXor = 28, kOpcodeFCmp = 52, kOpcodeExtractValue = 62,
        kPredicateOGT = 2, kPredicateOGE = 3, kPredicateOLT = 4 };
 
 typedef struct { void *before, *f32, *i32, *i1; } CubeEmit;
@@ -1008,6 +1162,351 @@ static unsigned cubeIntegerGathers(void *module) {
         }
     }
     return rewritten;
+}
+
+// A cube sample with gradients took its level from the change of the direction instead of the change of the place on the face, up to 4 levels off
+// (i117), and libAMDIL902 has no depth comparisons with gradients at all ("There is a call to an undefined label", i115). Both become samples at the
+// level the gradients select: log2 of the longer one in texels of level 0. An anisotropic sampler takes one sample there.
+typedef struct {
+    char type[32], plainName[64];  // "depth_cube_array", and the name of the form that takes a level
+    unsigned coord, gradients;     // which arguments
+    bool isCube;
+} GradientSample;
+static GradientSample parsedGradientSample(const char *name) {  // "air.sample_[compare_]<type>_grad.<result>"
+    static const char kSample[] = "air.sample_", kCompare[] = "air.sample_compare_", kGradient[] = "_grad";
+    const bool compares = !strncmp(name, kCompare, strlen(kCompare));
+    const char *type = name + strlen(compares ? kCompare : kSample), *end = strstr(type, kGradient);
+    GradientSample sample = {.isCube = strstr(type, "cube") != NULL};
+    snprintf(sample.type, sizeof sample.type, "%.*s", (int)(end - type), type);
+    snprintf(sample.plainName, sizeof sample.plainName, "%.*s%s", (int)(end - name), name, end + strlen(kGradient));
+    sample.coord = strncmp(type, "depth", strlen("depth")) ? 2 : 3;
+    sample.gradients = sample.coord + 1 + (strstr(sample.type, "_array") != NULL) + compares;
+    return sample;
+}
+
+static void *cgLane(CubeEmit *e, void *vector, unsigned lane) { return cgGet(e, vector, api.constantIntGet(e->i32, lane, false)); }
+static void *cgSquare(CubeEmit *e, void *value) { return cgOp(e, kCubeFMul, value, value); }
+static void *cgLibraryCall(CubeEmit *e, void *module, const char *name, void *result, void **args, unsigned count) {
+    void *params[4];
+    for (unsigned k = 0; k < count; k++) params[k] = typeOf(args[k]);
+    void *type = api.functionTypeGet(result, params, count, false), *function = api.getOrInsertFunction(module, name, strlen(name), type);
+    return function && subclassID(function) == kValueFunction ? cgCall(e, function, type, args, count) : NULL;  // else a declaration of another type
+}
+static void *cgFloatCall(CubeEmit *e, void *module, const char *name, void *value) { return cgLibraryCall(e, module, name, e->f32, &value, 1); }
+static void *sizeOfLevelZero(CubeEmit *e, void *module, void *texture, const char *type, const char *side) {
+    char name[64];
+    snprintf(name, sizeof name, "air.get_%s_%s", side, type);
+    void *args[2] = {texture, api.constantIntGet(e->i32, 0, false)}, *size = cgLibraryCall(e, module, name, e->i32, args, 2);
+    return size ? api.castCreate(kOpcodeUIToFP, size, e->f32, &kNoName, e->before) : NULL;
+}
+
+// The squared length of a gradient of normalized coordinates, in texels
+static void *flatTexelsSquared(CubeEmit *e, void *gradient, void *width, void *height) {
+    return cgOp(e, kOpcodeFAdd, cgSquare(e, cgOp(e, kCubeFMul, cgLane(e, gradient, 0), width)), cgSquare(e, cgOp(e, kCubeFMul, cgLane(e, gradient, 1), height)));
+}
+// The same for a gradient of a cube's direction: the place on the face is other / (2 * major), so its change is
+// (other' * major - other * major') / (2 * major^2).
+static void *cubeTexelsSquared(CubeEmit *e, void *module, void *direction, void *gradient, void *width) {
+    void *lanes[3], *changes[3], *lengths[3];
+    for (unsigned k = 0; k < 3; k++) {
+        lanes[k] = cgLane(e, direction, k), changes[k] = cgLane(e, gradient, k);
+        if (!(lengths[k] = cgFloatCall(e, module, "air.fabs.f32", lanes[k]))) return NULL;
+    }
+    void *isX = cgOp(e, kOpcodeAndBits, cgCmp(e, kPredicateOGE, lengths[0], lengths[1]), cgCmp(e, kPredicateOGE, lengths[0], lengths[2]));
+    void *isYBeforeZ = cgCmp(e, kPredicateOGE, lengths[1], lengths[2]);
+#define MAJOR(v) cgSelect(e, isX, v[0], cgSelect(e, isYBeforeZ, v[1], v[2]))
+#define FIRST_OTHER(v) cgSelect(e, isX, v[1], v[0])
+#define SECOND_OTHER(v) cgSelect(e, isX, v[2], cgSelect(e, isYBeforeZ, v[2], v[1]))
+    void *major = MAJOR(lanes), *majorChange = MAJOR(changes), *twiceMajorSquared = cgOp(e, kCubeFMul, cgF(e, 2), cgSquare(e, major));
+    void *others[2] = {FIRST_OTHER(lanes), SECOND_OTHER(lanes)}, *otherChanges[2] = {FIRST_OTHER(changes), SECOND_OTHER(changes)}, *squares[2];
+#undef MAJOR
+#undef FIRST_OTHER
+#undef SECOND_OTHER
+    for (unsigned k = 0; k < 2; k++) {
+        void *change = cgOp(e, kOpcodeFSub, cgOp(e, kCubeFMul, otherChanges[k], major), cgOp(e, kCubeFMul, others[k], majorChange));
+        squares[k] = cgSquare(e, cgOp(e, kCubeFMul, cgOp(e, kOpcodeFDiv, change, twiceMajorSquared), width));
+    }
+    return cgOp(e, kOpcodeFAdd, squares[0], squares[1]);
+}
+
+static void *selectedLevel(CubeEmit *e, void *module, void *call, const GradientSample *sample) {
+    void *texture = operand(call, 0), *lengths[2];
+    void *width = sizeOfLevelZero(e, module, texture, sample->type, "width");
+    void *height = sample->isCube ? width : sizeOfLevelZero(e, module, texture, sample->type, "height");
+    if (!width || !height) return NULL;
+    for (unsigned k = 0; k < 2; k++) {
+        void *gradient = operand(call, sample->gradients + k);
+        lengths[k] = sample->isCube ? cubeTexelsSquared(e, module, operand(call, sample->coord), gradient, width) : flatTexelsSquared(e, gradient, width, height);
+        if (!lengths[k]) return NULL;
+    }
+    void *longer = cgSelect(e, cgCmp(e, kPredicateOGT, lengths[0], lengths[1]), lengths[0], lengths[1]);
+    void *log = cgFloatCall(e, module, "air.fast_log2.f32", longer), *lowest = operand(call, sample->gradients + 2);
+    if (!log) return NULL;
+    void *level = cgOp(e, kCubeFMul, log, cgF(e, 0.5));
+    return cgSelect(e, cgCmp(e, kPredicateOGT, lowest, level), lowest, level);
+}
+
+// (<up to the gradients>, dPdx, dPdy, float lowest, [i1 has offset, int2 offset,] i32) becomes
+// (<up to the gradients>, [i1 has offset, int2 offset,] i1 true, float level, float lowest, i32).
+static bool sampleAtSelectedLevel(void *module, void *call, const GradientSample *sample, CubeEmit *e) {
+    e->before = call;
+    void *level = selectedLevel(e, module, call, sample), *args[16];
+    if (!level) return false;
+    unsigned count = 0;
+    const unsigned lowest = sample->gradients + 2, access = numOperands(call) - 2;
+    for (unsigned k = 0; k < sample->gradients; k++) args[count++] = operand(call, k);
+    for (unsigned k = lowest + 1; k < access; k++) args[count++] = operand(call, k);
+    args[count++] = api.constantIntGet(e->i1, 1, false), args[count++] = level, args[count++] = cgF(e, 0), args[count++] = operand(call, access);
+    void *params[16];
+    for (unsigned k = 0; k < count; k++) params[k] = typeOf(args[k]);
+    void *type = api.functionTypeGet(typeOf(call), params, count, false);
+    void *function = api.getOrInsertFunction(module, sample->plainName, strlen(sample->plainName), type);
+    if (!function || subclassID(function) != kValueFunction) return false;
+    api.replaceAllUsesWith(call, cgCall(e, function, type, args, count));
+    api.eraseFromParent(call);
+    return true;
+}
+
+static unsigned gradientSamplesAtLevel(void *module) {
+    if (disabled("AMD_GRADIENT_FIX") || !api.getFloatTy || !api.getInt1Ty || !api.binaryCreate || !api.castCreate || !api.constantFP || !api.selectInit)
+        return 0;
+    static const char *const kForms[] = {
+        "air.sample_texture_cube_grad.v4f32", "air.sample_texture_cube_array_grad.v4f32", "air.sample_texture_cube_grad.v4f16",
+        "air.sample_texture_cube_array_grad.v4f16", "air.sample_texture_cube_grad.s.v4i32", "air.sample_texture_cube_array_grad.s.v4i32",
+        "air.sample_texture_cube_grad.u.v4i32", "air.sample_texture_cube_array_grad.u.v4i32", "air.sample_texture_cube_grad.s.v4i16",
+        "air.sample_texture_cube_array_grad.s.v4i16", "air.sample_texture_cube_grad.u.v4i16", "air.sample_texture_cube_array_grad.u.v4i16",
+        "air.sample_depth_cube_grad.f32", "air.sample_depth_cube_array_grad.f32", "air.sample_compare_depth_2d_grad.f32",
+        "air.sample_compare_depth_2d_array_grad.f32", "air.sample_compare_depth_cube_grad.f32", "air.sample_compare_depth_cube_array_grad.f32"};
+    unsigned rewritten = 0;
+    for (size_t k = 0; k < sizeof kForms / sizeof kForms[0]; k++) {
+        void *function = api.getFunction(module, kForms[k], strlen(kForms[k])), *next;
+        if (!function) continue;
+        const GradientSample sample = parsedGradientSample(kForms[k]);
+        const unsigned operands = sample.gradients + (sample.isCube ? 5 : 7);  // two gradients, the lowest level, [an offset,] access and the function
+        void *context = api.getContext(function);
+        CubeEmit e = {NULL, api.getFloatTy(context), api.getInt32Ty(context), api.getInt1Ty(context)};
+        for (void *use = firstUse(function); use; use = next) {
+            next = nextUse(use);
+            void *call = api.getUser(use);
+            if (isCall(call, function, operands)) rewritten += sampleAtSelectedLevel(module, call, &sample, &e);
+        }
+    }
+    return rewritten;
+}
+
+// Reads of integers from multisampled textures at 16-bit coordinates crashed libAMDIL902, which only has the forms with 32-bit ones (n87).
+static void *asWide(void *value, void *i16, void *i32, void *before) {
+    if (typeOf(value) == i16) return api.castCreate(kOpcodeZExt, value, i32, &kNoName, before);
+    return typeOf(value) == api.vectorTypeGet(i16, 2) ? api.castCreate(kOpcodeZExt, value, api.vectorTypeGet(i32, 2), &kNoName, before) : value;
+}
+static unsigned wideSampleCoordinates(void *module) {
+    if (disabled("AMD_SHORT_COORDINATE_FIX")) return 0;
+    static const char *const kTextures[] = {"2d_ms", "2d_ms_array"}, *const kTexels[] = {"s.v4i32", "u.v4i32", "s.v4i16", "u.v4i16"};
+    unsigned widened = 0;
+    for (size_t k = 0; k < 8; k++) {
+        char name[64], wideName[64];
+        snprintf(name, sizeof name, "air.read_texture_%s.i16.%s", kTextures[k / 4], kTexels[k % 4]);
+        snprintf(wideName, sizeof wideName, "air.read_texture_%s.%s", kTextures[k / 4], kTexels[k % 4]);
+        void *function = api.getFunction(module, name, strlen(name)), *next;
+        if (!function) continue;
+        void *context = api.getContext(function), *i16 = api.getInt16Ty(context), *i32 = api.getInt32Ty(context);
+        const unsigned count = k < 4 ? 4 : 5;  // texture, coordinates, [layer,] sample, access
+        for (void *use = firstUse(function); use; use = next) {
+            next = nextUse(use);
+            void *call = api.getUser(use), *args[5], *params[5];
+            if (!isCall(call, function, count + 1)) continue;
+            for (unsigned a = 0; a < count; a++) args[a] = asWide(operand(call, a), i16, i32, call), params[a] = typeOf(args[a]);
+            void *type = api.functionTypeGet(typeOf(call), params, count, false), *wide = api.getOrInsertFunction(module, wideName, strlen(wideName), type);
+            if (!wide || subclassID(wide) != kValueFunction) break;  // a declaration of another type
+            api.replaceAllUsesWith(call, createCall(wide, type, args, count, call));
+            api.eraseFromParent(call);
+            widened++;
+        }
+    }
+    return widened;
+}
+
+// Reads of depth2d_ms_array: libAMDIL902 takes the layer for the sample and reads layer 0 (a57). Read as a color texture, they're right. Depth has no
+// FMASK, and BronzeCompat's item 16 gives each such texture the descriptor that tells the color form so.
+static bool onlyReadForItsDepth(void *call, void *f32) {  // newer compilers return {float, i8}, with whether the texel is resident
+    for (void *use = firstUse(call); use && typeOf(call) != f32; use = nextUse(use))
+        if (!isInstruction(api.getUser(use), kOpcodeExtractValue) || typeOf(api.getUser(use)) != f32) return false;
+    return true;
+}
+static void replaceDepthOfRead(void *call, void *depth, void *f32) {
+    if (typeOf(call) == f32) api.replaceAllUsesWith(call, depth);
+    for (void *use = firstUse(call); use; use = firstUse(call)) {
+        void *member = api.getUser(use);
+        api.replaceAllUsesWith(member, depth);
+        api.eraseFromParent(member);
+    }
+    api.eraseFromParent(call);
+}
+static unsigned depthSamplesAsColor(void *module) {
+    if (disabled("AMD_DEPTH_SAMPLE_ARRAY_FIX") || !api.getFloatTy || !api.extractValueCreate) return 0;
+    static const char kColorName[] = "air.read_texture_2d_ms_array.v4f32", *const kNames[] = {"air.read_depth_2d_ms_array.f32", "air.read_depth_2d_ms_array.i16.f32"};
+    enum { kTexture, kCoordinates, kLayer, kSample, kAccess, kArguments, kDepthArguments };  // the depth form has one more, in front of the coordinates
+    unsigned changed = 0;
+    for (size_t n = 0; n < sizeof kNames / sizeof *kNames; n++) {
+        void *function = api.getFunction(module, kNames[n], strlen(kNames[n])), *next;
+        if (!function) continue;
+        void *context = api.getContext(function), *i16 = api.getInt16Ty(context), *i32 = api.getInt32Ty(context), *f32 = api.getFloatTy(context);
+        for (void *use = firstUse(function); use; use = next) {
+            next = nextUse(use);
+            void *call = api.getUser(use), *args[kArguments], *params[kArguments];
+            if (!isCall(call, function, kDepthArguments + 1) || typeID(typeOf(operand(call, kCoordinates + 1))) != kTypeVector || !onlyReadForItsDepth(call, f32)) continue;
+            for (unsigned a = 0; a < kArguments; a++) args[a] = asWide(operand(call, a == kTexture ? a : a + 1), i16, i32, call), params[a] = typeOf(args[a]);
+            void *color = api.getFunction(module, kColorName, sizeof kColorName - 1);  // there if the shader reads such a color texture, too
+            void *type = color ? elementType(typeOf(color)) : api.functionTypeGet(api.vectorTypeGet(f32, 4), params, kArguments, false);
+            if (!color) color = api.getOrInsertFunction(module, kColorName, sizeof kColorName - 1, type);
+            if (numContainedTypes(type) != kArguments + 1) return changed;
+            if (firstParameterType(type) != params[kTexture]) args[kTexture] = api.castCreate(kOpcodeBitCast, args[kTexture], firstParameterType(type), &kNoName, call);
+            void *texel = createCall(color, type, args, kArguments, call), *depth = api.userNew(96, 2);
+            const unsigned firstMember = 0;
+            if (typeID(returnType(type)) == kTypeStruct) texel = api.extractValueCreate(texel, (ArrayRef){(void **)&firstMember, 1}, &kNoName, call);
+            api.extractElement(depth, texel, api.constantIntGet(i32, 0, false), &kNoName, call);
+            replaceDepthOfRead(call, depth, f32);
+            changed++;
+        }
+    }
+    return changed;
+}
+
+// Quad groups in fragment functions (n81). The prefix sums and products also counted helper threads, or took them as 0. And the driver flattens a small
+// `if` that has a quad_broadcast_first or a quad_broadcast from a computed lane, so that threads that aren't in the `if` count as active; shuffles
+// from a computed lane don't have that. So both are worked out here, from shuffles and the mask of the active threads.
+enum { kFirstLaneOfMask = 0x12131210 };  // two bits for each mask of four lanes
+static void *quadShuffle(CubeEmit *e, void *module, const char *type, void *value, void *lane) {
+    char name[64];
+    snprintf(name, sizeof name, "air.quad_shuffle.%s", type);
+    return cgLibraryCall(e, module, name, typeOf(value), (void *[]){value, lane}, 2);
+}
+static void *quadActiveThreads(CubeEmit *e, void *module, void *i16) {
+    void *mask = cgLibraryCall(e, module, "air.quad_active_threads_mask", i16, NULL, 0);
+    return mask ? api.castCreate(kOpcodeZExt, mask, e->i32, &kNoName, e->before) : NULL;
+}
+static void *firstActiveLane(CubeEmit *e, void *active, void *i16) {
+    void *place = cgOp(e, kOpcodeShl, active, api.constantIntGet(e->i32, 1, false));
+    void *lane = cgOp(e, kOpcodeLShr, api.constantIntGet(e->i32, (unsigned)kFirstLaneOfMask, false), place);
+    return api.castCreate(kOpcodeTrunc, cgOp(e, kOpcodeAndBits, lane, api.constantIntGet(e->i32, 3, false)), i16, &kNoName, e->before);
+}
+static void *laneOfThread(CubeEmit *e, void *module) {
+    enum { kReadNone = 34 };
+    static const char kBitsBelowMyLane[] = "llvm.il.mbcnt.i64";  // llvm.il.get.lane.id has no instruction
+    void *all = api.constantIntGet(api.getInt64Ty(api.getContext(e->before)), ~0ull, false);
+    void *lane = cgLibraryCall(e, module, kBitsBelowMyLane, e->i32, &all, 1);
+    // Without the attribute instruction selection doesn't find it.
+    if (lane) api.addFunctionAttribute(api.getFunction(module, kBitsBelowMyLane, sizeof kBitsBelowMyLane - 1), ~0u, kReadNone);
+    return lane;
+}
+static void *quadPrefix(CubeEmit *e, void *module, const char *type, void *value, void *active, void *i16, bool product, bool inclusive) {
+    const bool isFloat = type[0] != 's' && type[0] != 'u';
+    const unsigned op = product ? isFloat ? kCubeFMul : kOpcodeMul2 : isFloat ? kOpcodeFAdd : kOpcodeAdd;
+    void *neutral = isFloat ? api.constantFP(typeOf(value), product) : api.constantIntGet(typeOf(value), product, false);
+    void *one = api.constantIntGet(e->i32, 1, false), *lane = laneOfThread(e, module);
+    if (!lane) return NULL;
+    void *place = cgOp(e, kOpcodeAndBits, lane, api.constantIntGet(e->i32, 3, false));
+    void *counted = cgOp(e, kOpcodeAndBits, active, cgOp(e, kOpcodeSub, cgOp(e, kOpcodeShl, one, place), one)), *result = inclusive ? value : neutral;
+    for (unsigned l = 0; l < 3; l++) {
+        void *theirs = quadShuffle(e, module, type, value, api.constantIntGet(i16, l, false));
+        if (!theirs) return NULL;
+        void *counts = api.castCreate(kOpcodeTrunc, cgOp(e, kOpcodeLShr, counted, api.constantIntGet(e->i32, l, false)), e->i1, &kNoName, e->before);
+        result = cgOp(e, op, result, cgSelect(e, counts, theirs, neutral));
+    }
+    return result;
+}
+static unsigned quadGroupsOfActiveThreads(void *module) {
+    if (disabled("AMD_QUAD_GROUP_FIX") || !api.getFloatTy || !api.getInt1Ty || !api.binaryCreate || !api.constantFP || !api.selectInit || !api.getName ||
+        !api.addFunctionAttribute)
+        return 0;
+    static const struct { const char *name; bool broadcast, first, product, inclusive; } kForms[] = {
+        {"air.quad_broadcast_first.", true, true, false, false},          {"air.quad_broadcast.", true, false, false, false},
+        {"air.quad_prefix_exclusive_sum.", false, false, false, false},   {"air.quad_prefix_inclusive_sum.", false, false, false, true},
+        {"air.quad_prefix_exclusive_product.", false, false, true, false}, {"air.quad_prefix_inclusive_product.", false, false, true, true},
+    };
+    unsigned rewritten = 0;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *node = nextNode(functions); node != functions; node = nextNode(node)) {
+        void *function = node - kFunctionNode, *next;
+        const StringRef name = api.getName(function);
+        for (size_t f = 0; f < sizeof kForms / sizeof kForms[0]; f++) {
+            const size_t length = strlen(kForms[f].name);
+            char type[32] = "";
+            if (name.size <= length || name.size - length >= sizeof type || strncmp(name.data, kForms[f].name, length)) continue;
+            memcpy(type, name.data + length, name.size - length);
+            void *context = api.getContext(function), *i16 = api.getInt16Ty(context);
+            CubeEmit e = {NULL, api.getFloatTy(context), api.getInt32Ty(context), api.getInt1Ty(context)};
+            const bool takesLane = kForms[f].broadcast && !kForms[f].first;
+            for (void *use = firstUse(function); use; use = next) {
+                next = nextUse(use);
+                void *call = e.before = api.getUser(use), *result = NULL;
+                if (!isCall(call, function, takesLane ? 3 : 2)) continue;
+                void *value = operand(call, 0);
+                if (takesLane) {
+                    if (subclassID(operand(call, 1)) == kValueConstantInt) continue;
+                    result = quadShuffle(&e, module, type, value, operand(call, 1));
+                } else {
+                    void *active = quadActiveThreads(&e, module, i16);
+                    if (!active) return rewritten;
+                    result = kForms[f].first ? quadShuffle(&e, module, type, value, firstActiveLane(&e, active, i16))
+                                             : quadPrefix(&e, module, type, value, active, i16, kForms[f].product, kForms[f].inclusive);
+                }
+                if (!result) return rewritten;
+                api.replaceAllUsesWith(call, result);
+                api.eraseFromParent(call);
+                rewritten++;
+            }
+            break;
+        }
+    }
+    return rewritten;
+}
+
+// Where both sides of an `if` ask the same of their SIMD group (which threads take part, their sum), LLVM moves one question before the `if`, where
+// all threads answer: LLVM 5 only looks whether two calls are the same (i112). A number on each call makes them differ.
+static bool asksTheGroup(void *function) {
+    const StringRef name = api.getName(function);
+    return name.size > 9 && (!strncmp(name.data, "air.simd_", 9) || !strncmp(name.data, "air.quad_", 9));
+}
+static unsigned groupCallsApart(void *module) {
+    if (disabled("AMD_GROUP_CALL_FIX") || !api.getName || !api.addCallAttribute) return 0;
+    enum { kCallAttributes = 56 };
+    static const char kKind[] = "asked-here";
+    unsigned numbered = 0;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *node = nextNode(functions); node != functions; node = nextNode(node)) {
+        void *function = node - kFunctionNode;
+        if (!asksTheGroup(function)) continue;
+        for (void *use = firstUse(function); use; use = nextUse(use)) {
+            char *call = api.getUser(use), number[16];
+            if (hungOffUses(call) || subclassID(call) != kValueInstruction + kOpcodeCall || operand(call, numOperands(call) - 1) != function) continue;
+            const int length = snprintf(number, sizeof number, "%u", ++numbered);
+            void **attributes = (void **)(call + kCallAttributes);
+            *attributes = api.addCallAttribute(attributes, api.getContext(call), ~0u, (StringRef){kKind, sizeof kKind - 1}, (StringRef){number, (size_t)length});
+        }
+    }
+    return numbered;
+}
+
+// libAMDIL902 answers simd_is_helper_thread() and quad_is_helper_thread() with the thread's bit in the mask of the active ones, which helpers
+// aren't in: the wrong way round (i94).
+static unsigned helperThreadsTurnedRound(void *module) {
+    if (disabled("AMD_HELPER_THREAD_FIX") || !api.getInt1Ty || !api.binaryCreate) return 0;
+    static const char *const kNames[] = {"air.simd_is_helper_thread", "air.quad_is_helper_thread"};
+    unsigned turned = 0;
+    for (size_t k = 0; k < sizeof kNames / sizeof kNames[0]; k++) {
+        void *function = api.getFunction(module, kNames[k], strlen(kNames[k]));
+        if (!function) continue;
+        void *i1 = api.getInt1Ty(api.getContext(function)), *type = api.functionTypeGet(i1, NULL, 0, false), *found[256];
+        for (void **call = calls(function, found, sizeof found / sizeof found[0]); call < found + sizeof found / sizeof found[0] && *call; call++) {
+            if (!isCall(*call, function, 1) || typeOf(*call) != i1) continue;
+            void *isActive = createCall(function, type, NULL, 0, *call);
+            api.replaceAllUsesWith(*call, api.binaryCreate(kOpcodeXor, isActive, api.constantIntGet(i1, 1, false), &kNoName, *call));
+            api.eraseFromParent(*call);
+            turned++;
+        }
+    }
+    return turned;
 }
 
 // Float atomics (MSL 3.0 atomic_float) are a Mac2 feature this GPU claims, but libAMDIL902 has no float forms and stops
@@ -1199,7 +1698,7 @@ static unsigned loadThreadgroupBoolsAsBytes(void *module) {
 // libAMDIL902's air.unpack.snorm2x16 / unorm2x16 are up to 6 / 2 ulp off; GLSL ES 3.0 allows 1 (a12). Each call
 // becomes the specification's arithmetic: each half extended, converted and multiplied by 1 / 32767 (1 / 65535), the
 // signed one clamped by raising -32768 to -32767 first. The 4x8 forms are within 1 ulp already.
-enum { kOpcodeFMul = 16, kOpcodeShl = 23, kOpcodeLShr = 24, kOpcodeAShr = 25, kOpcodeAnd = 26, kOpcodeSIToFP = 42 };
+enum { kOpcodeFMul = 16, kOpcodeAShr = 25, kOpcodeAnd = 26, kOpcodeSIToFP = 42 };
 static unsigned exactUnpackNorm(void *module) {
     if (disabled("AMD_UNPACK_FIX") || !api.getFloatTy || !api.binaryCreate || !api.constantFP) return 0;
     static const struct { const char *name; unsigned fields, bits; bool isSigned; } kForms[] = {
@@ -1256,11 +1755,10 @@ static unsigned exactUnpackNorm(void *module) {
 // too, as ANGLE writes them) each variable-index store becomes one conditional store per element,
 // `p[k] = i == k ? v : p[k]`, and each variable-index load a chain of selects (left indexed, SC merged them across the
 // constant-index stores). A select between element pointers counts as a variable index. Read-only arrays stay.
-enum { kOpcodeStore = 31, kMaxArrayLength = 32, kMaxIndexed = 64, kAllocaAllocatedType = 0x38, kGEPSourceType = 0x38 };
+enum { kMaxArrayLength = 32, kMaxIndexed = 64, kAllocaAllocatedType = 0x38, kGEPSourceType = 0x38 };
 typedef struct { void *access, *array; } IndexedAccess;
 
 static bool isAllocaInstruction(void *v) { return isInstruction(v, kOpcodeAlloca); }
-static unsigned numContainedTypes(void *type) { return *(unsigned *)((char *)type + 12); }  // Type::NumContainedTys
 
 // The [N x T] an array alloca holds: its own type, or the one field of a struct around it (metal::array; *wrapped).
 static void *privateArrayType(void *alloca, bool *wrapped) {
@@ -1325,6 +1823,37 @@ static void *storedArrayElement(void *pointer, void *i64, void **index, int *con
     return NULL;
 }
 
+// libAMDIL902 follows each 64-bit number to all its uses, since it could be an address, along every path again: 8 stores and 32 loads at variable indexes
+// of a `ulong t[20]`, each with the 20 accesses below, kept it busy forever (a46). Numbers in pairs of words it leaves alone.
+typedef struct { void *type, *slotType; } SlotAccess;  // slotType: NULL if the elements are read and written as what they are
+static bool makesPointersOfNumbers(char *function) {
+    char *blocks = function + kFunctionBlocks;
+    for (char *bn = nextNode(blocks); bn != blocks; bn = nextNode(bn)) {
+        char *insts = bn - kBlockNode + kBlockInstructions;
+        for (char *in = nextNode(insts); in != insts; in = nextNode(in)) if (isInstruction(in - kInstructionNode, kOpcodeIntToPtr)) return true;
+    }
+    return false;
+}
+static SlotAccess slotAccessFor(void *element, void *context, bool keepsNumbersWhole) {
+    if (element != api.getInt64Ty(context) || keepsNumbersWhole || !api.vectorTypeGet || !api.castCreate) return (SlotAccess){element, NULL};
+    void *pair = api.vectorTypeGet(api.getInt32Ty(context), 2);
+    return (SlotAccess){pair, api.pointerTypeGet(pair, 0)};
+}
+static void *as(void *type, void *value, void *before) {
+    return type && typeOf(value) != type ? api.castCreate(kOpcodeBitCast, value, type, &kNoName, before) : value;
+}
+
+static void *wideLane(void *vector, void *index, void *before);
+static void *elementRead(void *value, void *element, void *before) {  // put together from its words: cast back whole, `& 255` of it crashed libAMDIL902
+    enum { kLow, kHigh, kWordBits = 32 };
+    if (typeOf(value) == element) return value;
+    void *i32 = api.getInt32Ty(api.getContext(before));
+    void *low = api.castCreate(kOpcodeZExt, wideLane(value, api.constantIntGet(i32, kLow, false), before), element, &kNoName, before);
+    void *high = api.castCreate(kOpcodeZExt, wideLane(value, api.constantIntGet(i32, kHigh, false), before), element, &kNoName, before);
+    void *raised = api.binaryCreate(kOpcodeShl, high, api.constantIntGet(element, kWordBits, false), &kNoName, before);
+    return api.binaryCreate(kOpcodeOr, raised, low, &kNoName, before);
+}
+
 static unsigned privateArrayIndexedStores(void *module) {
     if (disabled("AMD_PRIVATE_STORE_FIX") || !api.gepCreate || !api.selectInit) return 0;
     unsigned rewritten = 0;
@@ -1333,7 +1862,7 @@ static unsigned privateArrayIndexedStores(void *module) {
         char *function = fn - kFunctionNode, *blocks = function + kFunctionBlocks;
         if (*(void **)(function + kFunctionParent) != module) return rewritten;  // layout mismatch: leave the module alone
         if (nextNode(blocks) == blocks) continue;
-        void *i64 = api.getInt64Ty(api.getContext(function));
+        void *context = api.getContext(function), *i64 = api.getInt64Ty(context);
         IndexedAccess stores[kMaxIndexed], loads[kMaxIndexed];
         unsigned numStores = 0, numLoads = 0;
         for (char *bn = nextNode(blocks); bn != blocks; bn = nextNode(bn)) {
@@ -1353,6 +1882,7 @@ static unsigned privateArrayIndexedStores(void *module) {
                 if (load && numLoads < kMaxIndexed) loads[numLoads++] = (IndexedAccess){inst, array};
             }
         }
+        const bool keepsNumbersWhole = makesPointersOfNumbers(function);
         // The arrays written at a variable index: all their variable-index accesses become constant-index ones.
         void *arrays[kMaxIndexed];
         unsigned numArrays = 0;
@@ -1370,10 +1900,12 @@ static unsigned privateArrayIndexedStores(void *module) {
             storedArrayElement(operand(store, 1), i64, &index, &constant, store);  // builds the select of indexes if needed
             if (!index) continue;
             void *indexType = typeOf(index);
+            const SlotAccess access = slotAccessFor(element, context, keepsNumbersWhole);
+            value = as(access.type, value, store);
             for (unsigned k = 0; k < arrayLength(type); k++) {  // p[k] = i == k ? v : p[k]
-                void *slot = privateArraySlot(array, indexType, k, store);
+                void *slot = as(access.slotType, privateArraySlot(array, indexType, k, store), store);
                 char *old = api.userNew(96, 1);
-                api.loadInst(old, element, slot, &kNoName, false, store);
+                api.loadInst(old, access.type, slot, &kNoName, false, store);
                 void *hit = api.cmpCreate(kOpcodeICmp, kPredicateEQ, index, api.constantIntGet(indexType, k, false), &kNoName, store);
                 char *merged = api.userNew(96, 3);
                 api.selectInit(merged, hit, value, old, &kNoName, store);
@@ -1396,10 +1928,11 @@ static unsigned privateArrayIndexedStores(void *module) {
             storedArrayElement(operand(load, 0), i64, &index, &constant, load);
             if (!index) continue;
             void *indexType = typeOf(index), *value = NULL;
+            const SlotAccess access = slotAccessFor(element, context, keepsNumbersWhole);
             for (unsigned k = 0; k < arrayLength(type); k++) {  // v = p[0]; v = i == k ? p[k] : v
-                void *slot = privateArraySlot(array, indexType, k, load);
+                void *slot = as(access.slotType, privateArraySlot(array, indexType, k, load), load);
                 char *read = api.userNew(96, 1);
-                api.loadInst(read, element, slot, &kNoName, false, load);
+                api.loadInst(read, access.type, slot, &kNoName, false, load);
                 if (!value) {
                     value = read;
                     continue;
@@ -1409,7 +1942,7 @@ static unsigned privateArrayIndexedStores(void *module) {
                 api.selectInit(merged, hit, read, value, &kNoName, load);
                 value = merged;
             }
-            api.replaceAllUsesWith(load, value);
+            api.replaceAllUsesWith(load, elementRead(value, element, load));
             api.eraseFromParent(load);
             rewritten++;
         }
@@ -1420,7 +1953,7 @@ static unsigned privateArrayIndexedStores(void *module) {
 // SC lowers usub_sat / uadd_sat whose second operand it knows is 0 to a float clamp, `v_max_f32 x, x clamp` (a14).
 // Every air.add_sat.u / sub_sat.u call becomes arithmetic with nothing for SC to fold:
 //   add_sat(a, b) = a + b < a ? ~0 : a + b        sub_sat(a, b) = a < b ? 0 : a - b
-enum { kOpcodeAdd = 11, kOpcodeSub = 13, kPredicateULT = 36, kTypeInteger = 11, kTypeVector = 16 };
+enum { kPredicateULT = 36, kTypeInteger = 11 };
 static unsigned plainSaturatingAddSub(void *module) {
     if (disabled("AMD_SATURATE_FIX") || !api.binaryCreate || !api.selectInit || !api.splat) return 0;
     static const char *const kOps[] = {"add", "sub"}, *const kTypes[] = {"i8", "i16", "i32", "i64"}, *const kWidths[] = {"", "v2", "v3", "v4"};
@@ -1456,11 +1989,117 @@ static unsigned plainSaturatingAddSub(void *module) {
     return rewritten;
 }
 
+// SC widens a signed 8- or 16-bit add_sat / sub_sat to 64 bits with zeros above bit 31: long(addsat(char(-28), char(0))) came out
+// 0xffffffe4 (i108). The sum is made without it, and where it overflows the limit on a's side is taken, SMAX ^ (a >> (width - 1)).
+enum { kPredicateSLT = 40 };
+static unsigned plainSignedSaturation(void *module) {
+    if (disabled("AMD_SIGNED_SATURATE_FIX") || !api.binaryCreate || !api.selectInit || !api.splat) return 0;
+    static const char *const kOps[] = {"add", "sub"}, *const kWidths[] = {"", "v2", "v3", "v4"};
+    unsigned rewritten = 0;
+    for (int subtracts = 0; subtracts < 2; subtracts++)
+        for (int w = 0; w < 4; w++)
+            for (unsigned bits = 8; bits <= 16; bits += 8) {
+                char name[48];
+                snprintf(name, sizeof name, "air.%s_sat.s.%si%u", kOps[subtracts], kWidths[w], bits);
+                void *function = api.getFunction(module, name, strlen(name));
+                if (!function) continue;
+                for (void *use = firstUse(function); use;) {
+                    void *call = api.getUser(use);
+                    use = nextUse(use);
+                    if (!isCall(call, function, 3)) continue;
+                    void *a = operand(call, 0), *b = operand(call, 1), *type = typeOf(a);
+                    if (typeOf(b) != type || typeOf(call) != type) continue;
+                    bool vector = typeID(type) == kTypeVector;
+                    void *element = vector ? elementType(type) : type;
+                    if (typeID(element) != kTypeInteger) continue;
+                    unsigned lanes = vector ? (unsigned)arrayLength(type) : 1;
+                    void *zero = api.constantIntGet(element, 0, false), *highest = api.constantIntGet(element, (1ull << (bits - 1)) - 1, false),
+                         *signBit = api.constantIntGet(element, bits - 1, false);
+                    if (vector) zero = api.splat(lanes, zero), highest = api.splat(lanes, highest), signBit = api.splat(lanes, signBit);
+                    void *plain = api.binaryCreate(subtracts ? kOpcodeSub : kOpcodeAdd, a, b, &kNoName, call);
+                    // An overflow: the result's sign isn't a's, though b pulls the other way (a sum of equal signs, a difference of unequal ones)
+                    void *changed = api.binaryCreate(kOpcodeXor, a, plain, &kNoName, call);
+                    void *other = api.binaryCreate(kOpcodeXor, b, subtracts ? a : plain, &kNoName, call);
+                    void *overflow = api.cmpCreate(kOpcodeICmp, kPredicateSLT, api.binaryCreate(kOpcodeAnd, changed, other, &kNoName, call), zero, &kNoName, call);
+                    void *limit = api.binaryCreate(kOpcodeXor, api.binaryCreate(kOpcodeAShr, a, signBit, &kNoName, call), highest, &kNoName, call);
+                    char *result = api.userNew(96, 3);
+                    api.selectInit(result, overflow, limit, plain, &kNoName, call);
+                    api.replaceAllUsesWith(call, result);
+                    api.eraseFromParent(call);
+                    rewritten++;
+                }
+            }
+    return rewritten;
+}
+
+// The library's pack_float_to_snorm10a2 and its half version put a negative value's sign bits over the fields above it (i111). Each field
+// is packed on its own, and only its bits are kept.
+static unsigned packSignedFields(void *module) {
+    if (disabled("AMD_SNORM_PACK_FIX") || !api.binaryCreate || !api.constantFP || !api.splat) return 0;
+    static const char *const kNames[] = {"air.pack.snorm.rgb10a2.v4f32", "air.pack.snorm.rgb10a2.v4f16"};
+    static const uint32_t kFieldBits[4] = {0x3ff, 0x3ffu << 10, 0x3ffu << 20, 3u << 30};
+    enum { kMaxPacks = 256, kCombine = 27 };
+    unsigned rewritten = 0;
+    for (int n = 0; n < 2; n++) {
+        void *function = api.getFunction(module, kNames[n], strlen(kNames[n])), *packs[kMaxPacks];
+        if (!function) continue;
+        calls(function, packs, kMaxPacks);  // all of them first: the new calls use the function too
+        for (int i = 0; i < kMaxPacks && packs[i]; i++) {
+            void *call = packs[i];
+            if (!isCall(call, function, 2)) continue;
+            void *colour = operand(call, 0), *type = typeOf(colour), *packed = typeOf(call), *functionType = api.functionTypeGet(packed, &type, 1, false);
+            void *nothing = api.splat(4, api.constantFP(elementType(type), 0)), *result = NULL;
+            for (int k = 0; k < 4; k++) {
+                void *index = api.constantIntGet(packed, k, false);
+                char *channel = api.userNew(96, 2), *alone = api.userNew(96, 3);
+                api.extractElement(channel, colour, index, &kNoName, call);
+                api.insertElement(alone, nothing, channel, index, &kNoName, call);
+                void *argument = alone;
+                void *field = api.binaryCreate(kOpcodeAnd, createCall(function, functionType, &argument, 1, call),
+                                               api.constantIntGet(packed, kFieldBits[k], false), &kNoName, call);
+                result = result ? api.binaryCreate(kCombine, result, field, &kNoName, call) : field;
+            }
+            api.replaceAllUsesWith(call, result);
+            api.eraseFromParent(call);
+            rewritten++;
+        }
+    }
+    return rewritten;
+}
+
+// libAMDIL902 computes the tanh of a half in a way that overflows from |x| = 44 on: NaN instead of 1 (a41). In halves tanh is 1
+// from 5 on, so the argument is kept within a limit well between the two.
+static const double kTanhLimit = 10;
+static void *keptWithin(double limit, void *value, void *before) {  // vectors lane by lane; NaN stays NaN
+    void *type = typeOf(value), *most = api.constantFP(type, limit), *least = api.constantFP(type, -limit);
+    char *notAbove = api.userNew(96, 3), *notBelow = api.userNew(96, 3);
+    api.selectInit(notAbove, api.cmpCreate(kOpcodeFCmp, kPredicateOGT, value, most, &kNoName, before), most, value, &kNoName, before);
+    api.selectInit(notBelow, api.cmpCreate(kOpcodeFCmp, kPredicateOLT, notAbove, least, &kNoName, before), least, notAbove, &kNoName, before);
+    return notBelow;
+}
+static unsigned halfTanhsInRange(void *module) {
+    if (disabled("AMD_HALF_TANH_FIX") || !api.constantFP || !api.selectInit) return 0;
+    static const char *const kNames[] = {"air.tanh.f16", "air.tanh.v2f16", "air.tanh.v3f16", "air.tanh.v4f16"};
+    unsigned rewritten = 0;
+    for (int n = 0; n < 4; n++) {
+        void *function = api.getFunction(module, kNames[n], strlen(kNames[n]));
+        if (!function) continue;
+        for (void *use = firstUse(function); use;) {
+            void *call = api.getUser(use);
+            use = nextUse(use);
+            if (!isCall(call, function, 2)) continue;
+            void *argument = operand(call, 0);
+            api.replaceUsesOfWith(call, argument, keptWithin(kTanhLimit, argument, call));
+            rewritten++;
+        }
+    }
+    return rewritten;
+}
+
 // SC folds bitalign by a multiple of 8 the wrong way when it knows both operands: rotate(37u, 24u) came out 0x2500
 // (a14). air.rotate becomes (x << m) | (x >> ((width - m) & (width - 1))), m = n & (width - 1). Rotates that can't meet
 // the bug stay calls (of 0 or ~0, or by a constant that isn't a nonzero multiple of 8): as shifts folded to constants
 // they could leave an i64 setcc that no select pattern takes.
-enum { kOpcodeOr = 27 };
 static bool constantIntValue(void *v, uint64_t *value);
 static unsigned rotatesAsShifts(void *module) {
     if (disabled("AMD_ROTATE_FIX") || !api.binaryCreate || !api.splat) return 0;
@@ -1508,7 +2147,7 @@ static unsigned rotatesAsShifts(void *module) {
 // against 0; `((x & 1) & y) != 0`; masks from a loop counter, which become one bit once a loop is unrolled (as two
 // 16-bit halves); phis of such ands; 8- and 16-bit single-bit ands (zero-extended); switches on low bits
 // (`extract_bits(x, 0, w)`); and a single bit compared with a bool. The constant mask may be either operand.
-enum { kValueConstantInt = 18, kOpcodeICmpPredicateMask = 0x3f };
+enum { kOpcodeICmpPredicateMask = 0x3f };
 static bool containsCounter(void *v, int depth);  // below, with the opcodes it needs
 static bool singleBitPhi(void *v, void *i32, unsigned *bit);
 static void *narrowSingleBit(void *masked, void *i32, void *extract, void *extractType, void *before);
@@ -1756,13 +2395,13 @@ static unsigned bitcastLaneExtracts(void *module) {
 // depend on them came out wrong (a16). Each udiv / urem / sdiv / srem / lshr / ashr and comparison on i8 / i16 scalars
 // and 2- to 4-lane vectors is done in i32: constants extended, other operands through air.extract_bits (which the
 // optimizer can't narrow back), the result truncated.
-enum { kOpcodeUDiv = 17, kOpcodeSDiv = 18, kOpcodeURem = 20, kOpcodeSRem = 21, kOpcodeTrunc = 36, kPredicateUGT = 34,
+enum { kOpcodeUDiv = 17, kOpcodeSDiv = 18, kOpcodeURem = 20, kOpcodeSRem = 21, kPredicateUGT = 34,
        kPredicateULE = 37, kPredicateSGT = 38, kPredicateSLE = 41 };
 // A narrow (i8 / i16) value the back end holds exactly, nothing above its width: constants below the top bit,
 // arguments, loads (not from private arrays), lanes of such vectors, zext, nuw add / mul / shl, lshr / udiv / urem of
 // an exact value, and / or / xor of exact values (and: either), phis and selects of exact values. Those compare and
 // divide right natively; rewriting them anyway hid loop trip counts (Apple's MPS kernels came out wrong and slower).
-enum { kOpcodeExtractElementValue = 59, kOpcodePHI = 53, kOpcodeOr2 = 27, kOpcodeXor2 = 28, kOpcodeMul2 = 15 };
+enum { kOpcodeExtractElementValue = 59, kOpcodeOr2 = 27, kOpcodeXor2 = 28 };
 static void *anyOperand(void *user, unsigned i) {  // fixed or hung-off (phi) operands
     if (!hungOffUses(user)) return operand(user, i);
     char *uses = *(char **)((char *)user - sizeof(void *));
@@ -2010,9 +2649,138 @@ static unsigned narrowUnsignedConstants(void *module) {
     return rewritten;
 }
 
+// libAMDIL902 crashes on a lane of a 64-bit vector whose number is only known at run time (`wide[i] = x`, and `x = wide[i]` for a vector that
+// isn't read from a buffer just then). Each lane is compared with the number instead. (a43, i122, i127)
+enum { kOpcodeInsertElement = 60, kMostWideLanes = 4 };
+static unsigned pointerAddressSpace(void *pointerType);
+static bool isReadFromBuffer(void *v) {
+    enum { kDevice = 1, kConstant = 2 };
+    const unsigned space = isInstruction(v, kOpcodeLoad) ? pointerAddressSpace(typeOf(operand(v, 0))) : 0;
+    return space == kDevice || space == kConstant;
+}
+static bool pickedAtRunTime(void *inst) {
+    const bool puts = isInstruction(inst, kOpcodeInsertElement);
+    uint64_t constant;
+    if ((!puts && !isInstruction(inst, kOpcodeExtractElement)) || hungOffUses(inst) || numOperands(inst) != (puts ? 3 : 2)) return false;
+    void *vector = operand(inst, 0), *lane = elementType(typeOf(vector));
+    return typeID(lane) == kTypeInteger && intBits(lane) == 64 && arrayLength(typeOf(vector)) <= kMostWideLanes &&
+           !constantIntValue(operand(inst, puts ? 2 : 1), &constant) && (puts || !isReadFromBuffer(vector));
+}
+static void *wideLane(void *vector, void *index, void *before) {
+    void *lane = api.userNew(96, 2);
+    api.extractElement(lane, vector, index, &kNoName, before);
+    return lane;
+}
+static void *eitherOf(void *condition, void *yes, void *no, void *before) {
+    void *select = api.userNew(96, 3);
+    api.selectInit(select, condition, yes, no, &kNoName, before);
+    return select;
+}
+static unsigned wideLanesByIndex(void *module) {
+    if (disabled("AMD_WIDE_LANE_FIX") || !api.cmpCreate || !api.extractElement || !api.insertElement || !api.selectInit || !api.userNew) return 0;
+    enum { kMax = 256 };
+    void *found[kMax];
+    unsigned count = 0;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *fn = nextNode(functions); fn != functions; fn = nextNode(fn)) {
+        char *function = fn - kFunctionNode, *blocks = function + kFunctionBlocks;
+        if (*(void **)(function + kFunctionParent) != module) return 0;  // layout mismatch: leave the module alone
+        for (char *bn = nextNode(blocks); bn != blocks; bn = nextNode(bn)) {
+            char *block = bn - kBlockNode, *insts = block + kBlockInstructions;
+            if (*(void **)(block + kBlockParent) != function) return 0;
+            for (char *in = nextNode(insts); in != insts; in = nextNode(in)) {
+                char *inst = in - kInstructionNode;
+                if (*(void **)(inst + kInstructionParent) != block) return 0;
+                if (count < kMax && pickedAtRunTime(inst)) found[count++] = inst;
+            }
+        }
+    }
+    for (unsigned c = 0; c < count; c++) {
+        void *inst = found[c], *vector = operand(inst, 0);
+        const bool puts = isInstruction(inst, kOpcodeInsertElement);
+        void *picked = operand(inst, puts ? 2 : 1), *i32 = api.getInt32Ty(api.getContext(inst)), *result = puts ? vector : NULL;
+        for (unsigned k = 0; k < arrayLength(typeOf(vector)); k++) {
+            void *index = api.constantIntGet(i32, k, false), *lane = wideLane(vector, index, inst);
+            void *isPicked = api.cmpCreate(kOpcodeICmp, kPredicateEQ, picked, api.constantIntGet(typeOf(picked), k, false), &kNoName, inst);
+            if (puts) {
+                void *merged = api.userNew(96, 3);
+                api.insertElement(merged, result, eitherOf(isPicked, operand(inst, 1), lane, inst), index, &kNoName, inst);
+                result = merged;
+            } else {
+                result = result ? eitherOf(isPicked, lane, result, inst) : lane;
+            }
+        }
+        api.replaceAllUsesWith(inst, result);
+        api.eraseFromParent(inst);
+    }
+    return count;
+}
+
+// libAMDIL902 makes a char or short 64 bits wide without its sign, and keeps only 8 bits of a short, when it came out of a 32-bit number (a45). Such a
+// number, also when it is written as a shift up and down again, is extended to 32 bits, and the upper half is made of copies of its sign.
+// The same goes for the lower half of a 64-bit number (`long(int(z)) - y`).
+enum { kOpcodeWidenSign = 38, kNarrowByte = 8, kNarrowHalfword = 16, kWordBits = 32 };
+static bool shiftedByConstant(void *v, unsigned opcode, uint64_t *by) {
+    return isInstruction(v, opcode) && !hungOffUses(v) && numOperands(v) == 2 && constantIntValue(operand(v, 1), by);
+}
+static void *laneOrSelf(void *type) { return typeID(type) == kTypeVector ? elementType(type) : type; }
+static bool losesItsSign(void *source, unsigned bits) {
+    if (bits == kNarrowByte || bits == kNarrowHalfword) return true;
+    enum { kOpcodeProduct = 15 };  // LLVM makes a 64-bit one 32 bits wide if only its lower half is used
+    return bits == kWordBits && (intBits(laneOrSelf(typeOf(source))) == 64 || isInstruction(source, kOpcodeTrunc) || isInstruction(source, kOpcodeProduct));
+}
+static void *narrowSignedSource(void *inst, unsigned *bits) {  // what `inst` extends from its lowest *bits bits to 64, or NULL
+    void *lane = laneOrSelf(typeOf(inst));
+    if (typeID(lane) != kTypeInteger || intBits(lane) != 64) return NULL;
+    if (isInstruction(inst, kOpcodeWidenSign) && !hungOffUses(inst) && numOperands(inst) == 1) {
+        *bits = intBits(laneOrSelf(typeOf(operand(inst, 0))));
+        return losesItsSign(operand(inst, 0), *bits) ? operand(inst, 0) : NULL;
+    }
+    uint64_t down, up;
+    if (!shiftedByConstant(inst, kOpcodeAShr, &down) || !shiftedByConstant(operand(inst, 0), kOpcodeShl, &up) || down != up) return NULL;
+    *bits = (unsigned)(64 - down);
+    return losesItsSign(operand(operand(inst, 0), 0), *bits) ? operand(operand(inst, 0), 0) : NULL;
+}
+static void *sameInEveryLane(void *type, uint64_t value) {
+    void *constant = api.constantIntGet(laneOrSelf(type), value, false);
+    return typeID(type) == kTypeVector ? api.splat((unsigned)arrayLength(type), constant) : constant;
+}
+static unsigned signsOfWidenedNumbers(void *module) {
+    if (disabled("AMD_WIDE_SIGN_FIX") || !api.binaryCreate || !api.castCreate || !api.splat || !api.vectorTypeGet || !api.getInt8Ty) return 0;
+    enum { kMax = 1024 };
+    void *found[kMax];
+    unsigned count = 0, bits;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *fn = nextNode(functions); fn != functions; fn = nextNode(fn)) {
+        char *function = fn - kFunctionNode, *blocks = function + kFunctionBlocks;
+        if (*(void **)(function + kFunctionParent) != module) return 0;  // layout mismatch: leave the module alone
+        for (char *bn = nextNode(blocks); bn != blocks; bn = nextNode(bn)) {
+            char *block = bn - kBlockNode, *insts = block + kBlockInstructions;
+            if (*(void **)(block + kBlockParent) != function) return 0;
+            for (char *in = nextNode(insts); in != insts; in = nextNode(in)) {
+                char *inst = in - kInstructionNode;
+                if (*(void **)(inst + kInstructionParent) != block) return 0;
+                if (count < kMax && narrowSignedSource(inst, &bits)) found[count++] = inst;
+            }
+        }
+    }
+    for (unsigned c = 0; c < count; c++) {
+        void *inst = found[c], *wide = typeOf(inst), *source = narrowSignedSource(inst, &bits), *context = api.getContext(inst);
+        void *word = api.getInt32Ty(context), *narrow = bits == kNarrowByte ? api.getInt8Ty(context) : bits == kNarrowHalfword ? api.getInt16Ty(context) : word;
+        if (typeID(wide) == kTypeVector) narrow = api.vectorTypeGet(narrow, (unsigned)arrayLength(wide)), word = api.vectorTypeGet(word, (unsigned)arrayLength(wide));
+        if (typeOf(source) != narrow) source = api.castCreate(kOpcodeTrunc, source, narrow, &kNoName, inst);
+        void *low = narrow == word ? source : api.castCreate(kOpcodeWidenSign, source, word, &kNoName, inst);
+        void *high = api.binaryCreate(kOpcodeAShr, low, sameInEveryLane(word, kWordBits - 1), &kNoName, inst);
+        void *upper = api.binaryCreate(kOpcodeShl, api.castCreate(kOpcodeZExt, high, wide, &kNoName, inst), sameInEveryLane(wide, kWordBits), &kNoName, inst);
+        api.replaceAllUsesWith(inst, api.binaryCreate(kOpcodeOrBits, upper, api.castCreate(kOpcodeZExt, low, wide, &kNoName, inst), &kNoName, inst));
+        api.eraseFromParent(inst);
+    }
+    return count;
+}
+
 // libAMDIL902's setcc on i64 operands has an i64 result, which no select or brcond pattern takes ("Cannot select")
 // when the result is sign-extended or branched on (a20). Every i64 comparison is done on the 32-bit halves.
-enum { kWideXor = 28, kPredicateUGE = 35, kPredicateSGE = 39, kPredicateSLT = 40 };
+enum { kWideXor = 28, kPredicateUGE = 35, kPredicateSGE = 39 };
 static unsigned wideCompares(void *module) {
     if (disabled("AMD_WIDE_COMPARE_FIX") || !api.binaryCreate || !api.castCreate || !api.getInt64Ty) return 0;
     enum { kMax = 512 };
@@ -2069,7 +2837,7 @@ static unsigned wideCompares(void *module) {
 // whose i64 result no brcond pattern takes ("Cannot select: brcond (i64 setcc ...)") (a21). The DAG is built per
 // block, so in code with 64-bit integers every conditional branch tests `extract_bits(zext c, 0, 1) != 0` and 32-bit
 // switch values go through extract_bits, which the combiner doesn't look into.
-enum { kOpcodeBr = 2, kOpcodeSwitch = 3, kOpcodeSExtWide = 38, kOpcodeInsertElement = 60 };
+enum { kOpcodeBr = 2, kOpcodeSwitch = 3, kOpcodeSExtWide = 38 };
 static bool maskedSwitch(void *term, void *i32, void **x, unsigned *bits) {  // singleBitTests: switch (x & (2^w - 1))
     if (!isInstruction(term, kOpcodeSwitch) || !hungOffUses(term)) return false;
     void *cond = anyOperand(term, 0), *a = cond;
@@ -2388,10 +3156,20 @@ static bool usesValue(void *v, void *target, int depth) {  // target somewhere i
     for (unsigned i = 0; i < numOperands(v); i++) if (usesValue(operand(v, i), target, depth + 1)) return true;
     return false;
 }
+static bool canKeepRolled(void) {
+    return api.mdStringGet && api.mdTupleGet && api.mdTupleGetDistinct && api.mdReplaceOperandWith && api.setMetadataNamed && api.getContext;
+}
+static bool keepRolled(void *context, void **lastBranches, unsigned count) {  // the branches back to the loop's start
+    void *disable = api.mdStringGet(context, "llvm.loop.unroll.disable", strlen("llvm.loop.unroll.disable"));
+    void *operands[2] = {NULL, api.mdTupleGet(context, &disable, 1)};
+    void *id = api.mdTupleGetDistinct(context, operands, 2);  // a loop ID names itself first
+    if (!id) return false;
+    api.mdReplaceOperandWith(id, 0, id);
+    for (unsigned i = 0; i < count; i++) api.setMetadataNamed(lastBranches[i], "llvm.loop", strlen("llvm.loop"), id);
+    return true;
+}
 static unsigned rolledOuterLoops(void *module) {
-    if (disabled("AMD_DIVERGENT_LOOP_FIX") || !api.mdStringGet || !api.mdTupleGet || !api.mdTupleGetDistinct ||
-        !api.mdReplaceOperandWith || !api.setMetadataNamed || !api.getContext)
-        return 0;
+    if (disabled("AMD_DIVERGENT_LOOP_FIX") || !canKeepRolled()) return 0;
     unsigned marked = 0;
     char *functions = (char *)module + kModuleFunctions;
     for (char *fn = nextNode(functions); fn != functions; fn = nextNode(fn)) {
@@ -2459,14 +3237,7 @@ static unsigned rolledOuterLoops(void *module) {
         void *context = api.getContext(function);
         for (unsigned l = 0; l < nloops; l++) {
             if (!loops[l].mark) continue;
-            void *disable = api.mdStringGet(context, "llvm.loop.unroll.disable", strlen("llvm.loop.unroll.disable"));
-            void *hint = api.mdTupleGet(context, &disable, 1);
-            void *operands[2] = {NULL, hint};
-            void *id = api.mdTupleGetDistinct(context, operands, 2);  // a loop ID names itself first
-            if (!id) continue;
-            api.mdReplaceOperandWith(id, 0, id);
-            api.setMetadataNamed(loops[l].branch, "llvm.loop", strlen("llvm.loop"), id);
-            marked++;
+            marked += keepRolled(context, &loops[l].branch, 1);
         }
         free(block); free(last); free(loops);
     }
@@ -2710,7 +3481,7 @@ static unsigned singleBitTests(void *module) {
 // ConstantAsMetadata (kind 1): Value * @0x80, after Metadata (8 bytes) and its ReplaceableMetadataImpl base (Context,
 // NextIndex, a SmallDenseMap with 4 inline buckets: 120 bytes). The global found there must name this module as its
 // parent. ConstantDataSequential: DataElements @24.
-enum { kMDNodeNumOperands = 8, kConstantAsMetadataKind = 1, kValueAsMetadataValue = 0x80, kConstantDataElements = 24 };
+enum { kMDNodeNumOperands = 8, kMDTupleKind = 4, kConstantAsMetadataKind = 1, kValueAsMetadataValue = 0x80, kConstantDataElements = 24 };
 static unsigned twoWordSamplerStates(void *module) {
     if (disabled("AMD_SAMPLER_STATE_FIX") || !api.getNamedMetadata || !api.namedMDNumOperands || !api.namedMDGetOperand ||
         !api.setInitializer)
@@ -2738,6 +3509,84 @@ static unsigned twoWordSamplerStates(void *module) {
         fixed++;
     }
     return fixed;
+}
+
+// A pixel function's input that it interpolates itself, `interpolant<float3, interpolation::perspective>` (Vulkan's interpolateAtOffset and the
+// like through MoltenVK), ends the compiler: ILAsmPrinter::EmitInputDeclarations looks the type's name up in a table that has float, float2, float4
+// and the same of half, but none of three numbers, and aborts (a68). Such an input is declared with four; the shader still takes three of them. The names
+// are copied out of the metadata in ILEntryFunc::initialize, which the driver calls before compileShader. The functions that interpolate have no form for
+// three either (the type legalizer jumps into nowhere), so they are asked for four, too.
+static void *metadataOperand(char *node, unsigned index) { return ((void **)node)[(int)index - (int)*(uint32_t *)(node + kMDNodeNumOperands)]; }
+static unsigned declaredWithFour(void *context, char *input) {
+    void *interpolated = api.mdStringGet(context, "air.interpolation_function", strlen("air.interpolation_function"));
+    void *three[] = {api.mdStringGet(context, "float3", 6), api.mdStringGet(context, "half3", 5)};
+    void *four[] = {api.mdStringGet(context, "float4", 6), api.mdStringGet(context, "half4", 5)};
+    const unsigned count = *(uint32_t *)(input + kMDNodeNumOperands);
+    unsigned typeIndex = count, kind = 0;
+    bool isInterpolated = false;
+    for (unsigned n = 0; n < count; n++) {
+        void *word = metadataOperand(input, n);
+        isInterpolated |= word == interpolated;
+        for (unsigned k = 0; k < 2; k++) if (word == three[k]) typeIndex = n, kind = k;
+    }
+    if (!isInterpolated || typeIndex == count) return 0;
+    api.mdReplaceOperandWith(input, typeIndex, four[kind]);
+    return 1;
+}
+static unsigned threeInterpolatedNumbers(void *module) {
+    if (disabled("AMD_INTERPOLATED_THREE_FIX") || !api.getNamedMetadata || !api.namedMDNumOperands || !api.namedMDGetOperand || !api.mdStringGet ||
+        !api.mdReplaceOperandWith)
+        return 0;
+    Twine name = {"air.fragment", NULL, kTwineCString, kTwineEmpty};
+    void *functions = api.getNamedMetadata(module, &name);
+    unsigned fixed = 0;
+    for (unsigned i = 0, n = functions ? api.namedMDNumOperands(functions) : 0; i < n; i++) {
+        char *node = api.namedMDGetOperand(functions, i);  // !{the function, !{its outputs}, !{its inputs}}
+        if (!node || *(uint32_t *)(node + kMDNodeNumOperands) < 3) continue;
+        char *function = metadataOperand(node, 0), *inputs = metadataOperand(node, 2);
+        if (!function || *(unsigned char *)function != kConstantAsMetadataKind || !inputs || *(unsigned char *)inputs != kMDTupleKind) continue;
+        void *context = api.getContext(*(void **)(function + kValueAsMetadataValue));
+        for (unsigned k = 0; k < *(uint32_t *)(inputs + kMDNodeNumOperands); k++) {
+            char *input = metadataOperand(inputs, k);
+            if (input && *(unsigned char *)input == kMDTupleKind) fixed += declaredWithFour(context, input);
+        }
+    }
+    return fixed;
+}
+
+static unsigned threeOfFourInterpolated(void *module) {
+    static const char kInterpolates[] = "air.interpolate_", *const kThree[] = {".v3f32", ".v3f16"}, *const kFour[] = {".v4f32", ".v4f16"};
+    if (disabled("AMD_INTERPOLATED_THREE_FIX") || !api.undefGet) return 0;
+    unsigned rewritten = 0;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *node = nextNode(functions); node != functions; node = nextNode(node)) {
+        void *function = node - kFunctionNode, *next;
+        const StringRef name = api.getName(function);
+        char fourName[64];
+        const size_t suffix = strlen(kThree[0]);
+        if (name.size < strlen(kInterpolates) + suffix || name.size >= sizeof fourName || strncmp(name.data, kInterpolates, strlen(kInterpolates))) continue;
+        const char *type = name.data + name.size - suffix;
+        const int kind = !strncmp(type, kThree[0], suffix) ? 0 : !strncmp(type, kThree[1], suffix) ? 1 : -1;
+        if (kind < 0) continue;
+        snprintf(fourName, sizeof fourName, "%.*s%s", (int)(name.size - suffix), name.data, kFour[kind]);
+        for (void *use = firstUse(function); use; use = next) {
+            next = nextUse(use);
+            void *call = api.getUser(use), *args[2];
+            const unsigned count = isInstruction(call, kOpcodeCall) && !hungOffUses(call) ? numOperands(call) - 1 : 0;  // the input, and an offset or a sample
+            if (!count || count > 2 || operand(call, count) != function) continue;
+            for (unsigned a = 0; a < count; a++) args[a] = operand(call, a);
+            void *context = api.getContext(function);
+            CubeEmit e = {call, api.getFloatTy(context), api.getInt32Ty(context), api.getInt1Ty(context)};
+            void *four = cgLibraryCall(&e, module, fourName, api.vectorTypeGet(elementType(typeOf(call)), 4), args, count);
+            if (!four) break;
+            void *three = api.undefGet(typeOf(call));
+            for (unsigned lane = 0; lane < 3; lane++) three = cgSet(&e, three, cgLane(&e, four, lane), lane);
+            api.replaceAllUsesWith(call, three);
+            api.eraseFromParent(call);
+            rewritten++;
+        }
+    }
+    return rewritten;
 }
 
 // The high half of a 64-bit product whose operand has an unsigned average (hadd / rhadd) in its low half came out too
@@ -2845,12 +3694,385 @@ typedef struct {
     unsigned (*apply)(void *module);
     const char *logFormat;  // with %u for the count; NULL: the fix logs for itself
 } ModuleFix;
+// IL has no jumps, so code that is reached from both sides of an `if` without the sides having met is written twice. A round of
+// "if (a) { ...; if (b) break; continue; } ...; if (c) break; ..." goes on from both sides: in a loop that libAMDIL902 unrolls, each round
+// doubled the code (i114: 120,853 lines of IL for 12 rounds, 41 s). Such loops stay loops. Only loops small enough to be unrolled count.
+enum { kMaxLoopBlocks = 64 };
+typedef struct {
+    unsigned count, next[kMaxLoopBlocks][2];  // the places of a block's successors in the loop, or kOutside
+    void *block[kMaxLoopBlocks], *last[kMaxLoopBlocks];
+} SmallLoop;
+enum { kOutside = kMaxLoopBlocks };
+static void *lastInstruction(void *block) { return (char *)prevNode((char *)block + kBlockInstructions) - kInstructionNode; }
+static unsigned placeInLoop(const SmallLoop *loop, void *block) {
+    for (unsigned k = 0; k < loop->count; k++) if (loop->block[k] == block) return k;
+    return kOutside;
+}
+static unsigned successors(void *last, void *out[2]) {  // 0 for anything but a plain or a conditional branch
+    if (!isInstruction(last, kOpcodeBr) || hungOffUses(last)) return 0;
+    const unsigned operands = numOperands(last);
+    if (operands != 1 && operands != 3) return 0;
+    out[0] = operand(last, operands - 1);
+    if (operands == 3) out[1] = operand(last, 1);
+    return operands == 3 ? 2 : 1;
+}
+// The loop that starts with blocks[0] and whose last way back is in blocks[count - 1]: the blocks between them that lead back to the start.
+static bool collectLoop(void **blocks, unsigned count, SmallLoop *loop) {
+    if (count > kMaxLoopBlocks) return false;
+    bool has[kMaxLoopBlocks] = {false}, grows = true;
+    has[0] = true;
+    while (grows) {
+        grows = false;
+        for (unsigned b = count; b-- > 1;) {
+            void *to[2];
+            for (unsigned n = has[b] ? 0 : successors(lastInstruction(blocks[b]), to); n-- > 0;)
+                for (unsigned k = 0; k < count && !has[b]; k++) if (has[k] && blocks[k] == to[n]) has[b] = grows = true;
+        }
+    }
+    loop->count = 0;
+    for (unsigned b = 0; b < count; b++) if (has[b]) loop->block[loop->count++] = blocks[b];
+    for (unsigned k = 0; k < loop->count; k++) {
+        void *to[2], *last = loop->last[k] = lastInstruction(loop->block[k]);
+        const unsigned ways = successors(last, to);
+        if (!ways) return false;
+        for (unsigned n = 0; n < 2; n++) loop->next[k][n] = placeInLoop(loop, to[n < ways ? n : 0]);
+    }
+    return true;
+}
+static bool leavesWithout(const SmallLoop *loop, unsigned from, unsigned avoided) {  // a way out of the loop that doesn't pass `avoided`
+    bool seen[kMaxLoopBlocks] = {false};
+    unsigned open[kMaxLoopBlocks], count = 0;
+    for (open[count++] = from, seen[from] = true; count;) {
+        const unsigned k = open[--count];
+        for (unsigned n = 0; n < 2; n++) {
+            const unsigned to = loop->next[k][n];
+            if (to == kOutside) return true;
+            if (to != avoided && !seen[to]) seen[to] = true, open[count++] = to;
+        }
+    }
+    return false;
+}
+static bool roundsFork(const SmallLoop *loop) {  // the sides of a branch both go on in the loop, and don't always meet there
+    for (unsigned k = 0; k < loop->count; k++) {
+        if (loop->next[k][0] == loop->next[k][1] || loop->next[k][0] == kOutside || loop->next[k][1] == kOutside) continue;
+        bool meet = false;
+        for (unsigned at = 0; at < loop->count && !meet; at++) meet = at != k && !leavesWithout(loop, k, at);
+        if (!meet) return true;
+    }
+    return false;
+}
+static bool hasFixedCount(const SmallLoop *loop) {
+    for (unsigned k = 0; k < loop->count; k++)
+        if ((loop->next[k][0] == kOutside) != (loop->next[k][1] == kOutside) && counterCompare(operand(loop->last[k], 0))) return true;
+    return false;
+}
+static unsigned rolledForkingLoops(void *module) {
+    if (disabled("AMD_FORKING_LOOP_FIX") || !canKeepRolled()) return 0;
+    unsigned kept = 0;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *fn = nextNode(functions); fn != functions; fn = nextNode(fn)) {
+        char *function = fn - kFunctionNode, *blocks = function + kFunctionBlocks;
+        if (*(void **)(function + kFunctionParent) != module) return kept;  // layout mismatch: leave the module alone
+        for (char *start = nextNode(blocks); start != blocks; start = nextNode(start)) {
+            void *between[kMaxLoopBlocks], *backwards[kMaxLoopBlocks];
+            unsigned count = 0, ways = 0, upToLast = 0;
+            for (char *bn = start; bn != blocks && count < kMaxLoopBlocks; bn = nextNode(bn)) {
+                void *to[2], *block = between[count++] = bn - kBlockNode;
+                for (unsigned n = successors(lastInstruction(block), to); n-- > 0;)
+                    if (to[n] == start - kBlockNode) { backwards[ways++] = lastInstruction(block), upToLast = count; break; }
+            }
+            SmallLoop loop;
+            if (ways && collectLoop(between, upToLast, &loop) && hasFixedCount(&loop) && roundsFork(&loop))
+                kept += keepRolled(api.getContext(function), backwards, ways);
+        }
+    }
+    return kept;
+}
+
+enum { kTypeHalf = 1, kTypeFloat = 2, kTypeDouble = 3 };
+static uint64_t allocatedSize(void *type) {  // or 0 if it isn't a type of a table
+    switch (typeID(type)) {
+        case kTypeHalf: return 2;
+        case kTypeFloat: return 4;
+        case kTypeDouble: return 8;
+        case kTypeInteger: return typeSubclassData(type) / 8;
+        case kTypeArray: return allocatedSize(elementType(type)) * arrayLength(type);
+        case kTypeStruct: return numContainedTypes(type) == 1 ? allocatedSize(elementType(type)) : 0;
+        case kTypeVector: {
+            const uint64_t used = allocatedSize(elementType(type)) * arrayLength(type);
+            uint64_t aligned = 1;
+            while (aligned < used) aligned *= 2;
+            return used ? aligned : 0;
+        }
+        default: return 0;
+    }
+}
+
+// Copies and clears of structs of bytes or half-words, as in `struct Normal { packed_half3 n; }; out[i] = in[i];`. libAMDIL902 does them number by number
+// and then joins neighbours into words that it takes for aligned, so that the words next to them were copied or cleared (a66). It leaves volatile ones
+// alone. Those at a multiple of four bytes stay as they are.
+typedef struct { uint64_t size, alignment; } TypeLayout;
+static uint64_t roundedUp(uint64_t bytes, uint64_t alignment) { return (bytes + alignment - 1) / alignment * alignment; }
+static TypeLayout layoutOf(void *type) {  // of a type of numbers; alignment 0: none of those
+    enum { kPackedStruct = 2 };
+    const TypeLayout none = {0, 0};
+    switch (typeID(type)) {
+        case kTypeStruct: {
+            TypeLayout whole = {0, 1};
+            for (unsigned k = 0; k < numContainedTypes(type); k++) {
+                TypeLayout member = layoutOf((*(void ***)((char *)type + 16))[k]);
+                if (!member.alignment) return none;
+                if (typeSubclassData(type) & kPackedStruct) member.alignment = 1;
+                whole.size = roundedUp(whole.size, member.alignment) + member.size;
+                if (member.alignment > whole.alignment) whole.alignment = member.alignment;
+            }
+            whole.size = roundedUp(whole.size, whole.alignment);
+            return whole;
+        }
+        case kTypeArray: {
+            const TypeLayout element = layoutOf(elementType(type));
+            return (TypeLayout){element.size * arrayLength(type), element.alignment};
+        }
+        default: {
+            const uint64_t size = allocatedSize(type);
+            return (TypeLayout){size, size};
+        }
+    }
+}
+static uint64_t memberPlace(void *structure, uint64_t member) {
+    uint64_t place = 0;
+    for (uint64_t k = 0; k <= member; k++) {
+        const TypeLayout layout = layoutOf((*(void ***)((char *)structure + 16))[k]);
+        if (!layout.alignment) return 1;  // not known
+        if (!(typeSubclassData(structure) & 2)) place = roundedUp(place, layout.alignment);
+        if (k < member) place += layout.size;
+    }
+    return place;
+}
+static bool isMultipleOfFour(void *pointer, int steps) {  // the distance from the start of the buffer
+    enum { kWord = 4 };
+    if (isInstruction(pointer, kOpcodeBitCast)) return steps && isMultipleOfFour(operand(pointer, 0), steps - 1);
+    if (!isInstruction(pointer, kOpcodeGEP) || hungOffUses(pointer)) return subclassID(pointer) == kValueArgument || isInstruction(pointer, kOpcodeLoad);
+    void *type = *(void **)((char *)pointer + kGEPSourceType);
+    uint64_t fixed = 0;
+    for (unsigned k = 1; k < numOperands(pointer); k++) {
+        uint64_t index;
+        const bool isFixed = subclassID(operand(pointer, k)) == kValueConstantInt && constantIntValue(operand(pointer, k), &index);
+        if (k > 1 && typeID(type) == kTypeStruct) {
+            if (!isFixed) return false;
+            fixed += memberPlace(type, index);
+            type = (*(void ***)((char *)type + 16))[index];
+            continue;
+        }
+        if (k > 1) type = elementType(type);
+        const TypeLayout layout = layoutOf(type);
+        if (!layout.alignment || (!isFixed && layout.size % kWord)) return false;
+        if (isFixed) fixed += index * layout.size;
+    }
+    return fixed % kWord == 0 && steps && isMultipleOfFour(operand(pointer, 0), steps - 1);
+}
+static bool isJoinedAtOddPlace(void *call) {
+    enum { kTo = 0, kFrom = 1, kAlignment = 3, kIsVolatile = 4, kArguments = 5, kWord = 4, kFarEnough = 8 };
+    if (!isInstruction(call, kOpcodeCall) || hungOffUses(call) || numOperands(call) != kArguments + 1) return false;
+    void *called = operand(call, kArguments);
+    const StringRef name = subclassID(called) == kValueFunction ? api.getName(called) : (StringRef){"", 0};
+    uint64_t alignment, isVolatile;
+    if (name.size < 9 || strncmp(name.data, "llvm.mem", 8) || !constantIntValue(operand(call, kAlignment), &alignment) || alignment >= kWord) return false;
+    if (!constantIntValue(operand(call, kIsVolatile), &isVolatile) || (isVolatile & 1)) return false;
+    for (unsigned k = kTo; k <= kFrom; k++) {
+        void *pointer = operand(call, k);
+        if (typeID(typeOf(pointer)) == kTypePointer && pointerAddressSpace(typeOf(pointer)) && !isMultipleOfFour(pointer, kFarEnough)) return true;
+    }
+    return false;
+}
+// Bytes or half-words copied one by one in a row, as in `to[0] = from[0]; to[1] = from[1]; ...`, are joined as well
+static bool isFixedStep(void *pointer) {
+    uint64_t index;
+    return isInstruction(pointer, kOpcodeGEP) && !hungOffUses(pointer) && numOperands(pointer) == 2 && subclassID(operand(pointer, 1)) == kValueConstantInt &&
+           constantIntValue(operand(pointer, 1), &index);
+}
+static bool isInRow(void *pointer) {
+    void *start = isFixedStep(pointer) ? operand(pointer, 0) : pointer;
+    unsigned steps = start != pointer;
+    for (void *use = firstUse(start); use && steps < 2; use = nextUse(use)) steps += api.getUser(use) != pointer && isFixedStep(api.getUser(use));
+    return steps >= 2 || (start == pointer && steps);
+}
+static bool isOddCopyInRow(void *store) {
+    enum { kWord = 4, kFarEnough = 8 };
+    if (!isInstruction(store, kOpcodeStore) || hungOffUses(store) || numOperands(store) != 2) return false;
+    void *load = operand(store, 0), *to = operand(store, 1);
+    if (!isInstruction(load, kOpcodeLoad) || hungOffUses(load) || numOperands(load) != 1) return false;
+    void *from = operand(load, 0);
+    if (!allocatedSize(typeOf(load)) || allocatedSize(typeOf(load)) >= kWord || !isInRow(to) || !isInRow(from)) return false;
+    void *ends[] = {to, from};
+    for (unsigned k = 0; k < 2; k++) {
+        void *start = isFixedStep(ends[k]) ? operand(ends[k], 0) : ends[k];
+        if (pointerAddressSpace(typeOf(start)) && !isMultipleOfFour(start, kFarEnough)) return true;
+    }
+    return false;
+}
+static void makeVolatile(void *access) { *(uint16_t *)((char *)access + 0x12) |= 1; }
+
+// The front end makes one wide access of a small copy, such as a 32-bit one of four bytes, and says how it's aligned; libAMDIL902 doesn't look. It's done
+// in volatile pieces of the size it's aligned to, each lane for itself.
+typedef struct { void *pieceType, *pieces, *number, *before; unsigned pieceBits, laneBits; } PieceWise;
+static unsigned statedAlignment(void *access) { return (1u << ((subclassData(access) >> 1) & 31)) >> 1; }  // 0: that of the type
+static void *accessedPointer(void *access) { return operand(access, isInstruction(access, kOpcodeLoad) ? 0 : 1); }
+static void *accessedType(void *access) { return isInstruction(access, kOpcodeLoad) ? typeOf(access) : typeOf(operand(access, 0)); }
+static bool isWiderThanAligned(void *access) {
+    enum { kWord = 4, kFarEnough = 8 };
+    const bool loads = isInstruction(access, kOpcodeLoad);
+    if ((!loads && !isInstruction(access, kOpcodeStore)) || hungOffUses(access) || numOperands(access) != (loads ? 1 : 2)) return false;
+    void *pointer = accessedPointer(access), *lane = laneOrSelf(accessedType(access));
+    const unsigned alignment = statedAlignment(access), space = pointerAddressSpace(typeOf(pointer));
+    if (!space || space > 3 || !alignment || alignment >= kWord || (typeID(lane) != kTypeInteger && typeID(lane) != kTypeHalf && typeID(lane) != kTypeFloat)) return false;
+    const unsigned lanes = typeID(accessedType(access)) == kTypeVector ? (unsigned)arrayLength(accessedType(access)) : 1;
+    return allocatedSize(lane) && allocatedSize(lane) * lanes > alignment && !isMultipleOfFour(pointer, kFarEnough);
+}
+static void *pieceAt(const PieceWise *w, unsigned k) {
+    void *index = api.constantIntGet(api.getInt32Ty(api.getContext(w->pieces)), k, false);
+    return api.gepCreate(w->pieceType, w->pieces, (ArrayRef){&index, 1}, &kNoName, w->before);
+}
+static void *loadLane(const PieceWise *w, unsigned first) {
+    void *lane = NULL;
+    for (unsigned k = 0; k * w->pieceBits < w->laneBits; k++) {
+        void *piece = api.userNew(96, 1);  // sizeof(LoadInst) is 56 in LLVM 5; extra room is harmless
+        api.loadInst(piece, w->pieceType, pieceAt(w, first + k), &kNoName, true, w->before);
+        if (w->laneBits > w->pieceBits) piece = api.castCreate(kOpcodeZExt, piece, w->number, &kNoName, w->before);
+        if (k) piece = api.binaryCreate(kOpcodeShl, piece, api.constantIntGet(w->number, k * w->pieceBits, false), &kNoName, w->before);
+        lane = lane ? api.binaryCreate(kOpcodeOrBits, lane, piece, &kNoName, w->before) : piece;
+    }
+    return lane;
+}
+static void storeLane(const PieceWise *w, unsigned first, void *lane) {
+    for (unsigned k = 0; k * w->pieceBits < w->laneBits; k++) {
+        void *piece = k ? api.binaryCreate(kOpcodeLShr, lane, api.constantIntGet(w->number, k * w->pieceBits, false), &kNoName, w->before) : lane;
+        if (w->laneBits > w->pieceBits) piece = api.castCreate(kOpcodeTrunc, piece, w->pieceType, &kNoName, w->before);
+        void *store = api.userNew(96, 2);
+        api.storeInst(store, piece, pieceAt(w, first + k), w->before);
+        makeVolatile(store);
+    }
+}
+static void accessInPieces(void *access) {
+    enum { kByteBits = 8 };
+    void *context = api.getContext(access), *pointer = accessedPointer(access), *type = accessedType(access), *lane = laneOrSelf(type);
+    void *i32 = api.getInt32Ty(context), *byte = api.getInt8Ty(context), *halfword = api.getInt16Ty(context);
+    const unsigned laneBytes = (unsigned)allocatedSize(lane), alignment = statedAlignment(access), pieceBytes = alignment < laneBytes ? alignment : laneBytes;
+    const bool isVector = typeID(type) == kTypeVector, loads = isInstruction(access, kOpcodeLoad), isNumber = typeID(lane) == kTypeInteger;
+    PieceWise w = {.pieceType = pieceBytes == 1 ? byte : halfword, .before = access, .pieceBits = pieceBytes * kByteBits, .laneBits = laneBytes * kByteBits};
+    w.number = isNumber ? lane : laneBytes == 2 ? halfword : i32;
+    w.pieces = api.castCreate(kOpcodeBitCast, pointer, api.pointerTypeGet(w.pieceType, pointerAddressSpace(typeOf(pointer))), &kNoName, access);
+    void *whole = loads ? isVector ? api.undefGet(type) : NULL : operand(access, 0);
+    for (unsigned k = 0; k < (isVector ? arrayLength(type) : 1); k++) {
+        void *index = api.constantIntGet(i32, k, false), *value = whole;
+        const unsigned first = k * laneBytes / pieceBytes;
+        if (loads) {
+            value = loadLane(&w, first);
+            if (!isNumber) value = api.castCreate(kOpcodeBitCast, value, lane, &kNoName, access);
+            if (!isVector) { whole = value; continue; }
+            void *insert = api.userNew(96, 3);
+            api.insertElement(insert, whole, value, index, &kNoName, access);
+            whole = insert;
+        } else {
+            if (isVector) value = api.userNew(96, 2), api.extractElement(value, whole, index, &kNoName, access);
+            if (!isNumber) value = api.castCreate(kOpcodeBitCast, value, w.number, &kNoName, access);
+            storeLane(&w, first, value);
+        }
+    }
+    if (loads) api.replaceAllUsesWith(access, whole);
+    api.eraseFromParent(access);
+}
+static unsigned smallNumbersOneByOne(void *module) {
+    if (disabled("AMD_UNALIGNED_COPY_FIX")) return 0;
+    enum { kMaxAccesses = 1024 };
+    void *accesses[kMaxAccesses];
+    unsigned changed = 0, found = 0;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *fn = nextNode(functions); fn != functions; fn = nextNode(fn)) {
+        char *function = fn - kFunctionNode, *blocks = function + kFunctionBlocks;
+        if (*(void **)(function + kFunctionParent) != module) return 0;  // layout mismatch: leave the module alone
+        for (char *bn = nextNode(blocks); bn != blocks; bn = nextNode(bn)) {
+            char *instructions = bn - kBlockNode + kBlockInstructions;
+            for (char *in = nextNode(instructions); in != instructions; in = nextNode(in)) {
+                char *inst = in - kInstructionNode;
+                if (found < kMaxAccesses && isWiderThanAligned(inst)) accesses[found++] = inst;
+                if (isOddCopyInRow(inst)) makeVolatile(inst), makeVolatile(operand(inst, 0)), changed++;
+                if (!isJoinedAtOddPlace(inst)) continue;
+                void *isVolatile = operand(inst, 4);
+                api.replaceUsesOfWith(inst, isVolatile, api.constantIntGet(typeOf(isVolatile), 1, false));
+                changed++;
+            }
+        }
+    }
+    for (unsigned k = 0; k < found; k++) accessInPieces(accesses[k]);
+    return changed + found;
+}
+
+// A walk by bytes over a function's own rows, `((thread uchar *)&s)[i]` over a uchar s[3][4], is s[0][i] by the time it gets here. libAMDIL902's SROA picks
+// among the bytes of row 0 alone, so that any place behind them gave byte 0 (a67). As a step from the row's start it leaves the variable in memory. Only for
+// bytes: the language doesn't allow such walks by other types, and the M3's compiler gets those wrong as well.
+static bool staysBelow(void *index, uint64_t length) {
+    enum { kOpcodeURemainder = 20 };
+    uint64_t limit;
+    while (isInstruction(index, kOpcodeZExt)) index = operand(index, 0);
+    if (subclassID(index) == kValueConstantInt) return constantIntValue(index, &limit) && limit < length;
+    if (isInstruction(index, kOpcodeURemainder)) return subclassID(operand(index, 1)) == kValueConstantInt && constantIntValue(operand(index, 1), &limit) && limit <= length;
+    for (unsigned k = 0; isInstruction(index, kOpcodeAndBits) && k < 2; k++)
+        if (subclassID(operand(index, k)) == kValueConstantInt && constantIntValue(operand(index, k), &limit) && limit < length) return true;
+    return false;
+}
+static bool canLeaveItsRow(void *gep) {
+    if (!isInstruction(gep, kOpcodeGEP) || hungOffUses(gep) || numOperands(gep) < 3 || pointerAddressSpace(typeOf(gep))) return false;
+    void *type = *(void **)((char *)gep + kGEPSourceType), *variable = operand(gep, 0);
+    const unsigned last = numOperands(gep) - 1;
+    for (unsigned k = 2; k < last; k++) {
+        uint64_t member = 0;
+        if (typeID(type) == kTypeStruct && (!constantIntValue(operand(gep, k), &member) || member >= numContainedTypes(type))) return false;
+        type = typeID(type) == kTypeStruct ? (*(void ***)((char *)type + 16))[member] : elementType(type);
+    }
+    if (typeID(type) != kTypeArray || typeID(elementType(type)) != kTypeInteger || allocatedSize(elementType(type)) != 1) return false;
+    while (isInstruction(variable, kOpcodeGEP) || isInstruction(variable, kOpcodeBitCast)) variable = operand(variable, 0);
+    const bool isWholeVariable = isInstruction(variable, kOpcodeAlloca) && layoutOf(elementType(typeOf(variable))).size == arrayLength(type);
+    return !isWholeVariable && !staysBelow(operand(gep, last), arrayLength(type));
+}
+static unsigned byteWalksInMemory(void *module) {
+    if (disabled("AMD_BYTE_WALK_FIX")) return 0;
+    enum { kMaxWalks = 256, kMaxIndices = 8 };
+    void *walks[kMaxWalks];
+    unsigned found = 0;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *fn = nextNode(functions); fn != functions; fn = nextNode(fn)) {
+        char *function = fn - kFunctionNode, *blocks = function + kFunctionBlocks;
+        if (*(void **)(function + kFunctionParent) != module) return 0;  // layout mismatch: leave the module alone
+        for (char *bn = nextNode(blocks); bn != blocks; bn = nextNode(bn)) {
+            char *instructions = bn - kBlockNode + kBlockInstructions;
+            for (char *in = nextNode(instructions); in != instructions; in = nextNode(in))
+                if (found < kMaxWalks && canLeaveItsRow(in - kInstructionNode) && numOperands(in - kInstructionNode) <= kMaxIndices + 1) walks[found++] = in - kInstructionNode;
+        }
+    }
+    for (unsigned k = 0; k < found; k++) {
+        void *walk = walks[k], *indices[kMaxIndices], *index = operand(walk, numOperands(walk) - 1);
+        const unsigned count = numOperands(walk) - 1;
+        for (unsigned n = 0; n < count; n++) indices[n] = operand(walk, n + 1);
+        indices[count - 1] = api.constantIntGet(typeOf(index), 0, false);
+        void *row = api.gepCreate(*(void **)((char *)walk + kGEPSourceType), operand(walk, 0), (ArrayRef){indices, count}, &kNoName, walk);
+        api.replaceAllUsesWith(walk, api.gepCreate(api.getInt8Ty(api.getContext(walk)), row, (ArrayRef){&index, 1}, &kNoName, walk));
+    }
+    return found;
+}
+
 static const ModuleFix kModuleFixes[] = {
     {fixEscapedHandleLoads, NULL},
     {keepCompareNaNs, "%u function(s) compiled with NaN-safe compares"},
     {ldexpHalfAsFloat, "%u half ldexp call(s) computed as float"},
     {shiftIntegerGatherCoords, "%u integer gather(s): coordinates shifted half a texel"},
     {cubeIntegerGathers, "%u integer cube gather(s): 4 samples each"},
+    {gradientSamplesAtLevel, "%u cube sample(s) or depth comparison(s) with gradients taken at the level they select"},
+    {wideSampleCoordinates, "%u integer read(s) of multisampled textures at 32-bit coordinates"},
+    {depthSamplesAsColor, "%u read(s) of multisampled depth arrays done as color"},
+    {helperThreadsTurnedRound, "%u question(s) for helper threads turned round"},
+    {quadGroupsOfActiveThreads, "%u quad-group function(s) worked out from the active threads"},
+    {groupCallsApart, "%u question(s) to SIMD groups kept where they are"},
     {clampCubeArrayIndices, "%u cube array index(es) clamped"},
     {loadThreadgroupBoolsAsBytes, "%u threadgroup bool load(s) done as bytes"},
     {twoWordSamplerStates, "%u constexpr sampler(s) rewritten in the one-word form"},
@@ -2858,10 +4080,13 @@ static const ModuleFix kModuleFixes[] = {
     {floatAtomicsAsInteger, "%u float atomic(s) done on the integer bits"},
     {boolAndNotSelects, "%u and(s) of a bool with a not built as selects"},
     {rolledOuterLoops, "%u outer loop(s) around divergent loops kept rolled"},
+    {rolledForkingLoops, "%u loop(s) that go on from both sides of a branch kept rolled"},
     {plainUnsignedAverages, "%u unsigned average(s) built with bitwise arithmetic"},
     {wideMulHi, "%u 64-bit mul_hi call(s) built from 32-bit halves"},
     {zextShiftHalves, "%u zext shift(s) built from halves"},
     {constantMinMax, "%u min/max/clamp call(s) with constant arguments folded"},
+    {wideLanesByIndex, "%u lane(s) of 64-bit vectors picked with comparisons"},
+    {signsOfWidenedNumbers, "%u char(s) or short(s) made 64 bits wide in halves"},
     {wideCompares, "%u 64-bit comparison(s) done on the 32-bit halves"},
     {wideBitBranches, "%u branch(es) on bits of a 64-bit value tested through extract_bits"},
     {shiftedDividends, "%u signed division(s) of a cut 64-bit value: dividend built from the halves"},
@@ -2869,8 +4094,14 @@ static const ModuleFix kModuleFixes[] = {
     {narrowUnsignedConstants, "%u narrow division(s), shift(s) or comparison(s) done in 32 bits"},
     {singleBitTests, "%u single-bit test(s) done as bit-field extracts"},
     {plainSaturatingAddSub, "%u unsigned saturating add/sub call(s) done as arithmetic"},
+    {plainSignedSaturation, "%u signed 8- and 16-bit saturating add/sub call(s) done as arithmetic"},
+    {packSignedFields, "%u snorm10a2 pack(s) done field by field"},
     {rotatesAsShifts, "%u rotate call(s) done as shifts"},
+    {halfTanhsInRange, "%u tanh call(s) on halves kept in range"},
     {privateArrayIndexedStores, "%u variable-index private array store(s) done per element"},
+    {smallNumbersOneByOne, "%u cop(ies) or clear(s) of small numbers at odd places done one by one"},
+    {byteWalksInMemory, "%u walk(s) by bytes that may leave their row kept in memory"},
+    {threeOfFourInterpolated, "%u interpolation(s) of three numbers taken from four"},
 };
 
 // One line per fix that changed something: "[texatomic] <format with the count>".
@@ -2898,10 +4129,86 @@ static void parseLLVMOptionsOnce(void) {
     api.parseOptions(argc, argv, "");
 }
 
+// A call through a visible_function_table has no function to compile in, and crashes the compiler service, which macOS starts again only after 10
+// seconds: each such shader kept an app waiting, and gave it no reason. It's refused before libAMDIL902 sees it, unless no path gets there. (n90)
+static bool callsThroughTable(void *instruction) {
+    if (!isInstruction(instruction, kOpcodeCall) || hungOffUses(instruction)) return false;
+    const unsigned called = subclassID(operand(instruction, numOperands(instruction) - 1));
+    return called == kValueArgument || called >= kValueInstruction;
+}
+static bool blockCallsThroughTable(char *block) {
+    char *instructions = block + kBlockInstructions;
+    for (char *node = nextNode(instructions); node != instructions; node = nextNode(node))
+        if (callsThroughTable(node - kInstructionNode)) return true;
+    return false;
+}
+static bool goesTo(void *last, void *block) {
+    void *to[2];
+    const unsigned ways = successors(last, to);
+    uint64_t isTaken;
+    if (ways == 2 && subclassID(operand(last, 0)) == kValueConstantInt && constantIntValue(operand(last, 0), &isTaken)) return to[isTaken & 1 ? 0 : 1] == block;
+    for (unsigned n = 0; n < ways; n++) if (to[n] == block) return true;
+    for (unsigned n = 0; !ways && n < numOperands(last); n++) if (operand(last, n) == block) return true;  // a switch
+    return false;
+}
+static bool reachesTable(char *function) {
+    char *blocks = function + kFunctionBlocks;
+    size_t count = 0, open = 0, reached = 0;
+    for (char *node = nextNode(blocks); node != blocks; node = nextNode(node)) count++;
+    char **all = calloc(count + 1, sizeof *all);  // the reached ones first, in the order they were found
+    count = 0;
+    for (char *node = nextNode(blocks); all && node != blocks; node = nextNode(node)) all[count++] = node - kBlockNode;
+    bool found = false;
+    for (reached = count ? 1 : 0; open < reached && !found; open++) {
+        found = blockCallsThroughTable(all[open]);
+        for (size_t k = reached; k < count; k++) {
+            if (!goesTo(lastInstruction(all[open]), all[k])) continue;
+            char *block = all[k];
+            all[k] = all[reached], all[reached++] = block;
+        }
+    }
+    free(all);
+    return found;
+}
+static bool hasTableCall(void *module) {
+    if (disabled("AMD_REFUSE_TABLES_FIX")) return false;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *node = nextNode(functions); node != functions; node = nextNode(node)) {
+        char *function = node - kFunctionNode;
+        if (*(void **)(function + kFunctionParent) != module) return false;  // layout mismatch: leave the module alone
+        bool calls = false;
+        for (char *block = nextNode(function + kFunctionBlocks); block != function + kFunctionBlocks && !calls; block = nextNode(block))
+            calls = blockCallsThroughTable(block - kBlockNode);
+        if (calls && reachesTable(function)) return true;
+    }
+    return false;
+}
+// The plugin hands this string of its own to the app when the compiler says no.
+typedef struct { size_t capacityAndIsLong, size; char *characters; } LongString;  // libc++'s std::string
+static void setString(LongString *string, const char *text) {
+    const size_t size = strlen(text), capacity = (size + 16) & ~(size_t)15;
+    if (string->capacityAndIsLong & 1) operatorDeleteArray(string->characters);
+    string->characters = operatorNewArray(capacity);
+    memcpy(string->characters, text, size + 1);
+    string->size = size;
+    string->capacityAndIsLong = capacity | 1;
+}
+
+static bool hookedInitializeEntry(void *entry, void *module, bool flag) {
+    const unsigned changes = module && resolveAPI() ? threeInterpolatedNumbers(module) : 0;
+    if (changes && logging()) logCount("%u interpolated input(s) of three numbers declared with four", changes);
+    return initializeEntry(entry, module, flag);
+}
 static bool hookedCompileShader(void *module, void *il, void *a, void *b, void *c, void *d, void *e) {
     static int dumpSerial;
     int serial = dumpSerial++;
     if (module && resolveAPI()) dumpModuleToFile(module, "in", serial);
+    if (module && resolveAPI() && hasTableCall(module)) {
+        static const char reason[] = "This GPU's compiler does not support visible_function_table";
+        if (logging()) fprintf(stderr, "[texatomic] refused: %s\n", reason);
+        setString(e, reason);
+        return false;
+    }
     if (module && resolveAPI()) {
         parseLLVMOptionsOnce();
         if (getenv("TEXATOMIC_DUMP_MODULE") && api.moduleDump) api.moduleDump(module);  // the AIR libAMDIL902 receives
@@ -2916,7 +4223,7 @@ static bool hookedCompileShader(void *module, void *il, void *a, void *b, void *
 }
 
 // ---- step 2: IL --------------------------------------------------------------------------------------------------
-enum { kSrcTokens = 0x108, kSrcSize = 0x110 };  // _SC_SRCSHADER fields (AMDShared dumpILWithData)
+enum { kSrcOptions = 0xe8, kSrcTokens = 0x108, kSrcSize = 0x110 };  // _SC_SRCSHADER fields (AMDShared dumpILWithData)
 
 typedef struct { char *buf; size_t len, cap; } Text;
 
@@ -3198,22 +4505,23 @@ static int normalizeFetch4(char *il) {
     return n;
 }
 
-// The 12.5-24 Bronze driver that OCLP installs on Sequoia (Darwin 24, with impostor.dylib) leaves the FMASK descriptor
-// table (API slot 13) unset for render stages: a fragment shader's texture2d_ms read loaded its FMASK descriptor from
-// address 0 and reset the GPU, compute reads got a stale table (a11). Both encoders expand compressed MSAA textures
-// when bound, so the identity sample map is right. Tahoe's copies set the table themselves (the identity map reads the
-// wrong samples there: a11, s25), hence the Darwin 24 check. AMD_FMASK_FIX=1 turns it on with any driver.
-static bool fmaskFixEnabled(void) {
-    const char *setting = getenv("AMD_FMASK_FIX");
-    if (setting) return strcmp(setting, "0") != 0;
-    static int installed = -1;
-    if (installed < 0) {
+// The 12.5-24 Bronze driver, which OCLP installs on Sequoia with impostor.dylib beside it, leaves the FMASK descriptor table (API slot
+// 13) unset for render stages: a fragment shader's texture2d_ms read loaded its FMASK descriptor from address 0 and reset the GPU
+// (a11). Both encoders expand compressed MSAA textures when bound, so the identity sample map is right there. Where the table is set
+// (12.7.6-GCN-Extended-25, and the 12.5 sets of Tahoe) the identity map reads the wrong samples. AMD_FMASK_FIX=1 or 0 decides instead.
+static bool sequoiaDriverWithImpostor(void) {
+    static int found = -1;
+    if (found < 0) {
         char release[32] = "";
         size_t size = sizeof release;
-        installed = sysctlbyname("kern.osrelease", release, &size, NULL, 0) == 0 && atoi(release) == 24 &&
-                    !access("/System/Library/Extensions/AMDMTLBronzeDriver.bundle/Contents/MacOS/impostor.dylib", F_OK);
+        found = sysctlbyname("kern.osrelease", release, &size, NULL, 0) == 0 && atoi(release) == 24 &&
+                !access("/System/Library/Extensions/AMDMTLBronzeDriver.bundle/Contents/MacOS/impostor.dylib", F_OK);
     }
-    return installed;
+    return found;
+}
+static bool fmaskFixEnabled(void) {
+    const char *value = getenv("AMD_FMASK_FIX");
+    return value ? !strcmp(value, "1") : sequoiaDriverWithImpostor();
 }
 
 // Each FMASK lookup (`load_fptr... rD.mask, coords, imgDescN, samDescN`) becomes the identity map, which SC folds into
@@ -3240,203 +4548,291 @@ static int identityFmaskLookups(const char *in, Text *out) {
     return n;
 }
 
-// SC's code for a loop ending in an if/else whose branches both end in break_logicalz + continue is wrong once threads
-// diverge: the else branch's mask is computed from the threads still in the loop, so the else branch runs for none of
-// them that iteration (a15). Each branch sets a flag instead and one break follows the endif:
-//     if_logicalnz c  ...  mov f, a  else  ...  mov f, b  endif  break_logicalz f  endloop
-// A branch without a break sets the flag to "stay". Both branches' breaks must test the same way.
+// SC's code for an if/else in a loop that can be left on both sides is wrong once threads diverge: the else side's mask is computed
+// from the threads still in the loop, so that side can run for none of them that round (a15, a42). In such a loop no exit stays inside
+// an `if`: it sets a flag, which skips what follows, and the loop's own block has the only exits:
+//     if_logicalnz c  ...  break_logicalnz a  <more>       else  ...  break_logicalnz b     endif
+//  -> if_logicalnz c  ...  ior f, f, a  if_logicalz f  <more>  endif  else  ...  ior f, f, b  endif  break_logicalnz f
 static int ilIndent(const char *line) { return (int)strspn(line, " "); }
 static bool ilIs(const char *line, const char *word) {
     const char *t = line + ilIndent(line);
     size_t n = strlen(word);
     return !strncmp(t, word, n) && (t[n] == 0 || t[n] == ' ');
 }
-static int singleLoopExits(const char *in, Text *out) {
-    if (disabled("AMD_LOOP_EXIT_FIX") || !strstr(in, "continue")) return 0;
-    char *copy = strdup(in);
-    size_t count = 0, cap = 1024;
-    char **lines = malloc(cap * sizeof *lines);
-    for (char *save, *line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-        if (count == cap) lines = realloc(lines, (cap *= 2) * sizeof *lines);
-        lines[count++] = line;
+typedef struct {
+    char **lines;
+    size_t count;
+    unsigned nextFlag;
+    int rewritten;
+    bool unknown;  // a structure this doesn't follow
+    Text *out;
+} LoopText;
+static bool ilOpensIf(const char *line) { return ilIs(line, "if_logicalnz") || ilIs(line, "if_logicalz"); }
+static bool ilLeaves(const char *line) { return ilIs(line, "break") || ilIs(line, "break_logicalnz") || ilIs(line, "break_logicalz"); }
+static size_t ilNext(LoopText *t, size_t from, const char *word) {  // the line with this word that belongs to the one at `from`
+    const int indent = ilIndent(t->lines[from]);
+    for (size_t i = from + 1; i < t->count && ilIndent(t->lines[i]) >= indent; i++)
+        if (ilIndent(t->lines[i]) == indent && ilIs(t->lines[i], word)) return i;
+    return 0;
+}
+typedef struct { size_t elseLine, end; } IfLines;  // elseLine: the endif if there is no else
+static IfLines ilIfLines(LoopText *t, size_t at) {
+    const size_t end = ilNext(t, at, "endif"), elseLine = ilNext(t, at, "else");
+    if (!end) t->unknown = true;
+    return (IfLines){elseLine && elseLine < end ? elseLine : end, end};
+}
+static size_t ilLoopEnd(LoopText *t, size_t at) {
+    const size_t end = ilNext(t, at, "endloop");
+    if (!end) t->unknown = true;
+    return end;
+}
+static bool ilCanLeave(LoopText *t, size_t from, size_t to) {  // the loop these lines are in, not one inside them
+    for (size_t i = from; i < to && !t->unknown; i++) {
+        if (ilIs(t->lines[i], "whileloop")) i = ilLoopEnd(t, i);
+        else if (ilLeaves(t->lines[i])) return true;
     }
-    unsigned maxReg = 0;  // a free temporary for the flags: above every r<n> under the special r8192+
-    for (const char *p = in; (p = strchr(p, 'r'));) {
+    return false;
+}
+static bool ilEndsRound(LoopText *t, size_t at) {  // a `continue` with nothing left to skip
+    for (size_t i = at + 1; i < t->count; i++) {
+        if (ilIs(t->lines[i], "endloop")) return true;
+        if (ilIs(t->lines[i], "else")) {
+            if (!(i = ilNext(t, i, "endif"))) return false;
+        } else if (!ilIs(t->lines[i], "endif")) return false;
+    }
+    return false;
+}
+static bool ilNeedsOneExit(LoopText *t, size_t from, size_t end) {
+    bool needs = false;
+    for (size_t i = from; i < end && !t->unknown; i++) {
+        const char *line = t->lines[i];
+        if (ilIs(line, "whileloop")) {
+            i = ilLoopEnd(t, i);
+        } else if (ilIs(line, "switch") || ilIs(line, "continue_logicalnz") || ilIs(line, "continue_logicalz") ||
+                   (ilIs(line, "continue") && !ilEndsRound(t, i))) {
+            return false;
+        } else if (ilOpensIf(line)) {
+            const IfLines at = ilIfLines(t, i);
+            if (t->unknown || at.elseLine == at.end) continue;
+            const bool roundsEnd = at.end + 1 == end && ilIs(t->lines[at.elseLine - 1], "continue") && ilIs(t->lines[at.end - 1], "continue");
+            needs |= roundsEnd || (ilCanLeave(t, i + 1, at.elseLine) && ilCanLeave(t, at.elseLine + 1, at.end));
+        }
+    }
+    return needs;
+}
+__attribute__((format(printf, 3, 4))) static void ilPut(LoopText *t, int indent, const char *format, ...) {
+    char line[256];
+    va_list args;
+    va_start(args, format);
+    const int length = vsnprintf(line, sizeof line, format, args);
+    va_end(args);
+    for (int i = 0; i < indent; i++) append(t->out, " ", 1);
+    append(t->out, line, length < (int)sizeof line ? (size_t)length : sizeof line - 1);
+    append(t->out, "\n", 1);
+}
+static void ilCopy(LoopText *t, size_t at, int deeper) {
+    for (int i = 0; i < deeper; i++) append(t->out, " ", 1);
+    append(t->out, t->lines[at], strlen(t->lines[at]));
+    append(t->out, "\n", 1);
+}
+static void ilSetFlag(LoopText *t, const char *exit, unsigned flag, int indent) {
+    const char *condition = strchr(exit + ilIndent(exit), ' ');
+    if (ilIs(exit, "break")) {
+        ilPut(t, indent, "mov_lit r%u.x___, 0xFFFFFFFF, 0x00000000, 0x00000000, 0x00000000", flag);
+    } else if (ilIs(exit, "break_logicalnz")) {
+        ilPut(t, indent, "ior r%u.x___, r%u.x,%s", flag, flag, condition);
+    } else {
+        ilPut(t, indent, "mov_lit r%u._yz_, 0x00000000, 0x00000000, 0xFFFFFFFF, 0x00000000", flag);
+        ilPut(t, indent, "cmov_logical r%u._y__,%s, r%u.y, r%u.z", flag, condition, flag, flag);
+        ilPut(t, indent, "ior r%u.x___, r%u.x, r%u.y", flag, flag, flag);
+    }
+}
+// Writes the lines of one block. flag: the register that says a thread leaves the loop around it, 0 where exits stay as they are.
+// Returns whether the flag can be set in it.
+static bool ilWriteBlock(LoopText *t, size_t from, size_t to, unsigned flag, bool isLoopsOwn, int deeper) {
+    bool canLeave = false;
+    int skips = 0;
+    if (flag && to > from && ilIs(t->lines[to - 1], "continue")) to--;
+    for (size_t i = from; i < to && !t->unknown; i++) {
+        const char *line = t->lines[i];
+        const int indent = ilIndent(line) + deeper;
+        bool leaves = false;
+        if (ilIs(line, "whileloop")) {
+            const size_t end = ilLoopEnd(t, i);
+            const unsigned inner = !t->unknown && ilNeedsOneExit(t, i + 1, end) ? t->nextFlag++ : 0;
+            if (t->unknown) break;
+            if (inner) ilPut(t, indent, "mov_lit r%u.x___, 0x00000000, 0x00000000, 0x00000000, 0x00000000", inner), t->rewritten++;
+            ilCopy(t, i, deeper);
+            ilWriteBlock(t, i + 1, end, inner, true, deeper);
+            ilCopy(t, i = end, deeper);
+        } else if (ilOpensIf(line)) {
+            const IfLines at = ilIfLines(t, i);
+            if (t->unknown) break;
+            ilCopy(t, i, deeper);
+            leaves = ilWriteBlock(t, i + 1, at.elseLine, flag, false, deeper);
+            if (at.elseLine != at.end) {
+                ilCopy(t, at.elseLine, deeper);
+                leaves |= ilWriteBlock(t, at.elseLine + 1, at.end, flag, false, deeper);
+            }
+            ilCopy(t, i = at.end, deeper);
+            if (leaves && isLoopsOwn) ilPut(t, indent, "break_logicalnz r%u.x", flag);
+        } else if (flag && !isLoopsOwn && ilLeaves(line)) {
+            ilSetFlag(t, line, flag, indent);
+            leaves = true;
+        } else {
+            ilCopy(t, i, deeper);
+        }
+        if (!leaves || isLoopsOwn) continue;
+        canLeave = true;
+        if (i + 1 < to) ilPut(t, indent, "if_logicalz r%u.x", flag), skips++, deeper += 4;
+    }
+    for (const int indent = from < t->count ? ilIndent(t->lines[from]) : 0; skips > 0; skips--) ilPut(t, indent + (deeper -= 4), "endif");
+    return canLeave;
+}
+enum { kFirstSpecialRegister = 8192 };
+static LoopText ilLines(char *text, Text *out) {  // cuts the text up
+    size_t capacity = 1024;
+    LoopText t = {.lines = malloc(capacity * sizeof(char *)), .out = out};
+    for (char *save, *line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        if (t.count == capacity) t.lines = realloc(t.lines, (capacity *= 2) * sizeof(char *));
+        t.lines[t.count++] = line;
+    }
+    return t;
+}
+static unsigned ilFreeRegister(const char *text) {  // above every r<n> under the special ones
+    unsigned highest = 0;
+    for (const char *p = text; (p = strchr(p, 'r'));) {
         p++;
         if (p[-2] != ' ' && p[-2] != ',' && p[-2] != '(') continue;
-        unsigned r = (unsigned)strtoul(p, NULL, 10);
-        if (r < 8192 && r > maxReg) maxReg = r;
+        const unsigned r = (unsigned)strtoul(p, NULL, 10);
+        if (r < kFirstSpecialRegister && r > highest) highest = r;
     }
-    unsigned flag = maxReg + 1;
-    // per line: 0 keep, 1 drop, 2 replace with replacement[i]; extra[i]: a line to add after line i
-    char *action = calloc(count, 1), **replacement = calloc(count, sizeof *replacement), **extra = calloc(count, sizeof *extra);
-    int n = 0;
-    for (size_t i = 0; i < count && flag < 8192; i++) {
-        if (!ilIs(lines[i], "if_logicalnz") && !ilIs(lines[i], "if_logicalz")) continue;
-        int ind = ilIndent(lines[i]);
-        size_t elseLine = 0, endifLine = 0;
-        for (size_t j = i + 1; j < count; j++) {
-            int k = ilIndent(lines[j]);
-            if (k < ind) break;
-            if (k > ind) continue;
-            if (!elseLine && ilIs(lines[j], "else")) { elseLine = j; continue; }
-            if (ilIs(lines[j], "endif")) endifLine = j;
-            break;
-        }
-        if (!elseLine || !endifLine || endifLine + 1 >= count || !ilIs(lines[endifLine + 1], "endloop") ||
-            ilIndent(lines[endifLine + 1]) != ind - 4)
-            continue;
-        size_t ends[2] = {elseLine - 1, endifLine - 1}, starts[2] = {i + 1, elseLine + 1};
-        bool ok = true;
-        const char *breakOp = NULL, *operand[2] = {NULL, NULL};
-        for (int b = 0; b < 2 && ok; b++) {
-            size_t e = ends[b];
-            ok = e >= starts[b] && ilIndent(lines[e]) == ind + 4 && ilIs(lines[e], "continue");
-            if (!ok) break;
-            if (e > starts[b] && ilIndent(lines[e - 1]) == ind + 4 && (ilIs(lines[e - 1], "break_logicalz") || ilIs(lines[e - 1], "break_logicalnz"))) {
-                const char *t = lines[e - 1] + ilIndent(lines[e - 1]);
-                const char *op = ilIs(lines[e - 1], "break_logicalz") ? "break_logicalz" : "break_logicalnz";
-                if (breakOp && strcmp(breakOp, op)) ok = false;
-                breakOp = op;
-                operand[b] = t + strlen(op) + 1;
-            }
-        }
-        if (!ok) continue;
-        for (int b = 0; b < 2; b++) {
-            size_t e = ends[b];
-            action[e] = 1;  // the continue
-            if (!breakOp) continue;
-            char *line = malloc(160);
-            if (operand[b]) {
-                snprintf(line, 160, "%*smov r%u.x___, %s", ind + 4, "", flag, operand[b]);
-                action[e - 1] = 2;
-                replacement[e - 1] = line;
-            } else {  // stays in the loop: break_logicalz needs nonzero, break_logicalnz zero
-                snprintf(line, 160, "%*smov_lit r%u.x___, %s, 0x00000000, 0x00000000, 0x00000000", ind + 4, "", flag,
-                         !strcmp(breakOp, "break_logicalz") ? "0xFFFFFFFF" : "0x00000000");
-                action[e] = 2;
-                replacement[e] = line;
-            }
-        }
-        if (breakOp) {
-            char *line = malloc(96);
-            snprintf(line, 96, "%*s%s r%u.x", ind, "", breakOp, flag);
-            extra[endifLine] = line;
-            flag++;
-        }
-        n++;
+    return highest + 1;
+}
+static int singleLoopExits(const char *in, Text *out) {
+    if (disabled("AMD_LOOP_EXIT_FIX") || !strstr(in, "break")) return 0;
+    char *copy = strdup(in);
+    LoopText text = ilLines(copy, out);
+    text.nextFlag = ilFreeRegister(in);
+    ilWriteBlock(&text, 0, text.count, 0, false, 0);
+    const bool usable = text.rewritten && !text.unknown && text.nextFlag <= kFirstSpecialRegister;
+    if (!usable) {
+        free(out->buf);
+        *out = (Text){0};
     }
-    if (n)
-        for (size_t i = 0; i < count; i++) {
-            if (action[i] != 1) {
-                const char *line = action[i] == 2 ? replacement[i] : lines[i];
-                append(out, line, strlen(line));
-                append(out, "\n", 1);
-            }
-            if (extra[i]) {
-                append(out, extra[i], strlen(extra[i]));
-                append(out, "\n", 1);
-            }
-        }
-    for (size_t i = 0; i < count; i++) {
-        free(replacement[i]);
-        free(extra[i]);
-    }
-    free(action);
-    free(replacement);
-    free(extra);
-    free(lines);
+    free(text.lines);
     free(copy);
-    return n;
+    return usable ? text.rewritten : 0;
 }
 
-// SC numbers a buffer load by its address and the last store before it that may write there, and two stores of the same
-// value to the same address count as one: `(*a)++; *b = 7; (*a)++; *b = 7; (*a)++;` with pointers that may be equal
-// reads `*a` twice for the three increments, as if the second store to `*b` left memory as the first did (R9 fuzz).
-// A memory fence goes right before such a load: one of an address also loaded earlier in the same block with two stores
-// or more after that load, the last of them to another address and no fence after it. A fence anywhere else doesn't
-// help: SC still takes the two stores for one memory state. Returns the count.
-typedef enum { kBufferLoad, kBufferStore, kMemoryFence } BufferAccessKind;
-typedef struct { char key[64]; int addressRegister; BufferAccessKind kind; } BufferAccess;
-// A buffer access's address as "<uav id>:<descriptor>:<address register>" (its first source operand).
-static bool bufferAccessKey(const char *text, const char *descriptor, char *key, size_t size, int *addressRegister) {
-    if (strncmp(text, "uav_", 4)) return false;
-    const char *operands = strchr(text, ' '), *address = operands ? strchr(operands, ',') : NULL;
-    unsigned reg;
-    if (!address || sscanf(address + 1, " r%u", &reg) != 1) return false;
-    const char *id = strstr(text, "_id(");
-    snprintf(key, size, "%.*s:%s:r%u", id ? (int)(strcspn(id, ")") + 1) : 0, id ? id : "", strstr(text, "_ext_") ? descriptor : "", reg);
-    *addressRegister = (int)reg;
-    return true;
+// SC turns the helper pixels off for a store, and doesn't turn them on again once the function goes on in another block: after an `if`, a loop or
+// a switch that takes all pixels of a group the same way, with the store in it or before it. Derivatives from there on, and the level that a
+// sample picks by them, are wrong along every edge of a triangle, and next to all discarded pixels (a51, n78). After an `if` on something that
+// differs per pixel they are on again. So in functions with branches each store gets such an `if`, which is always true, but SC can't tell: bit 1
+// of a square is 0.
+static bool ilNeedsHelperPixels(const char *instruction) {
+    if (!strncmp(instruction, "dsx", 3) || !strncmp(instruction, "dsy", 3) || !strncmp(instruction, "getlod", 6)) return true;
+    if (strncmp(instruction, "sample_", 7)) return false;
+    const char *kind = instruction + 7 + (!strncmp(instruction + 7, "c_", 2) ? 2 : 0);
+    return strncmp(kind, "l_", 2) && strncmp(kind, "lz_", 3) && strncmp(kind, "g_", 2);
 }
-static bool isBufferStore(const char *text) {
-    return strstr(text, "_store") != NULL || strstr(text, "_atomic") != NULL || !strncmp(text, "uav_read_", 9);
+static bool ilStoresForOthers(const char *text, const char *instruction) {  // not into the function's own private memory
+    const size_t name = strcspn(instruction, " ");
+    if (strncmp(instruction, "uav_", 4) || strnstr(instruction, "_load", name)) return false;
+    const char *id = strnstr(instruction, "_id(", name);
+    char declaration[64];
+    if (id) snprintf(declaration, sizeof declaration, "dcl_typeless_uav%.*s_access(private)", (int)(strcspn(id, ")") + 1), id);
+    return !id || !strstr(text, declaration);
 }
-static bool endsBlock(const char *text) {
-    static const char *const kControl[] = {"if_", "else", "endif", "whileloop", "endloop", "break", "continue", "switch",
-                                           "case", "default", "endswitch", "ret", "call", "func", "endfunc", "discard"};
-    for (size_t i = 0; i < sizeof kControl / sizeof *kControl; i++) if (!strncmp(text, kControl[i], strlen(kControl[i]))) return true;
-    return false;
-}
-static bool loadNeedsFence(const BufferAccess *accesses, int count, const char *key) {
-    int storesSince = 0;
-    for (int i = count - 1; i >= 0; i--) {
-        bool sameAddress = !strcmp(accesses[i].key, key);
-        switch (accesses[i].kind) {
-            case kMemoryFence:
-                if (storesSince == 0) return false;
-                break;
-            case kBufferStore:
-                if (storesSince++ == 0 && sameAddress) return false;  // SC passes the stored value on
-                break;
-            case kBufferLoad:
-                if (sameAddress && storesSince >= 2) return true;
-                break;
-        }
-    }
-    return false;
-}
-static void addBufferAccess(BufferAccess **accesses, int *count, int *capacity, const char *key, int addressRegister, BufferAccessKind kind) {
-    if (*count == *capacity) *accesses = realloc(*accesses, (*capacity *= 2) * sizeof **accesses);
-    BufferAccess *access = &(*accesses)[(*count)++];
-    snprintf(access->key, sizeof access->key, "%s", key);
-    access->addressRegister = addressRegister;
-    access->kind = kind;
-}
-static int fenceLoadsAfterRepeatedStores(const char *in, Text *out) {
-    if (disabled("AMD_REPEATED_STORE_FIX") || !strstr(in, "_store")) return 0;
-    int n = 0, count = 0, cap = 64;
-    BufferAccess *accesses = malloc(cap * sizeof *accesses);
-    char descriptor[32] = "";
+static int storesThatKeepHelperPixels(const char *in, Text *out) {
+    if (disabled("AMD_HELPER_PIXEL_FIX") || strncmp(in, "il_ps", 5)) return 0;
     char *copy = strdup(in);
-    for (char *save, *line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-        const char *text = line + strspn(line, " \t");
-        char key[64];
-        int addressRegister, written = writtenRegister(text);
-        if (endsBlock(text)) {
-            count = 0;
-        } else if (!strncmp(text, "fence", 5)) {
-            if (strstr(text, "memory")) addBufferAccess(&accesses, &count, &cap, "", -1, kMemoryFence);
-        } else if (!strncmp(text, "set_descriptor ", 15)) {
-            snprintf(descriptor, sizeof descriptor, "%s", text + 15);
-        } else if (bufferAccessKey(text, descriptor, key, sizeof key, &addressRegister)) {
-            bool store = isBufferStore(text);
-            if (!store && loadNeedsFence(accesses, count, key)) {
-                append(out, line, (size_t)(text - line));
-                append(out, "fence_memory\n", 13);
-                addBufferAccess(&accesses, &count, &cap, "", -1, kMemoryFence);
-                n++;
-            }
-            addBufferAccess(&accesses, &count, &cap, key, addressRegister, store ? kBufferStore : kBufferLoad);
-        }
-        if (written >= 0)  // an address register given a new value: earlier accesses through it are another address
-            for (int i = 0; i < count; i++) if (accesses[i].addressRegister == written) accesses[i].key[0] = 0;
-        append(out, line, strlen(line));
-        append(out, "\n", 1);
+    LoopText t = ilLines(copy, out);
+    bool needsHelpers = false, hasBranches = false;
+    for (size_t i = 0; i < t.count; i++) {
+        needsHelpers |= ilNeedsHelperPixels(t.lines[i] + ilIndent(t.lines[i]));
+        hasBranches |= ilOpensIf(t.lines[i]) || ilIs(t.lines[i], "whileloop") || ilIs(t.lines[i], "switch");
     }
+    const unsigned flag = ilFreeRegister(in);
+    bool hasFlag = false;
+    int stores = 0;
+    for (size_t i = 0; i < t.count && needsHelpers && hasBranches && flag < kFirstSpecialRegister; i++) {
+        const char *line = t.lines[i], *instruction = line + ilIndent(line), *input;
+        const bool isApart = hasFlag && ilStoresForOthers(in, instruction);
+        if (isApart) ilPut(&t, ilIndent(line), "if_logicalz r%u.x", flag), stores++;
+        ilCopy(&t, i, isApart ? 4 : 0);
+        if (isApart) ilPut(&t, ilIndent(line), "endif");
+        if (!hasFlag && !strncmp(instruction, "dcl_input_", 10) && strstr(instruction, "_interp(") && (input = strstr(instruction, ") v"))) {
+            char *parts;  // "v1._yz_": the ones it has
+            const unsigned v = (unsigned)strtoul(input + 3, &parts, 10);
+            const char part = *parts == '.' ? parts[1 + strspn(parts + 1, "_")] : 'x';
+            ilPut(&t, 0, "umul r%u.x___, v%u.%c, v%u.%c", flag, v, part, v, part);
+            ilPut(&t, 0, "mov_lit r%u._y__, 0x00000000, 0x00000002, 0x00000000, 0x00000000", flag);
+            ilPut(&t, 0, "iand r%u.x___, r%u.x, r%u.y", flag, flag, flag);
+            hasFlag = true;
+        }
+    }
+    if (!stores) {
+        free(out->buf);
+        *out = (Text){0};
+    }
+    free(t.lines);
     free(copy);
-    free(accesses);
-    return n;
+    return stores;
+}
+
+// The driver reads a vertex function's inputs in the function itself, as its vertex descriptor says. Inputs that the function doesn't use stay as they are
+// where the app passes an empty descriptor, and for those SC looks for the address of a fetch function that nobody passes: it crashes (a63). They are 0.
+static const char kFetchedInput[] = "dcl_input_generic v";
+static bool ilReadsInput(const char *operand, unsigned input) {
+    char *end;
+    return operand[0] == 'v' && (operand[-1] == ' ' || operand[-1] == ',') && operand[1] >= '0' && operand[1] <= '9' &&
+           strtoul(operand + 1, &end, 10) == input && (*end == '.' || *end == ',' || *end == 0);
+}
+static void ilPutWithRegister(LoopText *t, const char *line, unsigned input, unsigned reg) {  // the line, with v<input> read from r<reg>
+    const char *from = line;
+    for (const char *p = line + 1; *line && *p; p++) {
+        if (!ilReadsInput(p, input)) continue;
+        append(t->out, from, (size_t)(p - from));
+        append(t->out, "r", 1);
+        char number[16];
+        append(t->out, number, (size_t)snprintf(number, sizeof number, "%u", reg));
+        from = p + 1 + strspn(p + 1, "0123456789");
+    }
+    append(t->out, from, strlen(from));
+    append(t->out, "\n", 1);
+}
+static int zeroUnfetchedInputs(const char *in, Text *out) {
+    const char *declaration = strstr(in, kFetchedInput);
+    if (disabled("AMD_UNFETCHED_INPUT_FIX") || strncmp(in, "il_vs", 5) || !declaration) return 0;
+    const unsigned input = (unsigned)strtoul(declaration + strlen(kFetchedInput), NULL, 10), reg = ilFreeRegister(in);
+    if (reg >= kFirstSpecialRegister) return 0;
+    char *copy = strdup(in);
+    LoopText t = ilLines(copy, out);
+    for (size_t i = 0; i < t.count; i++) {
+        const char *instruction = t.lines[i] + ilIndent(t.lines[i]);
+        if (!strncmp(instruction, kFetchedInput, strlen(kFetchedInput)) && ilReadsInput(strrchr(instruction, 'v'), input))
+            ilPut(&t, ilIndent(t.lines[i]), "mov_lit r%u, 0x00000000, 0x00000000, 0x00000000, 0x00000000", reg);
+        else ilPutWithRegister(&t, t.lines[i], input, reg);
+    }
+    free(t.lines);
+    free(copy);
+    Text rest = {0};
+    const int others = zeroUnfetchedInputs(out->buf, &rest);
+    if (others) {
+        free(out->buf);
+        *out = rest;
+    }
+    return others + 1;
+}
+
+// Threads that pick different textures or buffers take turns in a loop. Apple's driver lets SC add that loop after it has
+// given out the registers, so the thread mask that the loop saves can be overwritten by a value from outside of the loop,
+// and the threads that it loses skip the rest of the function (a50). This is SC's own option for adding it before.
+static void addChoiceLoopsBeforeRegisters(void *src) {
+    enum { kChoiceLoopsBeforeRegisters = 221 };
+    uint32_t *options = (uint32_t *)((char *)src + kSrcOptions);
+    options[kChoiceLoopsBeforeRegisters / 32] |= 1u << (kChoiceLoopsBeforeRegisters % 32);
 }
 
 static int hookedSCCompileShader(void *sc, void *src, void *out) {
@@ -3468,20 +4864,24 @@ static int hookedSCCompileShader(void *sc, void *src, void *out) {
         free(il.buf);
         il = exits;
     }
-    Text fenced = {0};
-    int repeatedStores = il.buf ? fenceLoadsAfterRepeatedStores(il.buf, &fenced) : 0;
-    if (repeatedStores) {
+    Text apart = {0};
+    const int storesApart = il.buf ? storesThatKeepHelperPixels(il.buf, &apart) : 0;
+    if (storesApart) {
         free(il.buf);
-        il = fenced;
-    } else {
-        free(fenced.buf);
+        il = apart;
     }
-    if (atomics || ldsBase || gathers || fmasks || loops || repeatedStores) {
+    Text fetched = {0};
+    const int unfetchedInputs = il.buf ? zeroUnfetchedInputs(il.buf, &fetched) : 0;
+    if (unfetchedInputs) {
+        free(il.buf);
+        il = fetched;
+    }
+    if (atomics || ldsBase || gathers || fmasks || loops || storesApart || unfetchedInputs) {
         Text edited = {0}, based = {0};
         int n = atomics ? rewriteIL(il.buf, &edited) : 0;
         if (atomics && n == 0) atomics = false;  // "0x7A70" / "0x7A71" in an unrelated constant (0x7A71AD9B): no tags
         int k = ldsBase && (!atomics || n > 0) ? dropThreadgroupBase(atomics ? edited.buf : il.buf, &based) : 0;
-        const char *text = k > 0 ? based.buf : atomics && n > 0 ? edited.buf : gathers || fmasks || loops || repeatedStores ? il.buf : NULL;
+        const char *text = k > 0 ? based.buf : atomics && n > 0 ? edited.buf : gathers || fmasks || loops || storesApart || unfetchedInputs ? il.buf : NULL;
         void *binary = NULL;
         unsigned dwords = 0;
         int ok = text ? ilXltTextToBinary(text, &binary, &dwords) : 0;
@@ -3491,7 +4891,8 @@ static int hookedSCCompileShader(void *sc, void *src, void *out) {
             if (gathers) fprintf(stderr, "[texatomic] IL: %d integer gather(s) use normalized coordinates\n", gathers);
             if (fmasks) fprintf(stderr, "[texatomic] IL: %d multisample read(s) without FMASK\n", fmasks);
             if (loops) fprintf(stderr, "[texatomic] IL: %d loop(s) given a single exit\n", loops);
-            if (repeatedStores) fprintf(stderr, "[texatomic] IL: %d load(s) fenced after a repeated store\n", repeatedStores);
+            if (storesApart) fprintf(stderr, "[texatomic] IL: %d store(s) that keep the helper pixels\n", storesApart);
+            if (unfetchedInputs) fprintf(stderr, "[texatomic] IL: %d unused vertex input(s) set to 0\n", unfetchedInputs);
             if (text) fprintf(stderr, "[texatomic] IL: assembled %s\n", ok == 1 ? "ok" : "FAILED");
             if (getenv("TEXATOMIC_DUMP")) fprintf(stderr, "%s\n", text ? text : "");
         }
@@ -3507,20 +4908,424 @@ static int hookedSCCompileShader(void *sc, void *src, void *out) {
         free(il.buf);
     }
     void **pair = *(void ***)((char *)out + kHwIsa);
+    if (!disabled("AMD_CHOICE_LOOP_FIX")) addChoiceLoopsBeforeRegisters(src);
     int r = SCCompileShader(sc, src, out);
     if (r == 0) fixSIHazards(out, pair);
     return r;
+}
+
+static void replacePointer(void **slot, void *replacement) {
+    vm_protect(mach_task_self(), (vm_address_t)slot & ~(vm_address_t)(vm_page_size - 1), vm_page_size, false, VM_PROT_READ | VM_PROT_WRITE);
+    *slot = replacement;
+}
+
+// ---- loops that lost their exit --------------------------------------------------------------------------------------
+// libAMDIL902's loop structurizer ends with a clean-up that takes "a constant other than 0, leave the loop if 0" for the
+// test of a while (true) and removes both, without checking that they use the same register. A loop that sets a flag for
+// its next pass right before its test (naga writes every `for` that way) lost its exit and the flag, and hung the GPU
+// (a40). A KILL between the two, which prints nothing, keeps them apart.
+enum { kMachineKill = 0x5, kMachineBranchIf = 0xa1, kMachineMoveConstant = 0x474 };
+enum { kOperandImmediate = 1 };
+typedef struct {
+    uint32_t kind : 8, subRegister : 12, tiedTo : 4, isDefinition : 1, isImplicit : 1, isLastUse : 1, otherFlags : 5;
+    uint32_t reg;
+    void *parent;
+    int64_t immediate;
+    void *unused;
+} MachineOperand;
+typedef struct MachineInstruction {
+    uintptr_t previousAndFlags;
+    struct MachineInstruction *next;
+    const uint16_t *description;  // starts with the opcode
+    void *block;
+    MachineOperand *operands;
+    uint32_t operandCount;
+} MachineInstruction;
+typedef struct {
+    void *previous, *next, *instructionTraits;
+    struct { uintptr_t lastAndFlags; MachineInstruction *first; } instructions;
+    void *irBlock;
+    uint64_t number;
+    void *function;
+} MachineBlock;
+typedef struct {
+    void *function, *target, *subtarget, *context, *moduleInfo, *registers, *functionInfo, *frame, *constants, *jumps, *exceptions;
+    MachineBlock **blocks, **blocksEnd;
+} MachineFunction;
+
+static bool looksLikeEndlessLoopTest(const MachineInstruction *before, const MachineInstruction *branch) {
+    if (!before) return true;  // alone in its block: a constant can end the one it gets joined to
+    if (*before->description != kMachineMoveConstant || before->operandCount < 2 || branch->operandCount < 2) return false;
+    const MachineOperand *constant = &before->operands[1], *condition = &branch->operands[1];
+    if (constant->kind != kOperandImmediate || !constant->immediate) return false;
+    bool isEndlessLoopTest = before->operands[0].reg == condition->reg && condition->isLastUse;
+    return !isEndlessLoopTest;
+}
+static void insertKillBefore(MachineInstruction *branch, MachineBlock *block, MachineFunction *function) {
+    size_t descriptionSize = ((const char *)branch->description - api.instructionDescriptions) / kMachineBranchIf;
+    const void *kill = api.instructionDescriptions + kMachineKill * descriptionSize;
+    void *noDebugLocation = NULL;
+    api.insertMachineInstruction(block, branch, api.createMachineInstruction(function, kill, &noDebugLocation, false));
+}
+static unsigned keepLoopExits(MachineFunction *function) {
+    unsigned kept = 0;
+    for (MachineBlock **slot = function->blocks; slot < function->blocksEnd; slot++) {
+        MachineBlock *block = *slot;
+        if (!block) continue;
+        if (block->function != function) return kept;  // layout mismatch: leave the function alone
+        MachineInstruction *end = (MachineInstruction *)&block->instructions, *before = NULL;
+        for (MachineInstruction *each = block->instructions.first; each != end; before = each, each = each->next) {
+            if (*each->description != kMachineBranchIf || !looksLikeEndlessLoopTest(before, each)) continue;
+            insertKillBefore(each, block, function);
+            kept++;
+        }
+    }
+    return kept;
+}
+static bool hookedStructurizeLoops(void *pass, void *function) {
+    unsigned kept = keepLoopExits(function);
+    if (kept && logging()) logCount("%u branch(es) kept apart from a constant", kept);
+    return api.structurizeLoops(pass, function);
+}
+static void redirectPass(void **vtable, void *run, void *replacement) {
+    enum { kVtableSlots = 24 };
+    for (void **slot = vtable; slot < vtable + kVtableSlots; slot++) if (*slot == run) replacePointer(slot, replacement);
+}
+static void hookLoopStructurizer(void) {
+    if (disabled("AMD_LOOP_TEST_FIX") || !api.structurizerVtable || !api.structurizeLoops || !api.instructionDescriptions ||
+        !api.createMachineInstruction || !api.insertMachineInstruction)
+        return;
+    redirectPass(api.structurizerVtable, (void *)api.structurizeLoops, (void *)hookedStructurizeLoops);
+}
+
+// libAMDIL902 turns a variable that only gets constants into a table of constants. It goes by the last constant of each entry, so an entry that was changed
+// later had its new value from the start. And its list has 48 places, but it didn't count the entries inside a struct, and wrote behind the list's end (a64).
+// And it mixed up rows, zeros in structs and structs of several members, or crashed on them. Here it only gets to see what it can do: up to 48 entries in
+// an array, in a struct with an array or in an array of those, each entry written by one instruction.
+enum { kMaxTableEntries = 48, kLastConstantValue = 21 };
+typedef struct { void *entryType; uint64_t entries, entrySize; bool mayBeCleared, isWritten[kMaxTableEntries]; } ConstantTable;
+
+static bool isConstantValue(void *value) { return subclassID(value) >= kValueFunction && subclassID(value) <= kLastConstantValue; }
+static bool constantDistance(void *gep, uint64_t *bytes) {
+    void *type = *(void **)((char *)gep + kGEPSourceType);
+    *bytes = 0;
+    for (unsigned i = 1; i < numOperands(gep); i++) {
+        uint64_t index;
+        if (subclassID(operand(gep, i)) != kValueConstantInt || !constantIntValue(operand(gep, i), &index)) return false;
+        if (i > 1) type = elementType(type);
+        *bytes += index * allocatedSize(type);
+    }
+    return true;
+}
+static bool isOnlyRead(void *pointer, int steps) {
+    for (void *use = firstUse(pointer); use; use = nextUse(use)) {
+        void *user = api.getUser(use);
+        const bool leadsOn = isInstruction(user, kOpcodeGEP) || isInstruction(user, kOpcodeBitCast);
+        if (!isInstruction(user, kOpcodeLoad) && !(leadsOn && steps && isOnlyRead(user, steps - 1))) return false;
+    }
+    return true;
+}
+static bool writesFirst(ConstantTable *table, uint64_t place, uint64_t size) {
+    const uint64_t first = place / table->entrySize, count = size / table->entrySize;
+    if (place % table->entrySize || size % table->entrySize || first > table->entries || count > table->entries - first) return false;
+    for (uint64_t k = first; k < first + count; k++) {
+        if (table->isWritten[k]) return false;
+        table->isWritten[k] = true;
+    }
+    return true;
+}
+static bool callWritesOnce(ConstantTable *table, void *call, uint64_t place) {
+    enum { kSetValue = 1, kSetSize = 2 };
+    void *called = operand(call, numOperands(call) - 1);
+    const StringRef name = subclassID(called) == kValueFunction ? api.getName(called) : (StringRef){"", 0};
+    uint64_t size;
+    if (name.size > 14 && !strncmp(name.data, "llvm.lifetime.", 14)) return true;
+    return table->mayBeCleared && name.size > 12 && !strncmp(name.data, "llvm.memset.", 12) && isConstantValue(operand(call, kSetValue)) &&
+           subclassID(operand(call, kSetSize)) == kValueConstantInt && constantIntValue(operand(call, kSetSize), &size) && writesFirst(table, place, size);
+}
+static bool isWrittenOnce(ConstantTable *table, void *pointer, uint64_t place, int steps) {
+    for (void *use = firstUse(pointer); use; use = nextUse(use)) {
+        void *user = api.getUser(use);
+        uint64_t further = 0;
+        if (isInstruction(user, kOpcodeLoad)) continue;
+        if (isInstruction(user, kOpcodeStore)) {
+            void *value = operand(user, 0);
+            if (!isConstantValue(value) || typeOf(value) != table->entryType || !writesFirst(table, place, table->entrySize)) return false;
+        } else if (isInstruction(user, kOpcodeCall)) {
+            if (!callWritesOnce(table, user, place)) return false;
+        } else if (isInstruction(user, kOpcodeBitCast) || (isInstruction(user, kOpcodeGEP) && constantDistance(user, &further))) {
+            if (!steps || !isWrittenOnce(table, user, place + further, steps - 1)) return false;
+        } else if (!isInstruction(user, kOpcodeGEP) || !isOnlyRead(user, steps)) {
+            return false;
+        }
+    }
+    return true;
+}
+static bool isSafeTable(void *variable) {
+    void *type = elementType(typeOf(variable));
+    ConstantTable table = {.mayBeCleared = true};
+    for (bool isInArray = false; typeID(type) == kTypeArray || typeID(type) == kTypeStruct; type = elementType(type)) {
+        const bool isArray = typeID(type) == kTypeArray;
+        if (isArray && isInArray) return false;
+        table.mayBeCleared &= isArray;
+        isInArray = isArray;
+    }
+    table.entryType = type;
+    table.entrySize = allocatedSize(type);
+    if (!table.entrySize) return false;
+    table.entries = allocatedSize(elementType(typeOf(variable))) / table.entrySize;
+    return table.entries && table.entries <= kMaxTableEntries && isWrittenOnce(&table, variable, 0, kMaxPointerSteps);
+}
+// The pass leaves variables with a count alone.
+typedef struct { void *variable, *one, *two; } HiddenVariable;
+static unsigned hideUnsafeTables(void *module, HiddenVariable *hidden, unsigned max) {
+    unsigned count = 0;
+    char *functions = (char *)module + kModuleFunctions;
+    for (char *node = nextNode(functions); node != functions; node = nextNode(node)) {
+        char *blocks = node - kFunctionNode + kFunctionBlocks;
+        for (char *block = nextNode(blocks); block != blocks; block = nextNode(block)) {
+            char *instructions = block - kBlockNode + kBlockInstructions;
+            for (char *each = nextNode(instructions); each != instructions && count < max; each = nextNode(each)) {
+                void *variable = each - kInstructionNode, *one = isInstruction(variable, kOpcodeAlloca) ? operand(variable, 0) : NULL;
+                const unsigned type = one ? typeID(elementType(typeOf(variable))) : 0;
+                if ((type != kTypeArray && type != kTypeStruct) || isSafeTable(variable)) continue;
+                hidden[count] = (HiddenVariable){variable, one, api.constantIntGet(typeOf(one), 2, false)};
+                api.replaceUsesOfWith(variable, one, hidden[count++].two);
+            }
+        }
+    }
+    return count;
+}
+static bool hookedMakeConstantTables(void *pass, void *module) {
+    enum { kMaxHidden = 256 };
+    HiddenVariable hidden[kMaxHidden];
+    const unsigned count = hideUnsafeTables(module, hidden, kMaxHidden);
+    const bool changed = count < kMaxHidden && api.makeConstantTables(pass, module);
+    for (unsigned k = 0; k < count; k++) api.replaceUsesOfWith(hidden[k].variable, hidden[k].two, hidden[k].one);
+    if (count && logging()) logCount("%u variable(s) kept from becoming a table of constants", count);
+    return changed;
+}
+static void hookConstantTables(void) {
+    if (!disabled("AMD_CONSTANT_TABLES_FIX") && api.constantTablesVtable && api.makeConstantTables)
+        redirectPass(api.constantTablesVtable, (void *)api.makeConstantTables, (void *)hookedMakeConstantTables);
+}
+
+// ---- SC and stores (libSC) --------------------------------------------------------------------------------------------
+// A function or table that libSC doesn't export, by its name in the library's list of symbols. It ends where the next one starts.
+typedef struct { unsigned char *start, *end; } SCSymbol;
+typedef struct { const struct nlist_64 *list; const char *names; uint32_t count; uint64_t slide; } SCSymbols;
+static SCSymbols symbolsOfSC(void) {
+    Dl_info sc;
+    if (!dladdr((void *)SCCompileShader, &sc)) return (SCSymbols){0};
+    const struct mach_header_64 *const header = sc.dli_fbase;
+    const struct symtab_command *symbols = NULL;
+    uint64_t textAddress = 0, linkedit = 0;  // linkedit: the address that the file's first byte would have
+    const char *p = (const char *)(header + 1);
+    for (uint32_t i = 0; i < header->ncmds; i++, p += ((const struct load_command *)p)->cmdsize) {
+        const struct segment_command_64 *const segment = (const struct segment_command_64 *)p;
+        if (segment->cmd == LC_SYMTAB) symbols = (const struct symtab_command *)p;
+        if (segment->cmd != LC_SEGMENT_64) continue;
+        if (!strcmp(segment->segname, "__TEXT")) textAddress = segment->vmaddr;
+        if (!strcmp(segment->segname, "__LINKEDIT")) linkedit = segment->vmaddr - segment->fileoff;
+    }
+    if (!symbols || !linkedit) return (SCSymbols){0};
+    const uint64_t slide = (uint64_t)header - textAddress;
+    return (SCSymbols){(const struct nlist_64 *)(linkedit + slide + symbols->symoff), (const char *)(linkedit + slide + symbols->stroff), symbols->nsyms, slide};
+}
+static SCSymbol findInSC(const char *name) {
+    const SCSymbols symbols = symbolsOfSC();
+    uint64_t start = 0, end = UINT64_MAX;
+    for (uint32_t k = 0; k < symbols.count && !start; k++)
+        if (!(symbols.list[k].n_type & N_STAB) && !strcmp(symbols.names + symbols.list[k].n_un.n_strx, name)) start = symbols.list[k].n_value;
+    if (!start) return (SCSymbol){0};
+    for (uint32_t k = 0; k < symbols.count; k++)
+        if (!(symbols.list[k].n_type & N_STAB) && symbols.list[k].n_value > start && symbols.list[k].n_value < end) end = symbols.list[k].n_value;
+    return (SCSymbol){(unsigned char *)(start + symbols.slide), (unsigned char *)(end + symbols.slide)};
+}
+
+// SC numbers the values of a function, and takes instructions with equal inputs for one value. Of one that writes memory it leaves out the input
+// that stands for the memory as it was. So two stores of the same value to the same address count as one state of memory, whatever was stored
+// elsewhere between them, and a load after the second gets what a load after the first got: `d[5] = 7; x = d[a]; d[a] = y; d[5] = 7; z = d[a];`
+// gave x for z (a35), also across blocks (a69). Six functions of the numbering ask for `writes memory && functional inputs ? functional inputs
+// : all inputs`. Where the first jump is always taken all inputs count, as they do for loads.
+static const char *const kCountInputs[] = {"__Z15HashSCOperationPv", "__Z21BinderHashSCOperationPv", "__ZN8SC_SCCVN9NumInputsEP6SCInst", "__ZN8SC_SCCVN9MakeNewCVEP6SCInstj",
+                                           "__ZN8SC_SCCVN20FindOrCreateShadowCVEP15SC_CurrentValue", "__ZN8SC_SCCVN6IsCopyEP6SCInst"};
+enum { kInputCounts = sizeof kCountInputs / sizeof *kCountInputs, kJumpIfZero = 0x74, kJumpAlways = 0xeb };
+static unsigned char *jumpWhereItCounts(SCSymbol function) {
+    static const unsigned char kAsksWhetherItWrites[] = {0xff, 0x90, 0x18, 0x01, 0x00, 0x00, 0x84, 0xc0, kJumpIfZero};  // call *0x118(%rax); test al, al; je
+    // and then: mov rdi, <instruction>; call NumFunctionalInputs; test eax, eax; je to the same place
+    enum { kCall = 5, kTest = 10, kSecondJump = 12 };
+    unsigned char *const at = function.start ? memmem(function.start, function.end - function.start, kAsksWhetherItWrites, sizeof kAsksWhetherItWrites) : NULL;
+    unsigned char *const jump = at ? at + sizeof kAsksWhetherItWrites - 1 : NULL;
+    const bool isKnown = jump && jump[kCall] == 0xe8 && jump[kTest] == 0x85 && jump[kTest + 1] == 0xc0 && jump[kSecondJump] == kJumpIfZero && jump[1] == jump[kSecondJump + 1] + kSecondJump;
+    return isKnown ? jump : NULL;
+}
+static bool overwriteCode(void *code, const void *bytes, size_t size) {
+    const vm_address_t page = (vm_address_t)code & ~(vm_address_t)(vm_page_size - 1);
+    const vm_size_t length = (vm_address_t)code + size - page;
+    if (vm_protect(mach_task_self(), page, length, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) return false;
+    memcpy(code, bytes, size);
+    return !vm_protect(mach_task_self(), page, length, false, VM_PROT_READ | VM_PROT_EXECUTE);
+}
+// Puts another function into a class's table of virtual functions, if the one expected is there. entry: as the class counts them.
+static bool replaceInTable(const char *tableName, unsigned entry, const void *expected, void *replacement) {
+    enum { kWordsBeforeFirst = 2 };
+    void **const table = (void **)findInSC(tableName).start;
+    const bool isKnown = table && expected && table[kWordsBeforeFirst + entry] == expected;
+    if (isKnown) replacePointer(&table[kWordsBeforeFirst + entry], replacement);
+    return isKnown;
+}
+
+// Shaders pass through an older numbering first. There every operation that writes memory is a value of its own, but for one: a store to a function's
+// own array is looked up among the ones before it, by address and value, and filed for the ones after it (a69). Without these two jumps it
+// is a value of its own, too.
+static bool numberEachOwnArrayStore(void) {
+    static const unsigned char kIsOwnArrayStore[] = {0x81, 0x78, 0x08, 0xfe, 0x00, 0x00, 0x00, 0x0f, 0x84};  // cmp dword [rax+8], 0xfe; je (to a place 32 bits away)
+    static const unsigned char kNothing[] = {0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00};
+    enum { kPlaces = 2, kJump = 7 };
+    const SCSymbol function = findInSC("__ZN12CurrentValue21FindOrCreateOperationEP3CFGb");
+    unsigned char *places[kPlaces] = {NULL}, *at = function.start;
+    unsigned found = 0;
+    while (at && (at = memmem(at, function.end - at, kIsOwnArrayStore, sizeof kIsOwnArrayStore))) {
+        if (found < kPlaces) places[found] = at + kJump;
+        found++, at += sizeof kIsOwnArrayStore;
+    }
+    for (unsigned k = 0; found == kPlaces && k < kPlaces; k++) overwriteCode(places[k], kNothing, sizeof kNothing);
+    return found == kPlaces;
+}
+static void countMemoryAsInputOfStores(void) {
+    static const unsigned char always = kJumpAlways;
+    unsigned char *jumps[kInputCounts];
+    unsigned found = 0;
+    for (unsigned k = 0; k < kInputCounts; k++) found += (jumps[k] = jumpWhereItCounts(findInSC(kCountInputs[k]))) != NULL;
+    const bool isKnown = found == kInputCounts, isOlderKnown = numberEachOwnArrayStore();
+    for (unsigned k = 0; isKnown && k < kInputCounts; k++) overwriteCode(jumps[k], &always, sizeof always);
+    if (logging()) fprintf(stderr, "[texatomic] SC: %u of %u counts of inputs found%s, older numbering %s\n", found, kInputCounts, isKnown ? ", stores depend on memory" : "",
+                           isOlderKnown ? "too" : "NOT as expected");
+}
+
+// SC joins stores to neighbouring places into one, where the last of them was. It keeps groups of stores that may be joined and writes them out
+// at each load, but not at a store to another place, though that may be the same as one of the group's: `d[0] = 1; d[q] = 7; d[1] = 2;` lost the 7
+// where q is 0 (a70). It does compare which kind of memory the stores write to (by the number of the "token" that they take in), so that is
+// known here, too: a store only joins a group that has the last store before it to the same memory, not counting those that can't hit its place.
+typedef struct SCInst SCInst;
+typedef struct { uint32_t kind, number; uint64_t unused; union { const SCInst *definition; uint32_t immediate; }; } SCOperand;
+typedef struct { const SCOperand *operand; uint16_t size, unused[3]; } SCInput;
+struct SCInst {
+    bool (*const *functions)(const SCInst *);
+    const SCInst *previous, *next;
+    uint32_t unused, operation;
+    void *results;
+    uint64_t unused2;
+    const SCInput *inputs;
+    uint32_t inputCount, unused3[27];
+    uint32_t offset;
+};
+_Static_assert(offsetof(SCInst, inputCount) == 0x38 && offsetof(SCInst, offset) == 0xa8, "SC's layout");
+typedef struct { void *functions; const SCInst *store; } SCGroupMember;
+typedef struct { void *functions; const SCInst *first; uint64_t unused[2]; uint32_t capacity, count; SCGroupMember *const *members; } SCGroup;
+enum { kGivenToShader = 2, kImmediate = 0x21 };                // kinds of operands
+enum { kAddress, kBase, kStored, kDescriptor, kStoreInputs };  // a store's inputs; then comes its token
+enum { kAdd = 0x26d, kMakeDescriptor = 0x148, kTypedStore = 0x257 };
+// SC has a table with the GPU's own number for each of its operations. These numbers are those of the libraries with this one:
+static bool knowsOperations(void) {
+    static int known = -1;
+    enum { kNoneOfTheGPU = 0xfffd, kTypedStoreOfTheGPU = 4, kAfterAdd = 0x270, kAfterAddOfTheGPU = 0x14e };
+    if (known < 0) {
+        const uint16_t *const numbers = (const uint16_t *)findInSC("__ZN17SCOpcodeInfoTable15_hw_opcode_gfx6E").start;
+        known = numbers && numbers[kAdd] == kNoneOfTheGPU && numbers[kAfterAdd] == kAfterAddOfTheGPU && numbers[kTypedStore] == kTypedStoreOfTheGPU;
+    }
+    return known;
+}
+static const SCOperand *memoryBefore(const SCInst *inst) {
+    const uint64_t kIsToken = 0x4001ff00000;  // as HaveMergableTokens has it
+    for (uint32_t k = 0; k < inst->inputCount; k++) {
+        const SCOperand *const operand = inst->inputs[k].operand;
+        if (operand && operand->kind < 64 && kIsToken >> operand->kind & 1) return operand;
+    }
+    return NULL;
+}
+static bool writesMemory(const SCInst *inst) { return inst->functions[0x118 / sizeof(void *)](inst); }
+static bool isImmediate(const SCOperand *operand) { return operand && operand->kind == kImmediate; }
+static bool areEqual(const SCOperand *a, const SCOperand *b) { return a == b || (isImmediate(a) && isImmediate(b) && a->immediate == b->immediate); }
+// A buffer whose address was given to the shader directly. Metal declares those as separate; what comes out of an argument buffer or a choice isn't.
+static const SCOperand *argumentBuffer(const SCInst *store) {
+    const SCOperand *const descriptor = store->inputs[kDescriptor].operand;
+    const SCInst *const make = descriptor && !isImmediate(descriptor) ? descriptor->definition : NULL;
+    const SCOperand *const address = make && make->operation == kMakeDescriptor ? make->inputs[0].operand : NULL;
+    return address && address->kind == kGivenToShader ? address : NULL;
+}
+typedef struct { const SCOperand *start; uint32_t offset; } SCPlace;
+static SCPlace placeOfStore(const SCInst *store) {
+    SCPlace place = {store->inputs[kAddress].operand, store->offset};
+    for (;;) {
+        const SCInst *const add = place.start && !isImmediate(place.start) ? place.start->definition : NULL;
+        if (!add || add->operation != kAdd || add->inputCount != 2 || !isImmediate(add->inputs[1].operand)) return place;
+        place = (SCPlace){add->inputs[0].operand, place.offset + add->inputs[1].operand->immediate};
+    }
+}
+static bool mayHitSamePlace(const SCInst *a, const SCInst *b) {
+    if (!knowsOperations() || a->functions != b->functions || a->inputCount <= kStoreInputs || b->inputCount <= kStoreInputs) return true;
+    const SCOperand *const bufferOfA = argumentBuffer(a), *const bufferOfB = argumentBuffer(b);
+    if (bufferOfA && bufferOfB && bufferOfA->number != bufferOfB->number) return false;
+    if (a->inputs[kDescriptor].operand != b->inputs[kDescriptor].operand || !areEqual(a->inputs[kBase].operand, b->inputs[kBase].operand)) return true;
+    const SCPlace placeOfA = placeOfStore(a), placeOfB = placeOfStore(b);
+    if (!areEqual(placeOfA.start, placeOfB.start)) return true;
+    return placeOfB.offset - placeOfA.offset < a->inputs[kStored].size || placeOfA.offset - placeOfB.offset < b->inputs[kStored].size;
+}
+static bool isMember(const SCGroup *group, const SCInst *inst) {
+    for (uint32_t k = 0; k < group->count; k++) if (group->members[k]->store == inst) return true;
+    return false;
+}
+static bool hasLastStoreBefore(const SCGroup *group, const SCInst *store) {
+    const SCOperand *const memory = memoryBefore(store);
+    for (const SCInst *inst = store->previous; memory && inst && inst->previous; inst = inst->previous) {
+        if (isMember(group, inst)) return true;
+        const SCOperand *const other = writesMemory(inst) ? memoryBefore(inst) : NULL;
+        if (other && other->kind == memory->kind && other->number == memory->number && mayHitSamePlace(store, inst)) return false;
+    }
+    return true;
+}
+typedef bool (*IsInGroup)(const SCGroup *, const SCInst *);
+static IsInGroup storeIsInGroup, typedStoreIsInGroup;
+static bool hookedStoreIsInGroup(const SCGroup *group, const SCInst *store) { return storeIsInGroup(group, store) && hasLastStoreBefore(group, store); }
+static bool hookedTypedStoreIsInGroup(const SCGroup *group, const SCInst *store) { return typedStoreIsInGroup(group, store) && hasLastStoreBefore(group, store); }
+static void keepStoresInOrder(void) {
+    enum { kIsInGroup = 2 };
+    const struct { const char *table, *function; IsInGroup *original, hooked; } kinds[] = {
+        {"__ZTV25SCMergeMemOp_BUFFER_STORE", "__ZN25SCMergeMemOp_BUFFER_STORE9IsInGroupEP6SCInst", &storeIsInGroup, hookedStoreIsInGroup},
+        {"__ZTV26SCMergeMemOp_TBUFFER_STORE", "__ZN26SCMergeMemOp_TBUFFER_STORE9IsInGroupEP6SCInst", &typedStoreIsInGroup, hookedTypedStoreIsInGroup}};
+    for (size_t k = 0; k < sizeof kinds / sizeof *kinds; k++) {
+        void *const function = findInSC(kinds[k].function).start;
+        *kinds[k].original = (IsInGroup)function;
+        const bool isKnown = replaceInTable(kinds[k].table, kIsInGroup, function, (void *)kinds[k].hooked);
+        if (logging()) fprintf(stderr, "[texatomic] SC: %s %s\n", kinds[k].table, isKnown ? "keeps stores in order" : "NOT as expected");
+    }
+}
+
+// A pass of SC's ("refine memory") splits the state of the memory for a function's own arrays: each place with a fixed number gets a state of its
+// own. A load from a computed place then depends on the stores before it, but a later store to a fixed place no longer knows about that load, and
+// may move before it: `v[p] = 7; v[1] = 4; x = v[q]; v[2] = 8;` gave 8 for x where q is 2 (a71). Without the pass loads and stores stay in order; its
+// function says itself whether it changed anything, and `no` skips all that follows from it.
+static void keepOwnArraysInOneState(void) {
+    static const unsigned char kReturnFalse[] = {0x31, 0xc0, 0xc3};  // xor eax, eax; ret
+    void *const analyzeMemory = findInSC("__ZN14SCRefineMemory15SCAnalyzeMemoryEv").start;
+    const bool isOff = analyzeMemory && overwriteCode(analyzeMemory, kReturnFalse, sizeof kReturnFalse);
+    if (logging()) fprintf(stderr, "[texatomic] SC: %s\n", isOff ? "own arrays have one state" : "memory refinement NOT found");
+}
+static void fixSC(void) {
+    if (!disabled("AMD_REPEATED_STORE_FIX")) countMemoryAsInputOfStores();
+    if (!disabled("AMD_JOINED_STORES_FIX")) keepStoresInOrder();
+    if (!disabled("AMD_OWN_ARRAY_STATES_FIX")) keepOwnArraysInOneState();
 }
 
 // ---- installation ---------------------------------------------------------------------------------------------------
 // System-wide, this library is a weak dependency of AMDShared (the compiler plugin MTLCompilerService dlopens). dyld has
 // bound AMDShared's imports before our initializer runs, so redirect the imported pointers there (found by value in
 // AMDShared's data segments). In a test process, DYLD_INSERT_LIBRARIES + the __interpose table below do the same.
-#include <mach-o/dyld.h>
-#include <mach/mach.h>
-
 static unsigned redirectImports(const struct mach_header_64 *header, intptr_t slide) {
     struct { void *original, *replacement; } targets[] = {
+        {(void *)initializeEntry, (void *)hookedInitializeEntry},
         {(void *)compileShader, (void *)hookedCompileShader},
         {(void *)SCCompileShader, (void *)hookedSCCompileShader},
         {(void *)SCGetInstructionSet, (void *)hookedSCGetInstructionSet},
@@ -3534,9 +5339,7 @@ static unsigned redirectImports(const struct mach_header_64 *header, intptr_t sl
         for (void **slot = start; slot < end; slot++)
             for (size_t t = 0; t < sizeof targets / sizeof targets[0]; t++) {
                 if (*slot != targets[t].original) continue;
-                vm_protect(mach_task_self(), (vm_address_t)slot & ~(vm_address_t)(vm_page_size - 1), vm_page_size, false,
-                           VM_PROT_READ | VM_PROT_WRITE);
-                *slot = targets[t].replacement;
+                replacePointer(slot, targets[t].replacement);
                 patched++;
             }
     }
@@ -3550,6 +5353,8 @@ static bool isCompilerPlugin(const char *path) {
 }
 
 __attribute__((constructor)) static void installIntoAMDShared(void) {
+    watchMemoryLimit();
+    fixSC();
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         const char *name = _dyld_get_image_name(i);
         if (!isCompilerPlugin(name)) continue;
@@ -3560,6 +5365,7 @@ __attribute__((constructor)) static void installIntoAMDShared(void) {
 
 #ifdef TEXATOMIC_INTERPOSE  // test build for DYLD_INSERT_LIBRARIES (see build.sh)
 __attribute__((used, section("__DATA,__interpose"))) static struct { void *replacement, *original; } interposers[] = {
+    {(void *)hookedInitializeEntry, (void *)initializeEntry},
     {(void *)hookedCompileShader, (void *)compileShader},
     {(void *)hookedSCCompileShader, (void *)SCCompileShader},
     {(void *)hookedSCGetInstructionSet, (void *)SCGetInstructionSet},

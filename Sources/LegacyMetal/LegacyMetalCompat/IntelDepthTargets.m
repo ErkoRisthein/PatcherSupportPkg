@@ -5,17 +5,15 @@ static NSString *const kSource =
     @"#include <metal_stdlib>\nusing namespace metal;\n"
     "vertex float4 fullScreen(uint id [[vertex_id]]) { float2 p = float2((id << 1) & 2, id & 2); return float4(p * 2 - 1, 0, 1); }\n"
     "struct Depth { float value [[depth(any)]]; };\n"
-    "fragment Depth clearDepth(constant float &value [[buffer(0)]]) { return { value }; }\n"
-    "kernel void touch(texture2d_ms<float> t [[texture(0)]], device float *o [[buffer(0)]]) { o[0] = t.read(uint2(0, 0), 0).r; }\n";
+    "fragment Depth clearDepth(constant float &value [[buffer(0)]]) { return { value }; }\n";
 
 static id<MTLLibrary> library(id<MTLDevice> device) {
     return madeOnce(@"depth targets", ^id { return [device newLibraryWithSource:kSource options:nil error:nil]; });
 }
 
-// On Ivy Bridge a clear of a level or slice above 0 of a mipmapped or cube depth texture is lost once that subresource was written, and
-// both drivers clear Depth32Float with about 16 bits of mantissa (Haswell: 2D textures with one level). Draws are right, so such a pass
-// starts with a full-screen draw of the clear depth. (s71)
-static BOOL isCube(id<MTLTexture> texture) { return texture.textureType == MTLTextureTypeCube || texture.textureType == MTLTextureTypeCubeArray; }
+// With HiZ both drivers clear Depth32Float with about 16 bits of mantissa, and Ivy Bridge's loses a clear of a slice above 0: of a cube
+// once that was written, of a mipmapped array when a later pass is encoded before it. Draws are right, so such a pass starts with a
+// full-screen draw of the clear depth. (s71)
 static BOOL needsMoreMantissa(double depth) {
     float value = (float)depth;
     uint32_t bits;
@@ -24,16 +22,17 @@ static BOOL needsMoreMantissa(double depth) {
 }
 static BOOL clearGoesWrong(MTLRenderPassDescriptor *pass) {
     MTLRenderPassDepthAttachmentDescriptor *depth = pass.depthAttachment;
-    if (!depth.texture || depth.loadAction != MTLLoadActionClear || pass.renderTargetArrayLength > 1) return NO;
+    if (depth.loadAction != MTLLoadActionClear) return NO;
+    const BOOL needsMore = needsMoreMantissa(depth.clearDepth);
+    if (!needsMore && !depth.slice && !depth.texture.parentTexture) return NO;  // most clears
+    if (pass.renderTargetArrayLength > 1) return NO;
     NSUInteger level = depth.level, slice = depth.slice;
     id<MTLTexture> target = rootTexture(depth.texture, &level, &slice);
     MTLPixelFormat format = target.pixelFormat;
     BOOL isFloat = format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth32Float_Stencil8;
-    if (!isFloat && format != MTLPixelFormatDepth16Unorm) return NO;
-    if (isIvyBridgeDriver() && (level || slice) && (target.mipmapLevelCount > 1 || isCube(target))) return YES;
-    if (!isFloat || !needsMoreMantissa(depth.clearDepth)) return NO;
-    BOOL plain = target.textureType == MTLTextureType2D || target.textureType == MTLTextureType2DMultisample;
-    return isIvyBridgeDriver() || (target.mipmapLevelCount == 1 && plain);
+    if ((!isFloat && format != MTLPixelFormatDepth16Unorm) || !hasHiZ(target)) return NO;
+    BOOL losesClear = isIvyBridgeDriver() && slice && (isCube(target) || target.mipmapLevelCount > 1);
+    return losesClear || (isFloat && needsMore);
 }
 
 static id<MTLRenderPipelineState> clearPipeline(id<MTLDevice> device, MTLRenderPassDescriptor *pass) {
@@ -80,50 +79,54 @@ void clearDepthWithDraw(IntelPass *pass, id<MTLRenderCommandEncoder> encoder) {
     report("depth cleared to %.9g with a draw", value);
 }
 
-// On Ivy Bridge, after a pass on level 1+ of a mipmapped depth array or cube, functions that sample level 0 read parts of other slices
-// wrong. An empty pass on level 0 repairs it. (s72)
-void repairDepthLevels(IntelPass *pass) {
-    MTLRenderPassDepthAttachmentDescriptor *depth = currentPass(pass).depthAttachment;
-    if (!depth.texture || !isIvyBridgeDriver()) return;
-    NSUInteger level = depth.level, slice = depth.slice;
-    id<MTLTexture> target = rootTexture(depth.texture, &level, &slice);
-    MTLPixelFormat format = target.pixelFormat;
-    if (!level || target.sampleCount > 1 || (target.textureType != MTLTextureType2DArray && !isCube(target)) ||
-        (format != MTLPixelFormatDepth16Unorm && format != MTLPixelFormatDepth32Float))
-        return;
-    id<MTLCommandBuffer> commandBuffer = pass->commandBuffer;
-    afterPass(pass, ^{
-        MTLRenderPassDescriptor *empty = [MTLRenderPassDescriptor renderPassDescriptor];
-        empty.depthAttachment.texture = target;
-        empty.depthAttachment.loadAction = MTLLoadActionLoad;
-        empty.depthAttachment.storeAction = MTLStoreActionStore;
-        [[commandBuffer renderCommandEncoderWithDescriptor:empty] endEncoding];
-        report("empty pass on level 0 after a depth pass on level %lu", (unsigned long)level);
-    });
+// Ivy Bridge's driver takes a view's first level and slice for the texture's, and clears it the fast way that works only there: the clear
+// is lost. The texture itself is attached instead. (s105)
+static void attachOwner(MTLRenderPassAttachmentDescriptor *attachment) {
+    NSUInteger level = attachment.level, slice = attachment.slice;
+    id<MTLTexture> owner = rootTexture(attachment.texture, &level, &slice);
+    if (owner == attachment.texture) return;
+    attachment.texture = owner;
+    attachment.level = level;
+    attachment.slice = slice;
+}
+void attachOwnersOfViews(IntelPass *pass) {
+    MTLRenderPassDescriptor *current = currentPass(pass);
+    if (!current.depthAttachment.texture.parentTexture || current.renderTargetArrayLength > 1 || !isIvyBridgeDriver()) return;
+    MTLRenderPassDescriptor *changed = changePass(pass);
+    attachOwner(changed.depthAttachment);
+    if (pass->hasStencil) attachOwner(changed.stencilAttachment);
+    report("depth attached as the texture that a view shows");
 }
 
-// On Ivy Bridge a later pass sees a clear of multisampled depth only in the texture's first quarter. A compute read makes the driver
-// write all of it. (s66)
-void resolveClearedDepth(IntelPass *pass) {
-    MTLRenderPassDepthAttachmentDescriptor *depth = pass->asked.depthAttachment;
-    id<MTLTexture> texture = depth.texture;
-    if (texture.textureType != MTLTextureType2DMultisample || !(texture.usage & MTLTextureUsageShaderRead) ||
-        depth.loadAction != MTLLoadActionClear || !isIvyBridgeDriver())
-        return;
-    id<MTLCommandBuffer> commandBuffer = pass->commandBuffer;
-    id<MTLDevice> device = commandBuffer.device;
-    id<MTLComputePipelineState> pipeline = madeOnce(@"touch", ^id {
-        return [device newComputePipelineStateWithFunction:[library(device) newFunctionWithName:@"touch"] error:nil];
-    });
-    id<MTLBuffer> scratch = madeOnce(@"scratch", ^id { return [device newBufferWithLength:16 options:MTLResourceStorageModePrivate]; });
-    if (!pipeline || !scratch) return;
-    afterPass(pass, ^{
-        id<MTLComputeCommandEncoder> compute = [commandBuffer computeCommandEncoder];
-        [compute setComputePipelineState:pipeline];
-        [compute setTexture:texture atIndex:0];
-        [compute setBuffer:scratch offset:0 atIndex:0];
-        [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-        [compute endEncoding];
-        report("cleared multisampled depth resolved by a compute read");
-    });
+// On Ivy Bridge copies and kernels find a depth cube as it was before, unless its first face was drawn since the last of them: only then does
+// the kernel driver write out what is still in the HiZ. So the first face gets an empty pass before a pass on another. (s104)
+static const void *kFirstFaceDrawnKey = &kFirstFaceDrawnKey;  // of a command buffer: the cubes, since its last copy or compute encoder
+static _Atomic BOOL anyDepthCubes;  // most apps never have any
+void drawFirstFaceBefore(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level, NSUInteger slice) {
+    id<MTLTexture> cube = rootTexture(texture, &level, &slice);
+    if (!isIvyBridgeDriver() || !isCube(cube) || cube.pixelFormat == MTLPixelFormatStencil8 || !hasHiZ(cube)) return;
+    NSHashTable *drawn = objc_getAssociatedObject(commandBuffer, kFirstFaceDrawnKey);
+    if (slice && ![drawn containsObject:cube]) {
+        report("empty pass on a depth cube's first face before one on another");
+        return emptyPassOnFirstSlice(commandBuffer, cube);  // comes here, too
+    }
+    if (slice) return;
+    if (!drawn) drawn = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+    [drawn addObject:cube];
+    objc_setAssociatedObject(commandBuffer, kFirstFaceDrawnKey, drawn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    anyDepthCubes = YES;
+}
+static void forgetFirstFacesAt(const char *selector) {
+    Method method = class_getInstanceMethod(objc_getClass("MTLIGAccelCommandBuffer"), sel_registerName(selector));
+    if (!method) return;
+    SEL _cmd = method_getName(method);
+    id (*original)(id, SEL) = (void *)method_getImplementation(method);
+    method_setImplementation(method, imp_implementationWithBlock(^(id self) {
+        if (anyDepthCubes) objc_setAssociatedObject(self, kFirstFaceDrawnKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return original(self, _cmd);
+    }));
+}
+void installIntelDepthTargets(void) {
+    forgetFirstFacesAt("blitCommandEncoder");
+    forgetFirstFacesAt("computeCommandEncoder");
 }

@@ -1,39 +1,20 @@
-// LegacyMetalCompat.dylib: fixes in the app's process for the GPUs OCLP 3.0.0 runs on its slimmed 3802 driver sets (Haswell,
-// Ivy Bridge, Kepler) with macOS's own Metal. FIXES.md lists them, each with its test.
+// LegacyMetalCompat.dylib: fixes in the app's process for the old GPU drivers that OCLP 3.0.0 runs with macOS's own Metal. FIXES.md lists
+// them, each with its test. Broadwell, Skylake, Vega and Navi get only those that don't depend on the GPU.
 //
 // Every GPU driver bundle holds a copy, weak-loaded by its MTLDriver binary (../build.sh). So it arrives with the driver, when
 // a process makes its first Metal device, after the process has started: dyld applies no __interpose section then, and what
-// an app does before that device is out of reach (Chrome's ANGLE gives up before it makes one).
-//   LEGACY_METAL_LOG=1  log what it changes to stderr and the unified log
+// an app does before that device is out of reach.
+//   LEGACY_METAL_LOG=1  log what it changes to stderr and the unified log (Environment.m)
 #import "LegacyMetalCompat.h"
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
-#include <os/log.h>
 
-void report(const char *format, ...) {
-    if (!getenv("LEGACY_METAL_LOG")) return;
-    char change[1024];
-    va_list arguments;
-    va_start(arguments, format);
-    vsnprintf(change, sizeof change, format, arguments);
-    va_end(arguments);
-    fprintf(stderr, "[LegacyMetalCompat] %s\n", change);
-    os_log(OS_LOG_DEFAULT, "[LegacyMetalCompat] %{public}s", change);
-}
-
-BOOL switchedOff(const char *fix) {
-    const char *value = getenv(fix);
-    return value && !strcmp(value, "0");
-}
-
-const char *fileName(const char *path) {
-    const char *slash = strrchr(path, '/');
-    return slash ? slash + 1 : path;
-}
-
-const char *callerImage(const void *returnAddress) {
-    Dl_info info;
-    return dladdr(returnAddress, &info) && info.dli_fname ? fileName(info.dli_fname) : "";
+id<MTLTexture> viewedTexture(id<MTLTexture> texture, NSUInteger *level, NSUInteger *slice) {
+    for (; texture.parentTexture; texture = texture.parentTexture) {
+        *level += texture.parentRelativeLevel;
+        *slice += texture.parentRelativeSlice;
+    }
+    return texture;
 }
 
 BOOL definesMethod(const char *className, const char *selector) {
@@ -56,23 +37,39 @@ BOOL comesFromDriver(const char *className, const char *bundle) {
     return image && !strcmp(fileName(image), bundle);
 }
 
-__attribute__((visibility("default"))) void installLegacyMetalFixes(void) {
-    installWebKitANGLE();
+static void installIntelFixes(void) {
     installIntelRenderPasses();
+    installIntelResolves();
     installIntelTextures();
     installIntelSamplers();
+    installIntelReadWriteTextures();
     installIntelCopies();
+    installIntelSampleCopies();
+    installHaswellCubeViews();
+    installHaswellPatchArguments();
+    installIntelPatchBindings();
+    installHaswellVertexInputs();
     installIntelSwizzledViews();
     installIntelCommandBuffers();
     installIntelFrameworks();
     installIvyBridgeDraws();
+    installIvyBridgeWaits();
+    installIntelViewports();
+}
+
+__attribute__((visibility("default"))) void installLegacyMetalFixes(void) {
+    installANGLE();
+    installWebGPUDivideByZero();
+    if (isHaswellDriver() || isIvyBridgeDriver()) installIntelFixes();
     installDescriptorChanges();  // over the Intel passes, which get the changed descriptors
     installIvyBridgeArgumentBuffers();  // over the changed pipelines
     installHaswellNilArguments();
     installKeplerFixes();               // over the changed pipelines too
     installPlacementHeaps();
     installNewerEncoderCalls();
+    installLevelQueries();
     installShaderCacheKey();
+    installCoherentTextures();
     installZeroedTextures();  // over every other change of new textures
 }
 

@@ -3,6 +3,7 @@
 // never written, the pass a private texture for it. Pipelines without rasterization too: Safari's WebGPU has vertex-only ones, and
 // they draw in passes of any format. (s79, s85) LEGACY_METAL_NO_ATTACHMENTS=0 turns it off.
 #import "Descriptors.h"
+#import "KeepUntilCompleted.h"
 
 static BOOL needsAttachment(id<MTLDevice> device) {
     static dispatch_once_t once;
@@ -61,14 +62,16 @@ static id<MTLTexture> targetFor(id<MTLDevice> device, MTLRenderPassDescriptor *p
     return target;
 }
 
-MTLRenderPassDescriptor *passWithAttachment(id<MTLDevice> device, MTLRenderPassDescriptor *descriptor) {
+MTLRenderPassDescriptor *passWithAttachment(id<MTLCommandBuffer> commandBuffer, MTLRenderPassDescriptor *descriptor) {
     if (!descriptor.renderTargetWidth || !descriptor.renderTargetHeight || descriptor.depthAttachment.texture ||
         descriptor.stencilAttachment.texture)
         return descriptor;
     for (NSUInteger i = 0; i < kColorAttachments; i++)
         if (descriptor.colorAttachments[i].texture) return descriptor;
+    id<MTLDevice> device = commandBuffer.device;
     id<MTLTexture> target = needsAttachment(device) ? targetFor(device, descriptor) : nil;
     if (!target) return descriptor;
+    keepUntilCompleted(commandBuffer, target);  // the cache lets go of it when other sizes come
     MTLRenderPassDescriptor *changed = [descriptor copy];
     changed.colorAttachments[0].texture = target;
     changed.colorAttachments[0].loadAction = MTLLoadActionDontCare;

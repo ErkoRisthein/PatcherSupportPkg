@@ -15,32 +15,41 @@
 	</dict>
 	<key>files2</key>
 	<dict>
+		<key>MacOS/AMDTextureAtomics.dylib</key>
+		<dict>
+			<key>cdhash</key>
+			<data>
+			jZuPL/Pim171jvlg9+1CtB6qqm8=
+			</data>
+			<key>requirement</key>
+			<string>cdhash H"8d9b8f2ff3e29b5ef58ef960f7ed42b41eaaaa6f"</string>
+		</dict>
 		<key>PlugIns/libAMDIL902.dylib</key>
 		<dict>
 			<key>cdhash</key>
 			<data>
-			UpjzQ1K6oTYRBRGdOcrqWBykbfs=
+			XXmsznD1q4IXuRnSqTS/mPBH7xk=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"5298f34352baa1361105119d39caea581ca46dfb"</string>
+			<string>cdhash H"5d79acce70f5ab8217b919d2a934bf98f047ef19"</string>
 		</dict>
 		<key>PlugIns/libGCNASM.dylib</key>
 		<dict>
 			<key>cdhash</key>
 			<data>
-			dvXuCZ1EwKltuNPE0VPGb2TXgng=
+			ntX+eFSMPa96c6TPbhsEQAKt8yw=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"76f5ee099d44c0a96db8d3c4d153c66f64d78278"</string>
+			<string>identifier libGCNASM and certificate root = H"c290d2bff240f4e990f7ac9b632f568d0e2a82f5"</string>
 		</dict>
 		<key>PlugIns/libSC.dylib</key>
 		<dict>
 			<key>cdhash</key>
 			<data>
-			/wv7TpYvBtRkvGC98JsD839C2jc=
+			4gFJ+rIUUqJ+7Nw65eo20dQlIo8=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"ff0bfb4e962f06d464bc60bdf09b03f37f42da37"</string>
+			<string>identifier libSC and certificate root = H"c290d2bff240f4e990f7ac9b632f568d0e2a82f5"</string>
 		</dict>
 		<key>Resources/runtime.amdil.bc</key>
 		<dict>

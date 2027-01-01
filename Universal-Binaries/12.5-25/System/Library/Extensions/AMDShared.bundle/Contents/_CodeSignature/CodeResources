@@ -19,14 +19,23 @@
 	</dict>
 	<key>files2</key>
 	<dict>
+		<key>MacOS/AMDTextureAtomics.dylib</key>
+		<dict>
+			<key>cdhash</key>
+			<data>
+			jZuPL/Pim171jvlg9+1CtB6qqm8=
+			</data>
+			<key>requirement</key>
+			<string>cdhash H"8d9b8f2ff3e29b5ef58ef960f7ed42b41eaaaa6f"</string>
+		</dict>
 		<key>PlugIns/libAMDIL902.dylib</key>
 		<dict>
 			<key>cdhash</key>
 			<data>
-			Cfi2ogxpA4d9A5fik3M+S3tvGwM=
+			5pYC+jNa9eaKASa+PqqU3Ldl6y8=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"09f8b6a20c6903877d0397e293733e4b7b6f1b03"</string>
+			<string>cdhash H"e69602fa335af5e68a0126be3eaa94dcb765eb2f"</string>
 		</dict>
 		<key>PlugIns/libGCNASM.dylib</key>
 		<dict>

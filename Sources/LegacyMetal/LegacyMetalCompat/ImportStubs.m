@@ -1,7 +1,19 @@
-// Redirects the calls one loaded image makes to an imported function, as __interpose does for libraries loaded at launch.
+// Redirects the calls one loaded image makes to an imported function, as __interpose does for libraries loaded at launch, and tells
+// which image a call comes from.
 #import "LegacyMetalCompat.h"
+#include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+
+const char *fileName(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+const char *callerImage(const void *returnAddress) {
+    Dl_info info;
+    return dladdr(returnAddress, &info) && info.dli_fname ? fileName(info.dli_fname) : "";
+}
 
 // The pointer an x86-64 import stub (jmp *offset(%rip)) jumps through. In the shared cache an image's own pointer table is
 // empty and its stubs use a table all images share, so the stubs lead to the pointer in both cases.

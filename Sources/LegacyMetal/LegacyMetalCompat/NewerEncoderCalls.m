@@ -86,9 +86,9 @@ static void answerCalls(const char *encoder, Protocol *protocol, const Call *cal
 void installNewerEncoderCalls(void) {
     if (switchedOff("LEGACY_METAL_ENCODER_CALLS")) return;
     static const char *const kRenderEncoders[] = {"NVMTLRenderCommandEncoder_KEPLER_A", "NVMTLRenderCommandEncoder_KEPLER_B", "MTLIGAccelRenderCommandEncoder",
-                                                  "BronzeMtlRenderCmdEncoder"};
+                                                  "BronzeMtlRenderCmdEncoder", "GFX9_MtlRenderCmdEncoder", "GFX10_MtlRenderCmdEncoder"};
     static const char *const kComputeEncoders[] = {"NVMTLComputeCommandEncoder_KEPLER_COMPUTE_A", "NVMTLComputeCommandEncoder_KEPLER_COMPUTE_B", "MTLIGAccelComputeCommandEncoder",
-                                                   "BronzeMtlComputeCmdEncoder"};
+                                                   "BronzeMtlComputeCmdEncoder", "GFX9_MtlComputeCmdEncoder", "GFX10_MtlComputeCmdEncoder"};
     for (size_t i = 0; i < sizeof kRenderEncoders / sizeof *kRenderEncoders; i++)
         answerCalls(kRenderEncoders[i], @protocol(MTLRenderCommandEncoder), kRenderCalls, sizeof kRenderCalls / sizeof *kRenderCalls);  // adds nothing the second time
     for (size_t i = 0; i < sizeof kComputeEncoders / sizeof *kComputeEncoders; i++)

@@ -13,8 +13,11 @@ static void **redirectedCallPointer(const void *function) {
     const unsigned char *text = getsectiondata((const struct mach_header_64 *)driver.dli_fbase, "__TEXT", "__text", &size);
     for (int place = 1; text && place <= kStubPlaces; place++) {
         const unsigned char *stub = text - place * kStubSize;
-        int32_t offset;
+        int32_t offset, distance;
         if (memcmp(stub, kLoad, sizeof kLoad) || memcmp(stub + sizeof kLoad + sizeof offset, kJump, sizeof kJump)) continue;
+        const unsigned char *jumpDistance = stub + sizeof kLoad + sizeof offset + sizeof kJump;
+        memcpy(&distance, jumpDistance, sizeof distance);
+        if (jumpDistance + sizeof distance + distance != function) continue;  // a stub for another function
         memcpy(&offset, stub + sizeof kLoad, sizeof offset);
         return (void **)(stub + sizeof kLoad + sizeof offset + offset);
     }

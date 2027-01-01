@@ -37,6 +37,21 @@ the selection DAG, ILTargetLowering::AnalyzeBFECombine matches shift and mask pa
 0 of a node it takes for an operation. When the DAG has folded that node into a constant, which has no operands, the
 read goes through a null operand list and the compiler service crashes ("Compiler encountered an internal error").
 Fix: the combine returns false there (no BFE node; the caller drops what it had collected).
+7. The wrong argument as a computed texel offset (Tests/i115): in a sample call the offset comes after
+the gradients, and after the minimum level when there are gradients too. ILTargetLowering::getTexAddr counts that way for
+constant offsets, but LowerINTRINSIC_W_CHAIN, which passes on a computed one, leaves out the gradients' part of the test: it
+took the "has an offset" flag (-1, -1) for a sample with gradients, and the argument after the offset for one with a minimum
+level and no gradients. Fix: the same count as getTexAddr's.
+8. Samplers written in a shader blend mip levels only in the middle between them (Tests/i115): GenerateHwSamplerFromAIREncoding sets
+SQ_IMG_SAMP_WORD1.PERF_MIP to 6 + the anisotropy, as the driver does for the app's samplers (s19, fixed in AMDBronzeCompat).
+Fix: PERF_MIP stays 0.
+9. Negative indices from a computed pointer (Tests/a44): where a pointer is chosen between two buffers or walks through one, a load, store or atomic takes
+its offset from the pointer as an unsigned 32-bit number, so p[-1] is 4 GB further on. Fix: such an offset is added to the pointer first.
+10. The bytes of a 64-bit number reversed by hand (Tests/a62): the optimizer makes one llvm.bswap.i64 of the shifts, for which there are no instructions, and
+the compiler service crashes. Fix: recognizeBSwapOrBitReverseIdiom leaves numbers wider than 63 bits alone, not only those wider than 128.
+11. Arrays inside small arrays of structs (Tests/a65): the pass of patch 4 looks up how many elements a computed index can pick from by following the indices
+before it into the variable's type. At a struct it stopped following, and took the number of structs: in `S t[2]; t[1].v[i]` only v[0] and v[1] were read. It also
+followed indices that start from a part of the variable, not from its type. Fix: it follows them into structs, and leaves the other ones alone.
 
 The input is the stock 12.5 file or the 12.5-GCN-25 one (Tahoe), which is the stock file with OCLP's stub at the
 start of initializeIABArgTypeSet (0x7dbbc: return 0). The GCN-25 output keeps that stub and leaves out patch 1.
@@ -45,6 +60,11 @@ usage: python3 make_parser_fix.py <stock 12.5 or 12.5-GCN-25 libAMDIL902.dylib> 
        PARSERFIX_SKIP_GEP_SELECT=1: without patch 4 (the tests' "without the fix" build for c03)
        PARSERFIX_SKIP_STRUCT_MAP=1: without patch 5 (the same for c04)
        PARSERFIX_SKIP_BFE_GUARD=1: without patch 6 (the same for c05)
+       PARSERFIX_SKIP_COMPUTED_OFFSET=1: without patch 7 (the same for i115)
+       PARSERFIX_SKIP_EXACT_TRILINEAR=1: without patch 8
+       PARSERFIX_SKIP_NEGATIVE_INDEX=1: without patch 9 (the same for a44)
+       PARSERFIX_SKIP_WIDE_SWAP=1: without patch 10 (the same for a62)
+       PARSERFIX_SKIP_STRUCT_STEP=1: without patch 11 (the same for a65)
 """
 
 import hashlib
@@ -62,6 +82,7 @@ CAVE = 0x4FFA0D372000  # zero padding between the load commands (end 0x8c8) and 
 STOCK_UUID = "d5cf000789353193b3f1d0b3dd0dcc91"
 STOCK_TEXT_SHA = "e43893cb0b79ed8199ad298013b2e1ccc37ca55103469006406cbbb1a2769c49"
 GCN25_TEXT_SHA = "56df179a640a6355d76fd89065b57e5e3519a71e11d34693f5db32735ffc362a"  # 12.5-GCN-25: same UUID
+TAHOE_UUID = "d5ce000a89353193b3f1d0b3dd0dcc91"  # 12.5-25: the code of 12.5-GCN-25, linked at another address
 # 12.7.6-GCN-Extended-22 / -23 (OCLP 3.0.0): the same code at the same file offsets, linked at another address. The addresses here
 # are only used relative to BASE, so the patches are the same too.
 EXTENDED_UUID = "d1dd66b41de43639ad04a0fe2ac68aae"
@@ -159,12 +180,12 @@ for pos, target, size in fixups:
 
 data = bytearray(open(sys.argv[1], "rb").read())
 pin = text_pin(data)
-assert pin in ((STOCK_UUID, STOCK_TEXT_SHA), (STOCK_UUID, GCN25_TEXT_SHA), (EXTENDED_UUID, EXTENDED_TEXT_SHA)), "not a known stock libAMDIL902"
+assert pin in ((STOCK_UUID, STOCK_TEXT_SHA), (STOCK_UUID, GCN25_TEXT_SHA), (TAHOE_UUID, GCN25_TEXT_SHA), (EXTENDED_UUID, EXTENDED_TEXT_SHA)), "not a known stock libAMDIL902"
 gcn25 = pin[1] == GCN25_TEXT_SHA
 site, cave = SITE - BASE, CAVE - BASE
 assert data[site : site + 7] == SITE_BYTES
 assert data[cave : cave + len(code) + 16] == bytes(len(code) + 16), "cave is not free"
-if not gcn25:  # patch 1 (12.5-GCN-25 keeps OCLP's stub instead)
+if not gcn25:  # patch 1 (12.5-25 and 12.5-GCN-25 keep OCLP's stub instead)
     data[cave : cave + len(code)] = code
     data[site : site + 7] = b"\xe9" + struct.pack("<i", CAVE - (SITE + 5)) + b"\x90\x90"
 
@@ -257,6 +278,97 @@ if os.environ.get("PARSERFIX_SKIP_BFE_GUARD") != "1":
     assert data[CAVE6 - BASE : CAVE6 - BASE + len(bfe) + 16] == bytes(len(bfe) + 16), "cave 6 is not free"
     data[CAVE6 - BASE : CAVE6 - BASE + len(bfe)] = bfe
     data[off : off + 7] = b"\xe9" + struct.pack("<i", CAVE6 - (BFE_SITE + 5)) + b"\x90" * 2
+# Patch 7: ILTargetLowering::LowerINTRINSIC_W_CHAIN, where it finds the operand of a computed offset: operand 6 + the
+# coordinate's extra ones (flags >> 17) + 1 for an array (flags bit 4) + 1 for a minimum level (r15 bit 7). That last one becomes
+# "gradients (flags bit 2) and a minimum level argument (r15 bit 6)", as in the call of getTexAddr. Same length, no jumps into it.
+OFFSET_SITE = 0x4FFA0D3B71FD
+OFFSET_SITE_BYTES = bytes.fromhex(
+    "8b85b0fdffff" "89c1" "c1e911" "83e10f" "c1e804" "83e001"  # eax = flags ; ecx = extra coordinates ; eax = array
+    "4489fa" "c1ea07" "83e201"  # edx = r15 bit 7
+    "4801ca" "4801c2" "488d0492" "498b0c24" "488d34c1" "4881c6f0000000"  # rsi = &operands[6 + rdx + rcx + rax]
+)
+OFFSET_FIXED_BYTES = bytes.fromhex(
+    "8b85b0fdffff" "4489fa" "c1ea04" "21c2" "c1ea02" "83e201"  # eax = flags ; edx = r15 bit 6 and flags bit 2
+    "89c1" "c1e911" "83e10f" "c1e804" "83e001"  # ecx = extra coordinates ; eax = array
+    "01ca" "01c2" "488d0492" "498b0c24" "488db4c1f0000000"  # rsi = &operands[6 + rdx + rcx + rax]
+)
+assert len(OFFSET_FIXED_BYTES) == len(OFFSET_SITE_BYTES)
+if os.environ.get("PARSERFIX_SKIP_COMPUTED_OFFSET") != "1":
+    off = OFFSET_SITE - BASE
+    assert data[off : off + len(OFFSET_SITE_BYTES)] == OFFSET_SITE_BYTES
+    data[off : off + len(OFFSET_FIXED_BYTES)] = OFFSET_FIXED_BYTES
+# Patch 8: GenerateHwSamplerFromAIREncoding, second word: shll $24,%r15d ; addl %r15d,%eax ; addl $0x6000000,%eax -> nothing.
+TRILINEAR_SITE, TRILINEAR_SITE_BYTES = 0x4FFA0D40FC70, bytes.fromhex("41c1e718" "4401f8" "0500000006")
+if os.environ.get("PARSERFIX_SKIP_EXACT_TRILINEAR") != "1":
+    off = TRILINEAR_SITE - BASE
+    assert data[off : off + len(TRILINEAR_SITE_BYTES)] == TRILINEAR_SITE_BYTES
+    data[off : off + len(TRILINEAR_SITE_BYTES)] = b"\x90" * len(TRILINEAR_SITE_BYTES)
+# Patch 9: ILTargetLowering::getRsrcDescNode splits the address of a load, store or atomic into a base and an offset. Where the base is an address of its own
+# (a pointer chosen between two buffers, or a loop's), its callers cut the offset to an unsigned 32-bit number. A wrapper adds an offset that can be negative to
+# the base instead; a constant on top of it that isn't negative stays the offset, so that the fields of a struct share one base.
+SPLIT_SITE, SPLIT_SITE_BYTES = 0x4FFA0D3B10F6, bytes.fromhex("55" "4889e5" "4157")  # pushq %rbp ; movq %rsp,%rbp ; pushq %r15
+GET_NODE, GET_CONSTANT, SIGN_BIT_IS_ZERO = 0x4FFA0D5D2270, 0x4FFA0D5D4F20, 0x4FFA0D5DCA70  # llvm::SelectionDAG's
+CAVE9 = CAVE + 0x400
+split = bytearray(bytes.fromhex(
+    "55 4889e5 53 4154 4155 4156 4157 4883ec28"  # push the callee-saved registers ; 0x28 bytes of locals
+    "4889cb 4d89c4 4d89cd 4989f6 4c8b7d10"  # rbx = &offset ; r12 = &base ; r13 = &options ; r14 = the load, store or atomic ; r15 = the DAG
+    "ff7518 4157 e842010000 4883c410"  # call the original function
+    "8845d0 84c0 0f84fc000000"  # nothing to do when it returns false,
+    "41f6450201 0f84f1000000"  # when the base isn't an address of its own (options bit 16 clear),
+    "4889df e8fb000000 0f85e3000000 4c89e7 e8ed000000 0f85d5000000"  # when offset or base aren't 64-bit,
+    "0f1003 0f1145b0 488d7db0 e8e9000000 84c0 0f85bd000000"  # or when the offset can't be negative (part = offset)
+    "48c745c000000000 418b463c 8945c8"  # SDLoc: no debug location, the node's order
+    "4531ed 488b0b 6683791834 752f 4c8b7120"  # r13 = constant = null ; is the offset an ISD::ADD
+    "498b4e28 0fb74118 83f80a 7405 83f820 7519"  # whose operand 1 is a Constant or TargetConstant
+    "498d7e28 e8a6000000 84c0 740c"  # that isn't negative?
+    "4d8b6e28 410f1006 0f1145b0"  # then constant = operand 1 and part = operand 0
+    "0f1045b0 410f100c24 4883ec20 0f110c24 0f11442410 4c89ff be34000000 488d55c0 b906000000 4531c0 4531c9 e800000000 4883c420 49890424 4189542408"  # base = getNode(ISD::ADD, i64, base, part)
+    "4d85ed 7524 6a00 6a00 4c89ff 31f6 488d55c0 b906000000 4531c0 4531c9 e800000000 4883c410 4989c5"  # no constant: constant = getConstant(0, i64)
+    "4c892b c7430800000000"  # offset = constant
+    "8a45d0 488d65d8 415f 415e 415d 415c 5b 5d c3"  # return what the original did
+    "488b07 8b4f08 48c1e104 48034828 803906 c3"  # is64bit(rdi = &value): flags of its type == MVT::i64
+    "55 488b37 8b5708 4c89ff 31c9 e800000000 5d c3"  # isPositive(rdi = &value): SelectionDAG::SignBitIsZero(value, 0)
+    "55 4889e5 4157 e900000000"  # the original: its first three instructions, then on in it
+))
+for at, target in ((0xF1, GET_NODE), (0x120, GET_CONSTANT), (0x166, SIGN_BIT_IS_ZERO), (0x173, SPLIT_SITE + 6)):
+    assert split[at] in (0xE8, 0xE9) and split[at + 1 : at + 5] == bytes(4)
+    split[at + 1 : at + 5] = struct.pack("<i", target - (CAVE9 + at + 5))
+if os.environ.get("PARSERFIX_SKIP_NEGATIVE_INDEX") != "1":
+    off = SPLIT_SITE - BASE
+    assert data[off : off + 6] == SPLIT_SITE_BYTES
+    assert data[CAVE9 - BASE : CAVE9 - BASE + len(split) + 16] == bytes(len(split) + 16), "cave 9 is not free"
+    data[CAVE9 - BASE : CAVE9 - BASE + len(split)] = split
+    data[off : off + 6] = b"\xe9" + struct.pack("<i", CAVE9 - (SPLIT_SITE + 5)) + b"\x90"
+# Patch 10: recognizeBSwapOrBitReverseIdiom: cmpl $0x80ff,%r13d, a type's width << 8 and its kind, before "too wide" -> cmpl $0x3fff,%r13d.
+SWAP_SITE, SWAP_SITE_BYTES, SWAP_FIXED_BYTES = 0x4FFA0DA6191F, bytes.fromhex("4181fd" "ff800000"), bytes.fromhex("4181fd" "ff3f0000")
+if os.environ.get("PARSERFIX_SKIP_WIDE_SWAP") != "1":
+    off = SWAP_SITE - BASE
+    assert data[off : off + len(SWAP_SITE_BYTES)] == SWAP_SITE_BYTES
+    data[off : off + len(SWAP_SITE_BYTES)] = SWAP_FIXED_BYTES
+# Patch 11: ILGEPSelect::runOnFunction. r13 = the GEP, r14 = the type reached so far, r15d = its number of elements (the pass takes up to 4), rbx = an index.
+LENGTH_SITE, LENGTH_SITE_BYTES = 0x4FFA0D39B895, bytes.fromhex("448b7820" "418b4514")  # movl 0x20(%rax),%r15d ; movl 0x14(%r13),%eax
+STEP_SITE, STEP_SITE_BYTES = 0x4FFA0D39B918, bytes.fromhex("498b5e10" "488b1b" "807b080e" "7507" "448b7b20" "4989de")  # r14 = its element, if that is an array
+NEXT_GEP, CAVE11 = 0x4FFA0D39BB4D, CAVE + 0x600
+steps = bytearray(bytes.fromhex(
+    "4d3b7538 0f8500000000"  # cmpq 0x38(%r13),%r14 ; jne NEXT_GEP: its indices start from another type than the variable's
+    "448b7820 418b4514 e900000000"  # the two instructions the jump at LENGTH_SITE replaced, and back
+    "4d8b4610 4531c9"  # step: r8 = the types in r14 ; r9 = 0
+    "41807e080d 7504 448b4b18"  # a struct: r9 = the index, its member's number
+    "4f8b34c8 41bf05000000"  # r14 = types[r9] ; r15d = 5, too many, unless
+    "41807e080e 7504 458b7e20"  # it is an array: r15d = its number of elements
+    "e900000000"  # back
+))
+STEP = steps.index(bytes.fromhex("4d8b46104531c9"))
+for at, target in ((6, NEXT_GEP), (STEP - 4, LENGTH_SITE + 8), (len(steps) - 4, STEP_SITE + 20)):
+    assert steps[at : at + 4] == bytes(4)
+    steps[at : at + 4] = struct.pack("<i", target - (CAVE11 + at + 4))
+if os.environ.get("PARSERFIX_SKIP_STRUCT_STEP") != "1":
+    for site, site_bytes, to in ((LENGTH_SITE, LENGTH_SITE_BYTES, CAVE11), (STEP_SITE, STEP_SITE_BYTES, CAVE11 + STEP)):
+        off = site - BASE
+        assert data[off : off + len(site_bytes)] == site_bytes
+        data[off : off + len(site_bytes)] = b"\xe9" + struct.pack("<i", to - (site + 5)) + b"\x90" * (len(site_bytes) - 5)
+    assert data[CAVE11 - BASE : CAVE11 - BASE + len(steps) + 16] == bytes(len(steps) + 16), "cave 11 is not free"
+    data[CAVE11 - BASE : CAVE11 - BASE + len(steps)] = steps
 open(sys.argv[2], "wb").write(data)
 patch1 = "OCLP's stub kept instead of patch 1" if gcn25 else f"cave {len(code)} bytes at {hex(cave)}"
 print(f"{patch1}; text pin {text_pin(data)[1]} (re-sign the output: its signature is stale)")
