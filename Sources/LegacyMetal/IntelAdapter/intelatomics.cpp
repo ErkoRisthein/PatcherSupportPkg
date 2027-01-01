@@ -669,6 +669,42 @@ struct WritableReads {  // of the module whose IGIL text comes next on this thre
 };
 static thread_local WritableReads writableReads;
 
+// Registers that hold the same constant wherever they are read
+class FixedNumbers {
+public:
+    explicit FixedNumbers(const std::vector<std::string> &lines) {
+        for (const std::string &line : lines) {
+            Definition d;
+            d.operands = instructionOperands(line, &d.opcode);
+            if (d.operands.empty() || !d.opcode.compare(0, 4, "DCL_")) continue;
+            const std::string reg = operandRegister(d.operands[0]);
+            if (!reg.empty()) definitions[reg].push_back(d);
+        }
+    }
+    std::string in(const std::string &reg, char lane) const {  // "" if it isn't the same number everywhere
+        const auto found = definitions.find(reg);
+        if (found == definitions.end() || found->second.size() != 1) return "";
+        const Definition &d = found->second[0];
+        const std::string target = trimmed(d.operands[0]);
+        const size_t place = std::string("xyzw").find(lane);
+        const bool isCopy = d.opcode == "MOV" && d.operands.size() == 2, isSwizzle = d.opcode == "MOV_SWZ" && d.operands.size() == 5 && target == reg;
+        if (!isSwizzle && !(isCopy && (target == reg || target == reg + "." + lane))) return "";
+        const std::string source = trimmed(d.operands[isSwizzle ? 1 + place : 1]), from = operandRegister(source);
+        if (from.empty()) return source.find_first_not_of("0123456789") == std::string::npos ? source : "";
+        if (source == from) return in(from, lane);
+        return source.size() == from.size() + 2 ? in(from, source.back()) : "";
+    }
+    std::string ofIndex(const std::string &index) const {  // of "r5.x" in u[r5.x]
+        const std::string reg = operandRegister(index);
+        return index == reg + ".x" ? in(reg, 'x') : "";
+    }
+
+private:
+    struct Definition { std::string opcode; std::vector<std::string> operands; };
+    std::map<std::string, std::vector<Definition>> definitions;
+    static std::string trimmed(const std::string &operand) { return operand.substr(std::min(operand.find_first_not_of(' '), operand.size())); }
+};
+
 class ReadableTwins {  // of the shader's read_write textures: the same texture as u0, declared as t0
 public:
     struct Twin {
@@ -680,6 +716,7 @@ public:
 private:
     static constexpr const char *kArgument = "KERNEL_ARGUMENT, ", *kLocation = "LOCATION_INDEX, ";
     const std::string &text;
+    const FixedNumbers numbers;
     const bool isKernel;
     unsigned long nextResource = 0, nextArgument = 0;
     unsigned long firstFree(const std::string &before) const {
@@ -702,6 +739,13 @@ private:
             if (!opcode.compare(0, strlen(start), start)) return true;
         return opcode.find("_RAW_PTR") != std::string::npos;
     }
+    // Only the function's first block writes to "u1": in the others the plugin has the 1 in a register, u[r5.x] (i176).
+    std::string byNumber(const std::string &operand) const {
+        const std::string name = operand.substr(std::min(operand.find_first_not_of(' '), operand.size()));
+        if (name.compare(0, 2, "u[") || name.find(']') == std::string::npos) return name;
+        const std::string number = numbers.ofIndex(name.substr(2, name.find(']') - 2));
+        return number.empty() ? name : "u" + number;
+    }
     bool isWritten(const std::string &writable) const {  // "u0", or "u[" for any texture by its index
         if (text.find("resolved_image") != std::string::npos) return true;  // an atomic, whose texture isn't in the text yet
         for (const std::string &line : splitLines(text)) {
@@ -709,8 +753,8 @@ private:
             const std::vector<std::string> operands = instructionOperands(line, &opcode);
             if (isOnlyReading(opcode)) continue;
             for (const std::string &operand : operands) {
-                const size_t start = operand.find_first_not_of(' ');
-                if (start != std::string::npos && !operand.compare(start, writable.size(), writable) && !isdigit(operand.c_str()[start + writable.size()])) return true;
+                const std::string name = byNumber(operand);
+                if (!name.compare(0, writable.size(), writable) && !isdigit(name.c_str()[writable.size()])) return true;
             }
         }
         return false;
@@ -749,7 +793,7 @@ private:
 public:
     std::string declarations;
     std::map<std::string, Twin> twins;  // by the writable one's name
-    explicit ReadableTwins(const std::string &igil) : text(igil), isKernel(igil.find("\tSHADER ") != std::string::npos),
+    explicit ReadableTwins(const std::string &igil) : text(igil), numbers(splitLines(igil)), isKernel(igil.find("\tSHADER ") != std::string::npos),
                                                       nextResource(firstFree("DCL_RESOURCE t")), nextArgument(firstFree(kArgument)) {}
     const Twin &of(const std::string &operand) {
         const std::string writable = operand.substr(operand.find_first_not_of(' ')), start = "DCL_UAVTYPED " + writable + ", ";
@@ -853,8 +897,9 @@ static unsigned readsOfWritableTextures(std::string &s) {
         auto emitPortRead = [&] { emit("LD_UAV_TYPED " + value + ", " + texel + "," + texture); };
         // The back end moves this read out of loops, as nothing writes what it knows as a texture that is only read. It then also runs where the port reads, and its
         // late answer puts old numbers into the cache that the port's reads and writes share (n132): there it reads outside the texture, which takes no memory.
+        // Not on Ivy Bridge, where that wasn't seen, and where this made its back end read old numbers from a kernel's second texture on (i176).
         auto emitSamplerRead = [&](const std::string &portReadsIfZero) {
-            if (!portReadsIfZero.empty()) emit("MOV_CND.nz " + texel + ".x, " + portReadsIfZero + ", " + texel + ".x, 0xFFFFFFFF");
+            if (!portReadsIfZero.empty() && !ivyBridgePlugin) emit("MOV_CND.nz " + texel + ".x, " + portReadsIfZero + ", " + texel + ".x, 0xFFFFFFFF");
             if (twin.takesDirection) emitDirection(texel);
             emit("MOV " + texel + ".w, " + level);
             std::string readable = twin.name;
@@ -2214,36 +2259,6 @@ static unsigned shiftsByVectors(std::string &s) {
 // The plugin names an array's fixed element by a register, u[r69.x], that holds a constant. iCBE keeps equal constants in one register, and if a loop starts with
 // the same one (`uint u = 0, v = 1; for (...) swap(u, v)`), it takes the element for one that differs between lanes. Then it reads the number at the place of the
 // first running lane, but never works out that place: writes went to another texture or none, depending on what ran before (i148). u1 says the same as u[1].
-class FixedNumbers {
-public:
-    explicit FixedNumbers(const std::vector<std::string> &lines) {
-        for (const std::string &line : lines) {
-            Definition d;
-            d.operands = instructionOperands(line, &d.opcode);
-            if (d.operands.empty() || !d.opcode.compare(0, 4, "DCL_")) continue;
-            const std::string reg = operandRegister(d.operands[0]);
-            if (!reg.empty()) definitions[reg].push_back(d);
-        }
-    }
-    std::string in(const std::string &reg, char lane) const {  // "" if it isn't the same number everywhere
-        const auto found = definitions.find(reg);
-        if (found == definitions.end() || found->second.size() != 1) return "";
-        const Definition &d = found->second[0];
-        const std::string target = trimmed(d.operands[0]);
-        const size_t place = std::string("xyzw").find(lane);
-        const bool isCopy = d.opcode == "MOV" && d.operands.size() == 2, isSwizzle = d.opcode == "MOV_SWZ" && d.operands.size() == 5 && target == reg;
-        if (!isSwizzle && !(isCopy && (target == reg || target == reg + "." + lane))) return "";
-        const std::string source = trimmed(d.operands[isSwizzle ? 1 + place : 1]), from = operandRegister(source);
-        if (from.empty()) return source.find_first_not_of("0123456789") == std::string::npos ? source : "";
-        if (source == from) return in(from, lane);
-        return source.size() == from.size() + 2 ? in(from, source.back()) : "";
-    }
-
-private:
-    struct Definition { std::string opcode; std::vector<std::string> operands; };
-    std::map<std::string, std::vector<Definition>> definitions;
-    static std::string trimmed(const std::string &operand) { return operand.substr(std::min(operand.find_first_not_of(' '), operand.size())); }
-};
 static bool isDeclared(const std::string &s, const std::string &name) {
     for (const char *declaration : {"\tDCL_UAVTYPED ", "\tDCL_RESOURCE "})
         if (s.find(declaration + name + ",") != std::string::npos || s.find(declaration + name + " ") != std::string::npos) return true;
@@ -2260,8 +2275,7 @@ static unsigned fixedElementsByNumber(std::string &s) {
             for (size_t at = 0; (at = line.find(open, at)) != std::string::npos; at++) {
                 const size_t index = at + 3, end = line.find(']', at);
                 if (end == std::string::npos) break;
-                const std::string token = line.substr(index, end - index), reg = operandRegister(token);
-                const std::string number = token == reg + ".x" ? numbers.in(reg, 'x') : "";
+                const std::string number = numbers.ofIndex(line.substr(index, end - index));
                 if (number.empty() || !isDeclared(s, kind + number)) continue;
                 line.replace(at + 1, end - at, kind + number);
                 named++;
