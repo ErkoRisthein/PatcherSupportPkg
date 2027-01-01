@@ -22,10 +22,6 @@ static BOOL knowsLayout(Ivar info, Ivar arrayLength) {
 // Copies don't keep the driver's HiZ up to date with the depth of levels and slices above 0. Haswell's driver makes a texture without
 // HiZ while its device's bHizDisable is set, so depth textures that have such levels or slices are made that way. (s22, s42)
 static ptrdiff_t hizDisableOffset;  // 0: no such switch
-static BOOL isDepth(MTLPixelFormat format) {
-    return format == MTLPixelFormatDepth16Unorm || format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth24Unorm_Stencil8 ||
-           format == MTLPixelFormatDepth32Float_Stencil8;
-}
 static BOOL hasMoreThanOnePlane(MTLTextureType type, NSUInteger levels, NSUInteger slices) {
     return levels > 1 || slices > 1 || (type != MTLTextureType2D && type != MTLTextureType2DMultisample);
 }
@@ -163,6 +159,20 @@ void prepareDepthLevel(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> textur
     }
     prepareOnce(commandBuffer, texture, root);
     if (!hasHiZ(root)) dropHiZ(texture);
+}
+// On Haswell only textures with one plane have HiZ, and the driver looks at the flag of what is attached, a view or its texture. Whichever came
+// second was prepared again, and all depth was lost: so a view has its texture's flag during the pass, and the texture gets it back. (i159)
+static BOOL viewsBorrowFlag;
+static void copyNeedForHiZ(id<MTLTexture> from, id<MTLTexture> to) {
+    if (*infoBits(from, kFlags) & kNeedsHiZInit) *infoBits(to, kFlags) |= kNeedsHiZInit;
+    else *infoBits(to, kFlags) &= ~(uint32_t)kNeedsHiZInit;
+}
+void lendNeedForHiZ(id<MTLTexture> attached, BOOL isEncoded) {
+    if (!viewsBorrowFlag || !attached.parentTexture || !isDepth(attached.pixelFormat)) return;
+    NSUInteger level = 0, slice = 0;
+    id<MTLTexture> root = rootTexture(attached, &level, &slice);
+    if (isEncoded) copyNeedForHiZ(attached, root);
+    else copyNeedForHiZ(root, attached);
 }
 static id makingWithoutHiZ(id<MTLDevice> device, MTLTextureDescriptor *descriptor, id (^make)(void)) NS_RETURNS_RETAINED;
 static id makingWithoutHiZ(id<MTLDevice> device, MTLTextureDescriptor *descriptor, id (^make)(void)) {
@@ -383,8 +393,9 @@ void installIntelTextures(void) {
     arrayLengthOffset = ivar_getOffset(arrayLength);
     originalInitView = (void *)replaceMethod(kTexture, "initWithTexture:pixelFormat:textureType:levels:slices:", (IMP)initView);
     originalSurfaceState = (void *)replaceMethod(kTexture, "initializeHWSurfaceState", (IMP)surfaceState);
-    if (!isIvyBridgeDriver()) return;
     if (switchedOff("LEGACY_METAL_INTEL_DEPTH_LEVELS")) return;
+    viewsBorrowFlag = isHaswellDriver() && strstr(ivar_getTypeEncoding(info), "\"canSampleHiZ\"b1\"needsHiZInit\"b1\"isSeparateStencil\"b1");
+    if (!isIvyBridgeDriver()) return;
     oursNotScheduled = dispatch_group_create();
     appsNotScheduled = dispatch_group_create();
     originalCommit = (void *)replaceMethod("MTLIGAccelCommandBuffer", "commit", (IMP)commitAfterHiZ);

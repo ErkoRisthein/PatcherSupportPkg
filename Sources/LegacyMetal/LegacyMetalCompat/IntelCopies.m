@@ -40,10 +40,11 @@ static void (*originalBetween)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigin, M
 // Haswell's driver hands copies of more than 128 KB to a unit of their own. It doesn't wait for depth that the unit for drawing has yet to write
 // out into another texture: when that was one from a heap, given up by the app (makeAliasable), its depth landed on top of what such a copy had
 // put into the same memory. A small piece of the copy goes through the unit for drawing first: for work on the same target the other waits. (s112)
-static BOOL overtakesDrawing(id<MTLResource> target, NSUInteger bytes) {
-    enum { kTakenByCopyUnit = 0x20001 };
-    return bytes >= kTakenByCopyUnit && isHaswellDriver() && target.heap && !switchedOff("LEGACY_METAL_INTEL_COPY_ORDER");
+static BOOL goesToCopyUnit(NSUInteger bytes) {
+    enum { kFewestBytes = 0x20001 };
+    return bytes >= kFewestBytes && isHaswellDriver() && !switchedOff("LEGACY_METAL_INTEL_COPY_ORDER");
 }
+static BOOL overtakesDrawing(id<MTLResource> target, NSUInteger bytes) { return target.heap && goesToCopyUnit(bytes); }
 static NSUInteger mostBytes(MTLSize texels) {
     enum { kMostBytesPerTexel = 16 };
     return texels.width * texels.height * texels.depth * kMostBytesPerTexel;
@@ -51,6 +52,11 @@ static NSUInteger mostBytes(MTLSize texels) {
 static id<MTLTexture> ownerOfMemory(id<MTLTexture> texture) {
     while (texture.parentTexture) texture = texture.parentTexture;
     return texture;
+}
+// Nor does it wait for the last pass on a depth texture without HiZ if more work follows in the command buffer: a copy out of the texture held
+// the depth from before the pass, and the pass's depth landed on top of a copy into it. The small piece helps here, too. (i161)
+static BOOL overtakesItsDepth(id<MTLTexture> texture, NSUInteger bytes) {
+    return isDepth(texture.pixelFormat) && texture.sampleCount == 1 && goesToCopyUnit(bytes) && !hasHiZ(ownerOfMemory(texture));
 }
 static MTLSize oneBlock(MTLSize size) {
     enum { kSide = 4 };  // of a block in compressed formats
@@ -60,7 +66,8 @@ static MTLSize oneBlock(MTLSize size) {
 static SEL bufferToTexture, textureToBuffer, textureToTexture;  // with options
 static void driverToTexture(id blit, Rows from, MTLSize size, Place to, MTLBlitOption options) {
     ONE_AT_A_TIME;
-    if (overtakesDrawing(ownerOfMemory(to.texture), mostBytes(size))) driverToTexture(blit, from, oneBlock(size), to, options);
+    const BOOL isEarly = overtakesDrawing(ownerOfMemory(to.texture), mostBytes(size)) || overtakesItsDepth(to.texture, mostBytes(size));
+    if (isEarly) driverToTexture(blit, from, oneBlock(size), to, options);
     originalToTexture(blit, bufferToTexture, from.buffer, from.offset, from.bytesPerRow, from.bytesPerImage, size,
                       to.texture, to.slice, to.level, to.origin, options);
 }
@@ -81,13 +88,16 @@ static void driverToBuffer(id blit, Place from, MTLSize size, Rows to, MTLBlitOp
         to.offset += columns * sizeof(uint16_t);
     }
     ONE_AT_A_TIME;
-    if (overtakesDrawing(to.buffer, mostBytes(size))) driverToBuffer(blit, from, oneBlock(size), to, options);
+    const BOOL isEarly = overtakesDrawing(to.buffer, mostBytes(size)) || overtakesItsDepth(from.texture, mostBytes(size));
+    if (isEarly) driverToBuffer(blit, from, oneBlock(size), to, options);
     originalToBuffer(blit, textureToBuffer, from.texture, from.slice, from.level, from.origin, size, to.buffer,
                      to.offset, to.bytesPerRow, to.bytesPerImage, options);
 }
 static void driverBetween(id blit, Place from, MTLSize size, Place to, MTLBlitOption options) {
     ONE_AT_A_TIME;
-    if (overtakesDrawing(ownerOfMemory(to.texture), mostBytes(size) * to.texture.sampleCount)) driverBetween(blit, from, oneBlock(size), to, options);
+    const BOOL isEarly = overtakesDrawing(ownerOfMemory(to.texture), mostBytes(size) * to.texture.sampleCount) ||
+                         overtakesItsDepth(from.texture, mostBytes(size)) || overtakesItsDepth(to.texture, mostBytes(size));
+    if (isEarly) driverBetween(blit, from, oneBlock(size), to, options);
     originalBetween(blit, textureToTexture, from.texture, from.slice, from.level, from.origin, size, to.texture,
                     to.slice, to.level, to.origin, options);
 }

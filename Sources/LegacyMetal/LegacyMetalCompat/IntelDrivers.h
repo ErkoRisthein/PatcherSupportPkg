@@ -50,6 +50,10 @@ void copyBetween(id<MTLBlitCommandEncoder> blit, Place from, MTLSize size, Place
 static inline BOOL holdsStencil(MTLPixelFormat format, MTLBlitOption options) {  // the bytes a copy with these options moves
     return format == MTLPixelFormatStencil8 || (format == MTLPixelFormatDepth32Float_Stencil8 && (options & MTLBlitOptionStencilFromDepthStencil));
 }
+static inline BOOL isDepth(MTLPixelFormat format) {
+    return format == MTLPixelFormatDepth16Unorm || format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth24Unorm_Stencil8 ||
+           format == MTLPixelFormatDepth32Float_Stencil8;
+}
 static inline BOOL holdsDepthOrStencil(MTLPixelFormat format) {
     return format >= MTLPixelFormatDepth16Unorm && format <= MTLPixelFormatX24_Stencil8;
 }
@@ -77,6 +81,7 @@ void correctRowsOfSamples(id<MTLTexture> texture);  // of a multisampled color t
 id<MTLTexture> stencilOf(id<MTLTexture> texture, NSUInteger level, NSUInteger slice);  // a view that kernels can also write
 BOOL losesHiZ(id<MTLTexture> texture, NSUInteger level);  // whether using the level takes the HiZ from the texture, which isn't a view
 void prepareDepthLevel(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> texture, NSUInteger level, MTLLoadAction loadAction);  // before each pass on it
+void lendNeedForHiZ(id<MTLTexture> attached, BOOL isEncoded);  // before and after the driver encodes a pass on it
 // IntelBlitEnds.m: work after a blit encoder's end, in order. With `wait` the encoder's later commands run after it too.
 void afterBlit(id<MTLBlitCommandEncoder> blit, BOOL wait, void (^work)(id<MTLCommandBuffer> commandBuffer));
 BOOL commandsWait(id<MTLBlitCommandEncoder> blit);  // for its end: only recorded so far

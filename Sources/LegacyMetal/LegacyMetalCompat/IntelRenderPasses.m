@@ -139,7 +139,10 @@ static id renderEncoder(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) 
         prepareDepthLevel(self, depth.texture, depth.level, depth.loadAction);
         drawFirstFaceBefore(self, depth.texture, depth.level, depth.slice);
     }
+    id<MTLTexture> depth = pass.hasDepth || depthAdded ? currentPass(&pass).depthAttachment.texture : nil;
+    lendNeedForHiZ(depth, NO);
     id<MTLRenderCommandEncoder> encoder = originalEncoder(self, _cmd, currentPass(&pass));
+    lendNeedForHiZ(depth, YES);
     if (!encoder) return nil;
     resolveAllSamples(encoder);  // and again at its end: the driver may send a long pass in parts
     if (depthAdded) keepDepthOutOfStencilPass(encoder);
