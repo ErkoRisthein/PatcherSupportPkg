@@ -5711,6 +5711,40 @@ static unsigned fixTextureJoins(LLVMModuleRef module, Gen &g) {
     return fixed;
 }
 
+// A struct of eight single bytes is copied as one 64-bit number, read and written at places that can be any. Kepler has to do that in smaller pieces, and the
+// plugin's own way of splitting it is broken. A read whose value is also kept in a thread's own variable crashes it. And a write of a number that comes from constant
+// memory, a table of the program for one, stores only the first byte: the others come from registers that nobody has filled, or from the wrong places. 32-bit reads
+// and writes at any place are right, so this makes two of each. NVAIR_UNALIGNED_WORDS. (n130)
+static unsigned splitUnalignedWords(LLVMModuleRef module, Gen &g) {
+    unsigned split = 0;
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(g.context);
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(g.context), i64 = LLVMInt64TypeInContext(g.context);
+    LLVMValueRef one = g.c32(1), high = LLVMConstInt(i64, 32, 0);
+    for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
+        for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(bb), next; inst; inst = next) {
+                next = LLVMGetNextInstruction(inst);
+                const bool isLoad = LLVMIsALoadInst(inst);
+                if ((!isLoad && !LLVMIsAStoreInst(inst)) || LLVMGetAlignment(inst) != 1) continue;
+                LLVMValueRef value = isLoad ? inst : LLVMGetOperand(inst, 0), place = LLVMGetOperand(inst, isLoad ? 0 : 1);
+                if (LLVMTypeOf(value) != i64) continue;
+                LLVMPositionBuilderBefore(b, inst);
+                LLVMValueRef low = LLVMBuildBitCast(b, place, LLVMPointerType(i32, LLVMGetPointerAddressSpace(LLVMTypeOf(place))), "");
+                LLVMValueRef places[2] = {low, LLVMBuildGEP(b, low, &one, 1, "")}, halves[2];
+                for (unsigned k = 0; k < 2; k++) {
+                    LLVMValueRef access = isLoad ? LLVMBuildLoad(b, places[k], "") : LLVMBuildStore(b, LLVMBuildTrunc(b, k ? LLVMBuildLShr(b, value, high, "") : value, i32, ""), places[k]);
+                    LLVMSetAlignment(access, 1);
+                    LLVMSetVolatile(access, LLVMGetVolatile(inst));
+                    if (isLoad) halves[k] = LLVMBuildZExt(b, access, i64, "");
+                }
+                if (isLoad) LLVMReplaceAllUsesWith(inst, LLVMBuildOr(b, halves[0], LLVMBuildShl(b, halves[1], high, ""), ""));
+                LLVMInstructionEraseFromParent(inst);
+                split++;
+            }
+    LLVMDisposeBuilder(b);
+    return split;
+}
+
 // OCLP's wrapper looks the plugin's entry points up by name
 static void *hookedSymbol(void *handle, const char *name) {
     void *symbol = dlsym(handle, name);
@@ -5777,6 +5811,7 @@ static const ModuleFix kModuleFixes[] = {
     {"NVAIR_HALF_CONSTANT_FIX", foldHalfVectorBitcasts, "[nvair] %u constant(s) with half vectors spelled as bitcasts rewritten\n", false},
     {"NVAIR_LARGE_COPY_LOOP", loopLargeCopies, "[nvair] %u large copy(ies) made word loops\n", true},
     {"NVAIR_FILL_WORDS", fillAndCopyByWords, "[nvair] %u fill(s) and copy(ies) done in words\n", true},  // after the one before
+    {"NVAIR_UNALIGNED_WORDS", splitUnalignedWords, "[nvair] %u 64-bit read(s) and write(s) at any place made two\n", false},
     {"NVAIR_NARROW_PRIVATE_ARRAY_FIX", widenNarrowPrivateArrays, "[nvair] %u private byte / halfword array(s) with masked loads (or on 32-bit words)\n", false},
     {"NVAIR_COUNT_ZERO_FIX", defineCountOfZero, "[nvair] %u clz/ctz call(s) made defined for 0\n", false},
     {"NVAIR_COMPARE_AT_LEVEL", compareAtLevels, "[nvair] %u depth comparison(s) at a level given a sampler that compares there\n", false},  // before the next two, for the rest
