@@ -24,10 +24,10 @@
 		<dict>
 			<key>cdhash</key>
 			<data>
-			Lu9D2leBR4BS9fiD7n9YZKToKZo=
+			9jviKM+nbAizC12eTSiuUQtOSB8=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"2eef43da5781478052f5f883ee7f5864a4e8299a"</string>
+			<string>cdhash H"f63be228cfa76c08b30b5d9e4d28ae510b4e481f"</string>
 		</dict>
 		<key>MacOS/libMTLIntelCompilerPlugin.dylib</key>
 		<dict>
