@@ -49,6 +49,14 @@ static id<MTLTexture> levels(id<MTLDevice> dev, id<MTLCommandQueue> queue, int k
     [encoder endEncoding];
     return reproRun(commands) ? t : nil;
 }
+// A cube's level is only what the formula says if the four pixels that it comes from are on the same face, +X here: at the coarse levels they aren't everywhere
+static BOOL quadOnFace(const Step *s, int px, int py) {
+    for (int i = 0; i < 4; i++) {
+        const double x = (px & ~1) + (i & 1) - Side / 2 + 0.5, y = (py & ~1) + (i >> 1) - Side / 2 + 0.5;
+        for (int a = 1; a < 3; a++) if (fabs(s->from[a] + x * s->x[a] + y * s->y[a]) > 0.95) return NO;
+    }
+    return YES;
+}
 // Vulkan's level for the two steps (flat textures and 3D ones)
 static double formula(int k, const Step *s) {
     const double size[3] = {Width, Height, Depth};
@@ -105,8 +113,7 @@ int main(int argc, char **argv) { @autoreleasepool {
                 const float *o = (const float *)out.contents + p * 4;
                 const int isLimited = p >= Side * Side, px = p % Side, py = p / Side % Side;
                 if (o[3] != 1) return FAIL(bug, "%s: %s: pixel %d,%d wasn't drawn", name, kKinds[k].type, px, py);
-                // a cube's other faces come into reach at the coarse levels: there only the face's middle counts
-                if (!kKinds[k].axes && (fabs((px - Side / 2 + 0.5) * s.x[1] + (py - Side / 2 + 0.5) * s.y[1]) > 0.8 || fabs((px - Side / 2 + 0.5) * s.x[2] + (py - Side / 2 + 0.5) * s.y[2]) > 0.8)) continue;
+                if (!kKinds[k].axes && !quadOnFace(&s, px, py)) continue;
                 const float *const free = (const float *)out.contents + (p % (Side * Side)) * 4;  // the same pixel without a sampler's limits
                 const double taken = kKinds[k].isDepth ? o[0] * 8 : o[0], far = fabs(o[1] - taken), all = kKinds[k].isDepth ? free[0] * 8 : free[0];
                 const BOOL isWithin = all > 0.02 && all < Levels - 1.02;
