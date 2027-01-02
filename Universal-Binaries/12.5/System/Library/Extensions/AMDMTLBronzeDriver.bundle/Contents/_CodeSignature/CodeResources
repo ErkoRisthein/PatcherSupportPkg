@@ -27,6 +27,24 @@
 	</dict>
 	<key>files2</key>
 	<dict>
+		<key>MacOS/AMDBronzeCompat.dylib</key>
+		<dict>
+			<key>cdhash</key>
+			<data>
+			rIdeC5fv/2KfIAJChW1GiThH5R8=
+			</data>
+			<key>requirement</key>
+			<string>cdhash H"ac875e0b97efff629f200242856d46893847e51f"</string>
+		</dict>
+		<key>MacOS/LegacyMetalCompat.dylib</key>
+		<dict>
+			<key>cdhash</key>
+			<data>
+			CYpi5S7WLpQwue3CffpeE97FJOc=
+			</data>
+			<key>requirement</key>
+			<string>cdhash H"098a62e52ed62e9430b9edc27dfa5e13dec524e7"</string>
+		</dict>
 		<key>Resources/BronzeStatistics-analysis.js</key>
 		<dict>
 			<key>hash2</key>
