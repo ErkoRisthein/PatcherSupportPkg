@@ -15,14 +15,23 @@
 	</dict>
 	<key>files2</key>
 	<dict>
+		<key>MacOS/GeForceAIRCompat.dylib</key>
+		<dict>
+			<key>cdhash</key>
+			<data>
+			Rv8aLE+3gn3MkJHTyaScHIseo8g=
+			</data>
+			<key>requirement</key>
+			<string>cdhash H"46ff1a2c4fb7827dcc9091d3c9a49c1c8b1ea3c8"</string>
+		</dict>
 		<key>MacOS/GeForceAIRPlugin_real.dylib</key>
 		<dict>
 			<key>cdhash</key>
 			<data>
-			bgtt2v+EJkaKXxif9noyUTgHJ4c=
+			cXBg7i0FdD3/lMpDVntFL8SV3PE=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"6e0b6ddaff8426468a5f189ff67a325138072787"</string>
+			<string>cdhash H"717060ee2d05743dff94ca43567b452fc495dcf1"</string>
 		</dict>
 		<key>Resources/metal_runtime.metallib</key>
 		<dict>
