@@ -19,7 +19,7 @@ Sources for the graphics fixes in `Universal-Binaries` that OpenCore Legacy Patc
 
 OCLP 3.0.0-rc.6 doesn't install `LegacyMetal` yet. Macs with two GPUs don't need it. On the others, Chrome, Brave and Electron apps from Chromium 152 on keep drawing in software until OCLP does.
 
-The fixes were tested on macOS 15 and 26. The sets for macOS 12 to 14, for Broadwell, Skylake, AMD Polaris, Vega and Navi, and Kepler's for macOS 26 are built from the same sources, but haven't run on such Macs. What was tested on what: [FIXES.md](FIXES.md#known-limitations).
+The fixes were tested on macOS 15 and 26, and Haswell's on macOS 14 as well. The other sets for macOS 12 to 14, and those for Broadwell, Skylake, AMD Polaris, Vega and Navi, and Kepler's for macOS 26 are built from the same sources, but haven't run on such Macs. What was tested on what: [FIXES.md](FIXES.md#known-limitations).
 
 Each fix, the bug behind it, its test and its off switch: [FIXES.md](FIXES.md).
 
