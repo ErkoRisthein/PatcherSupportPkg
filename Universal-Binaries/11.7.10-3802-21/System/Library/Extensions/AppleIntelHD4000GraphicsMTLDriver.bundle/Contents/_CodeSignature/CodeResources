@@ -11,14 +11,23 @@
 	</dict>
 	<key>files2</key>
 	<dict>
+		<key>MacOS/IntelTextureAtomics.dylib</key>
+		<dict>
+			<key>cdhash</key>
+			<data>
+			XlaL9Sl37HMD2FvMR8dOowy3I6Q=
+			</data>
+			<key>requirement</key>
+			<string>cdhash H"5e568bf52977ec7303d85bcc47c74ea30cb723a4"</string>
+		</dict>
 		<key>MacOS/libMTLIntelCompilerPlugin.dylib</key>
 		<dict>
 			<key>cdhash</key>
 			<data>
-			oez3unljAYW2xe5qlst8ryjA0EU=
+			ESYaiATekUuByxFamvAUdFBrjgQ=
 			</data>
 			<key>requirement</key>
-			<string>identifier "com.apple.libMTLIntelCompilerPlugin" and anchor apple</string>
+			<string>cdhash H"6013acaa313320829801a8225a0dafe7ed437bb6" or cdhash H"11261a8804de914b81cb115a9af01474506b8e04"</string>
 		</dict>
 		<key>MacOS/libigdmd.dylib</key>
 		<dict>

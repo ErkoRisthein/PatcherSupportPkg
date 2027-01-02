@@ -11,6 +11,24 @@
 	</dict>
 	<key>files2</key>
 	<dict>
+		<key>MacOS/IntelTextureAtomics.dylib</key>
+		<dict>
+			<key>cdhash</key>
+			<data>
+			XlaL9Sl37HMD2FvMR8dOowy3I6Q=
+			</data>
+			<key>requirement</key>
+			<string>cdhash H"5e568bf52977ec7303d85bcc47c74ea30cb723a4"</string>
+		</dict>
+		<key>MacOS/LegacyMetalCompat.dylib</key>
+		<dict>
+			<key>cdhash</key>
+			<data>
+			BqTEqTgf+GGNcL9sSKlyVJcjjm8=
+			</data>
+			<key>requirement</key>
+			<string>cdhash H"06a4c4a9381ff8618d70bf6c48a9725497238e6f"</string>
+		</dict>
 		<key>MacOS/libMTLIntelCompilerPlugin.dylib</key>
 		<dict>
 			<key>cdhash</key>
@@ -24,10 +42,10 @@
 		<dict>
 			<key>cdhash</key>
 			<data>
-			veNPugHm2zhFZE7SIR72o4Kf5XA=
+			nu9PcDrMMriuXhW1B7R4bUvfIE0=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"20d7eb7481670e33285fb2de9ee441fde305f602" or cdhash H"bde34fba01e6db3845644ed2211ef6a3829fe570"</string>
+			<string>cdhash H"8d4291f2610efbe2ded735476f4d6043aa07eb72" or cdhash H"9eef4f703acc32b8ae5e15b507b4786d4bdf204d"</string>
 		</dict>
 		<key>MacOS/libigdmd.dylib</key>
 		<dict>
