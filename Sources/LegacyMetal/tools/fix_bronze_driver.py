@@ -84,14 +84,7 @@ leads straight there:
     cmpq     $1, %r8; jne <end>                    movabsq  $0x88c00000c0034300, %rcx; ...
     movabsq  $0x40fc0004600, %rcx; ...             movl     $0xc0004200, %ecx; ...
 
-7. Copies out of arrays of multisample textures (a56). The driver draws these copies, and its library for that works out the size of the source's FMASK from
-the texture's height instead of the rows that the FMASK was made with, like the driver for shaders (a47; 64 rows instead of 128 for up to 64x64 texels with
-8 samples of one byte). So copies from the layers above the first took wrong samples. Now SiBltAuxSurfMgr::HwlInitFmaskAsTexSurf takes the rows, and so does
-HwlGenerateFmaskTexKey, whose number says which sizes it has worked out already:
-
-    movl     0x60(%rsi), %eax                      movl     0x68(%rsi), %eax
-
-8. Textures set to nil (a60). Shaders find a texture's description by its number in a table of all textures, and the driver gave nil the number -1. The GPU
+7. Textures set to nil (a60). Shaders find a texture's description by its number in a table of all textures, and the driver gave nil the number -1. The GPU
 counts in 32 bits from the start of the table, so shaders read the last 32 bytes of the 4 GB behind that. An app with that much memory can have its own data
 there. Number 0 is an entry that the driver keeps empty and that slots without a texture start with, and is_null_texture is true for it as well. Now nil
 gets that one, in encoders and in argument buffers:
@@ -114,13 +107,11 @@ BEGIN_RENDER_ENCODER = b"__Z41amdMtlSurfSyncMgrNotifyBeginRenderEncoderP20Bronze
 END_RENDER_ENCODER = b"__Z39amdMtlSurfSyncMgrNotifyEndRenderEncoderP20BronzeSurfSyncMgrRecP19BronzeCmdBufInfoRec"
 BARRIER_BY_SCOPE = b"-[BronzeMtlRenderCmdEncoder memoryBarrierWithScope:afterStages:beforeStages:]"
 BARRIER_BY_RESOURCES = b"-[BronzeMtlRenderCmdEncoder memoryBarrierWithResources:count:afterStages:beforeStages:]"
-COPY_FMASK_SIZE = b"__ZN15SiBltAuxSurfMgr21HwlInitFmaskAsTexSurfEPK13_UBM_SURFINFOP13CachedAuxSurf"
 SET_COMPUTE_TEXTURE = b"__ZL29amdMtlBronzeSetComputeTextureP33BronzeComputeCmdEncoderMembersRecP15BronzeSRDMgrRecPU21objcproto10MTLTexture11objc_objectm"
 SET_RENDER_TEXTURE = b"__ZL21amdMtl_HWL_SetTextureIL15AMDMtl_SqttMode0EEvP32BronzeRenderCmdEncoderMembersRecjPU21objcproto10MTLTexture11objc_objectjj"
 SET_TRACED_RENDER_TEXTURE = SET_RENDER_TEXTURE.replace(b"SqttMode0", b"SqttMode1")
 ENCODE_TEXTURE = b"-[BronzeMtlIndirectArgumentBufferEncoder setTexture:atIndex:]"
 ENCODE_TEXTURES = b"-[BronzeMtlIndirectArgumentBufferEncoder setTextures:withRange:]"
-COPY_FMASK_KEY = b"__ZN15SiBltAuxSurfMgr22HwlGenerateFmaskTexKeyEPK13_UBM_SURFINFO"
 FIXES = [  # function, old bytes, new bytes, what
     (SET_VIEWPORTS,
      "0f57e4 f20f5a640620 f3420f11a4e3f0030000 0f57c9 f20f5a4c0628 f3420f118ce3f4030000",
@@ -153,8 +144,6 @@ FIXES = [  # function, old bytes, new bytes, what
      "48894818 b9004200c0 48894824 ebce",
      "barriers in a render pass clear the shaders' caches"),
     (BARRIER_BY_SCOPE, "4883f901 740e 4883f902 7535", "4989c8 31c9 e8{barrier by resources} eb35", "and so do those by scope"),
-    (COPY_FMASK_SIZE, "8b4660 89430c", "8b4668 89430c", "copies find the FMASK of an array's layers"),
-    (COPY_FMASK_KEY, "8b4660 894704", "8b4668 894704", "and keep its size by its rows"),
     (SET_COMPUTE_TEXTURE, "48c7c2ffffffff", "48c7c200000000", "no texture is the table's empty entry in compute passes"),
     (SET_RENDER_TEXTURE, "48c7c2ffffffff", "48c7c200000000", "and in render passes"),
     (SET_TRACED_RENDER_TEXTURE, "48c7c2ffffffff", "48c7c200000000", "and in those of a GPU trace"),
