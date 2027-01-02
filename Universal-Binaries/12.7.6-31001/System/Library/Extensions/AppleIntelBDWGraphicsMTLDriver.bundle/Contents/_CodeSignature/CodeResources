@@ -284,6 +284,15 @@
 			<key>requirement</key>
 			<string>cdhash H"f794cd2d8fc0ee9a92066bd9f3ddc221b2ec4b7a"</string>
 		</dict>
+		<key>MacOS/LegacyMetalCompat.dylib</key>
+		<dict>
+			<key>cdhash</key>
+			<data>
+			XTVxQrnXU2Y5/3msblHl6jZC23g=
+			</data>
+			<key>requirement</key>
+			<string>cdhash H"5d357142b9d7536639ff79ac6e51e5ea3642db78"</string>
+		</dict>
 		<key>MacOS/libigdmd.dylib</key>
 		<dict>
 			<key>cdhash</key>
