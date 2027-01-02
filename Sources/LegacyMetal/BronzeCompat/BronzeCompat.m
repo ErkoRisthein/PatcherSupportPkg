@@ -26,6 +26,7 @@
 //  22. multisample color textures from heaps in passes that don't care for their contents (wrong samples where only a part is drawn)
 //  23. copies of whole slices inside one texture, buffer or surface, or next to one (nothing is copied, or too much: over the memory after the target)
 //  24. passes that load a multisample texture after a pass that resolved it (wrong samples next to what they draw)
+//  25. copies from the layers of multisample arrays on Cape Verde (wrong samples for good)
 // 1 and 2 come from riptidewave93's bronzefix, found and tested on Tahoe with a MacPro6,1's FirePro D700s.
 // AMD_BRONZE_COMPAT=0 turns everything off for a process, AMD_EXACT_TRILINEAR=0 only item 3,
 // AMD_BRONZE_SRGB_RESOLVE=0 only item 4, AMD_BRONZE_MEMORYLESS=0 only item 8, AMD_BRONZE_DEPTH_MIPS=0 only item 10,
@@ -35,7 +36,7 @@
 // AMD_BRONZE_LOGIC_OPERATION=0 only item 15, AMD_BRONZE_FMASK=0 only item 16, AMD_BRONZE_CLEARS=0 only item 17,
 // AMD_BRONZE_FMASK_LAYERS=0 only item 18, AMD_BRONZE_VIEWPORT_EDGES=0 only item 19, AMD_BRONZE_SURFACE_WRITES=0 only item 20,
 // AMD_BRONZE_SAMPLE_COPIES=0 only item 21, AMD_BRONZE_HEAP_SAMPLES=0 only item 22, AMD_BRONZE_SLICE_COPIES=0 only item 23,
-// AMD_BRONZE_RESOLVES=0 only item 24,
+// AMD_BRONZE_RESOLVES=0 only item 24, AMD_BRONZE_COPIED_LAYERS=0 only item 25,
 // AMD_BRONZE_PARALLEL=0 only the changes to parallel passes, AMD_BRONZE_HEAP_TEXTURES=0 only those to textures from heaps, AMD_BRONZE_HEAP_DEPTH=0 only that their depth stays uncompressed;
 // AMD_BRONZE_VERBOSE=1 logs.
 #import <Foundation/Foundation.h>
@@ -1761,6 +1762,61 @@ static BOOL installResolveFix(const char *driverPath) {  // after item 17, whose
     return origResolve != NULL;
 }
 
+// ---- 25. Copies from the layers of multisample arrays -------------------------------------------------------------------
+// The driver draws copies, and its library for that finds a layer of the source's FMASK by the texture's height, rounded up to whole tiles. That's
+// what the driver makes the FMASK from, except on Cape Verde. There it takes the color's rows, which can be more: 128 instead of 64 for up to 64x64
+// texels with 8 samples of one byte. Copies from the layers above the first then took wrong samples. The library gets the color's rows for the
+// height if the FMASK has that many. Test: a56.
+typedef struct {
+    uint8_t before[0x60];
+    uint32_t height, pitch, rows;
+    uint8_t between[0xe8];
+    uint32_t lastTileOfFmaskLayer;
+    uint8_t after[0x170];
+} CopiedSurface;
+_Static_assert(offsetof(CopiedSurface, lastTileOfFmaskLayer) == 0x154 && sizeof(CopiedSurface) == 0x2c8, "the library's _UBM_SURFINFO");
+typedef int (*DescribeFmaskFn)(void *manager, const CopiedSurface *source, void *fmask);
+typedef uint32_t (*KeyOfFmaskFn)(void *manager, const CopiedSurface *source);  // which sizes it has worked out already
+static DescribeFmaskFn origDescribeFmask;
+static KeyOfFmaskFn origKeyOfFmask;
+
+static BOOL fmaskHasRowsOfColor(const CopiedSurface *source) {
+    enum { kTexelsPerTile = 64 };
+    const uint16_t lastTileWithRows = source->pitch * source->rows / kTexelsPerTile - 1;  // the driver keeps 16 bits of it
+    return lastTileWithRows == (uint16_t)source->lastTileOfFmaskLayer;
+}
+static CopiedSurface withHeightOfFmask(const CopiedSurface *source) {
+    CopiedSurface surface = *source;
+    if (fmaskHasRowsOfColor(source)) surface.height = source->rows;
+    return surface;
+}
+static int describeFmask(void *manager, const CopiedSurface *source, void *fmask) {
+    const CopiedSurface surface = withHeightOfFmask(source);
+    return origDescribeFmask(manager, &surface, fmask);
+}
+static uint32_t keyOfFmask(void *manager, const CopiedSurface *source) {
+    const CopiedSurface surface = withHeightOfFmask(source);
+    return origKeyOfFmask(manager, &surface);
+}
+
+static void **virtualFunction(void *driver, const char *class, const void *function) {
+    enum { kMostEntries = 32 };
+    void **table = dlsym(driver, class);
+    for (int i = 0; table && function && i < kMostEntries; i++) if (table[i] == function) return table + i;
+    return NULL;
+}
+static BOOL installCopiedLayersFix(const char *driverPath) {
+    static const char kManager[] = "_ZTV15SiBltAuxSurfMgr";
+    void *driver = dlopen(driverPath, RTLD_NOLOAD | RTLD_LAZY);
+    if (disabled("AMD_BRONZE_COPIED_LAYERS") || !driver) return NO;
+    origDescribeFmask = (DescribeFmaskFn)dlsym(driver, "_ZN15SiBltAuxSurfMgr21HwlInitFmaskAsTexSurfEPK13_UBM_SURFINFOP13CachedAuxSurf");
+    origKeyOfFmask = (KeyOfFmaskFn)dlsym(driver, "_ZN15SiBltAuxSurfMgr22HwlGenerateFmaskTexKeyEPK13_UBM_SURFINFO");
+    void **describe = virtualFunction(driver, kManager, (void *)origDescribeFmask), **key = virtualFunction(driver, kManager, (void *)origKeyOfFmask);
+    if (!describe || !key) return NO;
+    *describe = (void *)describeFmask, *key = (void *)keyOfFmask;
+    return YES;
+}
+
 __attribute__((constructor)) static void init(void) {
     if (disabled("AMD_BRONZE_COMPAT")) return;
     static const char kSuffix[] = "/AMDMTLBronzeDriver";
@@ -1785,9 +1841,9 @@ __attribute__((constructor)) static void init(void) {
         BOOL clears = !disabled("AMD_BRONZE_CLEARS") && installClearFix(name);
         BOOL fmaskLayers = !disabled("AMD_BRONZE_FMASK_LAYERS") && installFmaskLayersFix((const struct mach_header_64 *)_dyld_get_image_header(i));
         BOOL viewportEdges = !disabled("AMD_BRONZE_VIEWPORT_EDGES") && installViewportEdgesFix((const struct mach_header_64 *)_dyld_get_image_header(i));
-        BOOL surfaceWrites = installSurfaceWriteFix(), sampleCopies = installSampleCopyFix(), sliceCopies = installSharedMemoryCopyFix(), resolves = installResolveFix(name);
-        if (verbose()) fprintf(stderr, "[bronzecompat] logic operations %s, missing FMASK %s, multisample clears %s, FMASK layers %s, viewport edges %s, surface writes %s, sample copies %s, heap samples %s, slice copies %s, resolves %s\n",
-                               logicOperation ? "on" : "off", fmask ? "on" : "off", clears ? "on" : "off", fmaskLayers ? "on" : "off", viewportEdges ? "on" : "off", surfaceWrites ? "on" : "off", sampleCopies ? "on" : "off", heapSamplesFix && origRenderEncoder ? "on" : "off", sliceCopies ? "on" : "off", resolves ? "on" : "off");
+        BOOL surfaceWrites = installSurfaceWriteFix(), sampleCopies = installSampleCopyFix(), sliceCopies = installSharedMemoryCopyFix(), resolves = installResolveFix(name), copiedLayers = installCopiedLayersFix(name);
+        if (verbose()) fprintf(stderr, "[bronzecompat] logic operations %s, missing FMASK %s, multisample clears %s, FMASK layers %s, viewport edges %s, surface writes %s, sample copies %s, heap samples %s, slice copies %s, resolves %s, copied layers %s\n",
+                               logicOperation ? "on" : "off", fmask ? "on" : "off", clears ? "on" : "off", fmaskLayers ? "on" : "off", viewportEdges ? "on" : "off", surfaceWrites ? "on" : "off", sampleCopies ? "on" : "off", heapSamplesFix && origRenderEncoder ? "on" : "off", sliceCopies ? "on" : "off", resolves ? "on" : "off", copiedLayers ? "on" : "off");
         if (verbose()) fprintf(stderr, "[bronzecompat] view fix %s, sRGB mipmaps %s, trilinear %s, sRGB resolve %s, copy pitch %s, memoryless %s, "
                                "device coherence %s, depth mips %s, default viewports %s\n",
                                origViewInit ? "on" : "off", origGenerateMipmaps ? "on" : "off", origSamplerInit ? "on" : "off",
