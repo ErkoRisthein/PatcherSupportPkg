@@ -25,6 +25,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     const char *bug = "s123-coherent-and-plain-textures";
     id<MTLDevice> dev = reproDevice(argc, argv, "Intel");
     if (!dev) return SKIP(bug, "no such GPU");
+    if (!reproMacOSKnowsMSL32()) return SKIP(bug, "Metal 3.2 came with macOS 15");
     const char *name = dev.name.UTF8String;
     if (![dev supportsFamily:MTLGPUFamilyCommon2]) return SKIP(bug, "%s: no read_write textures", name);
     id<MTLCommandQueue> queue = [dev newCommandQueue];

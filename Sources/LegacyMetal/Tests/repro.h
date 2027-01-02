@@ -109,6 +109,10 @@ __attribute__((unused)) static const char *reproChildStatus(int status) {
 }
 
 // A comment unique to this run: makes every compile miss Metal's shader caches.
+__attribute__((unused)) static BOOL reproMacOSKnowsMSL32(void) {
+    if (@available(macOS 15.0, *)) return YES;
+    return NO;
+}
 __attribute__((unused)) static NSString *reproUniqueComment(void) {
     return [NSString stringWithFormat:@"// run %d %f\n", getpid(), [NSDate timeIntervalSinceReferenceDate]];
 }

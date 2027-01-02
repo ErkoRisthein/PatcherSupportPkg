@@ -26,6 +26,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     const char *bug = "n56-kepler-msl32-coherence";
     id<MTLDevice> dev = reproDevice(argc, argv, "NVIDIA");
     if (!dev) return SKIP(bug, "no such GPU");
+    if (!reproMacOSKnowsMSL32()) return SKIP(bug, "Metal 3.2 came with macOS 15");
     const char *name = dev.name.UTF8String;
     MTLCompileOptions *options = [MTLCompileOptions new];
     options.languageVersion = (MTLLanguageVersion)0x30002;  // MTLLanguageVersion3_2

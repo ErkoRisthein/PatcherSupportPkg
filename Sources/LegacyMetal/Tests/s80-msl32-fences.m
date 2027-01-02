@@ -23,6 +23,7 @@ int main(int argc, char **argv) {
         const char *bug = "s80-msl32-fences";
         id<MTLDevice> dev = argc > 1 ? reproDevice(argc, argv, "") : MTLCreateSystemDefaultDevice();
         if (!dev) return SKIP(bug, "no such GPU");
+        if (!reproMacOSKnowsMSL32()) return SKIP(bug, "Metal 3.2 came with macOS 15");
         const char *name = dev.name.UTF8String;
         MTLCompileOptions *options = [MTLCompileOptions new];
         options.languageVersion = (MTLLanguageVersion)0x30002;  // MTLLanguageVersion3_2, as MoltenVK sets it on macOS 15
